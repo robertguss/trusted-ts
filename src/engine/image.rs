@@ -9,7 +9,7 @@ use super::{End, Meter};
 
 pub struct Image {
     words: Vec<u64>,
-    pub root: Value,
+    root: Value,
     largest: usize,
 }
 
@@ -52,15 +52,20 @@ impl Image {
         Value::reference(Tag::Arr, at)
     }
 
-    pub fn object(&mut self, entries: &[(u32, Value)]) -> Value {
+    pub fn object(&mut self, entries: impl ExactSizeIterator<Item = (u32, Value)>) -> Value {
         let words = object_words(entries.len());
         let (at, to) = self.grow(words, words);
         write_object(to, entries.len());
         for (slot, (key, value)) in to[2..].chunks_exact_mut(2).zip(entries) {
-            slot[0] = u64::from(*key);
+            slot[0] = u64::from(key);
             slot[1] = value.bits();
         }
         Value::reference(Tag::Obj, at)
+    }
+
+    pub fn seal(&mut self, root: Value) {
+        self.root = root;
+        self.words.shrink_to_fit();
     }
 }
 

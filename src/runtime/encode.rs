@@ -1,0 +1,184 @@
+use std::mem::size_of;
+
+use super::protocol::{open, quote};
+use crate::engine::names::Names;
+use crate::engine::object::{FWD, high, kind};
+use crate::engine::region::Region;
+use crate::engine::value::{Tag, Value};
+use crate::engine::{End, Meter};
+
+struct Frame {
+    head: usize,
+    chunk: usize,
+    next: usize,
+    new: bool,
+    array: bool,
+    any: bool,
+}
+
+pub enum Progress {
+    Pending,
+    Done,
+    TooLarge,
+    BadReply,
+}
+
+pub struct Limits<'a> {
+    pub line: usize,
+    pub depth: usize,
+    pub names: &'a Names,
+}
+
+pub struct Encoder {
+    pub line: String,
+    stack: Vec<Frame>,
+    held: usize,
+    started: bool,
+}
+
+impl Encoder {
+    pub fn new(id: f64) -> Encoder {
+        Encoder {
+            line: open(Some(id)),
+            stack: Vec::new(),
+            held: 0,
+            started: false,
+        }
+    }
+
+    pub fn held(&self) -> usize {
+        self.held
+    }
+
+    fn charge(&mut self, meter: &mut Meter) -> Result<(), End> {
+        let held = self.line.capacity() + self.stack.capacity() * size_of::<Frame>();
+        meter.charge(held - self.held)?;
+        self.held = held;
+        Ok(())
+    }
+
+    fn value(
+        &mut self,
+        regions: [&Region; 2],
+        limits: &Limits,
+        value: Value,
+        new: bool,
+        fuel: &mut i64,
+    ) -> bool {
+        let moved = value.is_ref() && !new && kind(regions[0].get(value.index())) == FWD;
+        let (value, new) = if moved {
+            (value.with_index(high(regions[0].get(value.index()))), true)
+        } else {
+            (value, new)
+        };
+        let region = regions[usize::from(new)];
+        let mut digits = ryu_js::Buffer::new();
+        match value.tag() {
+            Tag::Number => self.line.push_str(match value.as_number() {
+                Some(number) if number.is_finite() => digits.format_finite(number),
+                _ => "null",
+            }),
+            Tag::Undefined | Tag::Null => self.line.push_str("null"),
+            Tag::False => self.line.push_str("false"),
+            Tag::True => self.line.push_str("true"),
+            Tag::Str => {
+                *fuel -= region.units(value).len() as i64 / 8;
+                quote(region.units(value), &mut self.line, limits.line);
+            }
+            Tag::Arr | Tag::Obj => {
+                let head = value.index();
+                if self.stack.len() + 2 > limits.depth
+                    || self
+                        .stack
+                        .iter()
+                        .any(|frame| frame.head == head && frame.new == new)
+                {
+                    return false;
+                }
+                let array = value.tag() == Tag::Arr;
+                self.line.push(if array { '[' } else { '{' });
+                self.stack.push(Frame {
+                    head,
+                    chunk: head,
+                    next: 0,
+                    new,
+                    array,
+                    any: false,
+                });
+            }
+        }
+        true
+    }
+
+    pub fn step(
+        &mut self,
+        regions: [&Region; 2],
+        limits: &Limits,
+        reply: Value,
+        meter: &mut Meter,
+        fuel: &mut i64,
+    ) -> Result<Progress, End> {
+        if !self.started && reply != Value::UNDEFINED {
+            self.line.push_str(",\"reply\":");
+            if !self.value(regions, limits, reply, false, fuel) {
+                return Ok(Progress::BadReply);
+            }
+        }
+        self.started = true;
+        loop {
+            self.charge(meter)?;
+            if self.line.len() >= limits.line {
+                return Ok(Progress::TooLarge);
+            }
+            let Some(frame) = self.stack.last_mut() else {
+                self.line.push('}');
+                return Ok(Progress::Done);
+            };
+            if *fuel <= 0 {
+                return Ok(Progress::Pending);
+            }
+            *fuel -= 1;
+            let region = regions[usize::from(frame.new)];
+            let container = Value::reference(Tag::Arr, frame.head);
+            let (value, new) = if frame.array {
+                if frame.next == region.array_len(container) {
+                    self.line.push(']');
+                    self.stack.pop();
+                    continue;
+                }
+                if frame.next > 0 {
+                    self.line.push(',');
+                }
+                frame.next += 1;
+                (region.item(container, frame.next - 1), frame.new)
+            } else {
+                let (used, following) = region.chunk(frame.chunk);
+                if frame.next == used {
+                    if following == 0 {
+                        self.line.push('}');
+                        self.stack.pop();
+                    } else {
+                        (frame.chunk, frame.next) = (following, 0);
+                    }
+                    continue;
+                }
+                frame.next += 1;
+                let (key, value) = region.entry(frame.chunk, frame.next - 1);
+                if value == Value::UNDEFINED {
+                    continue;
+                }
+                let (first, new) = (!frame.any, frame.new);
+                frame.any = true;
+                if !first {
+                    self.line.push(',');
+                }
+                quote(limits.names.units(key), &mut self.line, limits.line);
+                self.line.push(':');
+                (value, new)
+            };
+            if !self.value(regions, limits, value, new, fuel) {
+                return Ok(Progress::BadReply);
+            }
+        }
+    }
+}

@@ -30,10 +30,7 @@ pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
     let syntax = parsed.diagnostics.errors().next().map(|error| Refused {
-        at: error
-            .labels
-            .first()
-            .map_or(0, |label| label.offset() as u32),
+        at: error.labels.first().map_or(0, |label| label.offset()),
         what: error.message.to_string(),
     });
     let refused = match syntax.map_or_else(|| translate(&parsed.program, names), Err) {
@@ -127,8 +124,8 @@ fn translate<'a>(program: &'a ast::Program<'a>, names: &mut Names) -> Allowed<Pr
                 if start {
                     return refuse(export.span, "start is exported twice");
                 }
-                context.program.start.root =
-                    constant(initialiser, &mut context.program.start, context.names)?;
+                let root = constant(initialiser, &mut context.program.start, context.names)?;
+                context.program.start.seal(root);
                 start = true;
             }
             other => {
@@ -195,7 +192,7 @@ fn constant(expression: &Expression, image: &mut Image, names: &mut Names) -> Al
                 }
                 entries.push((key, constant(value, image, names)?));
             }
-            image.object(&entries)
+            image.object(entries.into_iter())
         }
         Expression::ArrayExpression(array) => {
             let mut items = Vec::new();
