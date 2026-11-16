@@ -1,5 +1,6 @@
 mod common;
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use common::{Session, TTS, source};
@@ -374,5 +375,34 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit()),
         "{output}"
+    );
+}
+
+#[test]
+fn check_passes_only_what_tsc_and_the_language_rules_both_pass() {
+    let check = |file: &Path| {
+        let run = Command::new(TTS).arg("check").arg(file).output().unwrap();
+        (
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr).to_string(),
+        )
+    };
+    let typed = "export const start: number = 0;\nexport function handle(state: number, msg: number): [number, number] {\n";
+    assert_eq!(check(Path::new("contract/smoke/echo.ts")).0, Some(0));
+    let mistyped = source(
+        "mistyped",
+        &format!("{typed}  return [state, msg + \"\"];\n}}\n"),
+    );
+    assert_eq!(check(&mistyped).0, Some(1));
+    let looping = source(
+        "looping",
+        &format!("{typed}  for (;;) {{}}\n  return [state, msg];\n}}\n"),
+    );
+    assert_eq!(
+        check(&looping),
+        (
+            Some(1),
+            format!("{}:3:3: ForStatement is not allowed\n", looping.display())
+        )
     );
 }
