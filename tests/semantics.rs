@@ -59,6 +59,12 @@ fn property_index_and_push_rules_give_their_end_reasons() {
         ("msg.t.b = 1;", ERROR),
         ("msg.a.b = 1;", UNSUPPORTED),
         (
+            "msg.o.length = 4; return [state, msg.o.length];",
+            r#""reply":4"#,
+        ),
+        ("msg.a.length = 0;", UNSUPPORTED),
+        ("msg.s.length = 1;", ERROR),
+        (
             "msg.o.b = 1; msg.o.k = 2; return [state, msg.o];",
             r#""reply":{"length":9,"k":2,"b":1}"#,
         ),

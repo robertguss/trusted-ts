@@ -290,12 +290,6 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             AssignmentTarget::StaticMemberExpression(member) => {
                 let key = self.member(member)?;
-                if member.property.name == "length" {
-                    return refuse(
-                        member.property.span,
-                        "an assignment to .length is not allowed",
-                    );
-                }
                 self.expression(&assignment.right)?;
                 self.emit(Op::Set(key));
             }

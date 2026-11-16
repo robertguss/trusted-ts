@@ -1,0 +1,4 @@
+{"id":1,"op":"spawn","kind":"length","name":"l"}
+{"id":2,"op":"send","to":"l","msg":{"length":7}}
+{"id":3,"op":"send","to":"l","msg":{"length":-0.5,"other":1}}
+{"id":4,"op":"send","to":"l","msg":{"other":2,"length":1e21}}

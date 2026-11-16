@@ -242,6 +242,45 @@ fn a_message_that_does_not_fit_the_cap_is_refused() {
 }
 
 #[test]
+fn keys_no_program_names_are_held_and_charged_by_the_process() {
+    let keeper = r#"
+export const start = { kept: 0 };
+export function handle(state, msg) {
+  if (msg === "show") { return [state, state.kept]; }
+  state.kept = msg[0];
+  return [state, msg[1]];
+}
+"#;
+    let mut session = Session::of(&["--cap=4096"], keeper);
+    assert_eq!(
+        session.send(r#"[{"zz":1,"10":2,"2":3,"zz":4,"kept":5},{"zz":6}]"#),
+        r#""reply":{"zz":6}"#
+    );
+    assert_eq!(
+        session.send(r#""show""#),
+        r#""reply":{"2":3,"10":2,"zz":4,"kept":5}"#
+    );
+    let long = "k".repeat(3000);
+    assert_eq!(
+        session.send(&format!(r#"[{{"{long}":1}},0]"#)),
+        r#""error":"mailbox_full""#
+    );
+    for request in 0..20000 {
+        session.write(&format!(
+            r#"{{"id":1,"op":"send","to":"nobody","msg":{{"{long}{request}":1}}}}"#
+        ));
+        assert_eq!(session.read(), r#"{"id":1,"error":"unknown_name"}"#);
+    }
+    let status = std::fs::read_to_string(format!("/proc/{}/status", session.pid())).unwrap();
+    let resident: usize = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.trim().trim_end_matches(" kB").parse().ok())
+        .unwrap();
+    assert!(resident < 16384, "resident {resident} kB");
+}
+
+#[test]
 fn a_process_that_ends_answers_every_queued_request_in_order() {
     let mut session = Session::of(&[], BOX);
     session.write(&send(1, "p", r#""spin""#));
@@ -348,6 +387,23 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
     assert_eq!(
         error,
         format!("{}:3:3: ForStatement is not allowed\n", broken.display())
+    );
+    let nested = source(
+        "nested",
+        &format!(
+            "export const start = 0;\nexport function handle(state, msg) {{\n  return [state, {}1{}];\n}}\n",
+            "(".repeat(50000),
+            ")".repeat(50000)
+        ),
+    );
+    let (status, output, error) = refused(&["run", nested.to_str().unwrap()]);
+    assert_eq!((status, output.as_str()), (Some(2), ""));
+    assert_eq!(
+        error,
+        format!(
+            "{}:1:1: the program is nested too deeply\n",
+            nested.display()
+        )
     );
     for arguments in [
         &["run", "missing.ts"][..],

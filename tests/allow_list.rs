@@ -90,7 +90,6 @@ fn refused_constructs_are_named_with_their_position() {
         ),
         ("const p = [1].push;", "push may appear only as a call"),
         ("[1].push(1, 2);", "push takes exactly one argument"),
-        ("const a = [1]; a.length = 0;", "an assignment to .length"),
         ("const undefined = 1;", "may not be named undefined"),
         ("const handle = 1;", "may not be named handle"),
         (

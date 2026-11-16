@@ -1,3 +1,5 @@
+mod overflow;
+
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
@@ -26,6 +28,7 @@ const TSC_FLAGS: [&str; 11] = [
 
 fn load(file: &OsString, names: &mut Names) -> Result<Program, String> {
     let shown = file.to_string_lossy();
+    overflow::watch(&shown);
     let source = fs::read_to_string(file).map_err(|error| format!("{shown}: {error}"))?;
     compile(&source, names).map_err(|refusal| {
         format!(
@@ -47,6 +50,7 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
             .set(&flag)
             .ok_or_else(|| format!("{flag}: not a flag of tts run"))?;
     }
+    overflow::arm(2);
     let mut names = Names::default();
     let mut kinds: Vec<Kind> = Vec::new();
     for file in &arguments[flags..] {
@@ -70,6 +74,7 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
             program: load(file, &mut names)?,
         });
     }
+    overflow::disarm();
     serve(config, kinds, names)
 }
 
@@ -95,6 +100,7 @@ fn check(files: &[OsString]) -> bool {
             false
         }
     };
+    overflow::arm(1);
     let refused = files
         .iter()
         .filter_map(|file| load(file, &mut Names::default()).err())
