@@ -33,7 +33,7 @@ Before a sweep counts as evidence, plant a fault of the kind you care about and 
 Two changes made the planted faults visible, and both are easy to undo by accident.
 
 - **Computed values must reach a reply.** A generated handler computed many values and returned few of them. Most results fell into branches not taken, into state that no later reply showed, or into a truthiness test. Each handler branch now keeps a `seen` array, statements push computed values into it, and every reply carries it. After that the wrong-sign remainder failed 2 of 40 seeds and an array copied twice at commit failed 4 of 40.
-- **A hostile role must have the shape of the fault.** The memory fault needed a process that fills its region on every message, or one that is spawned again after it ends. A hog that fills one region and ends does not show it. The `churn` role and the crash loop of the `hog` role exist for this. With them the old engine failed 9 of 200 seeds, with a peak 6.56 times the bound. Today's engine passed the same 200 with a worst peak of 0.28 times the bound.
+- **A hostile role must have the shape of the fault.** The memory fault needed a process that fills its region on every message, or one that is spawned again after it ends. A hog that fills one region and ends does not show it. The `churn` role and the crash loop of the `hog` role exist for this. With them the old engine failed 7 of 200 seeds, with a peak up to 4 times the bound. Today's engine passed the same 200.
 
 ## Why This Matters
 
