@@ -16,6 +16,14 @@ struct Frame {
     any: bool,
 }
 
+fn moved(regions: [&Region; 2], value: Value, new: bool) -> (Value, bool) {
+    if value.is_ref() && !new && kind(regions[0].get(value.index())) == FWD {
+        (value.with_index(high(regions[0].get(value.index()))), true)
+    } else {
+        (value, new)
+    }
+}
+
 pub enum Progress {
     Pending,
     Done,
@@ -65,12 +73,7 @@ impl Encoder {
         new: bool,
         fuel: &mut i64,
     ) -> bool {
-        let moved = value.is_ref() && !new && kind(regions[0].get(value.index())) == FWD;
-        let (value, new) = if moved {
-            (value.with_index(high(regions[0].get(value.index()))), true)
-        } else {
-            (value, new)
-        };
+        let (value, new) = moved(regions, value, new);
         let region = regions[usize::from(new)];
         let mut digits = ryu_js::Buffer::new();
         match value.tag() {
@@ -173,7 +176,15 @@ impl Encoder {
                 if !first {
                     self.line.push(',');
                 }
-                quote(limits.names.units(key), &mut self.line, limits.line);
+                let units = match u32::try_from(key) {
+                    Ok(name) => limits.names.units(name),
+                    Err(_) => {
+                        let (text, new) = moved(regions, Value::from_bits(key), new);
+                        regions[usize::from(new)].units(text)
+                    }
+                };
+                *fuel -= units.len() as i64 / 8;
+                quote(units, &mut self.line, limits.line);
                 self.line.push(':');
                 (value, new)
             };

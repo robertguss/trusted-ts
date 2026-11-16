@@ -3,13 +3,17 @@ use std::cmp::Ordering;
 use super::names::LENGTH;
 use super::number::{as_index, units_of};
 use super::object::{Part, high, low, pair};
-use super::region::Region;
+use super::region::{Region, SPARE};
 use super::value::{Tag, Value};
 use super::{End, Meter};
-use crate::compiler::bytecode::{Op, Program};
+use crate::compiler::bytecode::{Function, Op, Program};
 
 const HOST: u32 = u32::MAX;
 const RECORD: usize = 2;
+
+fn bound(function: &Function) -> usize {
+    256 + 16 * function.slots as usize
+}
 
 pub enum Step {
     Paused,
@@ -27,6 +31,7 @@ pub struct Machine {
     top: usize,
     depth: u32,
     reserved: usize,
+    spared: usize,
 }
 
 impl Machine {
@@ -41,12 +46,13 @@ impl Machine {
             top: 0,
             depth: 0,
             reserved: 0,
+            spared: 0,
         }
     }
 
     pub fn start(&mut self, program: &Program, arguments: [Value; 2]) -> Result<(), End> {
         let params = program.functions[program.handle as usize].params as usize;
-        self.reserve(params.max(arguments.len()))?;
+        self.reserve(params.max(arguments.len()), usize::MAX)?;
         for (slot, argument) in arguments.into_iter().enumerate() {
             self.region.set_slot(slot, argument.bits());
         }
@@ -65,18 +71,28 @@ impl Machine {
         }
     }
 
-    fn reserve(&mut self, slots: usize) -> Result<(), End> {
+    fn reserve(&mut self, slots: usize, bound: usize) -> Result<(), End> {
         if slots > self.reserved {
-            self.meter.charge((slots - self.reserved) * 8)?;
+            let bytes = (slots - self.reserved) * 8;
+            let spare = bytes.saturating_sub(bound);
+            if self.spared + spare > SPARE {
+                return Err(End::Memory);
+            }
+            self.meter.charge(bytes - spare)?;
+            self.spared += spare;
             self.reserved = slots;
             self.region.reserve_stack(slots);
         }
         Ok(())
     }
 
-    fn release(&mut self, slots: usize) {
-        self.meter.refund((self.reserved - slots) * 8);
+    fn release(&mut self, slots: usize, bound: usize) {
+        let bytes = (self.reserved - slots) * 8;
+        let spare = bytes.saturating_sub(bound);
+        self.meter.refund(bytes - spare);
+        self.spared -= spare;
         self.reserved = slots;
+        self.region.reserve_stack(slots);
     }
 
     fn enter(&mut self, program: &Program, callee: u32) -> Result<(), End> {
@@ -86,7 +102,7 @@ impl Machine {
         let function = &program.functions[callee as usize];
         let base = self.top - function.params as usize;
         let before = self.reserved;
-        self.reserve(base + function.frame as usize)?;
+        self.reserve(base + function.frame as usize, bound(function))?;
         let record = base + function.slots as usize;
         self.region
             .set_slot(record, pair(self.pc as usize, self.function as usize));
@@ -98,14 +114,15 @@ impl Machine {
 
     fn leave(&mut self, program: &Program) -> Option<Value> {
         let result = self.pop();
-        let record = self.base + program.functions[self.function as usize].slots as usize;
+        let function = &program.functions[self.function as usize];
+        let record = self.base + function.slots as usize;
         let (from, frame) = (self.region.slot(record), self.region.slot(record + 1));
         self.depth -= 1;
+        self.release(high(frame), bound(function));
         if high(from) as u32 == HOST {
-            self.release(0);
+            self.release(0, usize::MAX);
             return Some(result);
         }
-        self.release(high(frame));
         self.top = self.base;
         (self.function, self.pc, self.base) = (high(from) as u32, low(from) as u32, low(frame));
         self.push(result);

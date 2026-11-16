@@ -1,12 +1,15 @@
+use std::collections::HashMap;
+
 use crate::engine::image::Image;
 use crate::engine::names::Names;
+use crate::engine::number::key_index;
 use crate::engine::value::Value;
 
 pub struct Bad;
 
 pub struct Sink<'s> {
     pub image: &'s mut Image,
-    pub names: &'s mut Names,
+    pub names: &'s Names,
 }
 
 pub struct Reader<'a> {
@@ -15,23 +18,32 @@ pub struct Reader<'a> {
     depth: usize,
     pub units: Vec<u16>,
     items: Vec<Value>,
-    entries: Vec<(u32, usize, Value)>,
+    entries: Vec<Entry>,
+    keys: HashMap<Vec<u16>, u64>,
 }
 
-fn order(entries: &mut [(u32, usize, Value)], names: &Names) -> usize {
-    entries.sort_unstable_by_key(|entry| (entry.0, entry.1));
+#[derive(Clone, Copy)]
+struct Entry {
+    key: u64,
+    index: Option<u32>,
+    position: usize,
+    value: Value,
+}
+
+fn order(entries: &mut [Entry]) -> usize {
+    entries.sort_unstable_by_key(|entry| (entry.key, entry.position));
     let mut kept = 0;
     for at in 0..entries.len() {
-        if kept > 0 && entries[kept - 1].0 == entries[at].0 {
-            entries[kept - 1].2 = entries[at].2;
+        if kept > 0 && entries[kept - 1].key == entries[at].key {
+            entries[kept - 1].value = entries[at].value;
         } else {
             entries[kept] = entries[at];
             kept += 1;
         }
     }
-    entries[..kept].sort_unstable_by_key(|entry| match names.index(entry.0) {
+    entries[..kept].sort_unstable_by_key(|entry| match entry.index {
         Some(index) => (0, index as usize),
-        None => (1, entry.1),
+        None => (1, entry.position),
     });
     kept
 }
@@ -45,6 +57,7 @@ impl<'a> Reader<'a> {
             units: Vec::new(),
             items: Vec::new(),
             entries: Vec::new(),
+            keys: HashMap::new(),
         }
     }
 
@@ -161,6 +174,19 @@ impl<'a> Reader<'a> {
         Ok(number)
     }
 
+    fn key(&mut self, sink: &mut Sink) -> (u64, Option<u32>) {
+        if let Some(name) = sink.names.find(&self.units) {
+            return (u64::from(name), sink.names.index(name));
+        }
+        let index = key_index(&self.units);
+        if let Some(&held) = self.keys.get(&self.units) {
+            return (held, index);
+        }
+        let held = sink.image.string(&self.units).bits();
+        self.keys.insert(self.units.clone(), held);
+        (held, index)
+    }
+
     fn word(&mut self, word: &str, value: Value) -> Result<Value, Bad> {
         if !self.text[self.at..].starts_with(word) {
             return Err(Bad);
@@ -176,21 +202,26 @@ impl<'a> Reader<'a> {
                 let mut more = self.opens(b'{', b'}', depth)?;
                 while more {
                     self.string()?;
-                    let key = sink.as_mut().map(|sink| sink.names.intern(&self.units));
+                    let key = sink.as_mut().map(|sink| self.key(sink));
                     self.eat(b':')?;
                     let value = self.value(depth + 1, sink)?;
                     let position = self.entries.len();
-                    self.entries.extend(key.map(|key| (key, position, value)));
+                    self.entries.extend(key.map(|(key, index)| Entry {
+                        key,
+                        index,
+                        position,
+                        value,
+                    }));
                     more = self.more(b'}')?;
                 }
                 let Some(sink) = sink else {
                     return Ok(Value::UNDEFINED);
                 };
-                let kept = mark + order(&mut self.entries[mark..], sink.names);
+                let kept = mark + order(&mut self.entries[mark..]);
                 let object = sink.image.object(
                     self.entries[mark..kept]
                         .iter()
-                        .map(|entry| (entry.0, entry.2)),
+                        .map(|entry| (entry.key, entry.value)),
                 );
                 self.entries.truncate(mark);
                 Ok(object)

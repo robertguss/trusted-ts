@@ -48,7 +48,7 @@ pub fn is(units: &[u16], name: &str) -> bool {
     units.iter().copied().eq(name.encode_utf16())
 }
 
-pub fn read(line: &[u8], depth: usize, names: &mut Names) -> Result<Request, Bad> {
+pub fn read(line: &[u8], depth: usize, names: &Names) -> Result<Request, Bad> {
     let mut reader = Reader::new(str::from_utf8(line).map_err(|_| Bad)?, depth);
     let mut request = Request::default();
     let mut more = reader.opens(b'{', b'}', 1)?;

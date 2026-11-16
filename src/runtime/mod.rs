@@ -136,7 +136,7 @@ pub fn serve(config: Config, kinds: Vec<Kind>, names: Names) -> ! {
 
 impl Runtime {
     fn request(&mut self, line: &[u8]) -> Option<Vec<u8>> {
-        let Ok(request) = protocol::read(line, self.config.json_depth, &mut self.names) else {
+        let Ok(request) = protocol::read(line, self.config.json_depth, &self.names) else {
             return Some(failure(None, "bad_request"));
         };
         let Some(id) = valid_id(&request.id) else {

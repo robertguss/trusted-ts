@@ -58,6 +58,7 @@ pub fn write_str(to: &mut [u64], units: &[u16]) {
 
 pub fn write_array(to: &mut [u64], at: usize, len: usize) {
     to[0] = header(ARR, len);
+    to[1] = 0;
     if len > 0 {
         to[1] = pair(at + 2, len);
         to[2] = header(BUF, len);
@@ -121,9 +122,9 @@ impl Region {
             },
             _ => Layout {
                 words: object_words(high(self.get(at + 1))),
-                first: 3,
-                step: 2,
-                count: len,
+                first: 2,
+                step: 1,
+                count: 2 * len,
             },
         }
     }
@@ -219,9 +220,9 @@ impl Region {
         (high(self.get(at)), low(self.get(at + 1)))
     }
 
-    pub fn entry(&self, chunk: usize, entry: usize) -> (u32, Value) {
+    pub fn entry(&self, chunk: usize, entry: usize) -> (u64, Value) {
         (
-            self.get(chunk + 2 + 2 * entry) as u32,
+            self.get(chunk + 2 + 2 * entry),
             Value::from_bits(self.get(chunk + 3 + 2 * entry)),
         )
     }
@@ -231,7 +232,8 @@ impl Region {
         loop {
             let (used, next) = self.chunk(at);
             *fuel -= used.div_ceil(8) as i64;
-            if let Some(entry) = (0..used).find(|&entry| self.entry(at, entry).0 == key) {
+            let found = (0..used).find(|&entry| self.entry(at, entry).0 == u64::from(key));
+            if let Some(entry) = found {
                 return Ok(at + 3 + 2 * entry);
             }
             if next == 0 {

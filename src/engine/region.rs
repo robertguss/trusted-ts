@@ -3,6 +3,7 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 
 pub const MAX_BYTES: usize = 1 << 35;
+pub const SPARE: usize = 8 << 20;
 const PAGE: usize = 4096;
 const PIECE: usize = 256 * 1024;
 
@@ -11,11 +12,12 @@ pub struct Region {
     words: usize,
     heap: usize,
     stack: usize,
+    deepest: usize,
 }
 
 impl Region {
     pub fn map(cap: usize) -> Option<Region> {
-        let bytes = pages(cap.clamp(1, MAX_BYTES));
+        let bytes = pages(cap.clamp(1, MAX_BYTES) + SPARE);
         let base = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -31,6 +33,7 @@ impl Region {
             words: bytes / 8,
             heap: 0,
             stack: 0,
+            deepest: 0,
         })
     }
 
@@ -65,7 +68,8 @@ impl Region {
     }
 
     pub fn reserve_stack(&mut self, slots: usize) {
-        self.stack = self.stack.max(slots);
+        self.stack = slots;
+        self.deepest = self.deepest.max(slots);
         debug_assert!(self.heap + self.stack <= self.words);
     }
 
@@ -108,7 +112,7 @@ impl Releases {
         let region = ManuallyDrop::new(region);
         let (base, total) = (region.base as usize, region.words * 8);
         let low = pages(region.heap * 8);
-        let high = pages(region.stack * 8);
+        let high = pages(region.deepest * 8);
         if low + high <= PIECE {
             unmap(base, total);
         } else if low + high >= total {

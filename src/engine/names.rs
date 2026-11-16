@@ -33,6 +33,10 @@ impl Names {
         id
     }
 
+    pub fn find(&self, units: &[u16]) -> Option<u32> {
+        self.ids.get(units).copied()
+    }
+
     pub fn intern_str(&mut self, name: &str) -> u32 {
         self.intern(&name.encode_utf16().collect::<Vec<u16>>())
     }

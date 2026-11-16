@@ -66,6 +66,10 @@ impl Session {
         session
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn write(&mut self, line: &str) {
         self.raw(format!("{line}\n").as_bytes());
     }
@@ -169,7 +173,10 @@ pub fn show(region: &Region, names: &Names, value: Value, depth: usize) -> Strin
                     let (key, item) = region.entry(chunk, entry);
                     parts.push(format!(
                         "{}:{}",
-                        text(names.units(key)),
+                        text(match u32::try_from(key) {
+                            Ok(name) => names.units(name),
+                            Err(_) => region.units(Value::from_bits(key)),
+                        }),
                         show(region, names, item, depth - 1)
                     ));
                 }

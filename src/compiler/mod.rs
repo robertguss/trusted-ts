@@ -187,10 +187,10 @@ fn constant(expression: &Expression, image: &mut Image, names: &mut Names) -> Al
             }
         }
         Expression::ObjectExpression(object) => {
-            let mut entries: Vec<(u32, Value)> = Vec::new();
+            let mut entries: Vec<(u64, Value)> = Vec::new();
             for property in &object.properties {
                 let (name, span, value) = allow::key(property)?;
-                let key = names.intern_str(name);
+                let key = u64::from(names.intern_str(name));
                 if entries.iter().any(|entry| entry.0 == key) {
                     return refuse(span, format!("the key {name} is repeated"));
                 }

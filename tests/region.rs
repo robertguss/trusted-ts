@@ -3,6 +3,7 @@ mod common;
 use common::{Lab, Session};
 use tts::engine::End;
 use tts::engine::interp::Step;
+use tts::engine::value::Value;
 
 const COSTS: &str = r#"
 export const start = 0;
@@ -70,6 +71,51 @@ fn recursion_ends_with_stack_and_gives_its_frames_back() {
         1 << 22,
     );
     assert_eq!(lab.run(0.0), Err(End::Stack));
+    let pending = format!("{}f(n + 1){}", "(1 + ".repeat(60), ")".repeat(60));
+    let wide = format!(
+        "export const start = 0;\nfunction f(n) {{ if (n < 0) {{ return 0; }} return {pending}; }}\nexport function handle(state, msg) {{ if (msg === 0) {{ return f(0); }} let i = 0; while (i < 100000) {{ f(-2); i = i + 1; }} return i; }}"
+    );
+    let mut lab = Lab::new(&wide, 1 << 22);
+    assert_eq!(lab.run(0.0), Err(End::Stack));
+    let mut lab = Lab::new(&wide, 1 << 22);
+    let before = lab.used();
+    assert_eq!(lab.run(1.0), Ok(Value::number(100000.0)));
+    assert_eq!(lab.used(), before);
+}
+
+#[test]
+fn an_empty_array_made_over_old_stack_words_starts_empty() {
+    let program = r#"
+export const start = 0;
+function deep(n) {
+  if (n === 0) { return 0.5; }
+  return deep(n - 1) + 0.25;
+}
+export function handle(state, msg) {
+  const sum = deep(msg);
+  const fill = [];
+  while (fill.length < 12) {
+    const row = [];
+    while (row.length < 60000) { row.push(0.5); }
+    fill.push(row);
+  }
+  const kept = [];
+  while (kept.length < 2000) {
+    const fresh = [];
+    fresh.push(kept.length);
+    kept.push(fresh);
+  }
+  let wrong = 0;
+  let i = 0;
+  while (i < 2000) {
+    if (kept[i][0] !== i) { wrong = wrong + 1; }
+    i = i + 1;
+  }
+  return [state, [sum, wrong, fill.length, fill[0][0]]];
+}
+"#;
+    let mut session = Session::of(&["--depth=2000000", "--cap=13631488"], program);
+    assert_eq!(session.send("420000"), r#""reply":[105000.5,0,12,0.5]"#);
 }
 
 #[test]
