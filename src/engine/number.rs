@@ -6,7 +6,7 @@ pub fn as_index(n: f64) -> Option<u32> {
 }
 
 pub fn key_index(units: &[u16]) -> Option<u32> {
-    let digit = |unit: u16| (unit as u8 as char).to_digit(10).filter(|_| unit < 128);
+    let digit = |unit: u16| char::from_u32(u32::from(unit)).and_then(|unit| unit.to_digit(10));
     if units.is_empty() || units.len() > 10 || (units[0] == u16::from(b'0') && units.len() > 1) {
         return None;
     }

@@ -87,6 +87,11 @@ impl Region {
         Ok(self.bump(words))
     }
 
+    pub fn words(&self, at: usize, words: usize) -> &[u64] {
+        debug_assert!(at + words <= self.heap_words());
+        unsafe { slice::from_raw_parts(self.pointer(at), words) }
+    }
+
     pub fn words_mut(&mut self, at: usize, words: usize) -> &mut [u64] {
         debug_assert!(at + words <= self.heap_words());
         unsafe { slice::from_raw_parts_mut(self.pointer(at), words) }
@@ -187,13 +192,9 @@ impl Region {
             }
             let to = self.alloc(meter, 1 + grown)?;
             self.set(to, header(BUF, grown));
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.pointer(self.buffer(array) + 1),
-                    self.pointer(to + 1),
-                    len,
-                )
-            };
+            let from = self.buffer(array) + 1;
+            self.words_mut(0, to + 1 + grown)
+                .copy_within(from..from + len, to + 1);
             self.set(at + 1, pair(to, grown));
         }
         self.set(at, header(ARR, len + 1));
@@ -229,7 +230,7 @@ impl Region {
         let mut at = object.index();
         loop {
             let (used, next) = self.chunk(at);
-            *fuel -= used as i64 / 8;
+            *fuel -= used.div_ceil(8) as i64;
             if let Some(entry) = (0..used).find(|&entry| self.entry(at, entry).0 == key) {
                 return Ok(at + 3 + 2 * entry);
             }

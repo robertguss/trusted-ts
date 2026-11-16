@@ -26,18 +26,22 @@ pub struct Request {
     pub msg: Option<Image>,
 }
 
+fn skip(reader: &mut Reader) -> Result<(), Bad> {
+    reader.value(2, &mut None).map(drop)
+}
+
 fn number(reader: &mut Reader) -> Result<Field<f64>, Bad> {
     if matches!(reader.peek(), Some(b'-' | b'0'..=b'9')) {
         return reader.number().map(Field::Is);
     }
-    reader.value(2, &mut None).map(|_| Field::Wrong)
+    skip(reader).map(|()| Field::Wrong)
 }
 
 fn text(reader: &mut Reader) -> Result<Field<Vec<u16>>, Bad> {
     if reader.peek() == Some(b'"') {
         return reader.string().map(|()| Field::Is(reader.units.clone()));
     }
-    reader.value(2, &mut None).map(|_| Field::Wrong)
+    skip(reader).map(|()| Field::Wrong)
 }
 
 pub fn is(units: &[u16], name: &str) -> bool {
@@ -71,7 +75,7 @@ pub fn read(line: &[u8], depth: usize, names: &mut Names) -> Result<Request, Bad
                 image.seal(root);
                 request.msg = Some(image);
             }
-            _ => drop(reader.value(2, &mut None)?),
+            _ => skip(&mut reader)?,
         }
         more = reader.more(b'}')?;
     }

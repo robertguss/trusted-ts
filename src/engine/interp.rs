@@ -135,12 +135,17 @@ impl Machine {
         }
     }
 
+    fn texts(&self, a: Value, b: Value, fuel: &mut i64) -> (&[u16], &[u16]) {
+        let (left, right) = (self.region.units(a), self.region.units(b));
+        *fuel -= left.len().min(right.len()) as i64 / 16;
+        (left, right)
+    }
+
     fn equal(&self, a: Value, b: Value, fuel: &mut i64) -> bool {
         match (a.tag(), b.tag()) {
             (Tag::Number, Tag::Number) => a.as_number() == b.as_number(),
             (Tag::Str, Tag::Str) => {
-                let (left, right) = (self.region.units(a), self.region.units(b));
-                *fuel -= left.len().min(right.len()) as i64 / 16;
+                let (left, right) = self.texts(a, b, fuel);
                 left == right
             }
             _ => a == b,
@@ -151,8 +156,7 @@ impl Machine {
         match (a.tag(), b.tag()) {
             (Tag::Number, Tag::Number) => Ok(a.as_number().partial_cmp(&b.as_number())),
             (Tag::Str, Tag::Str) => {
-                let (left, right) = (self.region.units(a), self.region.units(b));
-                *fuel -= left.len().min(right.len()) as i64 / 16;
+                let (left, right) = self.texts(a, b, fuel);
                 Ok(Some(left.cmp(right)))
             }
             _ => Err(End::Unsupported),

@@ -27,23 +27,27 @@ pub struct Refusal {
 }
 
 pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
+    parse(source, names).map_err(|refused| {
+        let before = &source[..refused.at as usize];
+        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        Refusal {
+            line: before.matches('\n').count() + 1,
+            column: before[line_start..].encode_utf16().count() + 1,
+            message: refused.what,
+        }
+    })
+}
+
+fn parse(source: &str, names: &mut Names) -> Allowed<Program> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
-    let syntax = parsed.diagnostics.errors().next().map(|error| Refused {
-        at: error.labels.first().map_or(0, |label| label.offset()),
-        what: error.message.to_string(),
-    });
-    let refused = match syntax.map_or_else(|| translate(&parsed.program, names), Err) {
-        Ok(program) => return Ok(program),
-        Err(refused) => refused,
-    };
-    let before = &source[..refused.at as usize];
-    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
-    Err(Refusal {
-        line: before.matches('\n').count() + 1,
-        column: before[line_start..].encode_utf16().count() + 1,
-        message: refused.what,
-    })
+    match parsed.diagnostics.errors().next() {
+        Some(error) => Err(Refused {
+            at: error.labels.first().map_or(0, |label| label.offset()),
+            what: error.message.to_string(),
+        }),
+        None => translate(&parsed.program, names),
+    }
 }
 
 fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, bool)> {

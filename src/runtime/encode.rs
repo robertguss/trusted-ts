@@ -87,6 +87,7 @@ impl Encoder {
             }
             Tag::Arr | Tag::Obj => {
                 let head = value.index();
+                *fuel -= self.stack.len() as i64 / 8;
                 if self.stack.len() + 2 > limits.depth
                     || self
                         .stack

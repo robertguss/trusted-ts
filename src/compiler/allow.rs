@@ -47,6 +47,10 @@ pub fn refuse_kind<T>(node: &(impl Debug + GetSpan)) -> Allowed<T> {
     refuse(node.span(), format!("{} is not allowed", kind(node)))
 }
 
+pub fn refuse_operator<T>(span: Span, operator: &str) -> Allowed<T> {
+    refuse(span, format!("the operator {operator} is not allowed"))
+}
+
 const REFUSED_PROPERTIES: &[&str] = &[
     "__defineGetter__",
     "__defineSetter__",

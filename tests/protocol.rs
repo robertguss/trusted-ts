@@ -265,15 +265,7 @@ fn a_process_that_ends_answers_every_queued_request_in_order() {
     }
     let replies: Vec<String> = (0..4).map(|_| session.read()).collect();
     let ended = |id: usize| format!(r#"{{"id":{id},"error":"ended","reason":"error"}}"#);
-    assert!(replies.contains(&ended(1)), "{replies:?}");
-    let later: Vec<&String> = replies
-        .iter()
-        .filter(|reply| reply.contains("ended") && !reply.contains(r#""id":1,"#))
-        .collect();
-    assert!(
-        later.windows(2).all(|pair| pair[0] < pair[1]),
-        "{replies:?}"
-    );
+    assert_eq!(replies, [ended(1), ended(2), ended(3), ended(4)]);
     assert_eq!(session.ask(&send(9, "p", "0")), ended(9));
 }
 
@@ -317,7 +309,7 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
     }
     session.write(&send(2, "one", r#""spin""#));
     session.write(r#"{"id":3,"op":"stats"}"#);
-    session.partial(r#"{"id":4,"op":"send","to":"two","msg":1}"#);
+    session.raw(br#"{"id":4,"op":"send","to":"two","msg":1}"#);
     let (rest, status) = session.finish();
     assert_eq!(
         (rest.as_str(), status),

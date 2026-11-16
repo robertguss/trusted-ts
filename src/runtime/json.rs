@@ -94,11 +94,17 @@ impl<'a> Reader<'a> {
         self.eat(b'"')?;
         self.units.clear();
         loop {
-            let letter = self.text[self.at..].chars().next().ok_or(Bad)?;
-            self.at += letter.len_utf8();
-            match letter {
-                '"' => return Ok(()),
-                '\\' => {
+            let rest = &self.text.as_bytes()[self.at..];
+            let plain = rest
+                .iter()
+                .position(|&byte| byte == b'"' || byte == b'\\' || byte < b' ')
+                .ok_or(Bad)?;
+            let stop = self.at + plain;
+            self.units.extend(self.text[self.at..stop].encode_utf16());
+            self.at = stop + 1;
+            match rest[plain] {
+                b'"' => return Ok(()),
+                b'\\' => {
                     let escape = self.text.as_bytes().get(self.at).ok_or(Bad)?;
                     self.at += 1;
                     self.units.push(match escape {
@@ -119,10 +125,7 @@ impl<'a> Reader<'a> {
                         _ => return Err(Bad),
                     });
                 }
-                control if control < ' ' => return Err(Bad),
-                plain => self
-                    .units
-                    .extend_from_slice(plain.encode_utf16(&mut [0; 2])),
+                _ => return Err(Bad),
             }
         }
     }

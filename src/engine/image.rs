@@ -1,5 +1,3 @@
-use std::ptr;
-
 use super::object::{
     ARR, array_words, high, kind, object_words, str_words, write_array, write_object, write_str,
 };
@@ -76,9 +74,8 @@ impl Region {
         }
         meter.charge(image.bytes())?;
         let base = self.bump(image.words.len());
-        unsafe {
-            ptr::copy_nonoverlapping(image.words.as_ptr(), self.pointer(base), image.words.len())
-        };
+        self.words_mut(base, image.words.len())
+            .copy_from_slice(&image.words);
         let mut at = base;
         while at < self.heap_words() {
             let layout = self.layout(at);

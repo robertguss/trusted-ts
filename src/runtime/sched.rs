@@ -31,10 +31,14 @@ pub struct Process {
 }
 
 impl Process {
+    fn idle(&self) -> bool {
+        matches!(self.phase, Phase::Idle) && self.mailbox.len() == 0
+    }
+
     pub fn status(&self) -> &'static str {
         match self.phase {
             Phase::Committing(_) => "committing",
-            Phase::Idle if self.mailbox.len() == 0 => "idle",
+            _ if self.idle() => "idle",
             _ => "ready",
         }
     }
@@ -119,7 +123,7 @@ impl Runtime {
             Err(end) => return self.end(id, end),
             Ok(line) => self.output.extend(line),
         }
-        if !matches!(process.status(), "idle") {
+        if !process.idle() {
             self.wake(id);
         }
     }

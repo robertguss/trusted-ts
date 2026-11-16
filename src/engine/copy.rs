@@ -1,4 +1,4 @@
-use std::ptr;
+use std::iter::successors;
 
 use super::object::{
     FWD, array_words, header, high, kind, low, object_words, str_words, write_object,
@@ -14,16 +14,15 @@ pub struct Copier {
 }
 
 fn copy(old: &Region, from: usize, new: &mut Region, to: usize, words: usize) {
-    unsafe { ptr::copy_nonoverlapping(old.pointer(from), new.pointer(to), words) };
+    new.words_mut(to, words)
+        .copy_from_slice(old.words(from, words));
 }
 
-fn chunks(old: &Region, mut chunk: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-    std::iter::from_fn(move || {
-        let (used, next) = (chunk != usize::MAX).then(|| old.chunk(chunk))?;
-        let this = chunk;
-        chunk = if next == 0 { usize::MAX } else { next };
-        Some((this, used))
+fn chunks(old: &Region, first: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    successors(Some(first), |&at| {
+        Some(old.chunk(at).1).filter(|&next| next != 0)
     })
+    .map(|at| (at, old.chunk(at).0))
 }
 
 pub fn forward(

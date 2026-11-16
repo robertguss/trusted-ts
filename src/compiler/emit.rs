@@ -8,7 +8,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 
-use super::allow::{self, Allowed, refuse, refuse_kind};
+use super::allow::{self, Allowed, refuse, refuse_kind, refuse_operator};
 use super::bytecode::{self, Op, Program};
 use crate::engine::names::Names;
 
@@ -134,9 +134,9 @@ impl<'a> Emitter<'a, '_, '_> {
         let slot = self.slots;
         self.slots += 1;
         self.most_slots = self.most_slots.max(self.slots);
-        self.scopes
-            .last_mut()
-            .map(|scope| scope.declared.insert(name, Local { slot, constant }));
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.declared.insert(name, Local { slot, constant });
+        }
         slot
     }
 
@@ -268,13 +268,7 @@ impl<'a> Emitter<'a, '_, '_> {
 
     fn assignment(&mut self, assignment: &'a AssignmentExpression<'a>) -> Allowed<()> {
         if assignment.operator != AssignmentOperator::Assign {
-            return refuse(
-                assignment.span,
-                format!(
-                    "the operator {} is not allowed",
-                    assignment.operator.as_str()
-                ),
-            );
+            return refuse_operator(assignment.span, assignment.operator.as_str());
         }
         match &assignment.left {
             AssignmentTarget::AssignmentTargetIdentifier(target) => {
@@ -467,12 +461,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 let op = match unary.operator {
                     UnaryOperator::UnaryNegation => Op::Neg,
                     UnaryOperator::LogicalNot => Op::Not,
-                    other => {
-                        return refuse(
-                            unary.span,
-                            format!("the operator {} is not allowed", other.as_str()),
-                        );
-                    }
+                    other => return refuse_operator(unary.span, other.as_str()),
                 };
                 self.expression(&unary.argument)?;
                 self.emit(op);
@@ -490,12 +479,7 @@ impl<'a> Emitter<'a, '_, '_> {
                     BinaryOperator::GreaterEqualThan => Op::Ge,
                     BinaryOperator::StrictEquality => Op::Eq,
                     BinaryOperator::StrictInequality => Op::Ne,
-                    other => {
-                        return refuse(
-                            binary.span,
-                            format!("the operator {} is not allowed", other.as_str()),
-                        );
-                    }
+                    other => return refuse_operator(binary.span, other.as_str()),
                 };
                 self.expression(&binary.left)?;
                 self.expression(&binary.right)?;
@@ -505,12 +489,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 let make = match logical.operator {
                     LogicalOperator::And => Op::And,
                     LogicalOperator::Or => Op::Or,
-                    other => {
-                        return refuse(
-                            logical.span,
-                            format!("the operator {} is not allowed", other.as_str()),
-                        );
-                    }
+                    other => return refuse_operator(logical.span, other.as_str()),
                 };
                 self.expression(&logical.left)?;
                 let skip = self.jump(make);

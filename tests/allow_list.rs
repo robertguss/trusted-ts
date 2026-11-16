@@ -223,15 +223,23 @@ fn the_starting_state_must_be_constant_data() {
         ),
         "compiled"
     );
-    for start in [
-        "f()",
-        "{ count: f() }",
-        "[1 + 1]",
-        "-'a'",
-        "(1)",
-        "{ constructor: 1 }",
-        "{ a: 1, a: 2 }",
+    let data = "the starting state must be constant data";
+    for (start, message) in [
+        ("f()", data),
+        ("{ count: f() }", data),
+        ("[1 + 1]", data),
+        ("-'a'", data),
+        ("(1)", data),
+        (
+            "{ constructor: 1 }",
+            "the property name constructor is not allowed",
+        ),
+        ("{ a: 1, a: 2 }", "the key a is repeated"),
     ] {
-        assert!(with(start).starts_with("1:"), "{start} compiled");
+        let refusal = with(start);
+        assert!(
+            refusal.starts_with("1:") && refusal.ends_with(message),
+            "{start} gave {refusal}"
+        );
     }
 }

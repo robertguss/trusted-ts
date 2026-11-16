@@ -67,11 +67,7 @@ impl Session {
     }
 
     pub fn write(&mut self, line: &str) {
-        self.partial(&format!("{line}\n"));
-    }
-
-    pub fn partial(&mut self, text: &str) {
-        self.raw(text.as_bytes());
+        self.raw(format!("{line}\n").as_bytes());
     }
 
     pub fn raw(&mut self, bytes: &[u8]) {

@@ -104,21 +104,11 @@ fn a_hog_ends_with_memory_and_the_counter_goes_on() {
 fn a_long_job_that_calls_a_helper_finishes_beside_a_spinner() {
     let mut session = started();
     session.write(r#"{"id":11,"op":"send","to":"job","msg":{"kind":"sum","to":200000}}"#);
-    let mut replies = vec![ask(
+    let first = ask(
         &mut session,
         101,
         r#""op":"send","to":"counter","msg":{"kind":"add","n":1}"#,
-    )];
-    while replies.len() < 2 {
-        replies.push(session.read());
-    }
-    assert!(
-        replies.contains(&String::from(r#"{"id":101,"reply":1}"#)),
-        "{replies:?}"
     );
-    assert!(
-        replies.contains(&String::from(r#"{"id":11,"reply":[400001,1]}"#)),
-        "{replies:?}"
-    );
-    assert_eq!(replies[0], r#"{"id":101,"reply":1}"#);
+    assert_eq!(first, r#"{"id":101,"reply":1}"#);
+    assert_eq!(session.read(), r#"{"id":11,"reply":[400001,1]}"#);
 }

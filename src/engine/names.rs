@@ -1,12 +1,13 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::number;
 
 pub const LENGTH: u32 = 0;
 
 pub struct Names {
-    ids: HashMap<Box<[u16]>, u32>,
-    list: Vec<(Box<[u16]>, Option<u32>)>,
+    ids: HashMap<Rc<[u16]>, u32>,
+    list: Vec<(Rc<[u16]>, Option<u32>)>,
 }
 
 impl Default for Names {
@@ -26,8 +27,9 @@ impl Names {
             return id;
         }
         let id = self.list.len() as u32;
-        self.list.push((units.into(), number::key_index(units)));
-        self.ids.insert(units.into(), id);
+        let held: Rc<[u16]> = units.into();
+        self.list.push((held.clone(), number::key_index(units)));
+        self.ids.insert(held, id);
         id
     }
 

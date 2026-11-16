@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -23,23 +24,18 @@ const TSC_FLAGS: [&str; 11] = [
     "nodenext",
 ];
 
-fn refused(message: String) -> String {
-    eprintln!("{message}");
-    message
-}
-
 fn load(file: &OsString, names: &mut Names) -> Result<Program, String> {
     let shown = file.to_string_lossy();
-    let source = fs::read_to_string(file).map_err(|error| refused(format!("{shown}: {error}")))?;
+    let source = fs::read_to_string(file).map_err(|error| format!("{shown}: {error}"))?;
     compile(&source, names).map_err(|refusal| {
-        refused(format!(
+        format!(
             "{shown}:{}:{}: {}",
             refusal.line, refusal.column, refusal.message
-        ))
+        )
     })
 }
 
-fn run(arguments: &[OsString]) -> Result<(), String> {
+fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let mut config = Config::default();
     let flags = arguments
         .iter()
@@ -49,7 +45,7 @@ fn run(arguments: &[OsString]) -> Result<(), String> {
         let flag = flag.to_string_lossy();
         config
             .set(&flag)
-            .ok_or_else(|| refused(format!("{flag}: not a flag of tts run")))?;
+            .ok_or_else(|| format!("{flag}: not a flag of tts run"))?;
     }
     let mut names = Names::default();
     let mut kinds: Vec<Kind> = Vec::new();
@@ -64,10 +60,10 @@ fn run(arguments: &[OsString]) -> Result<(), String> {
             .encode_utf16()
             .collect();
         if kinds.iter().any(|kind| kind.name == name) {
-            return Err(refused(format!(
+            return Err(format!(
                 "{}: the kind {stem} is defined twice",
                 file.to_string_lossy()
-            )));
+            ));
         }
         kinds.push(Kind {
             name,
@@ -99,12 +95,12 @@ fn check(files: &[OsString]) -> bool {
             false
         }
     };
-    let allowed = files
+    let refused = files
         .iter()
-        .filter(|file| load(file, &mut Names::default()).is_err())
-        .count()
-        == 0;
-    typed && allowed
+        .filter_map(|file| load(file, &mut Names::default()).err())
+        .inspect(|message| eprintln!("{message}"))
+        .count();
+    typed && refused == 0
 }
 
 fn main() {
@@ -114,7 +110,11 @@ fn main() {
             println!("{}", env!("TTS_COMMIT"));
             0
         }
-        Some("run") => run(&arguments[1..]).map_or(2, |()| 0),
+        Some("run") => {
+            let Err(message) = run(&arguments[1..]);
+            eprintln!("{message}");
+            2
+        }
         Some("check") if arguments.len() > 1 => i32::from(!check(&arguments[1..])),
         _ => {
             eprintln!(
