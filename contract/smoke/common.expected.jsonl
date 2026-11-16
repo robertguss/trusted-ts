@@ -1,0 +1,35 @@
+{"id":1,"ok":true}
+{"id":2,"ok":true}
+{"id":3,"reply":2}
+{"id":4,"reply":2.5}
+{"id":5,"reply":0}
+{"id":6,"reply":[2,2.5]}
+{"id":7,"reply":[]}
+{"id":8,"ok":true}
+{"id":9,"reply":"heard café \ud83d (1)"}
+{"id":10,"reply":[0.1,"0.1",0.03333333333333333]}
+{"id":11,"reply":[1e+21,"1e+21",333333333333333300000]}
+{"id":12,"reply":[0,"0",0]}
+{"id":13}
+{"id":14,"reply":5000050000}
+{"id":15,"reply":1000}
+{"id":16,"error":"bad_reply"}
+{"id":17,"reply":"heard again (3)"}
+{"id":18,"reply":[{"1":"y","2":"x","kind":"back","b":4,"__proto__":3}]}
+{"id":null,"error":"bad_request"}
+{"id":20,"error":"unknown_op"}
+{"id":21,"error":"unknown_name"}
+{"id":22,"error":"unknown_kind"}
+{"id":23,"error":"name_taken"}
+{"id":24,"error":"bad_request"}
+{"id":null,"error":"bad_request"}
+{"id":null,"error":"bad_request"}
+{"id":27,"error":"ended","reason":"error"}
+{"id":28,"error":"ended","reason":"error"}
+{"id":29,"error":"name_taken"}
+{"id":30,"error":"ended","reason":"stack"}
+{"id":31,"error":"ended","reason":"stack"}
+{"id":32,"reply":1}
+{"id":33,"error":"ended","reason":"error"}
+{"id":34,"ok":true}
+{"id":35,"reply":[null,"Infinity",null]}

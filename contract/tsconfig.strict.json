@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "erasableSyntaxOnly": true,
+    "types": [],
+    "target": "esnext",
+    "module": "nodenext"
+  },
+  "include": [
+    "smoke/*.ts",
+    "../corpus/*.ts",
+    "../slices/*/programs/*.ts",
+    "../slices/*/corpus/*.ts"
+  ]
+}

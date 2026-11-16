@@ -1,0 +1,130 @@
+import { basename, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const files = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
+const kinds = new Map();
+const processes = new Map();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const maxId = 2 ** 53;
+
+function refuse(message) {
+  process.stderr.write(message + "\n");
+  process.exit(2);
+}
+
+for (const file of files) {
+  const kind = basename(file, ".ts");
+  if (kinds.has(kind)) refuse(`${file}: the kind ${kind} is defined twice`);
+  let module;
+  try {
+    module = await import(pathToFileURL(resolve(file)).href);
+  } catch (error) {
+    refuse(`${file}: ${error.message}`);
+  }
+  if (!("start" in module)) refuse(`${file}: missing export: start`);
+  if (typeof module.handle !== "function") refuse(`${file}: missing export: handle`);
+  kinds.set(kind, module);
+}
+
+function fail(id, error) {
+  return JSON.stringify({ id, error });
+}
+
+function ended(id, reason) {
+  return JSON.stringify({ id, error: "ended", reason });
+}
+
+function spawn(request) {
+  const { id, kind, name, cap } = request;
+  if (typeof kind !== "string" || typeof name !== "string") return fail(id, "bad_request");
+  if (cap !== undefined && !(Number.isInteger(cap) && cap >= 1)) return fail(id, "bad_request");
+  if (!kinds.has(kind)) return fail(id, "unknown_kind");
+  if (processes.has(name)) return fail(id, "name_taken");
+  const module = kinds.get(kind);
+  processes.set(name, {
+    handle: module.handle,
+    state: structuredClone(module.start),
+    reason: null,
+    handled: 0,
+  });
+  return JSON.stringify({ id, ok: true });
+}
+
+function send(request) {
+  const { id, to } = request;
+  if (typeof to !== "string" || !("msg" in request)) return fail(id, "bad_request");
+  const target = processes.get(to);
+  if (target === undefined) return fail(id, "unknown_name");
+  if (target.reason !== null) return ended(id, target.reason);
+  let result;
+  try {
+    result = target.handle(target.state, request.msg);
+  } catch (error) {
+    target.reason = error instanceof RangeError ? "stack" : "error";
+    return ended(id, target.reason);
+  }
+  if (!Array.isArray(result)) {
+    target.reason = "error";
+    return ended(id, target.reason);
+  }
+  target.state = result[0];
+  let line;
+  try {
+    line = JSON.stringify({ id, reply: result[1] });
+  } catch {
+    return fail(id, "bad_reply");
+  }
+  target.handled += 1;
+  return line;
+}
+
+function stats(request) {
+  const { id, name } = request;
+  if (name === undefined) {
+    const all = [...processes.values()];
+    const over = all.filter((entry) => entry.reason !== null).length;
+    return JSON.stringify({ id, stats: { live: all.length - over, ended: over, reserved: null } });
+  }
+  if (typeof name !== "string") return fail(id, "bad_request");
+  const target = processes.get(name);
+  if (target === undefined) return fail(id, "unknown_name");
+  const report = {
+    state: target.reason === null ? "idle" : "ended",
+    cap: null,
+    used: null,
+    queued: 0,
+    handled: target.handled,
+  };
+  if (target.reason !== null) report.reason = target.reason;
+  return JSON.stringify({ id, stats: report });
+}
+
+function answer(bytes) {
+  let request;
+  try {
+    request = JSON.parse(decoder.decode(bytes));
+  } catch {
+    return fail(null, "bad_request");
+  }
+  if (request === null || typeof request !== "object" || Array.isArray(request)) {
+    return fail(null, "bad_request");
+  }
+  const { id, op } = request;
+  if (!(Number.isInteger(id) && id >= 0 && id <= maxId)) return fail(null, "bad_request");
+  if (typeof op !== "string") return fail(id, "bad_request");
+  if (op === "spawn") return spawn(request);
+  if (op === "send") return send(request);
+  if (op === "stats") return stats(request);
+  return fail(id, "unknown_op");
+}
+
+let pending = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  pending = Buffer.concat([pending, chunk]);
+  let end = pending.indexOf(10);
+  while (end !== -1) {
+    process.stdout.write(answer(pending.subarray(0, end)) + "\n");
+    pending = pending.subarray(end + 1);
+    end = pending.indexOf(10);
+  }
+});
