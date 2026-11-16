@@ -10,6 +10,7 @@ pub const SPARE: usize = 8 << 20;
 pub const RESERVE: usize = 1 << 40;
 const PIECE: usize = 256 * 1024;
 
+#[derive(Default)]
 struct Arena {
     base: usize,
     bytes: usize,
@@ -17,18 +18,12 @@ struct Arena {
 }
 
 static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
-    Mutex::new(match map(RESERVE) {
-        Some(base) => Arena {
-            base,
-            bytes: RESERVE,
-            blocks: Buddy::new(RESERVE),
-        },
-        None => Arena {
-            base: 0,
-            bytes: 0,
-            blocks: Buddy::default(),
-        },
-    })
+    let reserved = map(RESERVE).map(|base| Arena {
+        base,
+        bytes: RESERVE,
+        blocks: Buddy::new(RESERVE),
+    });
+    Mutex::new(reserved.unwrap_or_default())
 });
 
 fn map(bytes: usize) -> Option<usize> {
