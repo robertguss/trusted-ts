@@ -408,6 +408,8 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
     for arguments in [
         &["run", "missing.ts"][..],
         &["run", "--fuel=0"],
+        &["run", "--poll-lines=0"],
+        &["run", "--poll-bytes=0"],
         &["run", "--speed=1"],
         &["walk"],
         &["check"],

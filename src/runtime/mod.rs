@@ -57,13 +57,14 @@ impl Config {
         let (name, value) = flag.strip_prefix("--")?.split_once('=')?;
         let value: u64 = value.parse().ok()?;
         let size = usize::try_from(value).ok();
+        let some = size.filter(|&size| size > 0);
         match name {
             "cap" => self.cap = size?,
             "total" => self.total = size?,
             "mailbox" => self.mailbox = size?,
             "line" => self.line = size?,
-            "poll-lines" => self.poll_lines = size?,
-            "poll-bytes" => self.poll_bytes = size?,
+            "poll-lines" => self.poll_lines = some?,
+            "poll-bytes" => self.poll_bytes = some?,
             "alloc" => self.alloc = size?,
             "depth" => self.depth = u32::try_from(value).ok()?,
             "json-depth" => self.json_depth = size?,
