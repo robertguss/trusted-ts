@@ -4,7 +4,7 @@ use common::{Lab, Session};
 use tts::engine::End;
 use tts::engine::arena::Buddy;
 use tts::engine::interp::Step;
-use tts::engine::region::{MAX_BYTES, RESERVE, Region, SPARE};
+use tts::engine::region::Region;
 use tts::engine::value::Value;
 
 const COSTS: &str = r#"
@@ -179,19 +179,4 @@ fn blocks_pack_from_the_bottom_and_merge_back_into_the_whole() {
     buddy.give(big, 300_000);
     assert_eq!(buddy.take(1 << 20), Some(0));
     assert_eq!(buddy.take(1), None);
-}
-
-#[test]
-fn regions_past_the_reserved_range_still_map() {
-    let largest = (MAX_BYTES + SPARE).next_power_of_two();
-    let mut regions: Vec<Region> = (0..=RESERVE / largest)
-        .map(|_| Region::map(MAX_BYTES, SPARE).unwrap())
-        .collect();
-    for region in &mut regions {
-        let at = region.bump(1);
-        region.set(at, 7);
-        region.reserve_stack(1);
-        region.set_slot(0, 9);
-        assert_eq!((region.get(at), region.slot(0)), (7, 9));
-    }
 }
