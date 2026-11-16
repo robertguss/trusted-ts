@@ -52,12 +52,13 @@ Measured on the hosted runner, before and after:
 | `mmap` plus `munmap` calls for 10,000 spawns and one message each | about 30,000 | about 20 |
 | `VmPTE` after 10,000 spawns | about 48 MB | about 1.3 MB |
 | Voluntary context switches in a run | 1,400 to 3,090 | 1 |
+| One read of the engine's `smaps_rollup` by the runner's monitor | 64 to 69 ms | about 4 ms |
 
 ## Why This Works
 
 The stall needed two things at once: a writer of the address-space lock on the engine's hot path, and a slow reader of it outside the engine. The engine cannot remove the reader. The hosted runner's job monitor reads `stat`, `io`, `statm` and `smaps_rollup` of every process about once a second, and any monitoring tool may do the same. So the fix removes the writer from the hot path, and it also makes the reader's walk short by packing regions so that there are few page tables to walk.
 
-The evidence that it was the lock and not CPU: traced loop iterations took 10 to 14 ms of wall time on 0.15 to 0.6 ms of thread CPU time, all of it inside two mapping calls. Samples of `/proc/<pid>/stack` caught the engine in `vm_mmap_pgoff` and `__vm_munmap`. `strace` on the monitor showed one `read` of the engine's `smaps_rollup` taking 28 ms.
+The evidence that it was the lock and not CPU: traced loop iterations took 10 to 14 ms of wall time on 0.15 to 0.6 ms of thread CPU time, all of it inside two mapping calls. Samples of `/proc/<pid>/stack` caught the engine in `vm_mmap_pgoff` and `__vm_munmap`. `strace` on the monitor showed each `read` of the engine's `smaps_rollup` taking 28 to 69 ms, once a second, at the moments the engine was blocked. With the fix the same read takes about 4 ms and the engine is never caught blocked. What is left is a wait of 3 to 4 ms about once a second, which is the monitor's own CPU time on a machine with two processors.
 
 ## Prevention
 
