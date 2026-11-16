@@ -1,0 +1,7 @@
+{"id":1,"op":"spawn","kind":"calls","name":"c"}
+{"id":2,"op":"send","to":"c","msg":{"n":0}}
+{"id":3,"op":"send","to":"c","msg":{"n":1}}
+{"id":4,"op":"send","to":"c","msg":{"n":10}}
+{"id":5,"op":"send","to":"c","msg":{"n":20}}
+{"id":6,"op":"send","to":"c","msg":{"n":25}}
+{"id":7,"op":"send","to":"c","msg":{"n":30}}
