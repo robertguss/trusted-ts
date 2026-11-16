@@ -3,6 +3,7 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::{LazyLock, Mutex};
 
+use super::End;
 use super::arena::{Buddy, PAGE};
 
 pub const MAX_BYTES: usize = 1 << 35;
@@ -93,11 +94,13 @@ impl Region {
         self.heap * 8
     }
 
-    pub fn bump(&mut self, words: usize) -> usize {
+    pub fn bump(&mut self, words: usize) -> Result<usize, End> {
+        if words > self.words - self.stack - self.heap {
+            return Err(End::Memory);
+        }
         let at = self.heap;
         self.heap += words;
-        debug_assert!(self.heap + self.stack <= self.words);
-        at
+        Ok(at)
     }
 
     pub fn get(&self, at: usize) -> u64 {
@@ -115,10 +118,18 @@ impl Region {
         unsafe { self.base.add(at) }
     }
 
-    pub fn reserve_stack(&mut self, slots: usize) {
+    pub fn reserve_stack(&mut self, slots: usize) -> Result<(), End> {
+        if slots > self.words - self.heap {
+            return Err(End::Memory);
+        }
         self.stack = slots;
         self.deepest = self.deepest.max(slots);
-        debug_assert!(self.heap + self.stack <= self.words);
+        Ok(())
+    }
+
+    pub fn release_stack(&mut self, slots: usize) {
+        debug_assert!(slots <= self.stack);
+        self.stack = slots;
     }
 
     pub fn slot(&self, at: usize) -> u64 {

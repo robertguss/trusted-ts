@@ -85,7 +85,7 @@ pub enum Part<'a> {
 impl Region {
     pub fn alloc(&mut self, meter: &mut Meter, words: usize) -> Result<usize, End> {
         meter.allocate(words * 8)?;
-        Ok(self.bump(words))
+        self.bump(words)
     }
 
     pub fn words(&self, at: usize, words: usize) -> &[u64] {
@@ -160,7 +160,7 @@ impl Region {
         let words = array_words(len);
         meter.allocate((words - 2) * 8)?;
         meter.charge(16)?;
-        let at = self.bump(words);
+        let at = self.bump(words)?;
         write_array(self.words_mut(at, words), at, len);
         Ok(Value::reference(Tag::Arr, at))
     }

@@ -4,6 +4,7 @@ use common::{Lab, Session};
 use tts::engine::End;
 use tts::engine::arena::Buddy;
 use tts::engine::interp::Step;
+use tts::engine::region::Region;
 use tts::engine::value::Value;
 
 const COSTS: &str = r#"
@@ -178,4 +179,13 @@ fn blocks_pack_from_the_bottom_and_merge_back_into_the_whole() {
     buddy.give(big, 300_000);
     assert_eq!(buddy.take(1 << 20), Some(0));
     assert_eq!(buddy.take(1), None);
+}
+
+#[test]
+fn a_region_hands_out_no_more_than_it_holds() {
+    let mut region = Region::map(4096, 0).unwrap();
+    assert_eq!(region.bump(500), Ok(0));
+    assert_eq!(region.reserve_stack(13), Err(End::Memory));
+    assert_eq!(region.reserve_stack(12), Ok(()));
+    assert_eq!(region.bump(1), Err(End::Memory));
 }

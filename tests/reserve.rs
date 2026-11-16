@@ -13,9 +13,9 @@ fn a_region_the_reserved_range_cannot_hold_is_refused() {
         .collect();
     assert!(Region::map(1, 0).is_none());
     for region in &mut regions {
-        let at = region.bump(1);
+        let at = region.bump(1).unwrap();
         region.set(at, 7);
-        region.reserve_stack(1);
+        region.reserve_stack(1).unwrap();
         region.set_slot(0, 9);
         assert_eq!((region.get(at), region.slot(0)), (7, 9));
     }
