@@ -271,12 +271,7 @@ export function handle(state, msg) {
         ));
         assert_eq!(session.read(), r#"{"id":1,"error":"unknown_name"}"#);
     }
-    let status = std::fs::read_to_string(format!("/proc/{}/status", session.pid())).unwrap();
-    let resident: usize = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|rest| rest.trim().trim_end_matches(" kB").parse().ok())
-        .unwrap();
+    let resident = session.status("VmRSS:");
     assert!(resident < 16384, "resident {resident} kB");
 }
 

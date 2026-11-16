@@ -67,13 +67,8 @@ impl Process {
                     Step::Paused => break,
                     Step::Ended(end) => return Err(end),
                     Step::Returned(result) => {
-                        let commit = Commit::begin(
-                            &mut self.machine,
-                            result,
-                            self.current,
-                            self.cap,
-                            &mut self.fuel,
-                        )?;
+                        let commit =
+                            Commit::begin(&mut self.machine, result, self.current, &mut self.fuel)?;
                         self.phase = Phase::Committing(Box::new(commit));
                     }
                 },

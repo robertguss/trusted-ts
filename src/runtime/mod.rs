@@ -176,12 +176,13 @@ impl Runtime {
         if self.table.contains_key(name) {
             return Err("name_taken");
         }
-        let start = &self.kinds[kind].program.start;
+        let program = &self.kinds[kind].program;
+        let start = &program.start;
         let fits = self.slots.len() < self.config.names
             && self.reserved.saturating_add(cap) <= self.config.total
             && OVERHEAD.saturating_add(start.bytes()) <= cap;
         let mut region = fits
-            .then(|| Region::map(cap))
+            .then(|| Region::map(cap, program.spare(self.config.depth)))
             .flatten()
             .ok_or("no_memory")?;
         let mut meter = Meter::new(cap, self.config.alloc);

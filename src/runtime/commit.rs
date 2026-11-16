@@ -23,7 +23,6 @@ impl Commit {
         machine: &mut Machine,
         result: Value,
         id: f64,
-        cap: usize,
         fuel: &mut i64,
     ) -> Result<Commit, End> {
         if result.tag() != Tag::Arr {
@@ -37,7 +36,7 @@ impl Commit {
             }
         };
         let (state, reply) = (part(0), part(1));
-        let mut fresh = Region::map(cap).ok_or(End::Memory)?;
+        let mut fresh = machine.region.twin().ok_or(End::Memory)?;
         let state = forward(
             &mut machine.region,
             &mut fresh,

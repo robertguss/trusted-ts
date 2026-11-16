@@ -112,3 +112,22 @@ fn a_long_job_that_calls_a_helper_finishes_beside_a_spinner() {
     assert_eq!(first, r#"{"id":101,"reply":1}"#);
     assert_eq!(session.read(), r#"{"id":11,"reply":[400001,1]}"#);
 }
+
+#[test]
+fn page_tables_stay_small_beside_many_small_processes() {
+    let mut session = Session::start(&[], &[Path::new("contract/smoke/counter.ts")]);
+    for n in 0..2000 {
+        let spawn = format!(r#""op":"spawn","kind":"counter","name":"c{n}","cap":65536"#);
+        assert_eq!(
+            ask(&mut session, n, &spawn),
+            format!(r#"{{"id":{n},"ok":true}}"#)
+        );
+        let add = format!(r#""op":"send","to":"c{n}","msg":{{"kind":"add","n":{n}}}"#);
+        assert_eq!(
+            ask(&mut session, n, &add),
+            format!(r#"{{"id":{n},"reply":{n}}}"#)
+        );
+    }
+    let tables = session.status("VmPTE:");
+    assert!(tables < 2000, "page tables {tables} kB");
+}

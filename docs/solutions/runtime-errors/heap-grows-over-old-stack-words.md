@@ -29,7 +29,7 @@ Each process has one mapped region. The heap bumps up from the bottom and the va
 
 ## What Didn't Work
 
-- The first regression test recursed deep, returned, and made 2,000 empty arrays. It passed without the fix, because the heap had not reached the old stack words. The heap must grow past `cap + SPARE - deepest stack bytes`, where `SPARE` is the room `Region::map` adds beyond the cap.
+- The first regression test recursed deep, returned, and made 2,000 empty arrays. It passed without the fix, because the heap had not reached the old stack words. The heap must grow past the region's size less the deepest stack bytes. The region is the cap plus the uncharged stack room its program can reach (`Program::spare`), which is zero for the test's program.
 - Checking the value just pushed proves nothing. A stale index reads back whatever was written through it. The test has to check values made earlier, and that each array still holds its own item.
 
 ## Solution
@@ -51,7 +51,7 @@ The region also keeps the live stack depth apart from the deepest depth. `Machin
 
 ## Why This Works
 
-Anonymous mapped memory is zero only the first time a word is used. In a region shared by a heap and a stack, a word can be used twice in one run of a handler: first as a stack slot, then as heap. The other allocation sites already set what they read. `Op::Object` and `Op::Array` fill every slot, `push` reads only items below the length, and `put` sets a new chunk's two leading words. The empty array was the one site that relied on zero.
+Anonymous mapped memory is zero only the first time a word is used. A block taken again from the reserved range is zero for the same reason: `madvise(MADV_DONTNEED)` drops every page a region touched before its block is given back, and the test in `tests/reuse.rs` holds that. In a region shared by a heap and a stack, a word can be used twice in one run of a handler: first as a stack slot, then as heap. The other allocation sites already set what they read. `Op::Object` and `Op::Array` fill every slot, `push` reads only items below the length, and `put` sets a new chunk's two leading words. The empty array was the one site that relied on zero.
 
 ## Prevention
 
