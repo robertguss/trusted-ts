@@ -10,6 +10,7 @@ use std::process::{Command, exit};
 use tts::compiler::bytecode::Program;
 use tts::compiler::compile;
 use tts::engine::names::Names;
+use tts::engine::region::{self, RESERVE};
 use tts::runtime::{Config, Kind, serve};
 
 const TSC_FLAGS: [&str; 11] = [
@@ -49,6 +50,11 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
         config
             .set(&flag)
             .ok_or_else(|| format!("{flag}: not a flag of tts run"))?;
+    }
+    if !region::reserved() {
+        return Err(format!(
+            "cannot reserve {RESERVE} bytes of address space for process memory"
+        ));
     }
     overflow::arm(2);
     let mut names = Names::default();

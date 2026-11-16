@@ -41,7 +41,7 @@ Regions no longer get a mapping each.
 - One range of 1 TiB is reserved on first use with `MAP_NORESERVE` (`RESERVE` and `map` in `src/engine/region.rs`). A buddy allocator hands out blocks of it, lowest address first (`Buddy::take` and `Buddy::give` in `src/engine/arena.rs`), so regions sit side by side and share page-table pages.
 - A region is the cap plus only the stack room that its program's frames can use beyond what the meter charges (`Program::spare` in `src/engine/interp.rs`). That is zero for any program whose frames fit within what the meter charges. Before, every region had 8 MiB of spare address space after it, which gave each small process a page-table page of its own.
 - A region is released with `madvise(MADV_DONTNEED)` (`clear` in `src/engine/region.rs`), in the same paced pieces of 256 KiB as before, and then its block goes back to the allocator. `madvise` with this advice needs the lock only for reading, so it does not wait behind another reader.
-- `mmap` and `munmap` remain only as the fallback when the reserved range cannot serve a request.
+- No region gets a mapping of its own. `tts run` exits with a message when it cannot reserve the range, for example under `ulimit -v`. When the range is used up, a spawn answers `no_memory`. An earlier version fell back to one `mmap` for each region and reported nothing, which brought the stall back unseen.
 
 Measured on the hosted runner, before and after:
 

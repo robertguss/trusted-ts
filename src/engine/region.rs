@@ -13,47 +13,44 @@ pub const PIECE: usize = 256 * 1024;
 #[derive(Default)]
 struct Arena {
     base: usize,
-    bytes: usize,
     blocks: Buddy,
 }
 
 static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
-    let reserved = map(RESERVE).map(|base| Arena {
-        base,
-        bytes: RESERVE,
-        blocks: Buddy::new(RESERVE),
-    });
-    Mutex::new(reserved.unwrap_or_default())
-});
-
-fn map(bytes: usize) -> Option<usize> {
     let base = unsafe {
         libc::mmap(
             ptr::null_mut(),
-            bytes,
+            RESERVE,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
             -1,
             0,
         )
     };
-    (base != libc::MAP_FAILED).then_some(base as usize)
+    Mutex::new(if base == libc::MAP_FAILED {
+        Arena::default()
+    } else {
+        Arena {
+            base: base as usize,
+            blocks: Buddy::new(RESERVE),
+        }
+    })
+});
+
+pub fn reserved() -> bool {
+    ARENA.lock().unwrap().base != 0
 }
 
 fn take(bytes: usize) -> Option<usize> {
     let mut arena = ARENA.lock().unwrap();
     let at = arena.blocks.take(bytes);
-    at.map(|at| arena.base + at).or_else(|| map(bytes))
+    at.map(|at| arena.base + at)
 }
 
 fn give(address: usize, bytes: usize) {
     let mut arena = ARENA.lock().unwrap();
-    if (arena.base..arena.base + arena.bytes).contains(&address) {
-        let at = address - arena.base;
-        arena.blocks.give(at, bytes);
-    } else {
-        unsafe { libc::munmap(address as *mut libc::c_void, bytes) };
-    }
+    let at = address - arena.base;
+    arena.blocks.give(at, bytes);
 }
 
 fn clear(address: usize, bytes: usize) {

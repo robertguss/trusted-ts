@@ -4,7 +4,6 @@ use common::{Lab, Session};
 use tts::engine::End;
 use tts::engine::arena::Buddy;
 use tts::engine::interp::Step;
-use tts::engine::region::Region;
 use tts::engine::value::Value;
 
 const COSTS: &str = r#"
