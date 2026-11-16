@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::ptr;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, Once};
 
 use super::End;
 use super::arena::{Buddy, PAGE};
@@ -14,44 +14,59 @@ pub const PIECE: usize = 256 * 1024;
 #[derive(Default)]
 struct Arena {
     base: usize,
+    bytes: usize,
     blocks: Buddy,
 }
 
 static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
+    let reserved = map(RESERVE).map(|base| Arena {
+        base,
+        bytes: RESERVE,
+        blocks: Buddy::new(RESERVE),
+    });
+    Mutex::new(reserved.unwrap_or_default())
+});
+static USED_UP: Once = Once::new();
+
+fn map(bytes: usize) -> Option<usize> {
     let base = unsafe {
         libc::mmap(
             ptr::null_mut(),
-            RESERVE,
+            bytes,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
             -1,
             0,
         )
     };
-    Mutex::new(if base == libc::MAP_FAILED {
-        Arena::default()
-    } else {
-        Arena {
-            base: base as usize,
-            blocks: Buddy::new(RESERVE),
-        }
-    })
-});
+    (base != libc::MAP_FAILED).then_some(base as usize)
+}
 
 pub fn reserved() -> bool {
-    ARENA.lock().unwrap().base != 0
+    ARENA.lock().unwrap().bytes > 0
 }
 
 fn take(bytes: usize) -> Option<usize> {
     let mut arena = ARENA.lock().unwrap();
     let at = arena.blocks.take(bytes);
-    at.map(|at| arena.base + at)
+    at.map(|at| arena.base + at).or_else(|| {
+        USED_UP.call_once(|| {
+            eprintln!(
+                "tts: the reserved address range is used up, so further regions are mapped one by one, which can stall every process"
+            );
+        });
+        map(bytes)
+    })
 }
 
 fn give(address: usize, bytes: usize) {
     let mut arena = ARENA.lock().unwrap();
-    let at = address - arena.base;
-    arena.blocks.give(at, bytes);
+    if (arena.base..arena.base + arena.bytes).contains(&address) {
+        let at = address - arena.base;
+        arena.blocks.give(at, bytes);
+    } else {
+        unsafe { libc::munmap(address as *mut libc::c_void, bytes) };
+    }
 }
 
 fn clear(address: usize, bytes: usize) {
