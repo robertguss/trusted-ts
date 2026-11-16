@@ -24,6 +24,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `src/runtime/` serves the line protocol: it reads requests, takes turns between processes and commits each turn before its reply is written.
 - `src/main.rs` is the command line. `src/overflow.rs` turns a native stack overflow while compiling into a refusal.
 - `tests/` holds the integration tests, and `corpus/` the programs whose replies are compared with Node's.
+- `docs/solutions/` holds lessons from problems already solved. Read them before changing the area they cover.
 
 ## Build and test
 
