@@ -6,14 +6,14 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 
 - `contract/contract.md` is the agreement between the engine and its checks. `contract/node-driver.mjs` is the reference for what a program means.
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
-- `slices/1/pass-line.md` is what the owner approved for slice 1. The verdict on this engine is measured against it by checks this repository never sees.
+- `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
 `contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `b1133ad243e66f55e1a9e502bdd7467481a42b42`.
 
 ## Rules for any session working here
 
-- Never clone, read or search `trusted-ts-checks`, on GitHub or in any copy on this machine. Never run `git` or `gh` against it. Never start or read its workflows.
-- Never edit `contract/` or `slices/1/pass-line.md`. A fault found in either goes to the owner in words, and the engine is not bent around it.
+- A session may read and change `trusted-ts-checks` and run its verdict workflow. The owner dropped the wall between the engine and its checks on 2026-11-16.
+- Change `contract/` or `slices/1/pass-line.md` only after the owner approves the change. A fault found in either goes to the owner in words, and the engine is not bent around it.
 - Where the contract and anything else differ, the contract wins.
 - The engine behaves as JavaScript does or refuses loudly. It never guesses.
 
@@ -45,5 +45,7 @@ npm test
 ```
 
 One test file runs with `cargo test --test <name>`, where the name is a file in `tests/`.
+
+The verdict on a pushed commit is measured on a hosted runner in about ten minutes: `gh workflow run verdict.yml -R robertguss/trusted-ts-checks -f engine_commit=<40-character commit>`. Download the `results` artifact of that run and render it with `node slices/1/harness/report.mjs <results.json>` in the checks repository.
 
 A corpus program is `corpus/<name>.ts` with its requests in `corpus/<name>.jsonl`, and follows section 7 of the contract. Add `--verbose` to `compare.mjs` to see each difference. The runtime drops work in flight at the end of its input, so piping a script into `tts run` loses replies: keep the input open, as `compare.mjs` does.

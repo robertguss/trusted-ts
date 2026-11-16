@@ -6,8 +6,8 @@ fn a_block_taken_again_reads_zero_at_both_ends() {
     for paced in [true, false] {
         let mut region = Region::map(cap, 0).unwrap();
         let block = region.pointer(0);
-        let heap = region.bump(words);
-        region.reserve_stack(words);
+        let heap = region.bump(words).unwrap();
+        region.reserve_stack(words).unwrap();
         for word in 0..words {
             region.set(heap + word, u64::MAX);
             region.set_slot(word, u64::MAX);
@@ -23,8 +23,8 @@ fn a_block_taken_again_reads_zero_at_both_ends() {
         }
         let mut again = Region::map(cap, 0).unwrap();
         assert_eq!(again.pointer(0), block);
-        let heap = again.bump(words);
-        again.reserve_stack(words);
+        let heap = again.bump(words).unwrap();
+        again.reserve_stack(words).unwrap();
         assert!((0..words).all(|word| again.get(heap + word) == 0 && again.slot(word) == 0));
     }
 }

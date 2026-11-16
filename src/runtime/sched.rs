@@ -8,13 +8,15 @@ use super::{Runtime, Slot};
 use crate::compiler::bytecode::Program;
 use crate::engine::End;
 use crate::engine::interp::{Machine, Step};
-use crate::engine::region::Releases;
+use crate::engine::region::{PIECE, Release};
 use crate::engine::value::Value;
 
 pub enum Phase {
+    Waiting,
     Idle,
     Running,
     Committing(Box<Commit>),
+    Releasing(Release),
 }
 
 pub struct Process {
@@ -31,14 +33,15 @@ pub struct Process {
 }
 
 impl Process {
-    fn idle(&self) -> bool {
-        matches!(self.phase, Phase::Idle) && self.mailbox.len() == 0
+    fn resting(&self) -> bool {
+        matches!(self.phase, Phase::Waiting | Phase::Idle) && self.mailbox.len() == 0
     }
 
     pub fn status(&self) -> &'static str {
         match self.phase {
             Phase::Committing(_) => "committing",
-            _ if self.idle() => "idle",
+            Phase::Running => "ready",
+            _ if self.mailbox.len() == 0 => "idle",
             _ => "ready",
         }
     }
@@ -47,10 +50,16 @@ impl Process {
         &mut self,
         program: &Program,
         limits: &Limits,
-        releases: &mut Releases,
+        room: bool,
     ) -> Result<Option<Vec<u8>>, End> {
         while self.fuel > 0 {
             match &mut self.phase {
+                Phase::Waiting => {
+                    if !room {
+                        break;
+                    }
+                    self.phase = Phase::Idle;
+                }
                 Phase::Idle => {
                     let Some(message) = self.mailbox.take(&mut self.machine.meter) else {
                         break;
@@ -79,10 +88,19 @@ impl Process {
                         break;
                     };
                     if let Phase::Committing(commit) = mem::replace(&mut self.phase, Phase::Idle) {
-                        self.state = commit.finish(&mut self.machine, releases);
+                        let (state, old) = commit.finish(&mut self.machine);
+                        self.state = state;
+                        self.phase = Release::of(old).map_or(Phase::Idle, Phase::Releasing);
                     }
                     self.handled += u64::from(replied);
                     return Ok(Some(line));
+                }
+                Phase::Releasing(release) => {
+                    release.step(PIECE);
+                    if release.bytes() > 0 {
+                        break;
+                    }
+                    self.phase = Phase::Idle;
                 }
             }
         }
@@ -110,15 +128,12 @@ impl Runtime {
             depth: self.config.json_depth,
             names: &self.names,
         };
-        match process.advance(
-            &self.kinds[process.kind].program,
-            &limits,
-            &mut self.releases,
-        ) {
+        let room = self.reserved.saturating_add(self.releases.bytes()) <= self.config.total;
+        match process.advance(&self.kinds[process.kind].program, &limits, room) {
             Err(end) => return self.end(id, end),
             Ok(line) => self.output.extend(line),
         }
-        if !process.idle() {
+        if !process.resting() {
             self.wake(id);
         }
     }
@@ -148,7 +163,7 @@ impl Runtime {
         };
         self.live -= 1;
         self.reserved -= cap;
-        let waiting = (!matches!(phase, Phase::Idle))
+        let waiting = matches!(phase, Phase::Running | Phase::Committing(_))
             .then_some(current)
             .into_iter()
             .chain(mailbox.ids());

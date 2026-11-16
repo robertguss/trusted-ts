@@ -90,7 +90,7 @@ impl Machine {
             self.meter.charge(bytes - spare)?;
             self.spared += spare;
             self.reserved = slots;
-            self.region.reserve_stack(slots);
+            self.region.reserve_stack(slots)?;
         }
         Ok(())
     }
@@ -101,7 +101,7 @@ impl Machine {
         self.meter.refund(bytes - spare);
         self.spared -= spare;
         self.reserved = slots;
-        self.region.reserve_stack(slots);
+        self.region.release_stack(slots);
     }
 
     fn enter(&mut self, program: &Program, callee: u32) -> Result<(), End> {

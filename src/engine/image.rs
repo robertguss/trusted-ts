@@ -73,7 +73,7 @@ impl Region {
             return Err(End::Memory);
         }
         meter.charge(image.bytes())?;
-        let base = self.bump(image.words.len());
+        let base = self.bump(image.words.len())?;
         self.words_mut(base, image.words.len())
             .copy_from_slice(&image.words);
         let mut at = base;
