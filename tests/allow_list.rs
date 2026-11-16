@@ -1,0 +1,244 @@
+use tts::compiler::compile;
+use tts::engine::names::Names;
+
+const ALLOWED: &str = r#"
+type Pair = [number, string];
+type Link = { value: number; next: Link | null; note?: string };
+type State = { count: number; items: (number | "a" | -1 | true)[]; chain: Link | null | undefined };
+
+function late(a: number, b?: number): number {
+  return twice(a) + (b || 0);
+}
+
+function twice(x) {
+  let total = x;
+  const pair: Pair = [1, 'one'];
+  if (total < 0) {
+    total = -total;
+  } else if (!(total >= 1e3 && total !== 1.5)) {
+    total = total * 2 / 1 % 7 - 0;
+  }
+  while (total > 100) {
+    total = total - 1;
+    {
+      const total = pair;
+      total.push("x");
+    }
+  }
+  return total;
+}
+
+function nothing(): undefined {
+  "a directive is only a string";
+  return;
+}
+
+export const start: State = { count: 0, items: [], chain: null };
+
+export function handle(state: State, msg: { kind: string; length: number }): [State, number | undefined] {
+  const short = { state, msg };
+  short.state.items[0] = late(1, 2, nothing());
+  state.count = state.items.length + msg.length;
+  nothing();
+  if (msg.kind <= "b" || msg.kind > "y") return [state, undefined];
+  return [state, state.items[state.count]];
+}
+"#;
+
+fn outcome(source: &str) -> String {
+    match compile(source, &mut Names::default()) {
+        Ok(_) => String::from("compiled"),
+        Err(refusal) => format!("{}:{}: {}", refusal.line, refusal.column, refusal.message),
+    }
+}
+
+fn in_handler(statements: &str) -> String {
+    outcome(&format!(
+        "export const start = 0;\nexport function handle(state, msg) {{\n{statements}\n  return [state, msg];\n}}\n"
+    ))
+}
+
+#[test]
+fn every_allowed_construct_compiles() {
+    assert_eq!(outcome(ALLOWED), "compiled");
+}
+
+#[test]
+fn refused_constructs_are_named_with_their_position() {
+    let table = [
+        (
+            "function inner() { return state; }",
+            "3:1: a function inside a function",
+        ),
+        ("const f = () => 1;", "3:11: ArrowFunctionExpression"),
+        ("const f = function () {};", "FunctionExpression"),
+        ("class A {}", "ClassDeclaration"),
+        ("try { } catch { }", "TryStatement"),
+        ("for (;;) {}", "ForStatement"),
+        ("while (true) { break; }", "BreakStatement"),
+        ("const x = msg ? 1 : 2;", "ConditionalExpression"),
+        ("let x = 1; x += 1;", "the operator +="),
+        ("const x = msg == 1;", "the operator =="),
+        ("const x = typeof msg;", "the operator typeof"),
+        ("const x = `a`;", "TemplateLiteral"),
+        ("const x = [...[1]];", "SpreadElement"),
+        ("const x = [1, , 2];", "Elision"),
+        ("const [a] = [1];", "destructuring"),
+        (
+            "const f = handle;",
+            "the function handle is used as a value",
+        ),
+        ("const p = [1].push;", "push may appear only as a call"),
+        ("[1].push(1, 2);", "push takes exactly one argument"),
+        ("const undefined = 1;", "may not be named undefined"),
+        ("const handle = 1;", "may not be named handle"),
+        (
+            "const x = state.constructor;",
+            "the property name constructor",
+        ),
+        ("const x = msg.toString;", "the property name toString"),
+        ("const x = { __proto__: 1 };", "the property name __proto__"),
+        ("const x = { a: 1, a: 2 };", "the key a is repeated"),
+        ("const x = Math;", "Math is not declared"),
+        ("const x = 0x10;", "not written in decimal form"),
+        ("const x = msg as number;", "TSAsExpression"),
+        ("const x = msg!;", "TSNonNullExpression"),
+        ("const x = msg?.a;", "ChainExpression"),
+        ("let x;", "without an initialiser"),
+        ("let a = 1, b = 2;", "two names in one declaration"),
+        ("var a = 1;", "var is not allowed"),
+        (";", "EmptyStatement"),
+        (
+            "const a = 1; a = 2;",
+            "the constant a may not be assigned to",
+        ),
+        ("handle = 2;", "handle is not a local or a parameter"),
+        (
+            "const x = (state = 1);",
+            "an assignment inside an expression",
+        ),
+        (
+            "const a = 1; const a = 2;",
+            "a is declared twice in one block",
+        ),
+        (
+            "const a = b; const b = 1;",
+            "b is used before its declaration",
+        ),
+        (
+            "if (msg) { const y = z; } const z = 1;",
+            "z is used before its declaration",
+        ),
+        ("const x = start;", "a function may not refer to start"),
+        ("const x: Array<number> = [];", "type arguments"),
+        (
+            "const x: Missing = 1;",
+            "the type Missing is not a declared alias",
+        ),
+        ("const x: any = 1;", "TSAnyKeyword"),
+        (
+            "msg.kind();",
+            "only a declared function or push may be called",
+        ),
+    ];
+    for (statements, expected) in table {
+        let outcome = in_handler(statements);
+        assert!(outcome.contains(expected), "{statements} gave {outcome}");
+    }
+}
+
+#[test]
+fn top_level_rules_are_enforced() {
+    let handle = "export function handle(state, msg) { return [state, msg]; }";
+    let table = [
+        (
+            format!("let x = 1;\nexport const start = 0;\n{handle}"),
+            "1:1: a top-level statement that is not allowed: VariableDeclaration",
+        ),
+        (
+            format!("import x from 'y';\nexport const start = 0;\n{handle}"),
+            "ImportDeclaration",
+        ),
+        (
+            format!("interface A {{}}\nexport const start = 0;\n{handle}"),
+            "TSInterfaceDeclaration",
+        ),
+        (
+            format!("type A<T> = T;\nexport const start = 0;\n{handle}"),
+            "TSTypeAliasDeclaration",
+        ),
+        (
+            format!("export const start = 0;\nexport function other() {{}}\n{handle}"),
+            "only handle is exported",
+        ),
+        (
+            format!("export const start = 0;\nexport const more = 1;\n{handle}"),
+            "may be exported",
+        ),
+        (
+            format!("export const start = 0;\nfunction f(a, a) {{}}\n{handle}"),
+            "the parameter a is declared twice",
+        ),
+        (
+            format!("export const start = 0;\nfunction f(a = 1) {{}}\n{handle}"),
+            "a parameter must be a plain name",
+        ),
+        (
+            format!("export const start = 0;\nasync function f() {{}}\n{handle}"),
+            "async functions",
+        ),
+        (
+            format!("export const start = 0;\nfunction f() {{}}\nfunction f() {{}}\n{handle}"),
+            "the function f is declared twice",
+        ),
+        (handle.to_string(), "1:1: missing export: start"),
+        (
+            String::from("export const start = 0;"),
+            "missing export: handle",
+        ),
+        (
+            format!("export const start = 0;\n{handle}\nexport const start = 1;"),
+            "start is exported twice",
+        ),
+        (
+            String::from("export const start = 0;\nexport function handle( {"),
+            "2:26: Expected",
+        ),
+    ];
+    for (source, expected) in table {
+        let outcome = outcome(&source);
+        assert!(outcome.contains(expected), "{source} gave {outcome}");
+    }
+}
+
+#[test]
+fn the_starting_state_must_be_constant_data() {
+    let handle =
+        "export function handle(state, msg) { return [state, msg]; }\nfunction f() { return 1; }";
+    let with = |start: &str| outcome(&format!("export const start = {start};\n{handle}"));
+    assert_eq!(
+        with(
+            "{ count: 0, items: [], low: -1, none: undefined, text: 'a', flag: true, gone: null }"
+        ),
+        "compiled"
+    );
+    let data = "the starting state must be constant data";
+    for (start, message) in [
+        ("f()", data),
+        ("{ count: f() }", data),
+        ("[1 + 1]", data),
+        ("-'a'", data),
+        ("(1)", data),
+        (
+            "{ constructor: 1 }",
+            "the property name constructor is not allowed",
+        ),
+        ("{ a: 1, a: 2 }", "the key a is repeated"),
+    ] {
+        let refusal = with(start);
+        assert!(
+            refusal.starts_with("1:") && refusal.ends_with(message),
+            "{start} gave {refusal}"
+        );
+    }
+}

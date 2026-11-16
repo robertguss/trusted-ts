@@ -1,0 +1,12 @@
+{"id":1,"op":"spawn","kind":"undefined","name":"u"}
+{"id":2,"op":"send","to":"u","msg":{"kind":"bare"}}
+{"id":3,"op":"send","to":"u","msg":{"kind":"short"}}
+{"id":4,"op":"send","to":"u","msg":{"kind":"list"}}
+{"id":5,"op":"send","to":"u","msg":{"kind":"bag"}}
+{"id":6,"op":"send","to":"u","msg":{"kind":"extra"}}
+{"id":7,"op":"send","to":"u","msg":{"kind":"extra","extra":7}}
+{"id":8,"op":"send","to":"u","msg":{"kind":"nests"}}
+{"id":9,"op":"send","to":"u","msg":{"kind":"state"}}
+{"id":10,"op":"send","to":"u","msg":{"kind":"fill"}}
+{"id":11,"op":"send","to":"u","msg":{"kind":"list"}}
+{"id":12,"op":"send","to":"u","msg":{"kind":"state"}}

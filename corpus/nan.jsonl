@@ -1,0 +1,12 @@
+{"id":1,"op":"spawn","kind":"nan","name":"n"}
+{"id":2,"op":"send","to":"n","msg":{"v":0}}
+{"id":3,"op":"send","to":"n","msg":{"v":-0}}
+{"id":4,"op":"send","to":"n","msg":{"v":""}}
+{"id":5,"op":"send","to":"n","msg":{"v":"0"}}
+{"id":6,"op":"send","to":"n","msg":{"v":null}}
+{"id":7,"op":"send","to":"n","msg":{"v":false}}
+{"id":8,"op":"send","to":"n","msg":{"v":true}}
+{"id":9,"op":"send","to":"n","msg":{"v":[]}}
+{"id":10,"op":"send","to":"n","msg":{"v":{"k":0}}}
+{"id":11,"op":"send","to":"n","msg":{"v":1e999}}
+{"id":12,"op":"send","to":"n","msg":{"v":"false"}}
