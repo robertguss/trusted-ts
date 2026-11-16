@@ -215,3 +215,10 @@ test("the limits part accepts memory use at the bound and refuses a byte more, a
     assert.match(differences[0].request, /"op":"stats","name":"f"/, name);
   }
 });
+
+test("a reply that holds a line separator or a carriage return stays one reply", async () => {
+  const lines = ['{"id":1,"reply":"a b c"}', '{"id":2,"reply":"d"}\r', '{"id":3,"reply":"e"}'];
+  writeFileSync(join(work, "separators.jsonl"), lines.join("\n") + "\n");
+  const replies = await runScript(`node ${join(work, "replay.mjs")} ${join(work, "separators.jsonl")}`, [], ["1", "2", "3"]);
+  assert.deepEqual(replies, lines);
+});

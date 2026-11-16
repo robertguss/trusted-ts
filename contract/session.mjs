@@ -1,5 +1,31 @@
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
+
+function linesOf(stream) {
+  const ready = [];
+  const waiting = [];
+  let rest = "";
+  let over = false;
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk) => {
+    const parts = (rest + chunk).split("\n");
+    rest = parts.pop();
+    for (const value of parts) {
+      if (waiting.length > 0) waiting.shift()({ value, done: false });
+      else ready.push({ value, done: false });
+    }
+  });
+  stream.on("end", () => {
+    over = true;
+    for (const take of waiting) take({ done: true });
+  });
+  return {
+    next: () => {
+      if (ready.length > 0) return Promise.resolve(ready.shift());
+      if (over) return Promise.resolve({ done: true });
+      return new Promise((take) => waiting.push(take));
+    },
+  };
+}
 
 export async function runScript(command, args, requests, { timeoutMs = 10000, showErrors = false } = {}) {
   const [program, ...prefix] = command.trim().split(/\s+/);
@@ -9,7 +35,7 @@ export async function runScript(command, args, requests, { timeoutMs = 10000, sh
   child.on("error", () => {});
   const closed = new Promise((done) => child.once("close", done));
   child.stdin.on("error", () => {});
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const lines = linesOf(child.stdout);
   const replies = [];
   for (const request of requests) {
     child.stdin.write(request + "\n");
