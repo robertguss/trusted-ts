@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test contract/*.test.mjs"
+    "test": "node --test contract/*.test.mjs sim/*.test.mjs"
   },
   "devDependencies": {
     "typescript": "7.0.2"

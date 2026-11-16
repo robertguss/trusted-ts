@@ -27,4 +27,6 @@ jobs:
       - run: target/release/tts check corpus/*.ts
       - run: node contract/smoke/run.mjs "target/release/tts run"
       - run: node contract/compare.mjs corpus "target/release/tts run"
+      - run: cargo build
+      - run: node sim/run.mjs --seeds=1..100 "target/debug/tts run"
       - run: npm test

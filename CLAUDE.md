@@ -24,6 +24,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `src/runtime/` serves the line protocol: it reads requests, takes turns between processes and commits each turn before its reply is written.
 - `src/main.rs` is the command line. `src/overflow.rs` turns a native stack overflow while compiling into a refusal.
 - `tests/` holds the integration tests, and `corpus/` the programs whose replies are compared with Node's.
+- `sim/` holds the simulator. `generate.mjs` turns a seed into programs, engine flags and a schedule of requests, and `run.mjs` checks one engine run of them.
 - `docs/solutions/` holds lessons from problems already solved. Read them before changing the area they cover.
 
 ## Build and test
@@ -41,11 +42,15 @@ cargo build --release
 target/release/tts check corpus/*.ts
 node contract/smoke/run.mjs "target/release/tts run"
 node contract/compare.mjs corpus "target/release/tts run"
+cargo build
+node sim/run.mjs --seeds=1..100 "target/debug/tts run"
 npm test
 ```
 
 One test file runs with `cargo test --test <name>`, where the name is a file in `tests/`.
 
 The verdict on a pushed commit is measured on a hosted runner in about ten minutes: `gh workflow run verdict.yml -R robertguss/trusted-ts-checks -f engine_commit=<40-character commit>`. Download the `results` artifact of that run and render it with `node slices/1/harness/report.mjs <results.json>` in the checks repository.
+
+The simulator runs honest generated programs beside hostile neighbours and fails a seed when an honest reply differs from the reference's, when the engine exits with an error or writes to standard error, or when its peak resident memory passes 16 MiB plus three times `--total`. Run it on the debug build, whose assertions are the second check. `--seeds=<first>..<last>` picks the seeds, and a failed seed keeps its programs in the folder it prints.
 
 A corpus program is `corpus/<name>.ts` with its requests in `corpus/<name>.jsonl`, and follows section 7 of the contract. Add `--verbose` to `compare.mjs` to see each difference. The runtime drops work in flight at the end of its input, so piping a script into `tts run` loses replies: keep the input open, as `compare.mjs` does.
