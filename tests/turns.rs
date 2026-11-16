@@ -22,6 +22,22 @@ export function handle(state, msg) {
 }
 "#;
 
+fn wide(calls: usize) -> String {
+    let locals: String = (0..600).map(|n| format!("let a{n} = 0;")).collect();
+    format!(
+        "export const start = 0;
+function wide(n) {{
+  if (n < 0) {{ {locals} }}
+  if (n === 0) {{ return 0; }}
+  return wide(n - 1);
+}}
+export function handle(state, msg) {{
+  wide({calls});
+  return [state + 1, state];
+}}"
+    )
+}
+
 fn ask(session: &mut Session, id: usize, body: &str) -> String {
     session.ask(&format!(r#"{{"id":{id},{body}}}"#))
 }
@@ -130,4 +146,47 @@ fn page_tables_stay_small_beside_many_small_processes() {
     }
     let tables = session.status("VmPTE:");
     assert!(tables < 2000, "page tables {tables} kB");
+}
+
+#[test]
+fn a_busy_process_does_not_pile_up_memory_waiting_to_be_cleared() {
+    let mut session = Session::of(&[], &wide(800));
+    for id in 1..=60 {
+        session.write(&format!(r#"{{"id":{id},"op":"send","to":"p","msg":0}}"#));
+    }
+    for id in 1..=60 {
+        assert_eq!(
+            session.read(),
+            format!(r#"{{"id":{id},"reply":{}}}"#, id - 1)
+        );
+    }
+    let peak = session.status("VmHWM:");
+    assert!(peak < 32 << 10, "peak resident memory {peak} kB");
+}
+
+#[test]
+fn a_crash_loop_does_not_pile_up_memory_waiting_to_be_cleared() {
+    let (crash, worker) = (source("crash", &wide(100_000)), source("worker", WORKER));
+    let mut session = Session::start(&["--total=33554432"], &[&crash, &worker]);
+    let spawn = ask(
+        &mut session,
+        1,
+        r#""op":"spawn","kind":"worker","name":"spinner""#,
+    );
+    assert_eq!(spawn, r#"{"id":1,"ok":true}"#);
+    session.write(r#"{"id":2,"op":"send","to":"spinner","msg":{"kind":"spin"}}"#);
+    for n in 0..150 {
+        let spawn = format!(r#""op":"spawn","kind":"crash","name":"c{n}""#);
+        assert_eq!(ask(&mut session, 3, &spawn), r#"{"id":3,"ok":true}"#);
+        assert_eq!(
+            ask(
+                &mut session,
+                4,
+                &format!(r#""op":"send","to":"c{n}","msg":0"#)
+            ),
+            r#"{"id":4,"error":"ended","reason":"memory"}"#
+        );
+    }
+    let peak = session.status("VmHWM:");
+    assert!(peak < 96 << 10, "peak resident memory {peak} kB");
 }
