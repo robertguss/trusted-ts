@@ -1,3 +1,4 @@
+pub mod arena;
 pub mod copy;
 pub mod image;
 pub mod interp;

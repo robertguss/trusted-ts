@@ -26,7 +26,7 @@ export function handle(state, msg) {
 "#;
 
 fn copied(lab: &mut Lab, value: Value, fuel_per_turn: i64) -> (Region, Value) {
-    let mut fresh = Region::map(1 << 28).unwrap();
+    let mut fresh = Region::map(1 << 28, 0).unwrap();
     let (old, meter) = (&mut lab.machine.region, &mut lab.machine.meter);
     let root = forward(old, &mut fresh, meter, &mut 0, value).unwrap();
     let mut copier = Copier::default();

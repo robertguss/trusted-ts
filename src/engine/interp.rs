@@ -15,6 +15,15 @@ fn bound(function: &Function) -> usize {
     256 + 16 * function.slots as usize
 }
 
+impl Program {
+    pub fn spare(&self, depth: u32) -> usize {
+        let over =
+            |function: &Function| (function.frame as usize * 8).saturating_sub(bound(function));
+        let worst = self.functions.iter().map(over).max().unwrap_or(0);
+        worst.saturating_mul(depth as usize).min(SPARE)
+    }
+}
+
 pub enum Step {
     Paused,
     Returned(Value),

@@ -70,6 +70,15 @@ impl Session {
         self.child.id()
     }
 
+    pub fn status(&self, key: &str) -> usize {
+        let status = fs::read_to_string(format!("/proc/{}/status", self.pid())).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|rest| rest.trim().trim_end_matches(" kB").parse().ok())
+            .unwrap()
+    }
+
     pub fn write(&mut self, line: &str) {
         self.raw(format!("{line}\n").as_bytes());
     }
@@ -124,7 +133,10 @@ impl Lab {
     pub fn new(text: &str, cap: usize) -> Lab {
         let mut names = Names::default();
         let program = compile(text, &mut names).unwrap();
-        let (mut region, mut meter) = (Region::map(cap).unwrap(), Meter::new(cap, 1 << 20));
+        let (mut region, mut meter) = (
+            Region::map(cap, program.spare(10000)).unwrap(),
+            Meter::new(cap, 1 << 20),
+        );
         let state = region.load(&mut meter, &program.start).unwrap();
         Lab {
             program,

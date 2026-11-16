@@ -1,11 +1,69 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::ptr;
+use std::sync::{LazyLock, Mutex};
+
+use super::arena::{Buddy, PAGE};
 
 pub const MAX_BYTES: usize = 1 << 35;
 pub const SPARE: usize = 8 << 20;
-const PAGE: usize = 4096;
+pub const RESERVE: usize = 1 << 40;
 const PIECE: usize = 256 * 1024;
+
+struct Arena {
+    base: usize,
+    bytes: usize,
+    blocks: Buddy,
+}
+
+static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
+    Mutex::new(match map(RESERVE) {
+        Some(base) => Arena {
+            base,
+            bytes: RESERVE,
+            blocks: Buddy::new(RESERVE),
+        },
+        None => Arena {
+            base: 0,
+            bytes: 0,
+            blocks: Buddy::default(),
+        },
+    })
+});
+
+fn map(bytes: usize) -> Option<usize> {
+    let base = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    (base != libc::MAP_FAILED).then_some(base as usize)
+}
+
+fn take(bytes: usize) -> Option<usize> {
+    let mut arena = ARENA.lock().unwrap();
+    let at = arena.blocks.take(bytes);
+    at.map(|at| arena.base + at).or_else(|| map(bytes))
+}
+
+fn give(address: usize, bytes: usize) {
+    let mut arena = ARENA.lock().unwrap();
+    if (arena.base..arena.base + arena.bytes).contains(&address) {
+        let at = address - arena.base;
+        arena.blocks.give(at, bytes);
+    } else {
+        unsafe { libc::munmap(address as *mut libc::c_void, bytes) };
+    }
+}
+
+fn clear(address: usize, bytes: usize) {
+    unsafe { libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED) };
+}
 
 pub struct Region {
     base: *mut u64,
@@ -16,20 +74,17 @@ pub struct Region {
 }
 
 impl Region {
-    pub fn map(cap: usize) -> Option<Region> {
-        let bytes = pages(cap.clamp(1, MAX_BYTES) + SPARE);
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        (base != libc::MAP_FAILED).then(|| Region {
-            base: base.cast(),
+    pub fn map(cap: usize, spare: usize) -> Option<Region> {
+        Region::sized(pages(cap.clamp(1, MAX_BYTES) + spare))
+    }
+
+    pub fn twin(&self) -> Option<Region> {
+        Region::sized(self.words * 8)
+    }
+
+    fn sized(bytes: usize) -> Option<Region> {
+        take(bytes).map(|base| Region {
+            base: base as *mut u64,
             words: bytes / 8,
             heap: 0,
             stack: 0,
@@ -86,7 +141,9 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        unmap(self.base as usize, self.words * 8);
+        let (base, bytes) = (self.base as usize, self.words * 8);
+        clear(base, bytes);
+        give(base, bytes);
     }
 }
 
@@ -94,13 +151,15 @@ fn pages(bytes: usize) -> usize {
     bytes.div_ceil(PAGE) * PAGE
 }
 
-fn unmap(address: usize, bytes: usize) {
-    unsafe { libc::munmap(address as *mut libc::c_void, bytes) };
+struct Piece {
+    at: usize,
+    bytes: usize,
+    block: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
 pub struct Releases {
-    queue: VecDeque<(usize, usize)>,
+    queue: VecDeque<Piece>,
 }
 
 impl Releases {
@@ -109,33 +168,48 @@ impl Releases {
     }
 
     pub fn push(&mut self, region: Region) {
-        let region = ManuallyDrop::new(region);
-        let (base, total) = (region.base as usize, region.words * 8);
         let low = pages(region.heap * 8);
         let high = pages(region.deepest * 8);
         if low + high <= PIECE {
-            unmap(base, total);
-        } else if low + high >= total {
-            self.queue.push_back((base, total));
+            return;
+        }
+        let region = ManuallyDrop::new(region);
+        let (base, total) = (region.base as usize, region.words * 8);
+        let block = Some((base, total));
+        if low + high >= total {
+            self.queue.push_back(Piece {
+                at: base,
+                bytes: total,
+                block,
+            });
         } else {
-            unmap(base + low, total - low - high);
-            self.queue.extend(
-                [(base, low), (base + total - high, high)]
-                    .into_iter()
-                    .filter(|range| range.1 > 0),
-            );
+            self.queue.extend([
+                Piece {
+                    at: base,
+                    bytes: low,
+                    block: None,
+                },
+                Piece {
+                    at: base + total - high,
+                    bytes: high,
+                    block,
+                },
+            ]);
         }
     }
 
     pub fn step(&mut self) {
         let mut budget = PIECE;
         while let Some(front) = self.queue.front_mut() {
-            let bytes = front.1.min(budget);
-            unmap(front.0, bytes);
-            *front = (front.0 + bytes, front.1 - bytes);
+            let bytes = front.bytes.min(budget);
+            clear(front.at, bytes);
+            (front.at, front.bytes) = (front.at + bytes, front.bytes - bytes);
             budget -= bytes;
-            if front.1 > 0 {
+            if front.bytes > 0 {
                 return;
+            }
+            if let Some((base, total)) = front.block {
+                give(base, total);
             }
             self.queue.pop_front();
         }
