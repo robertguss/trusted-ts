@@ -383,7 +383,7 @@ export function generate(seed) {
     const role = pick(["spin", "hog", "deep", "grow", "churn"]);
     if (role === "hog") {
       const loop = [];
-      const cap = pick([1048576, 2097152, 4194304]);
+      const cap = fuel < 100 ? 65536 : pick([1048576, 2097152, 4194304]);
       for (let round = 0; round < 3 + int(120 * heavy); round += 1) {
         const process = spawn("hog", "hog", cap, round === 0);
         process.request.after = loop[loop.length - 1];
