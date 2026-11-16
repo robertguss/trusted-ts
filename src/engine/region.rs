@@ -57,7 +57,8 @@ fn give(address: usize, bytes: usize) {
 }
 
 fn clear(address: usize, bytes: usize) {
-    unsafe { libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED) };
+    let failed = unsafe { libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED) };
+    assert_eq!(failed, 0);
 }
 
 pub struct Region {

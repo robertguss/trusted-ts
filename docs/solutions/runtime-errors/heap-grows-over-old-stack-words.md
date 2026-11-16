@@ -51,7 +51,7 @@ The region also keeps the live stack depth apart from the deepest depth. `Machin
 
 ## Why This Works
 
-Anonymous mapped memory is zero only the first time a word is used. In a region shared by a heap and a stack, a word can be used twice in one run of a handler: first as a stack slot, then as heap. The other allocation sites already set what they read. `Op::Object` and `Op::Array` fill every slot, `push` reads only items below the length, and `put` sets a new chunk's two leading words. The empty array was the one site that relied on zero.
+Anonymous mapped memory is zero only the first time a word is used. A block taken again from the reserved range is zero for the same reason: `madvise(MADV_DONTNEED)` drops every page a region touched before its block is given back, and the test in `tests/reuse.rs` holds that. In a region shared by a heap and a stack, a word can be used twice in one run of a handler: first as a stack slot, then as heap. The other allocation sites already set what they read. `Op::Object` and `Op::Array` fill every slot, `push` reads only items below the length, and `put` sets a new chunk's two leading words. The empty array was the one site that relied on zero.
 
 ## Prevention
 
