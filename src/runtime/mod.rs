@@ -194,7 +194,7 @@ impl Runtime {
             machine: Machine::new(region, meter, self.config.depth),
             kind,
             state,
-            phase: Phase::Idle,
+            phase: Phase::Waiting,
             mailbox: Mailbox::default(),
             current: 0.0,
             fuel: 0,

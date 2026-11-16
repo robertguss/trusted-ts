@@ -5,7 +5,7 @@ use super::protocol::failure;
 use crate::engine::End;
 use crate::engine::copy::{Copier, forward};
 use crate::engine::interp::Machine;
-use crate::engine::region::{Region, Releases};
+use crate::engine::region::Region;
 use crate::engine::value::{Tag, Value};
 
 pub struct Commit {
@@ -86,11 +86,10 @@ impl Commit {
         )
     }
 
-    pub fn finish(self, machine: &mut Machine, releases: &mut Releases) -> Value {
+    pub fn finish(self, machine: &mut Machine) -> (Value, Region) {
         machine
             .meter
             .refund(self.encoder.held() + machine.region.heap_bytes());
-        releases.push(mem::replace(&mut machine.region, self.fresh));
-        self.state
+        (self.state, mem::replace(&mut machine.region, self.fresh))
     }
 }

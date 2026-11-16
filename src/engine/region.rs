@@ -8,7 +8,7 @@ use super::arena::{Buddy, PAGE};
 pub const MAX_BYTES: usize = 1 << 35;
 pub const SPARE: usize = 8 << 20;
 pub const RESERVE: usize = 1 << 40;
-const PIECE: usize = 256 * 1024;
+pub const PIECE: usize = 256 * 1024;
 
 #[derive(Default)]
 struct Arena {
@@ -147,15 +147,59 @@ fn pages(bytes: usize) -> usize {
     bytes.div_ceil(PAGE) * PAGE
 }
 
-struct Piece {
-    at: usize,
-    bytes: usize,
-    block: Option<(usize, usize)>,
+pub struct Release {
+    block: (usize, usize),
+    parts: [(usize, usize); 2],
+}
+
+impl Release {
+    pub fn of(region: Region) -> Option<Release> {
+        let (low, high) = (pages(region.heap * 8), pages(region.deepest * 8));
+        if low + high <= PIECE {
+            return None;
+        }
+        let region = ManuallyDrop::new(region);
+        let (base, total) = (region.base as usize, region.words * 8);
+        let parts = if low + high >= total {
+            [(base, total), (base, 0)]
+        } else {
+            [(base, low), (base + total - high, high)]
+        };
+        Some(Release {
+            block: (base, total),
+            parts,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.parts[0].1 + self.parts[1].1
+    }
+
+    pub fn step(&mut self, budget: usize) -> usize {
+        let mut cleared = 0;
+        for (at, bytes) in &mut self.parts {
+            let now = (*bytes).min(budget - cleared);
+            if now > 0 {
+                clear(*at, now);
+            }
+            (*at, *bytes) = (*at + now, *bytes - now);
+            cleared += now;
+        }
+        cleared
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.step(usize::MAX);
+        give(self.block.0, self.block.1);
+    }
 }
 
 #[derive(Default)]
 pub struct Releases {
-    queue: VecDeque<Piece>,
+    queue: VecDeque<Release>,
+    bytes: usize,
 }
 
 impl Releases {
@@ -163,51 +207,26 @@ impl Releases {
         self.queue.is_empty()
     }
 
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub fn push(&mut self, region: Region) {
-        let low = pages(region.heap * 8);
-        let high = pages(region.deepest * 8);
-        if low + high <= PIECE {
-            return;
-        }
-        let region = ManuallyDrop::new(region);
-        let (base, total) = (region.base as usize, region.words * 8);
-        let block = Some((base, total));
-        if low + high >= total {
-            self.queue.push_back(Piece {
-                at: base,
-                bytes: total,
-                block,
-            });
-        } else {
-            self.queue.extend([
-                Piece {
-                    at: base,
-                    bytes: low,
-                    block: None,
-                },
-                Piece {
-                    at: base + total - high,
-                    bytes: high,
-                    block,
-                },
-            ]);
+        if let Some(release) = Release::of(region) {
+            self.bytes += release.bytes();
+            self.queue.push_back(release);
         }
     }
 
     pub fn step(&mut self) {
         let mut budget = PIECE;
         while let Some(front) = self.queue.front_mut() {
-            let bytes = front.bytes.min(budget);
-            clear(front.at, bytes);
-            (front.at, front.bytes) = (front.at + bytes, front.bytes - bytes);
-            budget -= bytes;
-            if front.bytes > 0 {
-                return;
-            }
-            if let Some((base, total)) = front.block {
-                give(base, total);
+            budget -= front.step(budget);
+            if front.bytes() > 0 {
+                break;
             }
             self.queue.pop_front();
         }
+        self.bytes -= PIECE - budget;
     }
 }
