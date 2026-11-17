@@ -385,6 +385,7 @@ fn native_code_in_a_box_touches_nothing_outside_it() {
     fs::write(&file, "x").unwrap();
     let path = file.to_str().unwrap();
     let granted = [flag("write", file.parent().unwrap())];
+    let installing = [granted[0].clone(), "--install".to_string()];
     for wanted in [
         &["queue"][..],
         &["mqueue"],
@@ -395,8 +396,10 @@ fn native_code_in_a_box_touches_nothing_outside_it() {
         &["setown"],
     ] {
         assert_eq!(unlocked(wanted), "ok", "{wanted:?}");
-        let locked = native(&granted, wanted);
-        assert!(locked.starts_with("refused"), "{wanted:?}: {locked}");
+        for flags in [&granted[..], &installing] {
+            let locked = native(flags, wanted);
+            assert!(locked.starts_with("refused"), "{wanted:?}: {locked}");
+        }
     }
 }
 

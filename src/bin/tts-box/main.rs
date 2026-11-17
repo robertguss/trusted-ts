@@ -1,16 +1,20 @@
 mod filter;
 mod grant;
+mod install;
+mod json;
 mod lock;
 
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
+use std::io::{Write, stderr};
 use std::path::Path;
 use std::process::exit;
 
 use grant::Grant;
+use install::Failed;
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--net | --install] -- <program> [argument]... | tts-box status";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--net | --install] -- <program> [argument]... | tts-box install <source> <folder> | tts-box status | tts-box --version";
 
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments
@@ -29,6 +33,23 @@ fn main() {
             let Err(message) = run(&arguments[1..]);
             eprintln!("tts-box: {message}");
             2
+        }
+        Some("install") if arguments.len() == 3 => {
+            match install::install(Path::new(&arguments[1]), Path::new(&arguments[2])) {
+                Ok(()) => 0,
+                Err(Failed::Refused(message)) => {
+                    eprintln!("tts-box: {message}");
+                    2
+                }
+                Err(Failed::Npm(error)) => {
+                    stderr().write_all(&error).unwrap();
+                    1
+                }
+            }
+        }
+        Some("--version") => {
+            println!("{}", env!("TTS_COMMIT"));
+            0
         }
         Some("status") => {
             println!("landlock {}", lock::abi());

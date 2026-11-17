@@ -1,7 +1,7 @@
 mod commit;
 mod encode;
 mod io;
-mod json;
+pub mod json;
 mod mailbox;
 mod protocol;
 mod sched;
