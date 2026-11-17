@@ -58,7 +58,7 @@ The kill itself is cheap. The cost is the kernel tearing down the dead process's
 
 - Keep every blocking wait on a child out of the host's loop. A wait that looks instant for a small process takes as long as the kernel needs to free whatever the process held.
 - A test of a bad neighbour needs a neighbour that is big, not only one that is rude. A box that hangs, exits or floods costs the kernel almost nothing to end.
-- No engine test holds this, on purpose. A test would have to fill gigabytes and assert a time, and it would fail on a busy machine. The record that shows a return of the stall is the harness's figure "slowest reply beside a box that takes all memory", in `slices/2/harness/hosted.mjs` of the checks repository. That figure is recorded and not judged.
+- No engine test holds this, on purpose. A test would have to fill gigabytes and assert a time, and it would fail on a busy machine. The record that shows a return of the stall is the harness's figure "slowest reply beside a box that takes all memory", in `slices/2/harness/hosted.mjs` of the checks repository. That figure is recorded and not judged. Item 13 of slice 2's pass line judges the same box for one second with a limit of 100 ms. A later run of the engine before the fix gave 60 to 99 ms there, so that limit does not catch a return of the stall unless the calibration run lowers it.
 
 ## Related Issues
 
