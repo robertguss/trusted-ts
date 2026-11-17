@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { generate } from "./generate.mjs";
+import { generate as generateHost } from "./host.mjs";
 import { simulate } from "./run.mjs";
 
 const engine = join(dirname(fileURLToPath(import.meta.url)), "../target/debug/tts");
@@ -28,17 +29,21 @@ createInterface({ input: child.stdout }).on("line", (line) => {
 test("a seed always makes the same programs and requests", () => {
   assert.deepEqual(generate(7), generate(7));
   assert.notDeepEqual(generate(7).requests, generate(8).requests);
+  assert.deepEqual(generateHost(7), generateHost(7));
+  assert.notDeepEqual(generateHost(7).requests, generateHost(8).requests);
 });
 
 test("generated programs pass tts check", () => {
   const folder = mkdtempSync(join(tmpdir(), "tts-sim-check-"));
   const files = [];
+  const add = (name, text) => {
+    files.push(join(folder, name));
+    writeFileSync(files[files.length - 1], text);
+  };
   for (let seed = 1; seed <= 25; seed += 1) {
-    for (const file of generate(seed).files) {
-      files.push(join(folder, `s${seed}-${file.name}`));
-      writeFileSync(files[files.length - 1], file.text);
-    }
+    for (const file of generate(seed).files) add(`s${seed}-${file.name}`, file.text);
   }
+  for (const file of generateHost(1).files) add(file.name, file.text);
   execFileSync(engine, ["check", ...files], { stdio: "pipe" });
   rmSync(folder, { recursive: true });
 });

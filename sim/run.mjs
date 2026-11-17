@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runScript } from "../contract/session.mjs";
+import { drive } from "./drive.mjs";
 import { generate } from "./generate.mjs";
 
 const reference = "node " + join(dirname(fileURLToPath(import.meta.url)), "../contract/node-driver.mjs");
@@ -62,53 +63,8 @@ export async function simulate(seed, command, { timeoutMs = 60000 } = {}) {
   const exit = new Promise((done) => child.once("close", (code, signal) => done(code ?? signal)));
   let said = "";
   child.stderr.on("data", (chunk) => (said += chunk));
-  child.stdin.on("error", () => {});
-  const replies = new Map();
-  const waiting = new Map();
-  const failures = [];
-  let wake = () => {};
-  let rest = "";
-  let over = false;
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    const lines = (rest + chunk).split("\n");
-    rest = lines.pop();
-    for (const line of lines) {
-      const id = Number(/^\{"id":(\d+)[,}]/.exec(line)?.[1]);
-      const request = plan.requests[id - 1];
-      if (request === undefined || replies.has(id)) failures.push(`unexpected line ${line.slice(0, 200)}`);
-      else waiting.set(request.to, waiting.get(request.to) - 1);
-      replies.set(id, line);
-    }
-    wake();
-  });
-  child.stdout.on("end", () => {
-    over = true;
-    wake();
-  });
-  const deadline = Date.now() + timeoutMs;
-  const until = async (ready) => {
-    while (!ready() && !over && Date.now() < deadline) {
-      await new Promise((done) => {
-        wake = done;
-        setTimeout(done, 200);
-      });
-    }
-  };
-  for (const request of plan.requests) {
-    if (request.after !== undefined) await until(() => replies.has(request.after.id));
-    if (request.role !== "spin") {
-      const window = request.role === "honest" ? plan.window : 32;
-      await until(() => (waiting.get(request.to) ?? 0) < window);
-      waiting.set(request.to, (waiting.get(request.to) ?? 0) + 1);
-    }
-    if (Date.now() >= deadline) break;
-    child.stdin.write(request.line + "\n");
-  }
-  const owed = plan.requests.filter((request) => request.role !== "spin");
-  await until(() => owed.every((request) => replies.has(request.id)));
-  const late = owed.find((request) => !replies.has(request.id));
-  if (late !== undefined && !over) {
+  const { replies, failures, late } = await drive(child, plan, timeoutMs);
+  if (late !== undefined) {
     child.kill("SIGKILL");
     return { seed, folder, flags: plan.flags, failures: [`no reply within ${timeoutMs} ms to ${late.line.slice(0, 200)}`] };
   }
@@ -144,15 +100,16 @@ export async function simulate(seed, command, { timeoutMs = 60000 } = {}) {
 
 if (import.meta.main) {
   const flags = process.argv.slice(2).filter((arg) => arg.startsWith("--"));
+  const run = flags.includes("--host") ? (await import("./host.mjs")).simulate : simulate;
   const [command] = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
   const range = /^--seeds=(\d+)\.\.(\d+)$/.exec(flags.find((flag) => flag.startsWith("--seeds=")) ?? "--seeds=1..100");
   if (command === undefined || range === null) {
-    process.stderr.write('usage: node sim/run.mjs [--seeds=<first>..<last>] "<command>"\n');
+    process.stderr.write('usage: node sim/run.mjs [--host] [--seeds=<first>..<last>] "<command>"\n');
     process.exit(2);
   }
   const count = { run: 0, failed: 0, skipped: 0 };
   for (let seed = Number(range[1]); seed <= Number(range[2]); seed += 1) {
-    const result = await simulate(seed, command);
+    const result = await run(seed, command);
     count.run += 1;
     if (result.skipped !== undefined) {
       count.skipped += 1;

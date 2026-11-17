@@ -30,4 +30,5 @@ jobs:
       - run: node contract/compare.mjs corpus "target/release/tts run"
       - run: cargo build
       - run: node sim/run.mjs --seeds=1..100 "target/debug/tts run"
+      - run: node sim/run.mjs --host --seeds=1..30 target/debug/tts-box
       - run: npm test
