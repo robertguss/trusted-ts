@@ -41,6 +41,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo llvm-cov --fail-under-lines 85
 cargo build --release
+target/release/tts-box status
 target/release/tts check corpus/*.ts
 node contract/smoke/run.mjs "target/release/tts run"
 node contract/compare.mjs corpus "target/release/tts run"

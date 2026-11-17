@@ -7,7 +7,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio, id};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boxes::{BOX, PLAIN, beside, changed, copied, fresh, installed, installing, node, npm, pack};
 
@@ -274,7 +274,12 @@ fn an_install_refuses_a_source_it_cannot_trust() {
 
 fn staged(folder: &Path) -> PathBuf {
     let held = beside(folder, ".staging").join("box");
+    let started = Instant::now();
     while !held.join("package-lock.json").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "nothing staged"
+        );
         sleep(Duration::from_millis(1));
     }
     held
