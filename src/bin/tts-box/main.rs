@@ -1,8 +1,11 @@
 mod filter;
 mod grant;
+mod host;
 mod install;
 mod json;
 mod lock;
+mod manifest;
+mod peer;
 
 use std::convert::Infallible;
 use std::env;
@@ -14,7 +17,7 @@ use std::process::exit;
 use grant::Grant;
 use install::Failed;
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--net | --install] -- <program> [argument]... | tts-box install <source> <folder> | tts-box status | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--net | --install] -- <program> [argument]... | tts-box install <source> <folder> | tts-box host <manifest> | tts-box status | tts-box --version";
 
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments
@@ -31,6 +34,11 @@ fn main() {
     let status = match arguments.first().and_then(|command| command.to_str()) {
         Some("run") => {
             let Err(message) = run(&arguments[1..]);
+            eprintln!("tts-box: {message}");
+            2
+        }
+        Some("host") if arguments.len() == 2 => {
+            let Err(message) = host::run(Path::new(&arguments[1]));
             eprintln!("tts-box: {message}");
             2
         }

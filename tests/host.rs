@@ -1,0 +1,511 @@
+#[path = "common/boxes.rs"]
+mod boxes;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::OnceLock;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use boxes::{BOX, PLAIN, beside, fresh, installed, pack};
+
+const ASKER: &str = "export const start = { asked: 0 };
+export function handle(state, msg) {
+  if (msg.from === 'caller') {
+    if (msg.msg.raw !== undefined) {
+      return [state, msg.msg.raw];
+    }
+    const ask = { box: msg.msg.box, fn: msg.msg.fn, args: msg.msg.args, tag: state.asked };
+    return [{ asked: state.asked + 1 }, { ask }];
+  }
+  return [state, { reply: msg }];
+}
+";
+
+const ECHO: &str = "export const start = 0;
+export function handle(state, msg) {
+  return [state + 1, { reply: [state, msg.msg] }];
+}
+";
+
+const HOG: &str = "export const start = 0;
+export function handle(state, msg) {
+  if (msg.from === 'caller') {
+    return [state, { ask: { box: 'bad', fn: 'wait', args: [50, 1], tag: 'held' } }];
+  }
+  const kept = [];
+  while (true) {
+    kept.push('more');
+  }
+  return [state, { reply: kept }];
+}
+";
+
+const BAD: &str = "import { writeSync } from 'node:fs';
+let calls = 0;
+export const count = () => ++calls;
+export const pid = () => process.pid;
+export const wait = (time, value) => new Promise((done) => setTimeout(() => done(value), time));
+export const hang = () => new Promise(() => {});
+export const leave = () => process.exit(0);
+export const flood = () => { const chunk = 'x'.repeat(1 << 20); for (let sent = 0; sent < 64; sent++) writeSync(1, chunk); };
+export const garbage = () => { writeSync(1, 'not an answer\\n'); };
+export const mimic = () => { throw new Error('timeout'); };
+export const stall = () => { for (;;) {} };
+export const long = (length) => 'x'.repeat(length);
+";
+
+fn plain() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| installed(&Path::new(PLAIN).join("box")))
+}
+
+fn bad() -> PathBuf {
+    static SOURCE: OnceLock<PathBuf> = OnceLock::new();
+    let module = r#","type":"module","exports":"./index.js""#;
+    installed(SOURCE.get_or_init(|| pack("bad", module, &[("index.js", BAD)])))
+}
+
+fn held(name: &str, folder: &Path, grant: &str) -> String {
+    let stamp = fs::read_to_string(beside(folder, ".stamp")).unwrap();
+    format!(
+        r#"{{"name":"{name}","folder":"{}","lockfile":"{}","grant":{grant}}}"#,
+        folder.display(),
+        stamp.trim_end()
+    )
+}
+
+const EMPTY: &str = r#"{"read":[],"write":[],"env":[],"net":false}"#;
+
+fn world(processes: &[(&str, &str, &str)], boxes: &[String], rest: &str) -> PathBuf {
+    let folder = fresh("world");
+    let mut listed = Vec::new();
+    for (name, program, handed) in processes {
+        let file = folder.join(format!("{name}.ts"));
+        fs::write(&file, program).unwrap();
+        listed.push(format!(
+            r#"{{"name":"{name}","program":"{name}.ts","boxes":{handed}}}"#
+        ));
+    }
+    let manifest = format!(
+        r#"{{"processes":[{}],"boxes":[{}]{rest}}}"#,
+        listed.join(","),
+        boxes.join(",")
+    );
+    fs::write(folder.join("manifest.json"), manifest).unwrap();
+    folder.join("manifest.json")
+}
+
+struct Session {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+    seen: HashMap<String, String>,
+}
+
+impl Session {
+    fn start(manifest: &Path) -> Session {
+        let mut command = Command::new(BOX);
+        command.arg("host").arg(manifest);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Session {
+            child,
+            input,
+            output,
+            seen: HashMap::new(),
+        }
+    }
+
+    fn send(&mut self, id: u64, to: &str, message: &str) {
+        let line = format!(r#"{{"id":{id},"op":"send","to":"{to}","msg":{message}}}"#);
+        self.write(&line);
+    }
+
+    fn write(&mut self, line: &str) {
+        writeln!(self.input.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    fn next(&mut self) -> Option<(String, String)> {
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        let rest = line.trim_end().strip_prefix(r#"{"id":"#)?;
+        let rest = rest.strip_suffix('}')?;
+        let (id, rest) = rest.split_at(rest.find(',').unwrap_or(rest.len()));
+        let rest = rest.trim_start_matches(',');
+        Some((id.to_string(), rest.to_string()))
+    }
+
+    fn reply(&mut self, id: u64) -> String {
+        loop {
+            if let Some(reply) = self.seen.remove(&id.to_string()) {
+                return reply;
+            }
+            let (found, reply) = self.next().expect("the host ended before it replied");
+            assert!(self.seen.insert(found, reply).is_none(), "two replies");
+        }
+    }
+
+    fn ask(&mut self, id: u64, to: &str, message: &str) -> String {
+        self.send(id, to, message);
+        self.reply(id)
+    }
+
+    fn call(&mut self, id: u64, held: &str, function: &str, arguments: &str) -> String {
+        let message = format!(r#"{{"box":"{held}","fn":"{function}","args":{arguments}}}"#);
+        self.ask(id, "asker", &message)
+    }
+
+    fn end(mut self) -> (Option<i32>, String, String) {
+        drop(self.input.take());
+        let (mut printed, mut error) = (String::new(), String::new());
+        self.output.read_to_string(&mut printed).unwrap();
+        let mut stream = self.child.stderr.take().unwrap();
+        stream.read_to_string(&mut error).unwrap();
+        (self.child.wait().unwrap().code(), printed, error)
+    }
+}
+
+fn gone_within_a_second(pid: &str) -> bool {
+    let started = Instant::now();
+    while Path::new("/proc").join(pid).exists() {
+        if started.elapsed() > Duration::from_secs(1) {
+            return false;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn pid_of(reply: &str) -> String {
+    let pid = reply.split(r#""ok":"#).nth(1).unwrap();
+    let pid = pid.trim_end_matches('}').to_string();
+    assert!(Path::new("/proc").join(&pid).exists(), "{reply}");
+    pid
+}
+
+fn refused(manifest: &Path, reason: &str) {
+    let mut command = Command::new(BOX);
+    command.arg("host").arg(manifest).stdin(Stdio::null());
+    let output = command.output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(output.stdout.is_empty());
+    assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn the_worked_example_gives_the_lines_the_contract_shows() {
+    let folder = fresh("example");
+    for file in ["asker.ts", "manifest.json"] {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/ask");
+        fs::copy(from.join(file), folder.join(file)).unwrap();
+    }
+    fs::create_dir(folder.join("boxes")).unwrap();
+    symlink(plain(), folder.join("boxes/plain")).unwrap();
+    let mut session = Session::start(&folder.join("manifest.json"));
+    assert_eq!(
+        session.ask(7, "asker", "21"),
+        r#""reply":{"from":"box","tag":0,"ok":42}"#
+    );
+    let forged = r#"{"from":"box","tag":0,"ok":5}"#;
+    assert_eq!(
+        session.ask(8, "asker", forged),
+        r#""reply":{"from":"box","tag":1,"ok":null}"#
+    );
+    assert_eq!(session.ask(9, "nobody", "1"), r#""error":"unknown_name""#);
+    session.write(r#"{"id":10,"op":"stats"}"#);
+    assert_eq!(session.reply(10), r#""error":"unknown_op""#);
+    session.write(r#"{"id":11,"op":"send","to":"asker"}"#);
+    assert_eq!(session.reply(11), r#""error":"bad_request""#);
+    session.write("not json");
+    assert_eq!(
+        session.next().unwrap(),
+        ("null".to_string(), r#""error":"bad_request""#.to_string())
+    );
+    assert_eq!(session.end(), (Some(0), String::new(), String::new()));
+}
+
+#[test]
+fn each_caller_gets_the_answer_to_its_own_request() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
+    let mut session = Session::start(&manifest);
+    let slow = r#"{"box":"bad","fn":"wait","args":[300,"slow"]}"#;
+    let fast = r#"{"box":"bad","fn":"wait","args":[1,"fast"]}"#;
+    session.send(1, "asker", slow);
+    session.send(2, "asker", fast);
+    let first = session.next().unwrap();
+    let second = session.next().unwrap();
+    let reply =
+        |tag: u8, value: &str| format!(r#""reply":{{"from":"box","tag":{tag},"ok":"{value}"}}"#);
+    assert_eq!(first, ("2".to_string(), reply(1, "fast")));
+    assert_eq!(second, ("1".to_string(), reply(0, "slow")));
+}
+
+#[test]
+fn a_process_reaches_only_the_box_it_was_handed() {
+    let boxes = [held("bad", &bad(), EMPTY), held("other", &bad(), EMPTY)];
+    let processes = [
+        ("asker", ASKER, r#"["bad"]"#),
+        ("second", ASKER, r#"["other"]"#),
+    ];
+    let mut session = Session::start(&world(&processes, &boxes, ""));
+    let refused = r#""reply":{"from":"box","tag":0,"error":"no_box"}"#;
+    assert_eq!(session.call(1, "other", "count", "[]"), refused);
+    assert_eq!(
+        session.call(2, "missing", "count", "[]"),
+        refused.replace(":0,", ":1,")
+    );
+    let other = r#"{"box":"other","fn":"count","args":[]}"#;
+    assert_eq!(
+        session.ask(3, "second", other),
+        r#""reply":{"from":"box","tag":0,"ok":1}"#
+    );
+}
+
+#[test]
+fn a_return_that_is_neither_a_reply_nor_an_ask_ends_the_request() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
+    let mut session = Session::start(&manifest);
+    let long = "x".repeat(65);
+    let wrong = [
+        "5".to_string(),
+        "{}".to_string(),
+        r#"{"reply":1,"more":2}"#.to_string(),
+        r#"{"ask":{"box":"bad","fn":"count","args":[]}}"#.to_string(),
+        r#"{"ask":{"box":"bad","fn":"count","args":[],"tag":1,"more":2}}"#.to_string(),
+        r#"{"ask":{"box":"bad","fn":"count","args":5,"tag":1}}"#.to_string(),
+        r#"{"ask":{"box":"bad","fn":"count","args":[],"tag":[1]}}"#.to_string(),
+        format!(r#"{{"ask":{{"box":"bad","fn":"count","args":[],"tag":"{long}"}}}}"#),
+    ];
+    for (id, raw) in wrong.iter().enumerate() {
+        let reply = session.ask(id as u64, "asker", &format!(r#"{{"raw":{raw}}}"#));
+        assert_eq!(reply, r#""error":"bad_return""#, "{raw}");
+    }
+    let tagged = format!(
+        r#"{{"raw":{{"ask":{{"box":"bad","fn":"count","args":[],"tag":"{}"}}}}}}"#,
+        &long[1..]
+    );
+    let reply = session.ask(20, "asker", &tagged);
+    assert_eq!(
+        reply,
+        format!(r#""reply":{{"from":"box","tag":"{}","ok":1}}"#, &long[1..])
+    );
+    assert_eq!(
+        session.ask(21, "asker", r#"{"raw":{"reply":null}}"#),
+        r#""reply":null"#
+    );
+}
+
+#[test]
+fn a_box_that_misbehaves_is_ended_and_harms_only_its_asker() {
+    let dead = |tag: u8| format!(r#""reply":{{"from":"box","tag":{tag},"error":"box_dead"}}"#);
+    for fault in ["leave", "garbage", "flood"] {
+        let boxes = [held("bad", &bad(), EMPTY)];
+        let processes = [("asker", ASKER, r#"["bad"]"#), ("echo", ECHO, "[]")];
+        let mut session = Session::start(&world(&processes, &boxes, ""));
+        let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
+        assert_eq!(session.call(2, "bad", fault, "[]"), dead(1), "{fault}");
+        assert!(gone_within_a_second(&pid), "{fault}");
+        assert_eq!(session.call(3, "bad", "count", "[]"), dead(2), "{fault}");
+        assert_eq!(session.ask(4, "echo", "7"), r#""reply":[0,7]"#);
+        let status = fs::read_to_string(format!("/proc/{}/status", session.child.id())).unwrap();
+        let peak = status
+            .lines()
+            .find(|line| line.starts_with("VmHWM"))
+            .unwrap();
+        let peak: u64 = peak.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert!(peak < 32 * 1024, "{fault}: the host peaked at {peak} kB");
+        assert_eq!(session.end().0, Some(0));
+    }
+}
+
+#[test]
+fn a_box_that_does_not_answer_in_time_is_ended() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let processes = [("asker", ASKER, r#"["bad"]"#), ("echo", ECHO, "[]")];
+    let limits = r#","limits":{"deadline":1000,"waiting":2}"#;
+    let mut session = Session::start(&world(&processes, &boxes, limits));
+    let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
+    let thrown =
+        r#""reply":{"from":"box","tag":1,"error":"box_error","code":"threw","text":"timeout"}"#;
+    assert_eq!(session.call(2, "bad", "mimic", "[]"), thrown);
+    let ask = |function: &str| format!(r#"{{"box":"bad","fn":"{function}","args":[]}}"#);
+    let started = Instant::now();
+    session.send(3, "asker", &ask("stall"));
+    session.send(4, "asker", &ask("count"));
+    assert_eq!(session.ask(5, "echo", "1"), r#""reply":[0,1]"#);
+    session.send(6, "asker", &ask("count"));
+    let error =
+        |tag: u8, name: &str| format!(r#""reply":{{"from":"box","tag":{tag},"error":"{name}"}}"#);
+    assert_eq!(session.reply(6), error(4, "box_busy"));
+    assert!(!session.seen.contains_key("3"));
+    assert_eq!(session.ask(7, "echo", "2"), r#""reply":[1,2]"#);
+    assert_eq!(session.reply(3), error(2, "timeout"));
+    let queued = session.reply(4);
+    assert!([error(3, "timeout"), error(3, "box_dead")].contains(&queued));
+    assert!(started.elapsed() >= Duration::from_millis(1000));
+    assert!(gone_within_a_second(&pid));
+    assert_eq!(session.call(8, "bad", "count", "[]"), error(5, "box_dead"));
+}
+
+#[test]
+fn an_answer_too_long_for_the_engine_reaches_the_process_as_an_error() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let flags = r#","flags":["--line=4096"]"#;
+    let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, flags);
+    let mut session = Session::start(&manifest);
+    let fits = session.call(1, "bad", "long", "[3900]");
+    assert!(
+        fits.starts_with(r#""reply":{"from":"box","tag":0,"ok":"xxx"#),
+        "{fits}"
+    );
+    assert_eq!(
+        session.call(2, "bad", "long", "[4060]"),
+        r#""reply":{"from":"box","tag":1,"error":"too_large"}"#
+    );
+    assert_eq!(
+        session.call(3, "bad", "long", "[5000]"),
+        r#""reply":{"from":"box","tag":2,"error":"box_dead"}"#
+    );
+    let large = format!(
+        r#"{{"id":4,"op":"send","to":"asker","msg":"{}"}}"#,
+        "x".repeat(4040)
+    );
+    session.write(&large);
+    assert_eq!(session.reply(4), r#""error":"too_large""#);
+    session.write(&"x".repeat(5000));
+    assert_eq!(
+        session.next().unwrap(),
+        ("null".to_string(), r#""error":"too_large""#.to_string())
+    );
+    assert_eq!(session.end(), (Some(0), String::new(), String::new()));
+}
+
+#[test]
+fn a_process_that_ends_with_an_ask_open_gives_the_engines_reply() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let manifest = world(&[("hog", HOG, r#"["bad"]"#)], &boxes, "");
+    let mut session = Session::start(&manifest);
+    assert_eq!(
+        session.ask(1, "hog", "1"),
+        r#""error":"ended","reason":"memory""#
+    );
+    assert_eq!(
+        session.ask(2, "hog", "1"),
+        r#""error":"ended","reason":"memory""#
+    );
+}
+
+#[test]
+fn nothing_outlives_the_host_or_the_engine() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let start = || {
+        let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
+        let mut session = Session::start(&manifest);
+        let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
+        (session, pid)
+    };
+
+    let (session, pid) = start();
+    assert_eq!(session.end().0, Some(0));
+    assert!(gone_within_a_second(&pid));
+
+    let (mut session, pid) = start();
+    session.child.kill().unwrap();
+    assert!(gone_within_a_second(&pid));
+
+    let (mut session, pid) = start();
+    session.send(2, "asker", r#"{"box":"bad","fn":"hang","args":[]}"#);
+    sleep(Duration::from_millis(100));
+    let children = format!("/proc/{0}/task/{0}/children", session.child.id());
+    let children = fs::read_to_string(children).unwrap();
+    let engine = children
+        .split_whitespace()
+        .find(|child| *child != pid)
+        .unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-9", engine])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(session.reply(2), r#""error":"engine_gone""#);
+    assert!(gone_within_a_second(&pid));
+    assert_eq!(session.end().0, Some(1));
+}
+
+#[test]
+fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
+    let folder = bad();
+    let asker = [("asker", ASKER, r#"["bad"]"#)];
+    let granted = |write: &Path| {
+        let grant = format!(
+            r#"{{"read":[],"write":["{}"],"env":[],"net":false}}"#,
+            write.display()
+        );
+        world(&asker, &[held("bad", &folder, &grant)], "")
+    };
+    let link = fresh("link").join("to");
+    symlink(folder.parent().unwrap(), &link).unwrap();
+    for write in [
+        folder.as_path(),
+        &folder.join("node_modules"),
+        folder.parent().unwrap(),
+        &link,
+    ] {
+        refused(&granted(write), "the write path");
+    }
+    let own = world(&asker, &[], "");
+    let grant = format!(
+        r#"{{"read":[],"write":["{}"],"env":[],"net":false}}"#,
+        own.parent().unwrap().display()
+    );
+    fs::write(
+        &own,
+        fs::read_to_string(&own).unwrap().replace(
+            r#""boxes":[]}"#,
+            &format!(r#""boxes":[{}]}}"#, held("bad", &folder, &grant)),
+        ),
+    )
+    .unwrap();
+    refused(&own, "the write path");
+    let free = fresh("free");
+    let mut session = Session::start(&granted(&free));
+    assert_eq!(
+        session.call(1, "bad", "count", "[]"),
+        r#""reply":{"from":"box","tag":0,"ok":1}"#
+    );
+    drop(session);
+
+    let changed = held("bad", &folder, EMPTY).replace(r#""lockfile":""#, r#""lockfile":"0"#);
+    refused(&world(&asker, &[changed], ""), "its stamp differs");
+    let bare = fresh("bare").join("b");
+    fs::create_dir(&bare).unwrap();
+    let unstamped = format!(
+        r#"{{"name":"bad","folder":"{}","lockfile":"0","grant":{EMPTY}}}"#,
+        bare.display()
+    );
+    refused(&world(&asker, &[unstamped], ""), ".stamp");
+
+    let boxes = [held("bad", &folder, EMPTY)];
+    refused(&world(&asker, &boxes, r#","extra":1"#), "unknown key extra");
+    refused(&world(&asker, &[], ""), "names no box bad");
+    let twice = [
+        ("asker", ASKER, r#"["bad"]"#),
+        ("second", ASKER, r#"["bad"]"#),
+    ];
+    refused(&world(&twice, &boxes, ""), "handed out more than once");
+    let ambient = [("asker", "export const start = process;\n", r#"["bad"]"#)];
+    refused(&world(&ambient, &boxes, ""), "the engine did not start");
+}

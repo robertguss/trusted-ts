@@ -1,0 +1,13 @@
+{
+  "processes": [
+    { "name": "asker", "program": "asker.ts", "boxes": ["plain"] }
+  ],
+  "boxes": [
+    {
+      "name": "plain",
+      "folder": "boxes/plain",
+      "lockfile": "d564bf03a6a2aa7c147bcd20aea5e12c20d282df8ec271c0235cbc21e59d900c",
+      "grant": { "read": [], "write": [], "env": [], "net": false }
+    }
+  ]
+}

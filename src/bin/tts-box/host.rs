@@ -1,0 +1,446 @@
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::env;
+use std::io::{Write, stdin, stdout};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::path::Path;
+use std::process::{Child, Command, Stdio, exit, id};
+use std::time::Instant;
+
+use crate::install::node;
+use crate::json::{Json, Kind, fits, quoted};
+use crate::manifest::{self, Manifest};
+use crate::peer::{Lines, Writer, read, unblock};
+
+struct Chain {
+    caller: u64,
+    process: usize,
+}
+
+struct Ask {
+    chain: Chain,
+    tag: String,
+    deadline: Instant,
+}
+
+struct Held {
+    child: Child,
+    input: Writer,
+    output: Lines,
+    error: Option<OwnedFd>,
+    open: BTreeMap<u64, Ask>,
+    alive: bool,
+}
+
+struct Host {
+    manifest: Manifest,
+    names: Vec<String>,
+    engine: Child,
+    input: Writer,
+    output: Lines,
+    boxes: Vec<Held>,
+    chains: HashMap<u64, Chain>,
+    next: u64,
+}
+
+fn say(line: &str) {
+    let mut out = stdout().lock();
+    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+        exit(1);
+    }
+}
+
+fn fail(caller: u64, code: &str) {
+    say(&format!(r#"{{"id":{caller},"error":"{code}"}}"#));
+}
+
+fn watch(fd: Option<&OwnedFd>, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd: fd.map_or(-1, AsRawFd::as_raw_fd),
+        events,
+        revents: 0,
+    }
+}
+
+fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
+    let text = std::str::from_utf8(line.as_deref()?).ok()?;
+    Json::parse(text, depth)
+}
+
+impl Host {
+    fn finish(&mut self, status: i32) -> ! {
+        let boxes = self.boxes.iter_mut().map(|held| &mut held.child);
+        for child in boxes.chain([&mut self.engine]) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        exit(status);
+    }
+
+    fn gone(&mut self) -> ! {
+        let asks = self.boxes.iter_mut().flat_map(|held| held.open.values());
+        let callers = self.chains.values().chain(asks.map(|ask| &ask.chain));
+        for chain in callers {
+            fail(chain.caller, "engine_gone");
+        }
+        self.finish(1);
+    }
+
+    fn send(&mut self, chain: Chain, envelope: &str) -> Result<(), Chain> {
+        let line = format!(
+            r#"{{"id":{},"op":"send","to":{},"msg":{envelope}}}"#,
+            self.next, self.names[chain.process]
+        );
+        if line.len() > self.manifest.line || !fits(&line, self.manifest.depth) {
+            return Err(chain);
+        }
+        self.chains.insert(self.next, chain);
+        self.next += 1;
+        self.input.push(&line);
+        Ok(())
+    }
+
+    fn deliver(&mut self, chain: Chain, envelope: &str) {
+        if let Err(chain) = self.send(chain, envelope) {
+            fail(chain.caller, "too_large");
+        }
+    }
+
+    fn answer(&mut self, chain: Chain, tag: &str, body: &str) {
+        let envelope = |body: &str| format!(r#"{{"from":"box","tag":{tag},{body}}}"#);
+        if let Err(chain) = self.send(chain, &envelope(body)) {
+            self.deliver(chain, &envelope(r#""error":"too_large""#));
+        }
+    }
+
+    fn kill(&mut self, index: usize) {
+        let held = &mut self.boxes[index];
+        held.alive = false;
+        let _ = held.child.kill();
+        let _ = held.child.wait();
+        for ask in std::mem::take(&mut held.open).into_values() {
+            self.answer(ask.chain, &ask.tag, r#""error":"box_dead""#);
+        }
+    }
+
+    fn expire(&mut self) {
+        let now = Instant::now();
+        for index in 0..self.boxes.len() {
+            let open = &mut self.boxes[index].open;
+            let late: Vec<u64> = open
+                .iter()
+                .filter(|(_, ask)| ask.deadline <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &late {
+                let ask = self.boxes[index].open.remove(id).unwrap();
+                self.answer(ask.chain, &ask.tag, r#""error":"timeout""#);
+            }
+            if !late.is_empty() {
+                self.kill(index);
+            }
+        }
+    }
+
+    fn ask(&mut self, chain: Chain, ask: &Json) {
+        let part = |key: &str| ask.get(key);
+        let (Some(name), Some(function), Some(arguments), Some(tag)) =
+            (part("box"), part("fn"), part("args"), part("tag"))
+        else {
+            return fail(chain.caller, "bad_return");
+        };
+        let short = |text: &String| text.encode_utf16().count() <= 64;
+        let tagged = match &tag.kind {
+            Kind::Number(_) => true,
+            Kind::String(text) => short(text),
+            _ => false,
+        };
+        let (Some(name), Some(_), Some(_), true, 4) = (
+            name.text(),
+            function.text(),
+            arguments.items(),
+            tagged,
+            ask.entries().len(),
+        ) else {
+            return fail(chain.caller, "bad_return");
+        };
+        let handed = &self.manifest.processes[chain.process].boxes;
+        let found = handed
+            .iter()
+            .find(|index| self.manifest.boxes[**index].name == name);
+        let Some(&index) = found else {
+            return self.answer(chain, tag.raw, r#""error":"no_box""#);
+        };
+        let held = &mut self.boxes[index];
+        if !held.alive {
+            return self.answer(chain, tag.raw, r#""error":"box_dead""#);
+        }
+        if held.open.len() >= self.manifest.waiting {
+            return self.answer(chain, tag.raw, r#""error":"box_busy""#);
+        }
+        let call = format!(
+            r#"{{"id":{},"fn":{},"args":{}}}"#,
+            self.next, function.raw, arguments.raw
+        );
+        held.input.push(&call);
+        let asked = Ask {
+            chain,
+            tag: tag.raw.to_string(),
+            deadline: Instant::now() + self.manifest.deadline,
+        };
+        held.open.insert(self.next, asked);
+        self.next += 1;
+    }
+
+    fn replied(&mut self, line: Option<Vec<u8>>) {
+        let json = parsed(&line, self.manifest.depth);
+        let id = json.as_ref().and_then(|json| json.get("id")?.whole());
+        let (Some(json), Some(chain)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
+            self.gone();
+        };
+        if let Some(error) = json.get("error") {
+            let reason = json.get("reason");
+            let reason = reason.map_or(String::new(), |reason| {
+                format!(r#","reason":{}"#, reason.raw)
+            });
+            let caller = chain.caller;
+            return say(&format!(
+                r#"{{"id":{caller},"error":{}{reason}}}"#,
+                error.raw
+            ));
+        }
+        match json.get("reply").map_or(&[][..], Json::entries) {
+            [(key, value)] if key == "reply" => {
+                say(&format!(
+                    r#"{{"id":{},"reply":{}}}"#,
+                    chain.caller, value.raw
+                ));
+            }
+            [(key, value)] if key == "ask" => self.ask(chain, value),
+            _ => fail(chain.caller, "bad_return"),
+        }
+    }
+
+    fn answered(&mut self, index: usize, line: Option<Vec<u8>>) {
+        let json = parsed(&line, self.manifest.depth);
+        let part = |key: &str| json.as_ref().and_then(|json| json.get(key));
+        let open = &mut self.boxes[index].open;
+        let text = |key: &str| part(key).filter(|part| part.text().is_some());
+        let body = match (part("reply"), text("error"), part("text"), text("text")) {
+            (Some(reply), None, _, _) if part("error").is_none() => {
+                Some(format!(r#""ok":{}"#, reply.raw))
+            }
+            (None, Some(code), None, _) => {
+                Some(format!(r#""error":"box_error","code":{}"#, code.raw))
+            }
+            (None, Some(code), _, Some(text)) => Some(format!(
+                r#""error":"box_error","code":{},"text":{}"#,
+                code.raw, text.raw
+            )),
+            _ => None,
+        };
+        let asked = part("id").and_then(Json::whole);
+        match (body, asked.and_then(|id| open.remove(&id))) {
+            (Some(body), Some(ask)) => self.answer(ask.chain, &ask.tag, &body),
+            (_, ask) => {
+                open.extend(asked.zip(ask));
+                self.kill(index);
+            }
+        }
+    }
+
+    fn asked(&mut self, line: Option<Vec<u8>>) {
+        if line.is_none() {
+            return say(r#"{"id":null,"error":"too_large"}"#);
+        }
+        let json = parsed(&line, self.manifest.depth);
+        let id = json.as_ref().and_then(|json| json.get("id")?.whole());
+        let (Some(json), Some(caller)) = (json, id) else {
+            return say(r#"{"id":null,"error":"bad_request"}"#);
+        };
+        let Some(op) = json.get("op").and_then(Json::text) else {
+            return fail(caller, "bad_request");
+        };
+        if op != "send" {
+            return fail(caller, "unknown_op");
+        }
+        let (Some(to), Some(message)) = (json.get("to").and_then(Json::text), json.get("msg"))
+        else {
+            return fail(caller, "bad_request");
+        };
+        let processes = &self.manifest.processes;
+        let Some(process) = processes.iter().position(|process| process.name == to) else {
+            return fail(caller, "unknown_name");
+        };
+        let envelope = format!(r#"{{"from":"caller","msg":{}}}"#, message.raw);
+        self.deliver(Chain { caller, process }, &envelope);
+    }
+
+    fn serve(&mut self, mut caller: Lines) -> ! {
+        let mut scratch = vec![0; 4096];
+        loop {
+            if !self.input.flush() {
+                self.gone();
+            }
+            for index in 0..self.boxes.len() {
+                if self.boxes[index].alive && !self.boxes[index].input.flush() {
+                    self.kill(index);
+                }
+            }
+            let room = self.input.pending() < 4 * self.manifest.line;
+            let mut fds = vec![
+                watch(room.then_some(&caller.fd), libc::POLLIN),
+                watch(Some(&self.output.fd), libc::POLLIN),
+                watch(
+                    (self.input.pending() > 0).then_some(&self.input.fd),
+                    libc::POLLOUT,
+                ),
+            ];
+            for held in &self.boxes {
+                let live = |wanted: bool, fd| (held.alive && wanted).then_some(fd);
+                fds.push(watch(live(true, &held.output.fd), libc::POLLIN));
+                fds.push(watch(
+                    held.error.as_ref().filter(|_| held.alive),
+                    libc::POLLIN,
+                ));
+                let waiting = held.input.pending() > 0;
+                fds.push(watch(live(waiting, &held.input.fd), libc::POLLOUT));
+            }
+            let deadlines = self.boxes.iter().flat_map(|held| held.open.values());
+            let wait = deadlines.map(|ask| ask.deadline).min().map_or(-1, |first| {
+                let left = first.saturating_duration_since(Instant::now());
+                i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
+            });
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+            let ready = |index: usize| fds[index].revents != 0;
+            self.expire();
+            if ready(1) {
+                let (lines, open) = self.output.pull();
+                for line in lines {
+                    self.replied(line);
+                }
+                if !open {
+                    self.gone();
+                }
+            }
+            for index in 0..self.boxes.len() {
+                let held = &mut self.boxes[index];
+                if held.alive && ready(4 + 3 * index) {
+                    let error = held.error.take();
+                    held.error = error.filter(|error| read(error, &mut scratch).is_some());
+                }
+                if held.alive && ready(3 + 3 * index) {
+                    let (lines, open) = held.output.pull();
+                    for line in lines {
+                        if self.boxes[index].alive {
+                            self.answered(index, line);
+                        }
+                    }
+                    if !open && self.boxes[index].alive {
+                        self.kill(index);
+                    }
+                }
+            }
+            if ready(0) {
+                let (lines, open) = caller.pull();
+                for line in lines {
+                    self.asked(line);
+                }
+                if !open {
+                    self.finish(0);
+                }
+            }
+        }
+    }
+}
+
+pub fn run(file: &Path) -> Result<Infallible, String> {
+    let failed = |error: std::io::Error| error.to_string();
+    let manifest = manifest::read(file)?;
+    let node = node()?;
+    let own = env::current_exe().map_err(failed)?;
+    let mut programs: Vec<&Path> = Vec::new();
+    for process in &manifest.processes {
+        if !programs.contains(&process.program.as_path()) {
+            programs.push(&process.program);
+        }
+    }
+    let mut engine = Command::new(&manifest.tts);
+    engine.arg("run").args(&manifest.flags).args(programs);
+    engine.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut engine = engine.spawn().map_err(failed)?;
+    let mut input = Writer::new(engine.stdin.take().unwrap().into());
+    let mut output = Lines::new(engine.stdout.take().unwrap().into(), manifest.line);
+    let names: Vec<String> = manifest
+        .processes
+        .iter()
+        .map(|process| quoted(&process.name))
+        .collect();
+    for (process, name) in manifest.processes.iter().zip(&names) {
+        let file = process.program.file_name().unwrap().to_string_lossy();
+        let kind = quoted(file.strip_suffix(".ts").unwrap_or(&file));
+        input.push(&format!(
+            r#"{{"id":0,"op":"spawn","kind":{kind},"name":{name}}}"#
+        ));
+    }
+    let mut spawned = 0;
+    let mut open = input.flush();
+    while spawned < names.len() {
+        if !open {
+            let _ = engine.wait();
+            return Err("the engine did not start".to_string());
+        }
+        let (lines, more) = output.pull();
+        open = more;
+        for line in lines {
+            let json = parsed(&line, manifest.depth);
+            let ok = json.as_ref().and_then(|json| json.get("ok"));
+            if !matches!(ok.map(|ok| &ok.kind), Some(Kind::Bool(true))) {
+                let _ = engine.kill();
+                let line = String::from_utf8_lossy(line.as_deref().unwrap_or_default());
+                return Err(format!("the engine did not start a process: {line}"));
+            }
+            spawned += 1;
+        }
+    }
+    unblock(&input.fd);
+    unblock(&output.fd);
+
+    let mut boxes = Vec::new();
+    for held in &manifest.boxes {
+        let mut command = Command::new(&own);
+        command.arg("run").arg(id().to_string()).arg(&held.folder);
+        command.args(&held.flags).arg("--").arg(&node);
+        command.arg(held.folder.join("entry.mjs"));
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(failed)?;
+        let input: OwnedFd = child.stdin.take().unwrap().into();
+        let output: OwnedFd = child.stdout.take().unwrap().into();
+        let error: OwnedFd = child.stderr.take().unwrap().into();
+        for fd in [&input, &output, &error] {
+            unblock(fd);
+        }
+        boxes.push(Held {
+            child,
+            input: Writer::new(input),
+            output: Lines::new(output, manifest.line),
+            error: Some(error),
+            open: BTreeMap::new(),
+            alive: true,
+        });
+    }
+    let caller = stdin().as_fd().try_clone_to_owned().map_err(failed)?;
+    let caller = Lines::new(caller, manifest.line);
+    let mut host = Host {
+        manifest,
+        names,
+        engine,
+        input,
+        output,
+        boxes,
+        chains: HashMap::new(),
+        next: 1,
+    };
+    host.serve(caller)
+}

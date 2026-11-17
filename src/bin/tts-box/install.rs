@@ -30,8 +30,11 @@ fn io(path: &Path) -> impl Fn(io::Error) -> Failed + '_ {
     move |error| refused(path, error)
 }
 
-fn parsed(path: &Path, bytes: &[u8]) -> Result<Json, Failed> {
-    let json = std::str::from_utf8(bytes).ok().and_then(Json::parse);
+const DEPTH: usize = 64;
+
+fn parsed<'a>(path: &Path, bytes: &'a [u8]) -> Result<Json<'a>, Failed> {
+    let text = std::str::from_utf8(bytes).ok();
+    let json = text.and_then(|text| Json::parse(text, DEPTH));
     json.ok_or_else(|| refused(path, "not valid JSON"))
 }
 
@@ -75,7 +78,7 @@ fn check(package: &Json, lock: &Json) -> Result<(), String> {
     if let Some(key) = UNWANTED.iter().find(|key| package.get(key).is_some()) {
         return Err(format!("package.json may not have {key}"));
     }
-    if !matches!(lock.get("lockfileVersion"), Some(Json::Number(version)) if *version == 3.0) {
+    if lock.get("lockfileVersion").and_then(Json::whole) != Some(3) {
         return Err("package-lock.json must have lockfileVersion 3".to_string());
     }
     let packages = lock.get("packages").map_or(&[][..], Json::entries);
