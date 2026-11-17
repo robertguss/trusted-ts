@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::{TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, id};
@@ -380,6 +380,38 @@ fn native_code_in_a_box_makes_no_socket_that_leaves_it() {
 }
 
 #[test]
+fn native_code_in_a_box_reaches_no_socket_file_through_a_pair() {
+    let folder = fresh("sockets");
+    let (datagram, stream) = (folder.join("datagram"), folder.join("stream"));
+    let heard = UnixDatagram::bind(&datagram).unwrap();
+    let listener = UnixListener::bind(&stream).unwrap();
+    heard.set_nonblocking(true).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let run = |locked: bool, kind: i32, to: &Path| {
+        let wanted = ["pair", &kind.to_string(), to.to_str().unwrap()];
+        if locked {
+            native(&[], &wanted)
+        } else {
+            unlocked(&wanted)
+        }
+    };
+    assert_eq!(run(false, libc::SOCK_DGRAM, &datagram), "ok");
+    assert_eq!(heard.recv(&mut [0; 8]).unwrap(), 1);
+    assert_eq!(
+        run(true, libc::SOCK_DGRAM, &datagram),
+        format!("refused {}", libc::EPERM)
+    );
+    for kind in [libc::SOCK_STREAM, libc::SOCK_SEQPACKET] {
+        for to in [&datagram, &stream] {
+            let locked = run(true, kind, to);
+            assert!(locked.starts_with("refused"), "{kind}: {locked}");
+        }
+    }
+    assert!(heard.recv(&mut [0; 8]).is_err());
+    assert!(listener.accept().is_err());
+}
+
+#[test]
 fn native_code_in_a_box_touches_nothing_outside_it() {
     let file = fresh("file").join("f");
     fs::write(&file, "x").unwrap();
@@ -456,15 +488,21 @@ fn a_box_cannot_use_a_descriptor_its_starter_left_open() {
     let canary = fresh("home").join("canary");
     fs::write(&canary, "secret").unwrap();
     let open = File::open(&canary).unwrap();
-    let mut command = launch(&fresh("box"), &[]);
-    command.arg(node()).args(["-e", "try { require('fs').readSync(5, Buffer.alloc(8)); console.log('read') } catch (error) { console.log(error.code) }"]);
     let descriptor = open.as_raw_fd();
+    let script = "try { require('fs').readSync(200, Buffer.alloc(8)); console.log('read') } catch (error) { console.log(error.code) }";
+    let kept = move || match unsafe { libc::dup2(descriptor, 200) } {
+        200 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    };
+    let mut command = launch(&fresh("box"), &[]);
+    command.arg(node()).args(["-e", script]);
+    let mut direct = Command::new(node());
+    direct.args(["-e", script]).stdin(Stdio::null());
     unsafe {
-        command.pre_exec(move || {
-            libc::dup2(descriptor, 5);
-            Ok(())
-        });
+        command.pre_exec(kept);
+        direct.pre_exec(kept);
     }
+    assert_eq!(said(direct), "read");
     assert_eq!(said(command), "EBADF");
 }
 

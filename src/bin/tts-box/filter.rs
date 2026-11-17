@@ -20,7 +20,7 @@ type Call = (c_long, &'static [Test]);
 
 const THREAD: u32 = libc::CLONE_THREAD as u32;
 
-const CHECKED: [Call; 5] = [
+const CHECKED: [Call; 6] = [
     (
         libc::SYS_clone,
         &[Test {
@@ -67,6 +67,17 @@ const CHECKED: [Call; 5] = [
         )],
     ),
     (libc::SYS_prlimit64, &[one_of(0, &[0])]),
+    (
+        libc::SYS_socketpair,
+        &[
+            one_of(0, &[libc::AF_UNIX as u32]),
+            Test {
+                argument: 1,
+                mask: 0xf,
+                values: &[libc::SOCK_STREAM as u32, libc::SOCK_SEQPACKET as u32],
+            },
+        ],
+    ),
 ];
 
 const SOCKET: Call = (
@@ -82,7 +93,7 @@ const SOCKET: Call = (
     ],
 );
 
-const PLAIN: [c_long; 121] = [
+const PLAIN: [c_long; 120] = [
     libc::SYS_read,
     libc::SYS_write,
     libc::SYS_close,
@@ -195,7 +206,6 @@ const PLAIN: [c_long; 121] = [
     libc::SYS_tgkill,
     libc::SYS_tkill,
     libc::SYS_execve,
-    libc::SYS_socketpair,
     libc::SYS_connect,
     libc::SYS_bind,
     libc::SYS_listen,

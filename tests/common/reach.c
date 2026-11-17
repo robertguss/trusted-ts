@@ -14,6 +14,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define X32 0x40000000
@@ -93,6 +94,16 @@ int main(int count, char **arguments) {
   } else if (!strcmp(reach, "socketpair")) {
     int pair[2];
     result = socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1 ? -errno : 0;
+  } else if (!strcmp(reach, "pair")) {
+    int pair[2];
+    struct sockaddr_un outside = {.sun_family = AF_UNIX};
+    strncpy(outside.sun_path, arguments[3], sizeof outside.sun_path - 1);
+    if (socketpair(AF_UNIX, atol(arguments[2]), 0, pair) == -1) {
+      result = -errno;
+    } else {
+      sendto(pair[0], "x", 1, 0, (struct sockaddr *)&outside, sizeof outside);
+      result = connect(pair[0], (struct sockaddr *)&outside, sizeof outside) == -1 ? -errno : 0;
+    }
   } else if (!strcmp(reach, "fork")) {
     result = child_ends(modern(SYS_fork, 0, 0, 0));
   } else if (!strcmp(reach, "clone")) {
