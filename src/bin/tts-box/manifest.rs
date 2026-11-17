@@ -4,9 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::json::{Json, Kind};
-
-const DEPTH: usize = 64;
+use crate::json::{DEPTH, Json, Kind};
+use crate::path::{beside, flag, real};
 
 pub struct Process {
     pub name: String,
@@ -83,23 +82,6 @@ fn limit(flags: &[String], name: &str, default: usize) -> Result<usize, String> 
     }
 }
 
-fn real(path: &Path) -> Result<PathBuf, String> {
-    path.canonicalize()
-        .map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn beside(folder: &Path, ending: &str) -> PathBuf {
-    let mut name = OsString::from(folder);
-    name.push(ending);
-    PathBuf::from(name)
-}
-
-fn flag(name: &str, path: &Path) -> OsString {
-    let mut flag = OsString::from(name);
-    flag.push(path);
-    flag
-}
-
 fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(), String> {
     let mut seen = Vec::new();
     for name in names {
@@ -109,6 +91,30 @@ fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(),
         seen.push(name);
     }
     Ok(())
+}
+
+fn granted(grant: &Json, base: &Path, writes: &mut Vec<PathBuf>) -> Result<Vec<OsString>, String> {
+    let parts = ["read", "write", "env", "net"];
+    let grant = object(grant, "a grant", &parts, &[])?;
+    let mut flags = Vec::new();
+    for part in ["read", "write"] {
+        for path in texts(grant.get(part).unwrap(), part)? {
+            let path = real(&base.join(path))?;
+            flags.push(flag(&format!("--{part}="), &path));
+            if part == "write" {
+                writes.push(path);
+            }
+        }
+    }
+    for variable in texts(grant.get("env").unwrap(), "env")? {
+        flags.push(OsString::from(format!("--env={variable}")));
+    }
+    match grant.get("net").unwrap().kind {
+        Kind::Bool(true) => flags.push(OsString::from("--net")),
+        Kind::Bool(false) => {}
+        _ => return Err("net must be true or false".to_string()),
+    }
+    Ok(flags)
 }
 
 pub fn read(file: &Path) -> Result<Manifest, String> {
@@ -156,26 +162,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 "box {name}: its stamp differs from the approved lockfile"
             ));
         }
-        let parts = ["read", "write", "env", "net"];
-        let grant = object(found.get("grant").unwrap(), "a grant", &parts, &[])?;
-        let mut flags = Vec::new();
-        for part in ["read", "write"] {
-            for path in texts(grant.get(part).unwrap(), part)? {
-                let path = real(&base.join(path))?;
-                flags.push(flag(&format!("--{part}="), &path));
-                if part == "write" {
-                    writes.push(path);
-                }
-            }
-        }
-        for variable in texts(grant.get("env").unwrap(), "env")? {
-            flags.push(OsString::from(format!("--env={variable}")));
-        }
-        match grant.get("net").unwrap().kind {
-            Kind::Bool(true) => flags.push(OsString::from("--net")),
-            Kind::Bool(false) => {}
-            _ => return Err("net must be true or false".to_string()),
-        }
+        let flags = granted(found.get("grant").unwrap(), base, &mut writes)?;
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
             name,

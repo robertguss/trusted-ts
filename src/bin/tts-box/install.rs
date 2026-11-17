@@ -1,11 +1,11 @@
 use std::env;
-use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, id};
 
-use crate::json::Json;
+use crate::json::{DEPTH, Json};
+use crate::path::{beside, flag, real};
 
 const ENTRY: &str = include_str!("entry.mjs");
 const RESOLVER: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
@@ -30,8 +30,6 @@ fn io(path: &Path) -> impl Fn(io::Error) -> Failed + '_ {
     move |error| refused(path, error)
 }
 
-const DEPTH: usize = 64;
-
 fn parsed<'a>(path: &Path, bytes: &'a [u8]) -> Result<Json<'a>, Failed> {
     let text = std::str::from_utf8(bytes).ok();
     let json = text.and_then(|text| Json::parse(text, DEPTH));
@@ -44,9 +42,7 @@ pub fn node() -> Result<PathBuf, String> {
         .map(|folder| folder.join("node"))
         .find(|file| file.is_file())
         .ok_or("no node on PATH")?;
-    found
-        .canonicalize()
-        .map_err(|error| format!("{}: {error}", found.display()))
+    real(&found)
 }
 
 fn npm(node: &Path) -> Result<PathBuf, Failed> {
@@ -109,12 +105,6 @@ fn hash(bytes: &[u8]) -> io::Result<String> {
     Ok(digits.to_string())
 }
 
-fn beside(folder: &Path, ending: &str) -> PathBuf {
-    let mut name = OsString::from(folder);
-    name.push(ending);
-    PathBuf::from(name)
-}
-
 fn clear(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(found) if found.is_dir() => fs::remove_dir_all(path),
@@ -140,11 +130,6 @@ fn copy(source: &Path, held: &Path) -> io::Result<()> {
 }
 
 fn ci(node: &Path, npm: &Path, staging: &Path, held: &Path) -> io::Result<Option<Vec<u8>>> {
-    let flag = |name: &str, path: &Path| {
-        let mut flag = OsString::from(name);
-        flag.push(path);
-        flag
-    };
     let mut command = Command::new(env::current_exe()?);
     command.arg("run").arg(id().to_string()).arg(held);
     command.arg("--install").arg(flag("--write=", staging));

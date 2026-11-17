@@ -1,5 +1,7 @@
 use tts::runtime::json::{Bad, Reader};
 
+pub const DEPTH: usize = 64;
+
 pub struct Json<'a> {
     pub raw: &'a str,
     pub kind: Kind<'a>,

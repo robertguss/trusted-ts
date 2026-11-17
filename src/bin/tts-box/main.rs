@@ -5,6 +5,7 @@ mod install;
 mod json;
 mod lock;
 mod manifest;
+mod path;
 mod peer;
 
 use std::convert::Infallible;
