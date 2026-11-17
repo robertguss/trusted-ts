@@ -1,0 +1,7 @@
+{
+  "name": "plain-box",
+  "private": true,
+  "dependencies": {
+    "plain": "file:plain-1.0.0.tgz"
+  }
+}

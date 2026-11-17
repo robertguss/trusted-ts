@@ -100,6 +100,23 @@ fn refused_constructs_are_named_with_their_position() {
         ("const x = { __proto__: 1 };", "the property name __proto__"),
         ("const x = { a: 1, a: 2 };", "the key a is repeated"),
         ("const x = Math;", "Math is not declared"),
+        ("const x = process;", "process is not declared"),
+        ("const x = globalThis;", "globalThis is not declared"),
+        (
+            "const x = require('fs');",
+            "require is not a declared function",
+        ),
+        (
+            "const x = fetch('http://a');",
+            "fetch is not a declared function",
+        ),
+        ("const x = eval('1');", "eval is not a declared function"),
+        (
+            "const x = Function('return 1');",
+            "Function is not a declared function",
+        ),
+        ("const x = new Function('return 1');", "NewExpression"),
+        ("const x = import('fs');", "ImportExpression"),
         ("const x = 0x10;", "not written in decimal form"),
         ("const x = msg as number;", "TSAsExpression"),
         ("const x = msg!;", "TSNonNullExpression"),

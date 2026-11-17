@@ -61,6 +61,10 @@ impl<'a> Reader<'a> {
         }
     }
 
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
     pub fn peek(&mut self) -> Option<u8> {
         let bytes = self.text.as_bytes();
         while matches!(bytes.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {

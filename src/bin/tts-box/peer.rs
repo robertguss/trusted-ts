@@ -1,0 +1,148 @@
+use std::io::{Error, ErrorKind};
+use std::os::fd::{AsRawFd, OwnedFd};
+
+const CHUNK: usize = 65536;
+
+pub fn unblock(fd: &OwnedFd) {
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+}
+
+pub fn read(fd: &OwnedFd, chunk: &mut [u8]) -> Option<usize> {
+    let count = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+    match usize::try_from(count) {
+        Ok(0) => None,
+        Ok(count) => Some(count),
+        Err(_) => match Error::last_os_error().kind() {
+            ErrorKind::WouldBlock | ErrorKind::Interrupted => Some(0),
+            _ => None,
+        },
+    }
+}
+
+pub struct Lines {
+    pub fd: OwnedFd,
+    chunk: Vec<u8>,
+    data: Vec<u8>,
+    skipping: bool,
+    limit: usize,
+}
+
+impl Lines {
+    pub fn new(fd: OwnedFd, limit: usize) -> Lines {
+        Lines {
+            fd,
+            chunk: vec![0; CHUNK],
+            data: Vec::new(),
+            skipping: false,
+            limit,
+        }
+    }
+
+    pub fn pull(&mut self) -> (Vec<Option<Vec<u8>>>, bool) {
+        let count = read(&self.fd, &mut self.chunk);
+        let mut searched = self.data.len();
+        self.data
+            .extend_from_slice(&self.chunk[..count.unwrap_or(0)]);
+        let mut lines = Vec::new();
+        let mut start = 0;
+        while let Some(found) = self.data[searched..].iter().position(|&byte| byte == b'\n') {
+            let end = searched + found;
+            if self.skipping {
+                self.skipping = false;
+            } else if end - start > self.limit {
+                lines.push(None);
+            } else {
+                lines.push(Some(self.data[start..end].to_vec()));
+            }
+            start = end + 1;
+            searched = start;
+        }
+        self.data.drain(..start);
+        if !self.skipping && self.data.len() > self.limit {
+            self.skipping = true;
+            lines.push(None);
+        }
+        if self.skipping {
+            self.data.clear();
+        }
+        (lines, count.is_some())
+    }
+}
+
+pub struct Writer {
+    pub fd: OwnedFd,
+    queue: Vec<u8>,
+    sent: usize,
+}
+
+impl Writer {
+    pub fn new(fd: OwnedFd) -> Writer {
+        Writer {
+            fd,
+            queue: Vec::new(),
+            sent: 0,
+        }
+    }
+
+    pub fn push(&mut self, line: &str) {
+        self.queue.extend_from_slice(line.as_bytes());
+        self.queue.push(b'\n');
+    }
+
+    pub fn pending(&self) -> usize {
+        self.queue.len() - self.sent
+    }
+
+    pub fn flush(&mut self) -> bool {
+        while self.sent < self.queue.len() {
+            let rest = &self.queue[self.sent..];
+            let count =
+                unsafe { libc::write(self.fd.as_raw_fd(), rest.as_ptr().cast(), rest.len()) };
+            match usize::try_from(count) {
+                Ok(count) => self.sent += count,
+                Err(_) => match Error::last_os_error().kind() {
+                    ErrorKind::WouldBlock => {
+                        self.queue.drain(..self.sent);
+                        self.sent = 0;
+                        return true;
+                    }
+                    ErrorKind::Interrupted => {}
+                    _ => return false,
+                },
+            }
+        }
+        self.queue.clear();
+        self.sent = 0;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::FromRawFd;
+
+    use super::*;
+
+    #[test]
+    fn a_writer_holds_only_what_it_has_not_sent() {
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let (reader, writer) =
+            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        unblock(&reader);
+        unblock(&writer);
+        let mut writer = Writer::new(writer);
+        let line = "x".repeat(1000);
+        let mut taken = vec![0; line.len() + 1];
+        for round in 0..20000 {
+            writer.push(&line);
+            if round >= 200 {
+                assert_eq!(read(&reader, &mut taken), Some(taken.len()));
+            }
+            assert!(writer.flush());
+        }
+        assert!(writer.pending() > 100_000);
+        assert!(writer.queue.len() < 400_000, "{}", writer.queue.len());
+    }
+}

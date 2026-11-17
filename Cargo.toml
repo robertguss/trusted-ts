@@ -6,6 +6,7 @@ rust-version = "1.97.1"
 publish = false
 
 [dependencies]
+landlock = "=0.4.7"
 libc = "=0.2.191"
 oxc_allocator = "=0.158.0"
 oxc_ast = "=0.158.0"

@@ -1,6 +1,7 @@
 ---
 title: A clean simulator sweep proves nothing until a planted bug fails it
 date: 2026-11-16
+last_updated: 2026-11-17
 category: best-practices
 module: sim
 problem_type: best_practice
@@ -34,6 +35,13 @@ Two changes made the planted faults visible, and both are easy to undo by accide
 
 - **Computed values must reach a reply.** A generated handler computed many values and returned few of them. Most results fell into branches not taken, into state that no later reply showed, or into a truthiness test. Each handler branch now keeps a `seen` array, statements push computed values into it, and every reply carries it. After that the wrong-sign remainder failed 2 of 40 seeds and an array copied twice at commit failed 4 of 40.
 - **A hostile role must have the shape of the fault.** The memory fault needed a process that fills its region on every message, or one that is spawned again after it ends. A hog that fills one region and ends does not show it. The `churn` role and the crash loop of the `hog` role exist for this. With them the old engine failed 7 of 200 seeds, with a peak up to 4 times the bound. Today's engine passed the same 200.
+
+A planted fault must never outlive its run. On 2026-11-17 one stayed in `src/bin/tts-box/host.rs` after its sweep was stopped.
+
+- **Commit before you plant.** With a clean tree, `git checkout -- <file>` removes the fault and nothing else. With uncommitted work in the same file, the same command destroys that work.
+- **Restore in the same command that plants and runs.** Do not leave the restore to a second script. A stopped script restores nothing.
+- **Do not stop a run by a name pattern.** `pkill -f` on the sweep's name also stopped the script that was to restore the file. Stop the one process by its id, then run `git status` and expect it empty.
+- **A fault that loses a reply is slow.** Each seed waits out the driver's 60 seconds. Prefer a fault that gives a wrong reply, such as an answer delivered under another ask. That one failed 15 of the host sweep's seeds 1 to 30.
 
 ## Why This Matters
 

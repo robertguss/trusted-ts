@@ -7,13 +7,13 @@ permissions:
 
 jobs:
   gates:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 24.20.0
       - run: npm ci
       - run: rustup toolchain install
       - uses: taiki-e/install-action@v2
@@ -24,9 +24,11 @@ jobs:
       - run: cargo test
       - run: cargo llvm-cov --fail-under-lines 85
       - run: cargo build --release
+      - run: target/release/tts-box status
       - run: target/release/tts check corpus/*.ts
       - run: node contract/smoke/run.mjs "target/release/tts run"
       - run: node contract/compare.mjs corpus "target/release/tts run"
       - run: cargo build
       - run: node sim/run.mjs --seeds=1..100 "target/debug/tts run"
+      - run: node sim/run.mjs --host --seeds=1..30 target/debug/tts-box
       - run: npm test

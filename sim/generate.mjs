@@ -51,7 +51,7 @@ export const HOSTILE = {
   grow: "export const start: number[] = [];\nexport function handle(state: number[], msg: number) {\n  let i = 0;\n  while (i < msg) { state.push(i); i = i + 1; }\n  return [state, state.length];\n}\n",
 };
 
-function random(seed) {
+export function random(seed) {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
