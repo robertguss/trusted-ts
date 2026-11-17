@@ -502,6 +502,7 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
 
     let mut as_root = Command::new("sudo");
     as_root.arg("-n").arg(BOX).args(run).stdin(Stdio::null());
+    as_root.current_dir(env!("CARGO_TARGET_TMPDIR"));
     refused(as_root, "root");
 
     let mut without_landlock = Command::new(reach());
