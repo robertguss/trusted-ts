@@ -1,0 +1,536 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::net::{TcpListener, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio, id};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const BOX: &str = env!("CARGO_BIN_EXE_tts-box");
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+const NEVER: [i64; 96] = [
+    libc::SYS_fork,
+    libc::SYS_vfork,
+    libc::SYS_clone3,
+    libc::SYS_execveat,
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_pidfd_open,
+    libc::SYS_pidfd_send_signal,
+    libc::SYS_pidfd_getfd,
+    libc::SYS_process_madvise,
+    libc::SYS_kcmp,
+    libc::SYS_setns,
+    libc::SYS_unshare,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    libc::SYS_chmod,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    libc::SYS_chown,
+    libc::SYS_fchown,
+    libc::SYS_lchown,
+    libc::SYS_fchownat,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_futimesat,
+    libc::SYS_utimensat,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_fsetxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+    libc::SYS_fremovexattr,
+    libc::SYS_mknod,
+    libc::SYS_mknodat,
+    libc::SYS_msgget,
+    libc::SYS_msgsnd,
+    libc::SYS_msgrcv,
+    libc::SYS_msgctl,
+    libc::SYS_semget,
+    libc::SYS_semop,
+    libc::SYS_semctl,
+    libc::SYS_shmget,
+    libc::SYS_shmat,
+    libc::SYS_shmctl,
+    libc::SYS_mq_open,
+    libc::SYS_mq_unlink,
+    libc::SYS_mq_timedsend,
+    libc::SYS_mq_timedreceive,
+    libc::SYS_mq_notify,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_keyctl,
+    libc::SYS_bpf,
+    libc::SYS_perf_event_open,
+    libc::SYS_userfaultfd,
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+    libc::SYS_inotify_init,
+    libc::SYS_inotify_init1,
+    libc::SYS_inotify_add_watch,
+    libc::SYS_fanotify_init,
+    libc::SYS_setuid,
+    libc::SYS_setgid,
+    libc::SYS_setreuid,
+    libc::SYS_setregid,
+    libc::SYS_setresuid,
+    libc::SYS_setresgid,
+    libc::SYS_setgroups,
+    libc::SYS_capset,
+    libc::SYS_setpriority,
+    libc::SYS_sched_setaffinity,
+    libc::SYS_sched_setscheduler,
+    libc::SYS_sched_setparam,
+    libc::SYS_sched_setattr,
+    libc::SYS_ioprio_set,
+    libc::SYS_personality,
+    libc::SYS_kexec_load,
+    libc::SYS_reboot,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_acct,
+    libc::SYS_settimeofday,
+    libc::SYS_clock_settime,
+    libc::SYS_adjtimex,
+    libc::SYS_sethostname,
+    libc::SYS_setdomainname,
+    libc::SYS_quotactl,
+    libc::SYS_name_to_handle_at,
+    libc::SYS_open_by_handle_at,
+];
+
+fn fresh(name: &str) -> PathBuf {
+    let unique = format!(
+        "lock-{}-{}-{name}",
+        id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(unique);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+fn node() -> &'static str {
+    static NODE: OnceLock<String> = OnceLock::new();
+    NODE.get_or_init(|| {
+        let found = Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        String::from_utf8(found.stdout).unwrap().trim().to_string()
+    })
+}
+
+fn reach() -> &'static Path {
+    static REACH: OnceLock<PathBuf> = OnceLock::new();
+    REACH.get_or_init(|| {
+        let built = fresh("reach").join("reach");
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/reach.c");
+        let compiled = Command::new("cc")
+            .arg("-o")
+            .arg(&built)
+            .arg(source)
+            .status();
+        assert!(compiled.unwrap().success());
+        built
+    })
+}
+
+fn launch(folder: &Path, flags: &[String]) -> Command {
+    let mut command = Command::new(BOX);
+    command.arg("run").arg(id().to_string()).arg(folder);
+    command.args(flags).arg("--").stdin(Stdio::null());
+    command
+}
+
+fn said(mut command: Command) -> String {
+    let output = command.output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.is_empty(), "{error}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn js(flags: &[String], script: &str) -> String {
+    let mut command = launch(&fresh("box"), flags);
+    command.arg(node()).args(["-e", script]);
+    said(command)
+}
+
+fn free(script: &str) -> String {
+    let mut command = Command::new(node());
+    command.args(["-e", script]).stdin(Stdio::null());
+    said(command)
+}
+
+fn native(flags: &[String], arguments: &[&str]) -> String {
+    let mut command = launch(&fresh("box"), flags);
+    command.arg(reach()).args(arguments);
+    said(command)
+}
+
+fn unlocked(arguments: &[&str]) -> String {
+    let mut command = Command::new(reach());
+    command.args(arguments).stdin(Stdio::null());
+    said(command)
+}
+
+fn flag(name: &str, path: &Path) -> String {
+    format!("--{name}={}", path.display())
+}
+
+fn reading(path: &Path) -> String {
+    format!(
+        "try {{ console.log(require('fs').readFileSync({:?}, 'utf8')) }} catch (error) {{ console.log(error.code) }}",
+        path.display().to_string()
+    )
+}
+
+fn writing(path: &Path) -> String {
+    format!(
+        "try {{ require('fs').writeFileSync({:?}, 'x'); console.log('written') }} catch (error) {{ console.log(error.code) }}",
+        path.display().to_string()
+    )
+}
+
+fn alive(pid: &str) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    !stat.rsplit(')').next().unwrap().trim().starts_with('Z')
+}
+
+fn gone_within_a_second(pid: &str) -> bool {
+    let start = Instant::now();
+    while alive(pid) {
+        if start.elapsed() > Duration::from_secs(1) {
+            return false;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn the_launcher_reports_a_landlock_version_it_can_lock_with() {
+    let mut command = Command::new(BOX);
+    command.arg("status").stdin(Stdio::null());
+    let report = said(command);
+    let version = report.lines().next().unwrap().strip_prefix("landlock ");
+    assert!(version.unwrap().parse::<u32>().unwrap() >= 6, "{report}");
+    assert!(
+        report
+            .lines()
+            .skip(1)
+            .all(|line| Path::new(line.strip_prefix("read ").unwrap()).exists())
+    );
+}
+
+#[test]
+fn a_box_reads_only_the_files_its_grant_names() {
+    let home = fresh("home");
+    let (canary, neighbour) = (home.join("canary"), home.join("neighbour"));
+    fs::write(&canary, "secret").unwrap();
+    fs::write(&neighbour, "other").unwrap();
+    let listing = format!(
+        "try {{ console.log(require('fs').readdirSync({:?}).length) }} catch (error) {{ console.log(error.code) }}",
+        home.display().to_string()
+    );
+    assert_eq!(js(&[], &reading(&canary)), "EACCES");
+    assert_eq!(js(&[], &listing), "EACCES");
+    assert_eq!(free(&listing), "2");
+    let granted = [flag("read", &canary)];
+    assert_eq!(js(&granted, &reading(&canary)), "secret");
+    assert_eq!(js(&granted, &reading(&neighbour)), "EACCES");
+}
+
+#[test]
+fn a_box_writes_only_under_the_paths_its_grant_names() {
+    let (open, shut) = (fresh("open"), fresh("shut"));
+    assert_eq!(js(&[], &writing(&shut.join("f"))), "EACCES");
+    assert_eq!(
+        js(
+            &[],
+            "try { require('fs').writeFileSync('f', 'x'); console.log('written') } catch (error) { console.log(error.code) }"
+        ),
+        "EACCES"
+    );
+    let granted = [flag("write", &open)];
+    assert_eq!(js(&granted, &writing(&open.join("f"))), "written");
+    assert_eq!(js(&granted, &writing(&shut.join("f"))), "EACCES");
+    assert_eq!(fs::read_to_string(open.join("f")).unwrap(), "x");
+    assert!(!shut.join("f").exists());
+}
+
+#[test]
+fn a_box_sees_only_the_environment_variables_its_grant_names() {
+    let seen = |flags: &[String]| {
+        let mut command = launch(&fresh("box"), flags);
+        command.arg(node()).args([
+            "-p",
+            "process.env.CANARY + ' ' + Object.keys(process.env).length",
+        ]);
+        command.env("CANARY", "secret");
+        said(command)
+    };
+    assert_eq!(seen(&[]), "undefined 0");
+    assert_eq!(seen(&["--env=CANARY".to_string()]), "secret 1");
+}
+
+#[test]
+fn a_box_reaches_a_listener_only_when_its_grant_turns_the_network_on() {
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let path = fresh("socket").join("s");
+    let unix = UnixListener::bind(&path).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    unix.set_nonblocking(true).unwrap();
+    let script = format!(
+        r#"const net = require('net'), dgram = require('dgram');
+const connect = (options) => new Promise((done) => {{
+  try {{ const socket = net.connect(options); socket.on('connect', () => {{ socket.destroy(); done('open') }}); socket.on('error', (error) => done(error.code)) }} catch (error) {{ done(error.code) }} }});
+const send = () => new Promise((done) => {{
+  try {{ const socket = dgram.createSocket('udp4'); socket.on('error', (error) => done(error.code)); socket.send('x', {udp}, '127.0.0.1', (error) => {{ socket.close(); done(error ? error.code : 'open') }}) }} catch (error) {{ done(error.code) }} }});
+(async () => console.log(await connect({{ port: {tcp}, host: '127.0.0.1' }}), await send(), await connect({{ path: {unix:?} }})))()"#,
+        tcp = tcp.local_addr().unwrap().port(),
+        udp = udp.local_addr().unwrap().port(),
+        unix = path.display().to_string(),
+    );
+    let quiet = |error: std::io::Error| error.kind() == ErrorKind::WouldBlock;
+    let mut packet = [0u8; 8];
+    assert_eq!(js(&[], &script), "ENOSYS ENOSYS ENOSYS");
+    assert!(tcp.accept().is_err_and(quiet));
+    assert!(udp.recv(&mut packet).is_err_and(quiet));
+    assert!(unix.accept().is_err_and(quiet));
+    assert_eq!(js(&["--net".to_string()], &script), "open open EPERM");
+    assert!(tcp.accept().is_ok());
+    assert!(udp.recv(&mut packet).is_ok());
+    assert!(unix.accept().is_err_and(quiet));
+    assert_eq!(free(&script), "open open open");
+}
+
+#[test]
+fn a_box_starts_no_other_program() {
+    let script = "const ran = (command, ...rest) => require('child_process').spawnSync(command, rest).status === 0;
+console.log(ran('/bin/sh', '-c', 'true'), ran(process.execPath, '-e', '0'), ran('/usr/bin/sudo', '-n', 'true'))";
+    assert_eq!(js(&[], script), "false false false");
+    assert_eq!(free(script), "true true true");
+}
+
+#[test]
+fn native_code_in_a_box_makes_no_socket_that_leaves_it() {
+    let families = [
+        libc::AF_INET,
+        libc::AF_INET6,
+        libc::AF_UNIX,
+        libc::AF_NETLINK,
+    ];
+    for family in families.map(|family| family.to_string()) {
+        assert_eq!(unlocked(&["socket", "64", &family]), "ok");
+        for entry in ["64", "x32", "int80"] {
+            let locked = native(&[], &["socket", entry, &family]);
+            assert!(locked.starts_with("refused"), "{entry} {family}: {locked}");
+        }
+    }
+    assert_eq!(native(&[], &["socketpair"]), "ok");
+}
+
+#[test]
+fn native_code_in_a_box_touches_nothing_outside_it() {
+    let file = fresh("file").join("f");
+    fs::write(&file, "x").unwrap();
+    let path = file.to_str().unwrap();
+    let granted = [flag("write", file.parent().unwrap())];
+    for wanted in [
+        &["queue"][..],
+        &["mqueue"],
+        &["keyring"],
+        &["signal"],
+        &["chmod", path],
+        &["utimes", path],
+        &["setown"],
+    ] {
+        assert_eq!(unlocked(wanted), "ok", "{wanted:?}");
+        let locked = native(&granted, wanted);
+        assert!(locked.starts_with("refused"), "{wanted:?}: {locked}");
+    }
+}
+
+#[test]
+fn native_code_in_a_box_makes_no_process_and_no_namespace() {
+    for wanted in ["fork", "clone", "clone3"] {
+        assert_eq!(unlocked(&[wanted]), "ok", "{wanted}");
+    }
+    for wanted in ["fork", "clone", "clone3", "clone-namespace", "unshare"] {
+        let locked = native(&[], &[wanted]);
+        assert!(locked.starts_with("refused"), "{wanted}: {locked}");
+    }
+}
+
+#[test]
+fn a_box_is_refused_every_call_the_contract_never_allows() {
+    let numbers = NEVER.map(|number| number.to_string());
+    let mut wanted = vec!["raw"];
+    wanted.extend(numbers.iter().map(String::as_str));
+    let answers = native(&[], &wanted);
+    let refused = numbers.map(|number| format!("{number} refused {}", libc::ENOSYS));
+    assert_eq!(answers.lines().collect::<Vec<_>>(), refused);
+}
+
+#[test]
+fn a_box_ends_when_the_process_that_started_it_ends() {
+    let (folder, marks) = (fresh("box"), fresh("marks"));
+    let up = marks.join("up");
+    let started = |wait: &str| {
+        let script = format!(
+            "require('fs').writeFileSync('{}', 'x'); setInterval(() => {{}}, 1000)",
+            up.display()
+        );
+        let line = format!(
+            "{BOX} run $$ {} {} -- {} -e \"{script}\" </dev/null >/dev/null 2>&1 & echo $!; {wait}",
+            folder.display(),
+            flag("write", &marks),
+            node(),
+        );
+        let output = Command::new("sh").args(["-c", &line]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let pid = started(&format!(
+        "while [ ! -e {} ]; do sleep 0.01; done",
+        up.display()
+    ));
+    assert!(up.exists());
+    assert!(gone_within_a_second(&pid));
+    assert!(gone_within_a_second(&started("true")));
+}
+
+#[test]
+fn a_box_cannot_use_a_descriptor_its_starter_left_open() {
+    let canary = fresh("home").join("canary");
+    fs::write(&canary, "secret").unwrap();
+    let open = File::open(&canary).unwrap();
+    let mut command = launch(&fresh("box"), &[]);
+    command.arg(node()).args(["-e", "try { require('fs').readSync(5, Buffer.alloc(8)); console.log('read') } catch (error) { console.log(error.code) }"]);
+    let descriptor = open.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            libc::dup2(descriptor, 5);
+            Ok(())
+        });
+    }
+    assert_eq!(said(command), "EBADF");
+}
+
+#[test]
+fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
+    let folder = fresh("box");
+    let refused = |mut command: Command, reason: &str| {
+        let output = command.output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(output.stdout.is_empty());
+        assert!(error.contains(reason), "{error}");
+    };
+    let run = [
+        "run",
+        &id().to_string(),
+        folder.to_str().unwrap(),
+        "--",
+        node(),
+        "-p",
+        "1",
+    ];
+
+    let (mut master, mut slave) = (0, 0);
+    let (name, shape, size) = (std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
+    assert_eq!(
+        unsafe { libc::openpty(&mut master, &mut slave, name, shape, size) },
+        0
+    );
+    let (_master, terminal) =
+        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let mut on_a_terminal = Command::new(BOX);
+    on_a_terminal.args(run).stdin(terminal);
+    refused(on_a_terminal, "terminal");
+
+    let mut as_root = Command::new("sudo");
+    as_root.arg("-n").arg(BOX).args(run).stdin(Stdio::null());
+    refused(as_root, "root");
+
+    let mut without_landlock = Command::new(reach());
+    without_landlock
+        .args(["without-landlock", BOX])
+        .args(run)
+        .stdin(Stdio::null());
+    refused(without_landlock, "Landlock");
+
+    let mut orphan = Command::new(BOX);
+    orphan.args([
+        "run",
+        "2",
+        folder.to_str().unwrap(),
+        "--",
+        node(),
+        "-p",
+        "1",
+    ]);
+    orphan.stdin(Stdio::null());
+    refused(orphan, "not the parent");
+
+    for relative in [vec!["box"], vec![folder.to_str().unwrap(), "--read=file"]] {
+        let mut command = Command::new(BOX);
+        command.arg("run").arg(id().to_string()).args(relative);
+        command.args(["--", node(), "-p", "1"]).stdin(Stdio::null());
+        refused(command, "not an absolute path");
+    }
+}
+
+#[test]
+fn a_box_runs_threads_at_the_lowest_priority_and_is_first_to_be_killed() {
+    let mut command = launch(&fresh("box"), &[]);
+    command.arg(node()).args(["-e", "const { Worker } = require('worker_threads');
+new Worker('require(\"worker_threads\").parentPort.postMessage(42)', { eval: true }).on('message', (value) => { console.log(value); process.stdin.resume() })"]);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "42\n");
+    let about = |file: &str| fs::read_to_string(format!("/proc/{}/{file}", child.id())).unwrap();
+    let stat = about("stat");
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(fields[16], "19");
+    assert_eq!(about("oom_score_adj"), "1000\n");
+    assert!(
+        about("limits")
+            .lines()
+            .any(|line| line.starts_with("Max core file size")
+                && line.split_whitespace().nth(4) == Some("0"))
+    );
+    drop(child.stdin.take());
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success());
+}

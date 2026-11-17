@@ -1,0 +1,156 @@
+use std::convert::Infallible;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use landlock::{
+    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
+    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, make_bitflags,
+};
+
+use crate::filter;
+use crate::grant::Grant;
+
+const REQUIRED: ABI = ABI::V6;
+const SYSTEM: [&str; 6] = [
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/etc/ld.so.cache",
+    "/etc/ssl/openssl.cnf",
+];
+
+pub fn abi() -> i64 {
+    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) }
+}
+
+pub fn always() -> Vec<PathBuf> {
+    let paths = SYSTEM.iter().map(PathBuf::from);
+    paths.filter(|path| path.exists()).collect()
+}
+
+fn checked(result: i32, what: &str) -> Result<(), String> {
+    if result == -1 {
+        return Err(format!("{what}: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn capabilities() -> Result<[u32; 6], String> {
+    let header: [u32; 2] = [0x2008_0522, 0];
+    let mut data = [0u32; 6];
+    let read = unsafe { libc::syscall(libc::SYS_capget, &header, &mut data) };
+    checked(read as i32, "capabilities cannot be read")?;
+    Ok(data)
+}
+
+fn refuse_privilege() -> Result<(), String> {
+    if unsafe { libc::getuid() == 0 || libc::geteuid() == 0 } {
+        return Err("refusing to run as root".to_string());
+    }
+    if capabilities()? != [0; 6] {
+        return Err("refusing to run with a capability".to_string());
+    }
+    if (0..3).any(|descriptor| unsafe { libc::isatty(descriptor) } == 1) {
+        return Err("refusing to run with a terminal on a standard descriptor".to_string());
+    }
+    Ok(())
+}
+
+fn detach(grant: &Grant) -> Result<(), String> {
+    let closed = unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) };
+    checked(closed as i32, "descriptors cannot be closed")?;
+    checked(unsafe { libc::setsid() }, "a new session cannot be started")?;
+    env::set_current_dir(&grant.folder)
+        .map_err(|error| format!("{}: {error}", grant.folder.display()))?;
+    let tied = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    checked(tied, "the parent's death cannot be watched")?;
+    if unsafe { libc::getppid() } != grant.parent {
+        return Err(format!("process {} is not the parent", grant.parent));
+    }
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let limited = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
+    checked(limited, "core dumps cannot be turned off")?;
+    let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+    checked(lowered, "the priority cannot be lowered")?;
+    fs::write("/proc/self/oom_score_adj", "1000")
+        .map_err(|error| format!("the out-of-memory mark cannot be set: {error}"))?;
+    let fixed = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    checked(fixed, "new privileges cannot be turned off")
+}
+
+fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, String> {
+    let opened = PathFd::new(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let fitting = if path.is_dir() {
+        access
+    } else {
+        access & AccessFs::from_file(REQUIRED)
+    };
+    Ok(PathBeneath::new(opened, fitting))
+}
+
+fn confine(grant: &Grant, program: &Path) -> Result<(), String> {
+    let failed = |error: landlock::RulesetError| format!("Landlock: {error}");
+    let read = AccessFs::from_read(REQUIRED);
+    let write = read
+        | make_bitflags!(AccessFs::{
+            WriteFile | RemoveDir | RemoveFile | MakeDir | MakeReg | MakeSym | Refer | Truncate
+        });
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(REQUIRED))
+        .and_then(|ruleset| ruleset.scope(Scope::from_all(REQUIRED)))
+        .map_err(failed)?;
+    if !grant.net {
+        ruleset = ruleset
+            .handle_access(AccessNet::from_all(REQUIRED))
+            .map_err(failed)?;
+    }
+    let mut created = ruleset.create().map_err(failed)?;
+    let fixed = always();
+    let readable = fixed
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([program, grant.folder.as_path()])
+        .chain(grant.read.iter().map(PathBuf::as_path));
+    for path in readable {
+        created = created.add_rule(rule(path, read)?).map_err(failed)?;
+    }
+    for path in &grant.write {
+        created = created.add_rule(rule(path, write)?).map_err(failed)?;
+    }
+    let status = created.restrict_self().map_err(failed)?;
+    if status.ruleset != RulesetStatus::FullyEnforced {
+        return Err("Landlock: the kernel did not enforce every rule".to_string());
+    }
+    Ok(())
+}
+
+pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<Infallible, String> {
+    refuse_privilege()?;
+    let program = program
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", program.display()))?;
+    let kept: Vec<(&OsString, OsString)> = grant
+        .env
+        .iter()
+        .filter_map(|name| env::var_os(name).map(|value| (name, value)))
+        .collect();
+    detach(grant)?;
+    confine(grant, &program)?;
+    filter::install(grant.net)?;
+    let error = Command::new(&program)
+        .args(arguments)
+        .env_clear()
+        .envs(kept)
+        .exec();
+    Err(format!("{}: {error}", program.display()))
+}

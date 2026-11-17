@@ -1,0 +1,46 @@
+mod filter;
+mod grant;
+mod lock;
+
+use std::convert::Infallible;
+use std::env;
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::exit;
+
+use grant::Grant;
+
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--net] -- <program> [argument]... | tts-box status";
+
+fn run(arguments: &[OsString]) -> Result<Infallible, String> {
+    let split = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .ok_or(USAGE)?;
+    let grant = Grant::parse(&arguments[..split])?;
+    let (program, rest) = arguments[split + 1..].split_first().ok_or(USAGE)?;
+    lock::enter(&grant, Path::new(program), rest)
+}
+
+fn main() {
+    let arguments: Vec<OsString> = env::args_os().skip(1).collect();
+    let status = match arguments.first().and_then(|command| command.to_str()) {
+        Some("run") => {
+            let Err(message) = run(&arguments[1..]);
+            eprintln!("tts-box: {message}");
+            2
+        }
+        Some("status") => {
+            println!("landlock {}", lock::abi());
+            for path in lock::always() {
+                println!("read {}", path.display());
+            }
+            0
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
+    };
+    exit(status);
+}
