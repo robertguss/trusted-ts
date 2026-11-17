@@ -114,8 +114,10 @@ struct Session {
 
 impl Session {
     fn start(manifest: &Path) -> Session {
-        let mut command = Command::new(BOX);
-        command.arg("host").arg(manifest);
+        Session::run(hosting(Command::new(BOX), manifest))
+    }
+
+    fn run(mut command: Command) -> Session {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         command.stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
@@ -176,6 +178,28 @@ impl Session {
         stream.read_to_string(&mut error).unwrap();
         (self.child.wait().unwrap().code(), printed, error)
     }
+}
+
+fn hosting(mut command: Command, manifest: &Path) -> Command {
+    command.arg("host").arg(manifest);
+    command
+}
+
+fn bounded(manifest: &Path) -> Command {
+    let mut command = Command::new("timeout");
+    command.args(["--signal=KILL", "10", BOX]);
+    hosting(command, manifest)
+}
+
+fn crowd(count: usize, rest: &str) -> PathBuf {
+    let folder = fresh("crowd");
+    fs::write(folder.join("echo.ts"), ECHO).unwrap();
+    let listed: Vec<String> = (0..count)
+        .map(|index| format!(r#"{{"name":"p{index}","program":"echo.ts","boxes":[]}}"#))
+        .collect();
+    let manifest = format!(r#"{{"processes":[{}],"boxes":[]{rest}}}"#, listed.join(","));
+    fs::write(folder.join("manifest.json"), manifest).unwrap();
+    folder.join("manifest.json")
 }
 
 fn gone_within_a_second(pid: &str) -> bool {
@@ -535,6 +559,20 @@ fn nothing_outlives_the_host_or_the_engine() {
 }
 
 #[test]
+fn the_host_starts_more_processes_than_a_pipe_holds_replies_for() {
+    let small = crowd(6000, r#","flags":["--cap=65536"]"#);
+    let mut session = Session::run(bounded(&small));
+    assert_eq!(session.ask(1, "p5999", "7"), r#""reply":[0,7]"#);
+    assert_eq!(session.end().0, Some(0));
+
+    let mut command = bounded(&crowd(4000, ""));
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(error.contains("no_memory"), "{error}");
+}
+
+#[test]
 fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
     let folder = bad();
     let asker = [("asker", ASKER, r#"["bad"]"#)];
@@ -610,6 +648,8 @@ fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
         ("second", ASKER, r#"["bad"]"#),
     ];
     refused(&world(&twice, &boxes, ""), "handed out more than once");
+    let same = [("asker", ASKER, r#"["bad"]"#), ("asker", ECHO, "[]")];
+    refused(&world(&same, &boxes, ""), "two processes are named asker");
     let ambient = [("asker", "export const start = process;\n", r#"["bad"]"#)];
     refused(&world(&ambient, &boxes, ""), "the engine did not start");
 }

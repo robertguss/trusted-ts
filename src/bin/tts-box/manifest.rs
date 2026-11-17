@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -74,12 +75,11 @@ fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> 
 }
 
 fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(), String> {
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     for name in names {
-        if seen.contains(&name) {
+        if !seen.insert(name) {
             return Err(format!("two {kind} are named {name}"));
         }
-        seen.push(name);
     }
     Ok(())
 }
