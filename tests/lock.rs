@@ -324,6 +324,36 @@ const send = () => new Promise((done) => {{
 }
 
 #[test]
+fn an_install_connects_by_tcp_to_port_443_and_to_no_other_port() {
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let script = format!(
+        r#"const net = require('net');
+const connect = (port) => new Promise((done) => {{
+  const socket = net.connect({{ port, host: '127.0.0.1' }}); socket.on('connect', () => {{ socket.destroy(); done('open') }}); socket.on('error', (error) => done(error.code)) }});
+const listen = () => new Promise((done) => {{
+  const server = net.createServer(); server.on('error', (error) => done(error.code)); server.listen(0, '127.0.0.1', () => server.close(() => done('open'))) }});
+(async () => console.log(await connect({port}), await connect(443), await listen()))()"#,
+        port = tcp.local_addr().unwrap().port(),
+    );
+    let open = js(&["--net".to_string()], &script);
+    let [first, https, third] = open.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{open}");
+    };
+    assert_eq!((first, third), ("open", "open"));
+    assert_ne!(https, "EACCES");
+    assert!(tcp.accept().is_ok());
+    assert_eq!(
+        js(&["--install".to_string()], &script),
+        format!("EACCES {https} EACCES")
+    );
+    assert!(
+        tcp.accept()
+            .is_err_and(|error| error.kind() == ErrorKind::WouldBlock)
+    );
+}
+
+#[test]
 fn a_box_starts_no_other_program() {
     let script = "const ran = (command, ...rest) => require('child_process').spawnSync(command, rest).status === 0;
 console.log(ran('/bin/sh', '-c', 'true'), ran(process.execPath, '-e', '0'), ran('/usr/bin/sudo', '-n', 'true'))";
@@ -491,11 +521,20 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
     orphan.stdin(Stdio::null());
     refused(orphan, "not the parent");
 
-    for relative in [vec!["box"], vec![folder.to_str().unwrap(), "--read=file"]] {
+    let path = folder.to_str().unwrap();
+    let wrong = [
+        (vec!["box"], "not an absolute path"),
+        (vec![path, "--read=file"], "not an absolute path"),
+        (
+            vec![path, "--install", "--net"],
+            "cannot be used with --net",
+        ),
+    ];
+    for (arguments, reason) in wrong {
         let mut command = Command::new(BOX);
-        command.arg("run").arg(id().to_string()).args(relative);
+        command.arg("run").arg(id().to_string()).args(arguments);
         command.args(["--", node(), "-p", "1"]).stdin(Stdio::null());
-        refused(command, "not an absolute path");
+        refused(command, reason);
     }
 }
 

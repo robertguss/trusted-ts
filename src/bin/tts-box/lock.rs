@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
-    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, make_bitflags,
+    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
+    PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, make_bitflags,
 };
 
 use crate::filter;
@@ -115,6 +115,11 @@ fn confine(grant: &Grant, program: &Path) -> Result<(), String> {
             .map_err(failed)?;
     }
     let mut created = ruleset.create().map_err(failed)?;
+    if grant.install {
+        created = created
+            .add_rule(NetPort::new(443, AccessNet::ConnectTcp))
+            .map_err(failed)?;
+    }
     let fixed = always();
     let readable = fixed
         .iter()
@@ -146,7 +151,7 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         .collect();
     detach(grant)?;
     confine(grant, &program)?;
-    filter::install(grant.net)?;
+    filter::install(grant.net || grant.install)?;
     let error = Command::new(&program)
         .args(arguments)
         .env_clear()

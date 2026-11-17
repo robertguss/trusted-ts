@@ -9,6 +9,7 @@ pub struct Grant {
     pub write: Vec<PathBuf>,
     pub env: Vec<OsString>,
     pub net: bool,
+    pub install: bool,
 }
 
 fn absolute(path: &OsStr) -> Result<PathBuf, String> {
@@ -37,6 +38,7 @@ impl Grant {
             write: Vec::new(),
             env: Vec::new(),
             net: false,
+            install: false,
         };
         for flag in flags {
             let bytes = flag.as_bytes();
@@ -49,12 +51,17 @@ impl Grant {
                 grant.env.push(name.to_os_string());
             } else if bytes == b"--net" {
                 grant.net = true;
+            } else if bytes == b"--install" {
+                grant.install = true;
             } else {
                 return Err(format!(
                     "{}: not a flag of tts-box run",
                     flag.to_string_lossy()
                 ));
             }
+        }
+        if grant.net && grant.install {
+            return Err("--install cannot be used with --net".to_string());
         }
         Ok(grant)
     }

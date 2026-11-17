@@ -10,7 +10,7 @@ use std::process::exit;
 
 use grant::Grant;
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--net] -- <program> [argument]... | tts-box status";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--net | --install] -- <program> [argument]... | tts-box status";
 
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments
