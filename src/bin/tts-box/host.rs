@@ -394,25 +394,25 @@ fn engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
         input.push(&format!(
             r#"{{"id":0,"op":"spawn","kind":{kind},"name":{name}}}"#
         ));
-    }
-    let mut spawned = 0;
-    let mut open = input.flush();
-    while spawned < manifest.processes.len() {
-        if !open {
-            let _ = engine.wait();
-            return Err("the engine did not start".to_string());
-        }
-        let (lines, more) = output.pull();
-        open = more;
-        for line in lines {
-            let json = parsed(&line, manifest.depth);
-            let ok = json.as_ref().and_then(|json| json.get("ok"));
-            if !matches!(ok.map(|ok| &ok.kind), Some(Kind::Bool(true))) {
-                let _ = engine.kill();
-                let line = String::from_utf8_lossy(line.as_deref().unwrap_or_default());
-                return Err(format!("the engine did not start a process: {line}"));
+        let mut open = input.flush();
+        let mut spawned = false;
+        while !spawned {
+            if !open {
+                let _ = engine.wait();
+                return Err("the engine did not start".to_string());
             }
-            spawned += 1;
+            let (lines, more) = output.pull();
+            open = more;
+            for line in lines {
+                let json = parsed(&line, manifest.depth);
+                let ok = json.as_ref().and_then(|json| json.get("ok"));
+                if !matches!(ok.map(|ok| &ok.kind), Some(Kind::Bool(true))) {
+                    let _ = engine.kill();
+                    let line = String::from_utf8_lossy(line.as_deref().unwrap_or_default());
+                    return Err(format!("the engine did not start a process: {line}"));
+                }
+                spawned = true;
+            }
         }
     }
     unblock(&input.fd);
