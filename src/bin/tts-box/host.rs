@@ -17,6 +17,7 @@ const ENGINE: usize = 1;
 const OUTPUT: usize = 3;
 const ERROR: usize = 4;
 const EACH: usize = 3;
+const REAP: i32 = 5;
 
 struct Chain {
     caller: u64,
@@ -135,7 +136,6 @@ impl Host {
         let held = &mut self.boxes[index];
         held.alive = false;
         let _ = held.child.kill();
-        let _ = held.child.wait();
         for ask in std::mem::take(&mut held.open).into_values() {
             self.answer(ask.chain, &ask.tag, r#""error":"box_dead""#);
         }
@@ -321,6 +321,15 @@ impl Host {
                 let left = first.saturating_duration_since(Instant::now());
                 i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
             });
+            let ended = self.boxes.iter_mut().filter(|held| !held.alive);
+            let dying = ended.fold(false, |dying, held| {
+                dying | matches!(held.child.try_wait(), Ok(None))
+            });
+            let wait = if dying && !(0..REAP).contains(&wait) {
+                REAP
+            } else {
+                wait
+            };
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
             let ready = |index: usize| fds[index].revents != 0;
             for index in 0..self.boxes.len() {
