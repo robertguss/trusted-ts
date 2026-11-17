@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::json::{DEPTH, Json, Kind};
 use crate::path::{beside, flag, real};
+use tts::runtime::Config;
 
 pub struct Process {
     pub name: String,
@@ -72,16 +73,6 @@ fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> 
     count.ok_or_else(|| format!("{place} must be a whole number above 0"))
 }
 
-fn limit(flags: &[String], name: &str, default: usize) -> Result<usize, String> {
-    let given = flags.iter().rev().find_map(|flag| flag.strip_prefix(name));
-    match given {
-        Some(value) => value
-            .parse()
-            .map_err(|_| format!("flags: {name}{value} is not a number")),
-        None => Ok(default),
-    }
-}
-
 fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(), String> {
     let mut seen = Vec::new();
     for name in names {
@@ -93,7 +84,11 @@ fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(),
     Ok(())
 }
 
-fn granted(grant: &Json, base: &Path, writes: &mut Vec<PathBuf>) -> Result<Vec<OsString>, String> {
+fn granted(
+    grant: &Json,
+    base: &Path,
+    paths: &mut Vec<(bool, PathBuf)>,
+) -> Result<Vec<OsString>, String> {
     let parts = ["read", "write", "env", "net"];
     let grant = object(grant, "a grant", &parts, &[])?;
     let mut flags = Vec::new();
@@ -101,9 +96,7 @@ fn granted(grant: &Json, base: &Path, writes: &mut Vec<PathBuf>) -> Result<Vec<O
         for path in texts(grant.get(part).unwrap(), part)? {
             let path = real(&base.join(path))?;
             flags.push(flag(&format!("--{part}="), &path));
-            if part == "write" {
-                writes.push(path);
-            }
+            paths.push((part == "write", path));
         }
     }
     for variable in texts(grant.get("env").unwrap(), "env")? {
@@ -129,11 +122,9 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let flags = json
         .get("flags")
         .map_or(Ok(Vec::new()), |flags| texts(flags, "flags"))?;
-    if let Some(odd) = flags
-        .iter()
-        .find(|flag| !flag.starts_with("--") || !flag.contains('='))
-    {
-        return Err(format!("flags: {odd} is not written --name=value"));
+    let mut config = Config::default();
+    if let Some(odd) = flags.iter().find(|flag| config.set(flag).is_none()) {
+        return Err(format!("flags: {odd} is not a flag of tts run"));
     }
     let limits = match json.get("limits") {
         Some(limits) => Some(object(limits, "limits", &[], &["deadline", "waiting"])?),
@@ -147,7 +138,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
     let mut boxes = Vec::new();
-    let mut writes = Vec::new();
+    let mut paths = Vec::new();
     for found in list(json.get("boxes").unwrap(), "boxes")? {
         let keys = ["name", "folder", "lockfile", "grant"];
         let found = object(found, "a box", &keys, &[])?;
@@ -162,7 +153,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 "box {name}: its stamp differs from the approved lockfile"
             ));
         }
-        let flags = granted(found.get("grant").unwrap(), base, &mut writes)?;
+        let flags = granted(found.get("grant").unwrap(), base, &mut paths)?;
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
             name,
@@ -197,7 +188,8 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     }
     unique(processes.iter().map(|process| &process.name), "processes")?;
 
-    for write in &writes {
+    let writes = paths.iter().filter(|(write, _)| *write);
+    for (_, write) in writes {
         if let Some(kept) = guarded
             .iter()
             .find(|kept| write.starts_with(kept) || kept.starts_with(write))
@@ -208,11 +200,19 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 kept.display()
             ));
         }
+        let inside = |path: &PathBuf| path != write && path.starts_with(write);
+        if let Some((_, inner)) = paths.iter().find(|(_, path)| inside(path)) {
+            return Err(format!(
+                "the write path {} holds the granted path {}",
+                write.display(),
+                inner.display()
+            ));
+        }
     }
     Ok(Manifest {
         tts,
-        line: limit(&flags, "--line=", 65536)?,
-        depth: limit(&flags, "--json-depth=", 64)?,
+        line: config.line,
+        depth: config.json_depth,
         flags,
         processes,
         boxes,

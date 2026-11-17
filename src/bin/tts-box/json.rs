@@ -80,6 +80,30 @@ pub fn quoted(text: &str) -> String {
     quoted
 }
 
+pub fn clipped(line: &[u8], depth: usize) -> Option<Vec<u8>> {
+    let (mut level, mut deepest) = (0_usize, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    let mut kept = Vec::new();
+    for &byte in line {
+        let outer = level;
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'{' | b'[' if !quoted => level += 1,
+            b'}' | b']' if !quoted => level = level.saturating_sub(1),
+            _ => {}
+        }
+        deepest = deepest.max(level);
+        match (outer, level) {
+            (0 | 1, 0 | 1) => kept.push(byte),
+            (1, 2) => kept.extend(b"null"),
+            _ => {}
+        }
+    }
+    (deepest > depth).then_some(kept)
+}
+
 pub fn fits(text: &str, depth: usize) -> bool {
     Reader::new(text, depth).value(1, &mut None).is_ok()
 }

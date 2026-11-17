@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio, exit, id};
 use std::time::Instant;
 
 use crate::install::node;
-use crate::json::{Json, Kind, fits, quoted};
+use crate::json::{Json, Kind, clipped, fits, quoted};
 use crate::manifest::{self, Boxed, Manifest};
 use crate::peer::{Lines, Writer, read, unblock};
 
@@ -240,8 +240,14 @@ impl Host {
     }
 
     fn answered(&mut self, index: usize, line: Option<Vec<u8>>) {
-        let json = parsed(&line, self.manifest.depth);
+        let depth = self.manifest.depth;
+        let shallow = line.as_deref().and_then(|line| clipped(line, depth));
+        let deep = shallow.is_some();
+        let line = shallow.or(line);
+        let json = parsed(&line, depth);
+        let large = || r#""error":"too_large""#.to_string();
         let body = json.as_ref().and_then(body);
+        let body = body.map(|body| if deep { large() } else { body });
         let asked = json.as_ref().and_then(|json| json.get("id")?.whole());
         let open = &mut self.boxes[index].open;
         match (body, asked.and_then(|id| open.remove(&id))) {
@@ -317,16 +323,6 @@ impl Host {
             });
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
             let ready = |index: usize| fds[index].revents != 0;
-            self.expire();
-            if ready(ENGINE) {
-                let (lines, open) = self.output.pull();
-                for line in lines {
-                    self.replied(line);
-                }
-                if !open {
-                    self.gone();
-                }
-            }
             for index in 0..self.boxes.len() {
                 let held = &mut self.boxes[index];
                 if held.alive && ready(ERROR + EACH * index) {
@@ -343,6 +339,16 @@ impl Host {
                     if !open && self.boxes[index].alive {
                         self.kill(index);
                     }
+                }
+            }
+            self.expire();
+            if ready(ENGINE) {
+                let (lines, open) = self.output.pull();
+                for line in lines {
+                    self.replied(line);
+                }
+                if !open {
+                    self.gone();
                 }
             }
             if ready(CALLER) {

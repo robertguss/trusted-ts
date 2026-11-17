@@ -45,7 +45,8 @@ export function handle(state, msg) {
 }
 ";
 
-const BAD: &str = "import { writeSync } from 'node:fs';
+const BAD: &str = "import { createSocket } from 'node:dgram';
+import { readFileSync, writeSync } from 'node:fs';
 let calls = 0;
 export const count = () => ++calls;
 export const pid = () => process.pid;
@@ -57,6 +58,10 @@ export const garbage = () => { writeSync(1, 'not an answer\\n'); };
 export const mimic = () => { throw new Error('timeout'); };
 export const stall = () => { for (;;) {} };
 export const long = (length) => 'x'.repeat(length);
+export const deep = (levels) => { let value = 0; for (let level = 0; level < levels; level++) value = [value]; return value; };
+export const read = (path) => readFileSync(path, 'utf8');
+export const env = (name) => process.env[name] ?? null;
+export const socket = () => new Promise((made, failed) => { const socket = createSocket('udp4'); socket.on('error', failed); socket.bind(0, '127.0.0.1', () => { socket.close(); made(true); }); });
 ";
 
 fn plain() -> &'static Path {
@@ -392,6 +397,90 @@ fn an_answer_too_long_for_the_engine_reaches_the_process_as_an_error() {
 }
 
 #[test]
+fn an_answer_too_deep_for_the_engine_reaches_the_process_as_an_error() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let flags = r#","flags":["--json-depth=8"]"#;
+    let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, flags);
+    let mut session = Session::start(&manifest);
+    assert_eq!(
+        session.call(1, "bad", "deep", "[2]"),
+        r#""reply":{"from":"box","tag":0,"ok":[[0]]}"#
+    );
+    for (tag, levels) in [7, 8, 9, 3000].iter().enumerate() {
+        assert_eq!(
+            session.call(2 + tag as u64, "bad", "deep", &format!("[{levels}]")),
+            format!(
+                r#""reply":{{"from":"box","tag":{},"error":"too_large"}}"#,
+                tag + 1
+            ),
+            "{levels}"
+        );
+    }
+    assert_eq!(
+        session.call(9, "bad", "count", "[]"),
+        r#""reply":{"from":"box","tag":5,"ok":1}"#
+    );
+}
+
+#[test]
+fn a_box_that_answered_in_time_is_not_ended_when_the_caller_reads_late() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let limits = r#","limits":{"deadline":1000}"#;
+    let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, limits);
+    let mut session = Session::start(&manifest);
+    let ask = |function: &str, arguments: &str| {
+        format!(r#"{{"box":"bad","fn":"{function}","args":{arguments}}}"#)
+    };
+    session.call(1, "bad", "count", "[]");
+    session.send(2, "asker", &ask("wait", r#"[600,"kept"]"#));
+    sleep(Duration::from_millis(250));
+    session.send(3, "asker", &ask("long", "[60000]"));
+    session.send(4, "asker", &ask("long", "[60000]"));
+    sleep(Duration::from_millis(1250));
+    assert_eq!(
+        session.reply(2),
+        r#""reply":{"from":"box","tag":1,"ok":"kept"}"#
+    );
+    assert_eq!(
+        session.call(5, "bad", "count", "[]"),
+        r#""reply":{"from":"box","tag":4,"ok":2}"#
+    );
+}
+
+#[test]
+fn a_box_gets_through_the_manifest_what_its_grant_names_and_no_more() {
+    let file = fresh("granted").join("f");
+    fs::write(&file, "held").unwrap();
+    let grant = format!(
+        r#"{{"read":["{}"],"write":[],"env":["HOME"],"net":true}}"#,
+        file.display()
+    );
+    let boxes = [held("bad", &bad(), &grant), held("other", &bad(), EMPTY)];
+    let processes = [
+        ("asker", ASKER, r#"["bad"]"#),
+        ("second", ASKER, r#"["other"]"#),
+    ];
+    let mut session = Session::start(&world(&processes, &boxes, ""));
+    let home = format!("{:?}", std::env::var("HOME").unwrap());
+    let path = format!(r#"["{}"]"#, file.display());
+    let wanted = [
+        ("read", path.as_str(), r#""held""#),
+        ("env", r#"["HOME"]"#, home.as_str()),
+        ("socket", "[]", "true"),
+    ];
+    for (tag, (function, arguments, given)) in wanted.iter().enumerate() {
+        assert_eq!(
+            session.call(tag as u64, "bad", function, arguments),
+            format!(r#""reply":{{"from":"box","tag":{tag},"ok":{given}}}"#)
+        );
+        let other = format!(r#"{{"box":"other","fn":"{function}","args":{arguments}}}"#);
+        let bare = session.ask(10 + tag as u64, "second", &other);
+        let kept = bare.contains(r#""error":"box_error""#) || bare.contains(r#""ok":null"#);
+        assert!(kept, "{function}: {bare}");
+    }
+}
+
+#[test]
 fn a_process_that_ends_with_an_ask_open_gives_the_engines_reply() {
     let boxes = [held("bad", &bad(), EMPTY)];
     let manifest = world(&[("hog", HOG, r#"["bad"]"#)], &boxes, "");
@@ -481,6 +570,21 @@ fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
     .unwrap();
     refused(&own, "the write path");
     let free = fresh("free");
+    fs::create_dir(free.join("inner")).unwrap();
+    let inner = format!(
+        r#"{{"read":["{}"],"write":[],"env":[],"net":false}}"#,
+        free.join("inner").display()
+    );
+    let outer = inner
+        .replace("/inner", "")
+        .replace(r#""read":["#, r#""read":[],"write":["#)
+        .replace(r#"],"write":[],"env""#, r#"],"env""#);
+    let nested = [held("bad", &folder, &outer), held("other", &bad(), &inner)];
+    let both = [
+        ("asker", ASKER, r#"["bad"]"#),
+        ("second", ASKER, r#"["other"]"#),
+    ];
+    refused(&world(&both, &nested, ""), "holds the granted path");
     let mut session = Session::start(&granted(&free));
     assert_eq!(
         session.call(1, "bad", "count", "[]"),
