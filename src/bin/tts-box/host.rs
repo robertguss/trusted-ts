@@ -440,9 +440,9 @@ fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
     if tried.status.success() {
         return Ok(());
     }
-    let said = group::line(&tried.stderr);
-    let ended = tried.status;
-    Err(format!("no box starts in a memory group ({ended}): {said}"))
+    let said = [tried.status.to_string().as_bytes(), b" ", &tried.stderr].concat();
+    let said = group::line(&said);
+    Err(format!("no box starts in a memory group: {said}"))
 }
 
 fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Result<Held> {

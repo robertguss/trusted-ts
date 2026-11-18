@@ -61,8 +61,9 @@ pub fn guarded() -> Result<Vec<PathBuf>, String> {
     let folders: Vec<&str> = text.split_whitespace().collect();
     let absolute = folders.iter().all(|folder| folder.starts_with('/'));
     if !output.status.success() || folders.is_empty() || !absolute {
-        let said = [&output.stdout[..], &output.stderr].concat();
-        return Err(failed(format!("{}: {}", output.status, line(&said))));
+        let ended = output.status.to_string();
+        let said = [ended.as_bytes(), b" ", &output.stdout, b" ", &output.stderr].concat();
+        return Err(failed(line(&said)));
     }
     let listed = [TREE].into_iter().chain(folders);
     Ok(listed.map(|folder| settled(Path::new(folder))).collect())
