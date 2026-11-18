@@ -7,9 +7,13 @@ pub fn real(path: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+fn plain(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 pub fn settled(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
-    let mut found = path.to_path_buf();
+    let mut found = plain(path);
     let mut links = 0;
     loop {
         if let Ok(real) = found.canonicalize() {
@@ -18,16 +22,16 @@ pub fn settled(path: &Path) -> PathBuf {
                 .rev()
                 .fold(real, |path, part| path.join(part));
         }
-        let (Some(parent), Some(name)) = (found.parent(), found.file_name()) else {
+        let (Some(parent), Some(name)) = (found.parent(), found.components().next_back()) else {
             return path.to_path_buf();
         };
         found = match fs::read_link(&found) {
             Ok(target) if links < 40 => {
                 links += 1;
-                parent.join(target)
+                plain(&parent.join(target))
             }
             _ => {
-                missing.push(name.to_owned());
+                missing.push(name.as_os_str().to_owned());
                 parent.to_path_buf()
             }
         };
@@ -35,7 +39,7 @@ pub fn settled(path: &Path) -> PathBuf {
 }
 
 pub fn links(path: &Path, found: &mut Vec<PathBuf>) {
-    for at in path.ancestors() {
+    for at in plain(path).ancestors() {
         let (Ok(target), Some(parent), Some(name)) =
             (fs::read_link(at), at.parent(), at.file_name())
         else {

@@ -804,10 +804,11 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
     fs::create_dir_all(home.join("real/systemd")).unwrap();
     symlink(home.join("real"), home.join("link")).unwrap();
     symlink("real/systemd/gone", home.join("hanging")).unwrap();
+    symlink("hanging/", home.join("slashed")).unwrap();
     symlink("loop", home.join("loop")).unwrap();
     let path = std::env::var("PATH").unwrap();
     let manifest = granted(&home.join("real/systemd"), "");
-    for linked in ["link/systemd/user", "hanging/user"] {
+    for linked in ["link/systemd/user", "hanging/user", "slashed/user"] {
         let reported = format!("echo /usr/lib/systemd/user {}/{linked}", home.display());
         refusing(standing_in(&manifest, &reported, &path), "the write path");
     }
@@ -815,7 +816,15 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
     symlink(home.join("real"), near.join("config")).unwrap();
     symlink(&near, far.join("through")).unwrap();
     symlink(far.join("through/config"), home.join("chain")).unwrap();
-    for (write, linked) in [(&near, near.join("config")), (&far, home.join("chain"))] {
+    symlink(format!("{}/through/", far.display()), home.join("slash")).unwrap();
+    symlink(near.join("gone/../config"), home.join("climb")).unwrap();
+    let held = [
+        (&near, near.join("config")),
+        (&far, home.join("chain")),
+        (&far, home.join("slash/config")),
+        (&near, home.join("climb")),
+    ];
+    for (write, linked) in held {
         let reported = format!("echo {}/systemd/user", linked.display());
         let manifest = granted(write, "");
         refusing(standing_in(&manifest, &reported, &path), "the write path");
