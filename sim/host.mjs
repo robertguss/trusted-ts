@@ -142,11 +142,18 @@ async function expected(request) {
 }
 
 function loose(pid) {
-  const read = (file) => readFileSync(file, "utf8").trim();
-  if (!read(`/proc/${pid}/cmdline`).includes("entry.mjs")) return false;
+  const read = (file) => {
+    try {
+      return readFileSync(file, "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
+  const living = () => read(`/proc/${pid}/cmdline`).includes("entry.mjs");
+  if (!living()) return false;
   const group = join("/sys/fs/cgroup", read(`/proc/${pid}/cgroup`).slice(3));
   const held = ["cgroup.procs", "memory.max", "memory.swap.max"].map((file) => read(join(group, file)));
-  return held.join(" ") !== `${pid} ${MEMORY} 0`;
+  return held.join(" ") !== `${pid} ${MEMORY} 0` && living();
 }
 
 function judge(request, reply) {

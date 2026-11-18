@@ -30,6 +30,6 @@ export const fill = () =>
         socket.on("error", () => {}).on("connect", pump);
         kept.push(socket);
       }
-      setTimeout(() => done(kept.length), 2500);
+      setTimeout(() => done(kept.length), 1000);
     });
   });
