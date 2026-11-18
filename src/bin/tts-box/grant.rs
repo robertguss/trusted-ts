@@ -9,6 +9,7 @@ pub struct Grant {
     pub write: Vec<PathBuf>,
     pub env: Vec<OsString>,
     pub net: bool,
+    pub listen: bool,
     pub install: bool,
     pub memory: Option<u64>,
     pub address_space: Option<u64>,
@@ -52,6 +53,7 @@ impl Grant {
             write: Vec::new(),
             env: Vec::new(),
             net: false,
+            listen: false,
             install: false,
             memory: None,
             address_space: None,
@@ -74,6 +76,8 @@ impl Grant {
                 limit(&mut grant.descriptors, flag, wanted)?;
             } else if bytes == b"--net" {
                 grant.net = true;
+            } else if bytes == b"--listen" {
+                grant.listen = true;
             } else if bytes == b"--install" {
                 grant.install = true;
             } else {
@@ -85,6 +89,9 @@ impl Grant {
         }
         if grant.net && grant.install {
             return Err("--install cannot be used with --net".to_string());
+        }
+        if grant.listen && !grant.net {
+            return Err("--listen needs --net".to_string());
         }
         Ok(grant)
     }

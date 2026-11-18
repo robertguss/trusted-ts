@@ -168,7 +168,7 @@ export async function simulate(seed, tool, { timeoutMs = 60000 } = {}) {
   const held = install(tool);
   const folder = mkdtempSync(join(tmpdir(), `tts-sim-host-${seed}-`));
   for (const file of plan.files) writeFileSync(join(folder, file.name), file.text);
-  const grant = (net) => ({ read: [], write: [], env: [], net });
+  const grant = (net) => ({ read: [], write: [], env: [], net, listen: net });
   const boxes = plan.boxes.map((box) => ({ name: box.name, ...held[box.kind], grant: grant(box.net) }));
   const manifest = { processes: plan.processes, boxes, flags: plan.flags, limits: plan.limits };
   writeFileSync(join(folder, "manifest.json"), JSON.stringify(manifest));

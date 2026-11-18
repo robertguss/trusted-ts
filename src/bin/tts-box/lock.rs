@@ -176,7 +176,7 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
     let group = grant.memory.map(group::held).transpose()?;
     detach(grant)?;
     confine(grant, &program, &group)?;
-    filter::install(grant.net || grant.install)?;
+    filter::install(grant.net || grant.install, grant.listen)?;
     let mut command = Command::new(&program);
     command.args(arguments).env_clear().envs(kept);
     let space = "the address-space limit cannot be set";

@@ -92,7 +92,7 @@ const SOCKET: Call = (
     ],
 );
 
-const PLAIN: [c_long; 119] = [
+const PLAIN: [c_long; 118] = [
     libc::SYS_read,
     libc::SYS_write,
     libc::SYS_close,
@@ -207,7 +207,6 @@ const PLAIN: [c_long; 119] = [
     libc::SYS_execve,
     libc::SYS_connect,
     libc::SYS_bind,
-    libc::SYS_listen,
     libc::SYS_accept4,
     libc::SYS_getsockname,
     libc::SYS_getpeername,
@@ -278,7 +277,7 @@ fn setsockopt() -> Vec<sock_filter> {
     block
 }
 
-pub fn program(net: bool) -> Vec<sock_filter> {
+pub fn program(net: bool, listen: bool) -> Vec<sock_filter> {
     let mut code = vec![
         load(4),
         equal(X86_64, 1, 0),
@@ -287,6 +286,7 @@ pub fn program(net: bool) -> Vec<sock_filter> {
     ];
     let unchecked = PLAIN.iter().chain(&TRANSFER).map(|call| (*call, &[][..]));
     let calls = unchecked.chain(CHECKED).chain(net.then_some(SOCKET));
+    let calls = calls.chain(listen.then_some((libc::SYS_listen, &[][..])));
     for (call, tests) in calls {
         let mut block = Vec::new();
         for test in tests {
@@ -308,8 +308,8 @@ pub fn program(net: bool) -> Vec<sock_filter> {
     code
 }
 
-pub fn install(net: bool) -> Result<(), String> {
-    let code = program(net);
+pub fn install(net: bool, listen: bool) -> Result<(), String> {
+    let code = program(net, listen);
     let filter = sock_fprog {
         len: u16::try_from(code.len()).unwrap(),
         filter: code.as_ptr().cast_mut(),

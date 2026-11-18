@@ -327,22 +327,30 @@ const connect = (options) => new Promise((done) => {{
   try {{ const socket = net.connect(options); socket.on('connect', () => {{ socket.destroy(); done('open') }}); socket.on('error', (error) => done(error.code)) }} catch (error) {{ done(error.code) }} }});
 const send = () => new Promise((done) => {{
   try {{ const socket = dgram.createSocket('udp4'); socket.on('error', (error) => done(error.code)); socket.send('x', {udp}, '127.0.0.1', (error) => {{ socket.close(); done(error ? error.code : 'open') }}) }} catch (error) {{ done(error.code) }} }});
-(async () => console.log(await connect({{ port: {tcp}, host: '127.0.0.1' }}), await send(), await connect({{ path: {unix:?} }})))()"#,
+const listen = () => new Promise((done) => {{
+  try {{ const server = net.createServer(); server.on('error', (error) => done(error.code)); server.listen(0, '127.0.0.1', () => server.close(() => done('open'))) }} catch (error) {{ done(error.code) }} }});
+(async () => console.log(await connect({{ port: {tcp}, host: '127.0.0.1' }}), await send(), await connect({{ path: {unix:?} }}), await listen()))()"#,
         tcp = tcp.local_addr().unwrap().port(),
         udp = udp.local_addr().unwrap().port(),
         unix = path.display().to_string(),
     );
     let quiet = |error: std::io::Error| error.kind() == ErrorKind::WouldBlock;
     let mut packet = [0u8; 8];
-    assert_eq!(js(&[], &script), "ENOSYS ENOSYS ENOSYS");
+    assert_eq!(js(&[], &script), "ENOSYS ENOSYS ENOSYS ENOSYS");
     assert!(tcp.accept().is_err_and(quiet));
     assert!(udp.recv(&mut packet).is_err_and(quiet));
     assert!(unix.accept().is_err_and(quiet));
-    assert_eq!(js(&["--net".to_string()], &script), "open open EPERM");
+    assert_eq!(
+        js(&["--net".to_string()], &script),
+        "open open EPERM ENOSYS"
+    );
+    assert!(tcp.accept().is_ok());
+    let both = ["--net".to_string(), "--listen".to_string()];
+    assert_eq!(js(&both, &script), "open open EPERM open");
     assert!(tcp.accept().is_ok());
     assert!(udp.recv(&mut packet).is_ok());
     assert!(unix.accept().is_err_and(quiet));
-    assert_eq!(free(&script), "open open open");
+    assert_eq!(free(&script), "open open open open");
 }
 
 #[test]
@@ -358,7 +366,7 @@ const listen = () => new Promise((done) => {{
 (async () => console.log(await connect({port}), await connect(443), await listen()))()"#,
         port = tcp.local_addr().unwrap().port(),
     );
-    let open = js(&["--net".to_string()], &script);
+    let open = js(&["--net".to_string(), "--listen".to_string()], &script);
     let [first, https, third] = open.split(' ').collect::<Vec<_>>()[..] else {
         panic!("{open}");
     };
@@ -634,6 +642,7 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
             vec![path, "--install", "--net"],
             "cannot be used with --net",
         ),
+        (vec![path, "--listen"], "--listen needs --net"),
         (
             vec![path, "--address-space=0"],
             "not a whole number above 0",

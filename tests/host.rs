@@ -111,7 +111,7 @@ fn held(name: &str, folder: &Path, grant: &str) -> String {
 }
 
 const EMPTY: &str = r#"{"read":[],"write":[],"env":[],"net":false}"#;
-const NET: &str = r#"{"read":[],"write":[],"env":[],"net":true}"#;
+const NET: &str = r#"{"read":[],"write":[],"env":[],"net":true,"listen":true}"#;
 
 fn writing(path: &Path) -> String {
     let path = path.display();
@@ -932,6 +932,18 @@ fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
 
     let boxes = [held("bad", &folder, EMPTY)];
     refused(&world(&asker, &boxes, r#","extra":1"#), "unknown key extra");
+    for (grant, reason) in [
+        (
+            r#"{"read":[],"write":[],"env":[],"net":false,"listen":true}"#,
+            "listen needs net",
+        ),
+        (
+            r#"{"read":[],"write":[],"env":[],"net":true,"listen":1}"#,
+            "listen must be true or false",
+        ),
+    ] {
+        refused(&world(&asker, &[held("bad", &folder, grant)], ""), reason);
+    }
     refused(&world(&asker, &[], ""), "names no box bad");
     let twice = [
         ("asker", ASKER, r#"["bad"]"#),

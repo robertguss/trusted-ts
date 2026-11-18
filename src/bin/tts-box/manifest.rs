@@ -99,7 +99,7 @@ fn granted(
     paths: &mut Vec<(bool, PathBuf)>,
 ) -> Result<Vec<OsString>, String> {
     let parts = ["read", "write", "env", "net"];
-    let grant = object(grant, "a grant", &parts, &[])?;
+    let grant = object(grant, "a grant", &parts, &["listen"])?;
     let mut flags = Vec::new();
     for part in ["read", "write"] {
         for path in texts(grant.get(part).unwrap(), part)? {
@@ -111,11 +111,20 @@ fn granted(
     for variable in texts(grant.get("env").unwrap(), "env")? {
         flags.push(OsString::from(format!("--env={variable}")));
     }
-    match grant.get("net").unwrap().kind {
-        Kind::Bool(true) => flags.push(OsString::from("--net")),
-        Kind::Bool(false) => {}
+    let net = match grant.get("net").unwrap().kind {
+        Kind::Bool(net) => net,
         _ => return Err("net must be true or false".to_string()),
+    };
+    let listen = match grant.get("listen").map(|listen| &listen.kind) {
+        None => false,
+        Some(Kind::Bool(listen)) => *listen,
+        Some(_) => return Err("listen must be true or false".to_string()),
+    };
+    if listen && !net {
+        return Err("listen needs net".to_string());
     }
+    flags.extend(net.then(|| OsString::from("--net")));
+    flags.extend(listen.then(|| OsString::from("--listen")));
     Ok(flags)
 }
 
