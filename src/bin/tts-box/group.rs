@@ -38,11 +38,22 @@ pub fn said(ended: ExitStatus, written: &[&[u8]]) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn user(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.arg("--user");
+    let named = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+    if named.iter().all(|name| std::env::var_os(name).is_none()) {
+        let own = format!("/run/user/{}", unsafe { libc::getuid() });
+        command.env(named[0], own);
+    }
+    command
+}
+
 pub fn guarded() -> Result<Vec<PathBuf>, String> {
     let failed =
         |reason: String| format!("the user's systemd does not report its unit folders: {reason}");
-    let mut asked = Command::new("systemctl");
-    asked.args(["--user", "show", "-p", "UnitPath", "--value"]);
+    let mut asked = user("systemctl");
+    asked.args(["show", "-p", "UnitPath", "--value"]);
     let output = asked.stdin(Stdio::null()).output();
     let output = output.map_err(|error| failed(format!("systemctl: {error}")))?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -61,8 +72,8 @@ pub fn guarded() -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn scope(memory: u64, program: &Path) -> Command {
-    let mut command = Command::new("systemd-run");
-    command.args(["--user", "--scope", "-q", "--collect", "-p"]);
+    let mut command = user("systemd-run");
+    command.args(["--scope", "-q", "--collect", "-p"]);
     command.arg(format!("MemoryMax={memory}"));
     command.args(["-p", "MemorySwapMax=0", "--"]).arg(program);
     command

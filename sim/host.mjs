@@ -173,8 +173,7 @@ export async function simulate(seed, tool, { timeoutMs = 60000 } = {}) {
   const manifest = { processes: plan.processes, boxes, flags: plan.flags, limits: plan.limits };
   writeFileSync(join(folder, "manifest.json"), JSON.stringify(manifest));
 
-  const env = { XDG_RUNTIME_DIR: `/run/user/${process.getuid()}`, ...process.env };
-  const child = spawn(tool, ["host", join(folder, "manifest.json")], { env });
+  const child = spawn(tool, ["host", join(folder, "manifest.json")]);
   const exit = new Promise((done) => child.once("close", (code, signal) => done(code ?? signal)));
   let said = "";
   child.stderr.on("data", (chunk) => (said += chunk));

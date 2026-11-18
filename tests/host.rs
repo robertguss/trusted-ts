@@ -214,14 +214,14 @@ impl Session {
 
 fn hosting(mut command: Command, manifest: &Path) -> Command {
     command.arg("host").arg(manifest);
-    command.env("XDG_RUNTIME_DIR", runtime());
+    command.env_remove("XDG_RUNTIME_DIR");
+    command.env_remove("DBUS_SESSION_BUS_ADDRESS");
     command
 }
 
 fn without_systemd(manifest: &Path) -> Command {
     let mut command = hosting(Command::new(BOX), manifest);
-    command.env_remove("XDG_RUNTIME_DIR");
-    command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    command.env("XDG_RUNTIME_DIR", fresh("empty"));
     command
 }
 
