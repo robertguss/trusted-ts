@@ -127,12 +127,17 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         return Err(format!("flags: {odd} is not a flag of tts run"));
     }
     let limits = match json.get("limits") {
-        Some(limits) => Some(object(limits, "limits", &[], &["deadline", "waiting"])?),
+        Some(limits) => {
+            let keys = ["deadline", "waiting", "addressSpace", "descriptors"];
+            Some(object(limits, "limits", &[], &keys)?)
+        }
         None => None,
     };
     let of = |key: &str| limits.and_then(|limits| limits.get(key));
     let deadline = count(of("deadline"), "limits.deadline", 5000)?;
     let waiting = count(of("waiting"), "limits.waiting", 64)?;
+    let space = count(of("addressSpace"), "limits.addressSpace", 2_147_483_648)?;
+    let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
 
     let own = env::current_exe().map_err(|error| error.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
@@ -153,7 +158,11 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 "box {name}: its stamp differs from the approved lockfile"
             ));
         }
-        let flags = granted(found.get("grant").unwrap(), base, &mut paths)?;
+        let mut flags = vec![
+            OsString::from(format!("--address-space={space}")),
+            OsString::from(format!("--descriptors={descriptors}")),
+        ];
+        flags.extend(granted(found.get("grant").unwrap(), base, &mut paths)?);
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
             name,

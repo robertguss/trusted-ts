@@ -57,6 +57,7 @@ export const flood = () => { const chunk = 'x'.repeat(1 << 20); for (let sent = 
 export const garbage = () => { writeSync(1, 'not an answer\\n'); };
 export const mimic = () => { throw new Error('timeout'); };
 export const stall = () => { for (;;) {} };
+export const take = () => { const held = []; try { while (held.length < 128) held.push(Buffer.alloc(16 << 20)); } catch {} return held.length * 16; };
 export const long = (length) => 'x'.repeat(length);
 export const deep = (levels) => { let value = 0; for (let level = 0; level < levels; level++) value = [value]; return value; };
 export const read = (path) => readFileSync(path, 'utf8');
@@ -358,6 +359,61 @@ fn a_box_that_misbehaves_is_ended_and_harms_only_its_asker() {
     }
 }
 
+fn limits_of(pid: &str) -> Vec<(String, String)> {
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let limit = |name: &str| {
+        let line = limits.lines().find(|line| line.starts_with(name)).unwrap();
+        let mut fields = line[name.len()..].split_whitespace();
+        let soft = fields.next().unwrap().to_string();
+        (soft, fields.next().unwrap().to_string())
+    };
+    vec![limit("Max address space"), limit("Max open files")]
+}
+
+#[test]
+fn a_box_runs_under_the_limits_the_manifest_gives() {
+    let both = |space: &str, open: &str| {
+        let pair = |value: &str| (value.to_string(), value.to_string());
+        vec![pair(space), pair(open)]
+    };
+    let asker = [("asker", ASKER, r#"["bad"]"#)];
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let mut session = Session::start(&world(&asker, &boxes, ""));
+    let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
+    assert_eq!(limits_of(&pid), both("2147483648", "64"));
+    drop(session);
+
+    let limits = r#","limits":{"addressSpace":1610612736,"descriptors":128}"#;
+    let processes = [("asker", ASKER, r#"["bad"]"#), ("echo", ECHO, "[]")];
+    let mut session = Session::start(&world(&processes, &boxes, limits));
+    let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
+    assert_eq!(limits_of(&pid), both("1610612736", "128"));
+    session.send(2, "asker", r#"{"box":"bad","fn":"take","args":[]}"#);
+    assert_eq!(session.ask(3, "echo", "1"), r#""reply":[0,1]"#);
+    let taken = session.reply(2);
+    let held = taken.split(r#""ok":"#).nth(1);
+    let held = held.map(|held| held.trim_end_matches('}').parse::<u32>().unwrap());
+    assert!(held.is_none_or(|held| held < 1536), "{taken}");
+    assert!(
+        held.is_some() || taken.contains(r#""error":"box_"#),
+        "{taken}"
+    );
+}
+
+#[test]
+fn a_limit_too_low_for_node_gives_a_dead_box() {
+    let limits = r#","limits":{"addressSpace":1073741824}"#;
+    let processes = [("asker", ASKER, r#"["bad"]"#), ("echo", ECHO, "[]")];
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let mut session = Session::start(&world(&processes, &boxes, limits));
+    assert_eq!(
+        session.call(1, "bad", "count", "[]"),
+        r#""reply":{"from":"box","tag":0,"error":"box_dead"}"#
+    );
+    assert_eq!(session.ask(2, "echo", "1"), r#""reply":[0,1]"#);
+    assert_eq!(session.end().0, Some(0));
+}
+
 #[test]
 fn a_box_that_does_not_answer_in_time_is_ended() {
     let boxes = [held("bad", &bad(), EMPTY)];
@@ -629,6 +685,18 @@ fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
         r#""reply":{"from":"box","tag":0,"ok":1}"#
     );
     drop(session);
+
+    for limits in [
+        r#""addressSpace":0"#,
+        r#""addressSpace":-1"#,
+        r#""addressSpace":1.5"#,
+        r#""addressSpace":"x""#,
+        r#""descriptors":0"#,
+    ] {
+        let rest = format!(r#","limits":{{{limits}}}"#);
+        let manifest = world(&asker, &[held("bad", &folder, EMPTY)], &rest);
+        refused(&manifest, "must be a whole number above 0");
+    }
 
     let changed = held("bad", &folder, EMPTY).replace(r#""lockfile":""#, r#""lockfile":"0"#);
     refused(&world(&asker, &[changed], ""), "its stamp differs");
