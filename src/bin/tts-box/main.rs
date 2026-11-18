@@ -1,5 +1,6 @@
 mod filter;
 mod grant;
+mod group;
 mod host;
 mod install;
 mod json;
@@ -18,7 +19,7 @@ use std::process::exit;
 use grant::Grant;
 use install::Failed;
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--address-space=<bytes>] [--descriptors=<count>] [--net | --install] -- <program> [argument]... | tts-box install <source> <folder> | tts-box host <manifest> | tts-box status | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes>] [--address-space=<bytes>] [--descriptors=<count>] [--net | --install] -- <program> [argument]... | tts-box install <source> <folder> | tts-box host <manifest> | tts-box status | tts-box --version";
 
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments

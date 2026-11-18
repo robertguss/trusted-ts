@@ -10,6 +10,7 @@ pub struct Grant {
     pub env: Vec<OsString>,
     pub net: bool,
     pub install: bool,
+    pub memory: Option<u64>,
     pub address_space: Option<u64>,
     pub descriptors: Option<u64>,
 }
@@ -52,6 +53,7 @@ impl Grant {
             env: Vec::new(),
             net: false,
             install: false,
+            memory: None,
             address_space: None,
             descriptors: None,
         };
@@ -64,6 +66,8 @@ impl Grant {
                 grant.write.push(absolute(path)?);
             } else if let Some(name) = value(b"--env=") {
                 grant.env.push(name.to_os_string());
+            } else if let Some(wanted) = value(b"--memory=") {
+                limit(&mut grant.memory, flag, wanted)?;
             } else if let Some(wanted) = value(b"--address-space=") {
                 limit(&mut grant.address_space, flag, wanted)?;
             } else if let Some(wanted) = value(b"--descriptors=") {

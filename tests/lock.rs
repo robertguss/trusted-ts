@@ -188,6 +188,28 @@ fn unlocked(arguments: &[&str]) -> String {
     said(command)
 }
 
+fn scoped(properties: &[&str]) -> Command {
+    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--scope", "-q", "--collect"]);
+    for property in properties {
+        command.args(["-p", property]);
+    }
+    command.arg("--").stdin(Stdio::null());
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        command.env("XDG_RUNTIME_DIR", runtime);
+    }
+    command
+}
+
+fn grouped(properties: &[&str], memory: &str) -> Command {
+    let mut command = scoped(properties);
+    command.arg(BOX).arg("run").arg(id().to_string());
+    command.arg(fresh("box")).arg(format!("--memory={memory}"));
+    command.arg("--").arg(node());
+    command
+}
+
 fn flag(name: &str, path: &Path) -> String {
     format!("--{name}={}", path.display())
 }
@@ -630,6 +652,9 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
             vec![path, "--descriptors=8", "--descriptors=8"],
             "given twice",
         ),
+        (vec![path, "--memory=0"], "not a whole number above 0"),
+        (vec![path, "--memory=x"], "not a whole number above 0"),
+        (vec![path, "--memory=1", "--memory=1"], "given twice"),
     ];
     for (arguments, reason) in wrong {
         let mut command = Command::new(BOX);
@@ -637,6 +662,49 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
         command.args(["--", node(), "-p", "1"]).stdin(Stdio::null());
         refused(command, reason);
     }
+}
+
+#[test]
+fn the_launcher_starts_a_box_only_in_a_memory_group_that_holds_its_limit() {
+    let limited = ["MemoryMax=268435456", "MemorySwapMax=0"];
+    let refused = |mut command: Command, reasons: &[&str]| {
+        let output = command.args(["-p", "1"]).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(error.lines().count(), 1, "{error}");
+        for reason in reasons {
+            assert!(error.contains(reason), "{error}");
+        }
+    };
+    refused(
+        grouped(&limited, "134217728"),
+        &["memory.max", "268435456", "134217728"],
+    );
+    refused(
+        grouped(&limited[..1], "268435456"),
+        &["memory.swap.max", "max"],
+    );
+    let mut alone = launch(&fresh("box"), &["--memory=268435456".to_string()]);
+    alone.arg(node());
+    refused(alone, &["memory.max"]);
+
+    let script = "const fs = require('fs');
+const group = '/sys/fs/cgroup' + fs.readFileSync('/proc/self/cgroup', 'utf8').trim().slice(3);
+let wrote = 'written';
+try { fs.writeFileSync(group + '/memory.max', 'max') } catch (error) { wrote = error.code }
+console.log(fs.readFileSync(group + '/memory.max', 'utf8').trim(), wrote)";
+    let mut held = grouped(&limited, "268435456");
+    held.args(["-e", script]);
+    assert_eq!(said(held), "268435456 EACCES");
+    let mut free = scoped(&limited);
+    free.arg(node()).args(["-e", script]);
+    assert_eq!(said(free), "max written");
+    assert_eq!(js(&[], &reading(Path::new("/proc/self/cgroup"))), "EACCES");
+
+    let mut rounded = grouped(&["MemoryMax=1000000000", "MemorySwapMax=0"], "1000000000");
+    rounded.args(["-e", script]);
+    assert_eq!(said(rounded), "999997440 EACCES");
 }
 
 #[test]
