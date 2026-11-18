@@ -514,6 +514,9 @@ fn the_host_starts_nothing_where_no_box_can_start_in_a_memory_group() {
     let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
     let silent = "does not report its unit folders";
     assert_eq!(refusing(without_systemd(&manifest), silent), 1);
+    let mut session = Session::run(without_systemd(&crowd(1, "")));
+    assert_eq!(session.ask(1, "p0", "7"), r#""reply":[0,7]"#);
+    assert_eq!(session.end().0, Some(0));
     let folder = Path::new(node()).parent().unwrap().display().to_string();
     let reported = "echo /nowhere/systemd/user";
     let lone = standing_in(&manifest, reported, &folder);

@@ -170,12 +170,13 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let own = env::current_exe().map_err(|error| error.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
-    if let Bound::Group(_) = bound {
+    let listed = list(json.get("boxes").unwrap(), "boxes")?;
+    if matches!(bound, Bound::Group(_)) && !listed.is_empty() {
         guarded.extend(group::guarded()?);
     }
     let mut boxes = Vec::new();
     let mut paths = Vec::new();
-    for found in list(json.get("boxes").unwrap(), "boxes")? {
+    for found in listed {
         let keys = ["name", "folder", "lockfile", "grant"];
         let found = object(found, "a box", &keys, &[])?;
         let name = text(found.get("name").unwrap(), "a box's name")?;
