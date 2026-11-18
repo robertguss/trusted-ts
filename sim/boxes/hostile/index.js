@@ -24,7 +24,7 @@ export const fill = () =>
     const chunk = Buffer.alloc(65536);
     const kept = [];
     const server = createServer({ pauseOnConnect: true }, (socket) => kept.push(socket));
-    server.listen(0, "127.0.0.1", () => {
+    server.on("error", () => done(0)).listen(0, "127.0.0.1", () => {
       for (let made = 0; made < 28; made += 1) {
         const socket = connect(server.address().port, "127.0.0.1");
         const pump = () => socket.write(chunk, pump);
