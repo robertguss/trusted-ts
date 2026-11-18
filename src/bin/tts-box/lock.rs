@@ -83,8 +83,26 @@ fn detach(grant: &Grant) -> Result<(), String> {
     checked(lowered, "the priority cannot be lowered")?;
     fs::write("/proc/self/oom_score_adj", "1000")
         .map_err(|error| format!("the out-of-memory mark cannot be set: {error}"))?;
+    fs::write("/proc/self/coredump_filter", "0")
+        .map_err(|error| format!("the core-dump filter cannot be set: {error}"))?;
     let fixed = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     checked(fixed, "new privileges cannot be turned off")
+}
+
+fn limit(
+    resource: libc::__rlimit_resource_t,
+    wanted: Option<u64>,
+    what: &str,
+) -> Result<(), String> {
+    let Some(wanted) = wanted else {
+        return Ok(());
+    };
+    let both = libc::rlimit64 {
+        rlim_cur: wanted,
+        rlim_max: wanted,
+    };
+    let set = unsafe { libc::prlimit64(0, resource, &both, std::ptr::null_mut()) };
+    checked(set, what)
 }
 
 fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, String> {
@@ -152,10 +170,12 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
     detach(grant)?;
     confine(grant, &program)?;
     filter::install(grant.net || grant.install)?;
-    let error = Command::new(&program)
-        .args(arguments)
-        .env_clear()
-        .envs(kept)
-        .exec();
+    let mut command = Command::new(&program);
+    command.args(arguments).env_clear().envs(kept);
+    let space = "the address-space limit cannot be set";
+    limit(libc::RLIMIT_AS, grant.address_space, space)?;
+    let open = "the limit on open descriptors cannot be set";
+    limit(libc::RLIMIT_NOFILE, grant.descriptors, open)?;
+    let error = command.exec();
     Err(format!("{}: {error}", program.display()))
 }
