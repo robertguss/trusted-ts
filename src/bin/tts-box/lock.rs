@@ -73,12 +73,11 @@ fn detach(grant: &Grant) -> Result<(), String> {
     if unsafe { libc::getppid() } != grant.parent {
         return Err(format!("process {} is not the parent", grant.parent));
     }
-    let none = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let limited = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
-    checked(limited, "core dumps cannot be turned off")?;
+    limit(
+        libc::RLIMIT_CORE,
+        Some(0),
+        "core dumps cannot be turned off",
+    )?;
     let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
     checked(lowered, "the priority cannot be lowered")?;
     fs::write("/proc/self/oom_score_adj", "1000")
