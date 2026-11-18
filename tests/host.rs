@@ -811,6 +811,15 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
         let reported = format!("echo /usr/lib/systemd/user {}/{linked}", home.display());
         refusing(standing_in(&manifest, &reported, &path), "the write path");
     }
+    let (near, far) = (fresh("near"), fresh("far"));
+    symlink(home.join("real"), near.join("config")).unwrap();
+    symlink(&near, far.join("through")).unwrap();
+    symlink(far.join("through/config"), home.join("chain")).unwrap();
+    for (write, linked) in [(&near, near.join("config")), (&far, home.join("chain"))] {
+        let reported = format!("echo {}/systemd/user", linked.display());
+        let manifest = granted(write, "");
+        refusing(standing_in(&manifest, &reported, &path), "the write path");
+    }
     let elsewhere = format!("echo /nowhere/systemd/user {}/loop/user", home.display());
     let mut session = Session::run(standing_in(&manifest, &elsewhere, &path));
     assert_eq!(

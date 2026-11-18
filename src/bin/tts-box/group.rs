@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use crate::path::settled;
+use crate::path::{links, settled};
 
 const TREE: &str = "/sys/fs/cgroup";
 const OWN: &str = "/proc/self/cgroup";
@@ -52,8 +52,12 @@ pub fn guarded() -> Result<Vec<PathBuf>, String> {
         let written = [&output.stdout[..], &output.stderr];
         return Err(failed(said(output.status, &written)));
     }
-    let listed = [TREE].into_iter().chain(folders);
-    Ok(listed.map(|folder| settled(Path::new(folder))).collect())
+    let mut kept = Vec::new();
+    for folder in [TREE].into_iter().chain(folders) {
+        links(Path::new(folder), &mut kept);
+        kept.push(settled(Path::new(folder)));
+    }
+    Ok(kept)
 }
 
 pub fn scope(memory: u64, program: &Path) -> Command {

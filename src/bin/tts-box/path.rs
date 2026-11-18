@@ -34,6 +34,21 @@ pub fn settled(path: &Path) -> PathBuf {
     }
 }
 
+pub fn links(path: &Path, found: &mut Vec<PathBuf>) {
+    for at in path.ancestors() {
+        let (Ok(target), Some(parent), Some(name)) =
+            (fs::read_link(at), at.parent(), at.file_name())
+        else {
+            continue;
+        };
+        let link = settled(parent).join(name);
+        if !found.contains(&link) {
+            found.push(link);
+            links(&parent.join(target), found);
+        }
+    }
+}
+
 pub fn beside(folder: &Path, ending: &str) -> PathBuf {
     let mut name = OsString::from(folder);
     name.push(ending);
