@@ -7,9 +7,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio, exit, id};
 use std::time::Instant;
 
+use crate::group;
 use crate::install::node;
 use crate::json::{Json, Kind, clipped, fits, quoted};
-use crate::manifest::{self, Boxed, Manifest};
+use crate::manifest::{self, Bound, Manifest};
 use crate::peer::{Lines, Writer, read, unblock};
 
 const CALLER: usize = 0;
@@ -420,9 +421,33 @@ fn engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
     Ok((engine, input, output))
 }
 
-fn boxed(own: &Path, node: &Path, held: &Boxed, line: usize) -> io::Result<Held> {
-    let mut command = Command::new(own);
-    command.arg("run").arg(id().to_string()).arg(&held.folder);
+fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
+    let (mut command, limit) = match manifest.bound {
+        Bound::Group(memory) => (group::scope(memory, own), format!("--memory={memory}")),
+        Bound::Space(space) => (Command::new(own), format!("--address-space={space}")),
+    };
+    command.arg("run").arg(id().to_string());
+    command.arg(&manifest.boxes[index].folder).arg(limit);
+    command.arg(format!("--descriptors={}", manifest.descriptors));
+    command
+}
+
+fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
+    let mut command = launcher(own, manifest, 0);
+    command.arg("--").arg(node).args(["-e", "0"]);
+    let tried = command.stdin(Stdio::null()).output();
+    let tried = tried.map_err(|error| format!("systemd-run: {error}"))?;
+    if tried.status.success() {
+        return Ok(());
+    }
+    let said = group::line(&tried.stderr);
+    let ended = tried.status;
+    Err(format!("no box starts in a memory group ({ended}): {said}"))
+}
+
+fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Result<Held> {
+    let held = &manifest.boxes[index];
+    let mut command = launcher(own, manifest, index);
     command.args(&held.flags).arg("--").arg(node);
     command.arg(held.folder.join("entry.mjs"));
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -437,7 +462,7 @@ fn boxed(own: &Path, node: &Path, held: &Boxed, line: usize) -> io::Result<Held>
     Ok(Held {
         child,
         input: Writer::new(input),
-        output: Lines::new(output, line),
+        output: Lines::new(output, manifest.line),
         error: Some(error),
         open: BTreeMap::new(),
         alive: true,
@@ -449,10 +474,13 @@ pub fn run(file: &Path) -> Result<Infallible, String> {
     let manifest = manifest::read(file)?;
     let node = node()?;
     let own = env::current_exe().map_err(failed)?;
+    if matches!(manifest.bound, Bound::Group(_)) && !manifest.boxes.is_empty() {
+        trial(&own, &node, &manifest)?;
+    }
     let (engine, input, output) = engine(&manifest)?;
     let mut boxes = Vec::new();
-    for held in &manifest.boxes {
-        boxes.push(boxed(&own, &node, held, manifest.line).map_err(failed)?);
+    for index in 0..manifest.boxes.len() {
+        boxes.push(boxed(&own, &node, &manifest, index).map_err(failed)?);
     }
     let caller = stdin().as_fd().try_clone_to_owned().map_err(failed)?;
     let caller = Lines::new(caller, manifest.line);

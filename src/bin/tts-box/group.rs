@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const TREE: &str = "/sys/fs/cgroup";
 const OWN: &str = "/proc/self/cgroup";
@@ -24,4 +25,53 @@ pub fn held(wanted: u64) -> Result<[PathBuf; 2], String> {
         }
     }
     Ok([PathBuf::from(OWN), folder])
+}
+
+pub fn line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn settled(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut found = path;
+    loop {
+        if let Ok(real) = found.canonicalize() {
+            return missing
+                .iter()
+                .rev()
+                .fold(real, |path, part| path.join(part));
+        }
+        let (Some(parent), Some(name)) = (found.parent(), found.file_name()) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        found = parent;
+    }
+}
+
+pub fn guarded() -> Result<Vec<PathBuf>, String> {
+    let failed =
+        |reason: String| format!("the user's systemd does not report its unit folders: {reason}");
+    let mut asked = Command::new("systemctl");
+    asked.args(["--user", "show", "-p", "UnitPath", "--value"]);
+    let output = asked.stdin(Stdio::null()).output();
+    let output = output.map_err(|error| failed(format!("systemctl: {error}")))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let folders: Vec<&str> = text.split_whitespace().collect();
+    let absolute = folders.iter().all(|folder| folder.starts_with('/'));
+    if !output.status.success() || folders.is_empty() || !absolute {
+        let said = [&output.stdout[..], &output.stderr].concat();
+        return Err(failed(format!("{}: {}", output.status, line(&said))));
+    }
+    let listed = [TREE].into_iter().chain(folders);
+    Ok(listed.map(|folder| settled(Path::new(folder))).collect())
+}
+
+pub fn scope(memory: u64, program: &Path) -> Command {
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--scope", "-q", "--collect", "-p"]);
+    command.arg(format!("MemoryMax={memory}"));
+    command.args(["-p", "MemorySwapMax=0", "--"]).arg(program);
+    command
 }

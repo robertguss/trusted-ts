@@ -21,6 +21,11 @@ pub fn fresh(name: &str) -> PathBuf {
     folder
 }
 
+pub fn runtime() -> String {
+    let own = format!("/run/user/{}", unsafe { libc::getuid() });
+    std::env::var("XDG_RUNTIME_DIR").unwrap_or(own)
+}
+
 pub fn node() -> &'static str {
     static NODE: OnceLock<String> = OnceLock::new();
     NODE.get_or_init(|| {

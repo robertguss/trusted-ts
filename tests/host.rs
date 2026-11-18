@@ -7,11 +7,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use boxes::{BOX, PLAIN, beside, fresh, installed, pack};
+use boxes::{BOX, PLAIN, beside, fresh, installed, node, pack, runtime};
+
+static KILLS: Mutex<()> = Mutex::new(());
 
 const ASKER: &str = "export const start = { asked: 0 };
 export function handle(state, msg) {
@@ -47,6 +49,8 @@ export function handle(state, msg) {
 
 const BAD: &str = "import { createSocket } from 'node:dgram';
 import { readFileSync, writeSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
+import { Worker } from 'node:worker_threads';
 let calls = 0;
 export const count = () => ++calls;
 export const pid = () => process.pid;
@@ -58,6 +62,27 @@ export const garbage = () => { writeSync(1, 'not an answer\\n'); };
 export const mimic = () => { throw new Error('timeout'); };
 export const stall = () => { for (;;) {} };
 export const take = () => { const held = []; try { while (held.length < 128) held.push(Buffer.alloc(16 << 20)); } catch {} return held.length * 16; };
+export const hog = () => { const held = []; while (held.length < 64) held.push(Buffer.alloc(16 << 20, 1)); return held.length; };
+export const fill = (pairs) => new Promise((done) => {
+  const chunk = Buffer.alloc(65536), kept = [];
+  const server = createServer({ pauseOnConnect: true }, (socket) => kept.push(socket));
+  server.listen(0, '127.0.0.1', () => {
+    for (let made = 0; made < pairs; made++) {
+      const socket = connect(server.address().port, '127.0.0.1');
+      const pump = () => socket.write(chunk, pump);
+      socket.on('error', () => {}).on('connect', pump);
+      kept.push(socket);
+    }
+    setTimeout(() => done(kept.length), 2500);
+  });
+});
+export const workers = (wanted) => new Promise((done, failed) => {
+  let answered = 0;
+  for (let made = 0; made < wanted; made++) {
+    const worker = new Worker('require(`node:worker_threads`).parentPort.postMessage(1); setInterval(() => {}, 1000)', { eval: true });
+    worker.on('message', () => { if (++answered === wanted) done(answered); }).on('error', failed);
+  }
+});
 export const long = (length) => 'x'.repeat(length);
 export const deep = (levels) => { let value = 0; for (let level = 0; level < levels; level++) value = [value]; return value; };
 export const read = (path) => readFileSync(path, 'utf8');
@@ -86,6 +111,12 @@ fn held(name: &str, folder: &Path, grant: &str) -> String {
 }
 
 const EMPTY: &str = r#"{"read":[],"write":[],"env":[],"net":false}"#;
+const NET: &str = r#"{"read":[],"write":[],"env":[],"net":true}"#;
+
+fn writing(path: &Path) -> String {
+    let path = path.display();
+    format!(r#"{{"read":[],"write":["{path}"],"env":[],"net":false}}"#)
+}
 
 fn world(processes: &[(&str, &str, &str)], boxes: &[String], rest: &str) -> PathBuf {
     let folder = fresh("world");
@@ -183,7 +214,45 @@ impl Session {
 
 fn hosting(mut command: Command, manifest: &Path) -> Command {
     command.arg("host").arg(manifest);
+    command.env("XDG_RUNTIME_DIR", runtime());
     command
+}
+
+fn without_systemd(manifest: &Path) -> Command {
+    let mut command = hosting(Command::new(BOX), manifest);
+    command.env_remove("XDG_RUNTIME_DIR");
+    command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    command
+}
+
+fn standing_in(manifest: &Path, systemctl: &str, rest: &str) -> Command {
+    let folder = fresh("path");
+    let written = Command::new("sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod +x "$0""#,
+        ])
+        .arg(folder.join("systemctl"))
+        .arg(systemctl)
+        .status();
+    assert!(written.unwrap().success());
+    let mut command = hosting(Command::new(BOX), manifest);
+    command.env("PATH", format!("{}:{rest}", folder.display()));
+    command
+}
+
+fn group_of(pid: &str) -> PathBuf {
+    let named = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let inner = named.trim_end().strip_prefix("0::/").unwrap();
+    Path::new("/sys/fs/cgroup").join(inner)
+}
+
+fn kills(group: &Path) -> u64 {
+    let events = fs::read_to_string(group.parent().unwrap().join("memory.events")).unwrap();
+    let count = events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "));
+    count.unwrap().parse().unwrap()
 }
 
 fn bounded(manifest: &Path) -> Command {
@@ -204,8 +273,12 @@ fn crowd(count: usize, rest: &str) -> PathBuf {
 }
 
 fn gone_within_a_second(pid: &str) -> bool {
+    removed_within_a_second(&Path::new("/proc").join(pid))
+}
+
+fn removed_within_a_second(path: &Path) -> bool {
     let started = Instant::now();
-    while Path::new("/proc").join(pid).exists() {
+    while path.exists() {
         if started.elapsed() > Duration::from_secs(1) {
             return false;
         }
@@ -214,21 +287,24 @@ fn gone_within_a_second(pid: &str) -> bool {
     true
 }
 
+fn refused(manifest: &Path, reason: &str) {
+    refusing(hosting(Command::new(BOX), manifest), reason);
+}
+
 fn pid_of(reply: &str) -> String {
-    let pid = reply.split(r#""ok":"#).nth(1).unwrap();
+    let pid = reply.split(r#""ok":"#).nth(1).expect(reply);
     let pid = pid.trim_end_matches('}').to_string();
     assert!(Path::new("/proc").join(&pid).exists(), "{reply}");
     pid
 }
 
-fn refused(manifest: &Path, reason: &str) {
-    let mut command = Command::new(BOX);
-    command.arg("host").arg(manifest).stdin(Stdio::null());
-    let output = command.output().unwrap();
+fn refusing(mut command: Command, reason: &str) -> usize {
+    let output = command.stdin(Stdio::null()).output().unwrap();
     let error = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{error}");
     assert!(output.stdout.is_empty());
     assert!(error.contains(reason), "{error}");
+    error.lines().count()
 }
 
 #[test]
@@ -371,23 +447,97 @@ fn limits_of(pid: &str) -> Vec<(String, String)> {
 }
 
 #[test]
-fn a_box_runs_under_the_limits_the_manifest_gives() {
+fn a_box_runs_alone_in_a_memory_group_with_the_limits_the_manifest_gives() {
+    let asker = [("asker", ASKER, r#"["bad"]"#)];
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let shown = |limits: &str, memory: &str, open: &str| {
+        let mut session = Session::start(&world(&asker, &boxes, limits));
+        let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
+        let group = group_of(&pid);
+        let of = |file: &str| fs::read_to_string(group.join(file)).unwrap();
+        assert_eq!(of("cgroup.procs"), format!("{pid}\n"));
+        assert_eq!(of("memory.max"), format!("{memory}\n"));
+        assert_eq!(of("memory.swap.max"), "0\n");
+        let pair = |value: &str| (value.to_string(), value.to_string());
+        assert_eq!(limits_of(&pid), [pair("unlimited"), pair(open)]);
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let parent = stat.rsplit(')').next().unwrap().split_whitespace().nth(1);
+        assert_eq!(parent.unwrap(), session.child.id().to_string());
+        let own = session.call(2, "bad", "read", r#"["/proc/self/cgroup"]"#);
+        let scope = group.file_name().unwrap().to_str().unwrap();
+        assert!(own.contains(scope), "{own}");
+        session
+    };
+    let mut session = shown("", "1073741824", "64");
+    assert_eq!(
+        session.call(3, "bad", "workers", "[8]"),
+        r#""reply":{"from":"box","tag":2,"ok":8}"#
+    );
+    let limits = r#","limits":{"memory":268435456,"descriptors":128}"#;
+    shown(limits, "268435456", "128");
+}
+
+#[test]
+fn a_box_that_takes_all_its_memory_is_ended_alone() {
+    let _alone = KILLS.lock();
+    let dead = |tag: u8| format!(r#""reply":{{"from":"box","tag":{tag},"error":"box_dead"}}"#);
+    let cases = [
+        ("268435456", EMPTY, "hog", "[]"),
+        ("67108864", NET, "fill", "[28]"),
+    ];
+    for (memory, grant, fault, arguments) in cases {
+        let boxes = [held("bad", &bad(), grant), held("other", &bad(), EMPTY)];
+        let processes = [
+            ("asker", ASKER, r#"["bad"]"#),
+            ("second", ASKER, r#"["other"]"#),
+        ];
+        let limits = format!(r#","limits":{{"memory":{memory},"deadline":10000}}"#);
+        let mut session = Session::start(&world(&processes, &boxes, &limits));
+        let group = group_of(&pid_of(&session.call(1, "bad", "pid", "[]")));
+        let before = kills(&group);
+        assert_eq!(session.call(2, "bad", fault, arguments), dead(1), "{fault}");
+        assert_eq!(kills(&group), before + 1, "{fault}");
+        assert!(removed_within_a_second(&group), "{fault}");
+        assert_eq!(session.call(3, "bad", "count", "[]"), dead(2), "{fault}");
+        let other = r#"{"box":"other","fn":"count","args":[]}"#;
+        assert_eq!(
+            session.ask(4, "second", other),
+            r#""reply":{"from":"box","tag":0,"ok":1}"#
+        );
+        assert_eq!(session.end().0, Some(0));
+    }
+}
+
+#[test]
+fn the_host_starts_nothing_where_no_box_can_start_in_a_memory_group() {
+    let boxes = [held("bad", &bad(), EMPTY)];
+    let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
+    assert_eq!(refusing(without_systemd(&manifest), "systemd"), 1);
+    let folder = Path::new(node()).parent().unwrap().display().to_string();
+    let reported = "echo /nowhere/systemd/user";
+    let lone = standing_in(&manifest, reported, &folder);
+    assert_eq!(refusing(lone, "systemd-run"), 1);
+
+    let _alone = KILLS.lock();
+    let ambient = [("asker", "export const start = process;\n", r#"["bad"]"#)];
+    let low = world(&ambient, &boxes, r#","limits":{"memory":1048576}"#);
+    let low = hosting(Command::new(BOX), &low);
+    assert_eq!(refusing(low, "a memory group"), 1);
+}
+
+#[test]
+fn a_box_runs_under_an_address_space_limit_when_the_manifest_names_it() {
     let both = |space: &str, open: &str| {
         let pair = |value: &str| (value.to_string(), value.to_string());
         vec![pair(space), pair(open)]
     };
-    let asker = [("asker", ASKER, r#"["bad"]"#)];
     let boxes = [held("bad", &bad(), EMPTY)];
-    let mut session = Session::start(&world(&asker, &boxes, ""));
-    let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
-    assert_eq!(limits_of(&pid), both("2147483648", "64"));
-    drop(session);
-
     let limits = r#","limits":{"addressSpace":1610612736,"descriptors":128}"#;
     let processes = [("asker", ASKER, r#"["bad"]"#), ("echo", ECHO, "[]")];
-    let mut session = Session::start(&world(&processes, &boxes, limits));
+    let mut session = Session::run(without_systemd(&world(&processes, &boxes, limits)));
     let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
     assert_eq!(limits_of(&pid), both("1610612736", "128"));
+    assert_eq!(group_of(&pid), group_of(&session.child.id().to_string()));
     session.send(2, "asker", r#"{"box":"bad","fn":"take","args":[]}"#);
     assert_eq!(session.ask(3, "echo", "1"), r#""reply":[0,1]"#);
     let taken = session.reply(2);
@@ -405,7 +555,7 @@ fn a_limit_too_low_for_node_gives_a_dead_box() {
     let limits = r#","limits":{"addressSpace":1073741824}"#;
     let processes = [("asker", ASKER, r#"["bad"]"#), ("echo", ECHO, "[]")];
     let boxes = [held("bad", &bad(), EMPTY)];
-    let mut session = Session::start(&world(&processes, &boxes, limits));
+    let mut session = Session::run(without_systemd(&world(&processes, &boxes, limits)));
     assert_eq!(
         session.call(1, "bad", "count", "[]"),
         r#""reply":{"from":"box","tag":0,"error":"box_dead"}"#
@@ -582,18 +732,21 @@ fn nothing_outlives_the_host_or_the_engine() {
         let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
         let mut session = Session::start(&manifest);
         let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
-        (session, pid)
+        let group = group_of(&pid);
+        (session, pid, group)
     };
 
-    let (session, pid) = start();
+    let (session, pid, group) = start();
     assert_eq!(session.end().0, Some(0));
     assert!(gone_within_a_second(&pid));
+    assert!(removed_within_a_second(&group));
 
-    let (mut session, pid) = start();
+    let (mut session, pid, group) = start();
     session.child.kill().unwrap();
     assert!(gone_within_a_second(&pid));
+    assert!(removed_within_a_second(&group));
 
-    let (mut session, pid) = start();
+    let (mut session, pid, _) = start();
     session.send(2, "asker", r#"{"box":"bad","fn":"hang","args":[]}"#);
     sleep(Duration::from_millis(100));
     let children = format!("/proc/{0}/task/{0}/children", session.child.id());
@@ -626,6 +779,47 @@ fn the_host_starts_more_processes_than_a_pipe_holds_replies_for() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{error}");
     assert!(error.contains("no_memory"), "{error}");
+}
+
+#[test]
+fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
+    let folder = bad();
+    let asker = [("asker", ASKER, r#"["bad"]"#)];
+    let granted =
+        |write: &Path, rest: &str| world(&asker, &[held("bad", &folder, &writing(write))], rest);
+    let tree = Path::new("/sys/fs/cgroup");
+    for write in [tree, &tree.join("user.slice"), Path::new(&runtime())] {
+        refused(&granted(write, ""), "the write path");
+    }
+    let space = r#","limits":{"addressSpace":2147483648}"#;
+    let mut session = Session::run(without_systemd(&granted(tree, space)));
+    assert_eq!(
+        session.call(1, "bad", "count", "[]"),
+        r#""reply":{"from":"box","tag":0,"ok":1}"#
+    );
+    drop(session);
+
+    let home = fresh("home");
+    fs::create_dir_all(home.join("real/systemd")).unwrap();
+    symlink(home.join("real"), home.join("link")).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let manifest = granted(&home.join("real/systemd"), "");
+    let reported = format!(
+        "echo /usr/lib/systemd/user {}/link/systemd/user",
+        home.display()
+    );
+    refusing(standing_in(&manifest, &reported, &path), "the write path");
+    let elsewhere = "echo /usr/lib/systemd/user /nowhere/systemd/user";
+    let mut session = Session::run(standing_in(&manifest, elsewhere, &path));
+    assert_eq!(
+        session.call(1, "bad", "count", "[]"),
+        r#""reply":{"from":"box","tag":0,"ok":1}"#
+    );
+    drop(session);
+    for silent in ["true", "echo no bus >&2; exit 1", "echo systemd/user"] {
+        let reason = "does not report its unit folders";
+        refusing(standing_in(&manifest, silent, &path), reason);
+    }
 }
 
 #[test]
@@ -686,17 +880,25 @@ fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
     );
     drop(session);
 
+    let limited = |limits: &str| {
+        let rest = format!(r#","limits":{{{limits}}}"#);
+        world(&asker, &[held("bad", &folder, EMPTY)], &rest)
+    };
     for limits in [
+        r#""memory":0"#,
+        r#""memory":-1"#,
+        r#""memory":1.5"#,
+        r#""memory":"x""#,
         r#""addressSpace":0"#,
         r#""addressSpace":-1"#,
         r#""addressSpace":1.5"#,
         r#""addressSpace":"x""#,
         r#""descriptors":0"#,
     ] {
-        let rest = format!(r#","limits":{{{limits}}}"#);
-        let manifest = world(&asker, &[held("bad", &folder, EMPTY)], &rest);
-        refused(&manifest, "must be a whole number above 0");
+        refused(&limited(limits), "must be a whole number above 0");
     }
+    let both = limited(r#""memory":268435456,"addressSpace":2147483648"#);
+    refused(&both, "both memory and addressSpace");
 
     let changed = held("bad", &folder, EMPTY).replace(r#""lockfile":""#, r#""lockfile":"0"#);
     refused(&world(&asker, &[changed], ""), "its stamp differs");

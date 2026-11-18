@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::group;
 use crate::json::{DEPTH, Json, Kind};
 use crate::path::{beside, flag, real};
 use tts::runtime::Config;
@@ -21,6 +22,11 @@ pub struct Boxed {
     pub flags: Vec<OsString>,
 }
 
+pub enum Bound {
+    Group(u64),
+    Space(u64),
+}
+
 pub struct Manifest {
     pub tts: PathBuf,
     pub flags: Vec<String>,
@@ -28,6 +34,8 @@ pub struct Manifest {
     pub boxes: Vec<Boxed>,
     pub deadline: Duration,
     pub waiting: usize,
+    pub bound: Bound,
+    pub descriptors: u64,
     pub line: usize,
     pub depth: usize,
 }
@@ -66,12 +74,13 @@ fn texts(json: &Json, place: &str) -> Result<Vec<String>, String> {
     items.map(|item| text(item, place)).collect()
 }
 
-fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> {
-    let Some(json) = json else {
-        return Ok(default);
-    };
+fn whole(json: &Json, place: &str) -> Result<u64, String> {
     let count = json.whole().filter(|count| *count > 0);
     count.ok_or_else(|| format!("{place} must be a whole number above 0"))
+}
+
+fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> {
+    json.map_or(Ok(default), |json| whole(json, place))
 }
 
 fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(), String> {
@@ -128,7 +137,13 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     }
     let limits = match json.get("limits") {
         Some(limits) => {
-            let keys = ["deadline", "waiting", "addressSpace", "descriptors"];
+            let keys = [
+                "deadline",
+                "waiting",
+                "memory",
+                "addressSpace",
+                "descriptors",
+            ];
             Some(object(limits, "limits", &[], &keys)?)
         }
         None => None,
@@ -136,12 +151,19 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let of = |key: &str| limits.and_then(|limits| limits.get(key));
     let deadline = count(of("deadline"), "limits.deadline", 5000)?;
     let waiting = count(of("waiting"), "limits.waiting", 64)?;
-    let space = count(of("addressSpace"), "limits.addressSpace", 2_147_483_648)?;
     let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
+    let bound = match (of("memory"), of("addressSpace")) {
+        (Some(_), Some(_)) => return Err("limits names both memory and addressSpace".to_string()),
+        (None, Some(space)) => Bound::Space(whole(space, "limits.addressSpace")?),
+        (memory, None) => Bound::Group(count(memory, "limits.memory", 1_073_741_824)?),
+    };
 
     let own = env::current_exe().map_err(|error| error.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
+    if let Bound::Group(_) = bound {
+        guarded.extend(group::guarded()?);
+    }
     let mut boxes = Vec::new();
     let mut paths = Vec::new();
     for found in list(json.get("boxes").unwrap(), "boxes")? {
@@ -158,11 +180,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 "box {name}: its stamp differs from the approved lockfile"
             ));
         }
-        let mut flags = vec![
-            OsString::from(format!("--address-space={space}")),
-            OsString::from(format!("--descriptors={descriptors}")),
-        ];
-        flags.extend(granted(found.get("grant").unwrap(), base, &mut paths)?);
+        let flags = granted(found.get("grant").unwrap(), base, &mut paths)?;
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
             name,
@@ -227,5 +245,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         boxes,
         deadline: Duration::from_millis(deadline),
         waiting: waiting as usize,
+        bound,
+        descriptors,
     })
 }
