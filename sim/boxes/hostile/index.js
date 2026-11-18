@@ -18,8 +18,9 @@ export const hog = () => {
   while (held.length < 64) held.push(Buffer.alloc(16 << 20, 1));
   return held.length;
 };
+let filled;
 export const fill = () =>
-  new Promise((done) => {
+  (filled ??= new Promise((done) => {
     const chunk = Buffer.alloc(65536);
     const kept = [];
     const server = createServer({ pauseOnConnect: true }, (socket) => kept.push(socket));
@@ -32,4 +33,4 @@ export const fill = () =>
       }
       setTimeout(() => done(kept.length), 1000);
     });
-  });
+  }));
