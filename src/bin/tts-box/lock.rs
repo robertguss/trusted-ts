@@ -115,7 +115,7 @@ fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, 
     Ok(PathBeneath::new(opened, fitting))
 }
 
-fn confine(grant: &Grant, program: &Path, group: &[PathBuf]) -> Result<(), String> {
+fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Result<(), String> {
     let failed = |error: landlock::RulesetError| format!("Landlock: {error}");
     let read = AccessFs::from_read(REQUIRED);
     let write = read
@@ -143,7 +143,13 @@ fn confine(grant: &Grant, program: &Path, group: &[PathBuf]) -> Result<(), Strin
         .iter()
         .map(PathBuf::as_path)
         .chain([program, grant.folder.as_path()])
-        .chain(group.iter().chain(&grant.read).map(PathBuf::as_path));
+        .chain(
+            group
+                .iter()
+                .flatten()
+                .chain(&grant.read)
+                .map(PathBuf::as_path),
+        );
     for path in readable {
         created = created.add_rule(rule(path, read)?).map_err(failed)?;
     }
@@ -169,7 +175,7 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         .collect();
     let group = grant.memory.map(group::held).transpose()?;
     detach(grant)?;
-    confine(grant, &program, group.as_ref().map_or(&[], |group| group))?;
+    confine(grant, &program, &group)?;
     filter::install(grant.net || grant.install)?;
     let mut command = Command::new(&program);
     command.args(arguments).env_clear().envs(kept);

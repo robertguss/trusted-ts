@@ -440,8 +440,7 @@ fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
     if tried.status.success() {
         return Ok(());
     }
-    let said = [tried.status.to_string().as_bytes(), b" ", &tried.stderr].concat();
-    let said = group::line(&said);
+    let said = group::said(tried.status, &[&tried.stderr]);
     Err(format!("no box starts in a memory group: {said}"))
 }
 

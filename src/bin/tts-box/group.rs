@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+
+use crate::path::settled;
 
 const TREE: &str = "/sys/fs/cgroup";
 const OWN: &str = "/proc/self/cgroup";
@@ -27,27 +29,13 @@ pub fn held(wanted: u64) -> Result<[PathBuf; 2], String> {
     Ok([PathBuf::from(OWN), folder])
 }
 
-pub fn line(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn settled(path: &Path) -> PathBuf {
-    let mut missing = Vec::new();
-    let mut found = path;
-    loop {
-        if let Ok(real) = found.canonicalize() {
-            return missing
-                .iter()
-                .rev()
-                .fold(real, |path, part| path.join(part));
-        }
-        let (Some(parent), Some(name)) = (found.parent(), found.file_name()) else {
-            return path.to_path_buf();
-        };
-        missing.push(name);
-        found = parent;
+pub fn said(ended: ExitStatus, written: &[&[u8]]) -> String {
+    let mut text = ended.to_string();
+    for part in written {
+        text.push(' ');
+        text.push_str(&String::from_utf8_lossy(part));
     }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn guarded() -> Result<Vec<PathBuf>, String> {
@@ -61,9 +49,8 @@ pub fn guarded() -> Result<Vec<PathBuf>, String> {
     let folders: Vec<&str> = text.split_whitespace().collect();
     let absolute = folders.iter().all(|folder| folder.starts_with('/'));
     if !output.status.success() || folders.is_empty() || !absolute {
-        let ended = output.status.to_string();
-        let said = [ended.as_bytes(), b" ", &output.stdout, b" ", &output.stderr].concat();
-        return Err(failed(line(&said)));
+        let written = [&output.stdout[..], &output.stderr];
+        return Err(failed(said(output.status, &written)));
     }
     let listed = [TREE].into_iter().chain(folders);
     Ok(listed.map(|folder| settled(Path::new(folder))).collect())
