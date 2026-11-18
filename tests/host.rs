@@ -512,7 +512,8 @@ fn a_box_that_takes_all_its_memory_is_ended_alone() {
 fn the_host_starts_nothing_where_no_box_can_start_in_a_memory_group() {
     let boxes = [held("bad", &bad(), EMPTY)];
     let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
-    assert_eq!(refusing(without_systemd(&manifest), "systemd"), 1);
+    let silent = "does not report its unit folders";
+    assert_eq!(refusing(without_systemd(&manifest), silent), 1);
     let folder = Path::new(node()).parent().unwrap().display().to_string();
     let reported = "echo /nowhere/systemd/user";
     let lone = standing_in(&manifest, reported, &folder);
@@ -802,15 +803,16 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
     let home = fresh("home");
     fs::create_dir_all(home.join("real/systemd")).unwrap();
     symlink(home.join("real"), home.join("link")).unwrap();
+    symlink("real/systemd/gone", home.join("hanging")).unwrap();
+    symlink("loop", home.join("loop")).unwrap();
     let path = std::env::var("PATH").unwrap();
     let manifest = granted(&home.join("real/systemd"), "");
-    let reported = format!(
-        "echo /usr/lib/systemd/user {}/link/systemd/user",
-        home.display()
-    );
-    refusing(standing_in(&manifest, &reported, &path), "the write path");
-    let elsewhere = "echo /usr/lib/systemd/user /nowhere/systemd/user";
-    let mut session = Session::run(standing_in(&manifest, elsewhere, &path));
+    for linked in ["link/systemd/user", "hanging/user"] {
+        let reported = format!("echo /usr/lib/systemd/user {}/{linked}", home.display());
+        refusing(standing_in(&manifest, &reported, &path), "the write path");
+    }
+    let elsewhere = format!("echo /nowhere/systemd/user {}/loop/user", home.display());
+    let mut session = Session::run(standing_in(&manifest, &elsewhere, &path));
     assert_eq!(
         session.call(1, "bad", "count", "[]"),
         r#""reply":{"from":"box","tag":0,"ok":1}"#
