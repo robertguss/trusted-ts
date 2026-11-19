@@ -19,12 +19,13 @@ jobs:
       - run: bun --version
       - run: bun add -d @leostera/feynman@0.16.0
       - run: bunx feynman list
-      - name: The API as the package ships it
-        run: |
-          wc -l node_modules/@leostera/feynman/src/spec/dsl.ts
-          grep -n "when\|finalState\|defineVariable\|eventually\|fair" node_modules/@leostera/feynman/src/spec/dsl.ts | cut -c1-240 | head -120
-          ls node_modules/@leostera/feynman/examples | head -80
       - name: The start as the host does it now
         run: bunx feynman check host-start || echo "exit $?"
       - name: The start as the host did it before
         run: bunx feynman check host-start --without readsEachReply || echo "exit $?"
+      - name: The ask as the host does it now
+        run: bunx feynman check ask || echo "exit $?"
+      - name: The ask with no deadline
+        run: bunx feynman check ask --without deadlines --brief || echo "exit $?"
+      - name: The ask where the host forgets a spoiled call
+        run: bunx feynman check ask --without keepsTheAsk --only everyAskAnswered || echo "exit $?"
