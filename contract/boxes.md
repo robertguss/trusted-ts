@@ -1,8 +1,8 @@
 # The box contract
 
-Box contract version: 2
+Box contract version: 3
 
-This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line and the memory pass line in `slices/2/memory/`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
+This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/` and the guard pass line in `slices/2/guard/`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
 
 `contract.md` in this folder is unchanged and still governs `tts`. A strict program under the host is an ordinary program of contract version 1, and the host talks to `tts run` by that contract's line protocol.
 
@@ -28,6 +28,8 @@ Rules for every command:
 - `tts-box` is built by the same `cargo build --release --locked` as `tts`, and sits beside it at `target/release/tts-box`. The host starts the `tts` that is in its own folder.
 - Install and the host use the first `node` on their `PATH`, at its real path. npm is the one that ships with that Node, in `lib/node_modules/npm` beside Node's `bin` folder.
 - A host whose boxes run in memory groups uses the first `systemd-run` and the first `systemctl` on its `PATH`.
+- Install uses the first `sha256sum` on its `PATH` to make the stamp of section 3.4.
+- The host and install run `systemd-run`, `systemctl` and `sha256sum` with no lock.
 
 ## 2. The lock
 
@@ -166,7 +168,8 @@ The checks record these reaches and do not judge them.
 15. A file that a box in a memory group writes under a granted path on a memory file system counts against the box's limit while the box lives. The file stays in memory when the box and its group have ended, so each start can leave up to one limit behind.
 16. A memory group does not count huge pages that the machine set aside beforehand. The kernel's guide to control groups says that the memory controller counts them only where the control group tree is mounted with `memory_hugetlb_accounting`. A box may map such pages, because section 2.5 allows `mmap` with any arguments.
 17. A box with a write grant on `/sys/fs/cgroup`, or on a folder from which the user's systemd reads its units, can lift the limit of any memory group of the same user. Section 5 refuses such a grant where the host's own boxes run in memory groups. It does not refuse it for a host that names `limits.addressSpace`, and a box of that host could lift the limit of another host's box. The launcher by itself refuses no write path, so a box that a person starts with `tts-box run`, `--memory` and such a grant can lift its own limit.
-18. A write grant on a file that the user's account runs or reads by itself lets a box run a program outside the lock, the next time the account reads that file. A unit folder of the user's systemd is such a place, and so is a shell's start file. This holds with either bound. Section 5 refuses the unit folders for a host whose boxes run in memory groups, and it names no other such place.
+18. A write grant on a file that the user's account runs or reads by itself lets a box run a program outside the lock, the next time the account reads that file. A unit folder of the user's systemd is such a place, and so are a folder of `PATH` and a shell's start file. This holds with either bound. Section 5 refuses the unit folders for a host whose boxes run in memory groups. For every host it refuses the folders of the host's own `PATH` and `LD_LIBRARY_PATH`, the Node program and npm's folder. It names no other such place, and no list of them can be complete. The host's environment can name more files that the loader reads, as `LD_PRELOAD` and `LD_AUDIT` do, and an entry of `LD_LIBRARY_PATH` that holds a `$` name is not guarded. A write grant is safe only on a folder that holds data and no program or settings file. The launcher by itself refuses no write path, and install reads no grant.
+19. A strict process may ask again after every answer, and section 6.4 sets no number of asks for one request. One message from the caller can therefore keep the host and the engine busy without end, with no further request. Measured on 2026-11-19 on the development machine and not promised: the host then used 0.27 of a processor and the engine 0.55, and a second strict process answered as quickly as before.
 
 ### 2.8 Limits
 
@@ -359,6 +362,18 @@ The host resolves every link in each write path. It refuses the manifest when th
 - the manifest file;
 - a program file of the manifest;
 - the `tts` or `tts-box` program.
+
+The list also holds the places where `tts-box` finds the programs it runs, as section 1 names them:
+
+- each folder that the host's `PATH` or `LD_LIBRARY_PATH` names. An entry that is empty or does not begin with `/` is taken from the host's working folder. The host takes an entry as it is written and replaces no `$` name in it. A folder on this list need not exist, and the host resolves the links in it as far as the folder exists;
+- the Node program at its real path, and npm's folder with its links resolved as far as it exists. npm's folder need not exist;
+- each symbolic link that stands on the way to one of those folders, on the way from the first `node` on `PATH` to the Node program, or on the way to npm's folder, and each link on the way to the target of such a link. A box that writes in the folder that holds the link can replace the link.
+
+A box that writes in a folder of `PATH` can put a program of its own there under the name `systemd-run`, `systemctl`, `sha256sum` or `node`. The host or install would run it at its next start, the first three with no lock and the fourth as every box of the manifest. Measured on 2026-11-19 on the development machine, with the host of box contract version 2: a box with a write grant on the first folder of the host's `PATH` wrote a file `systemd-run` there, and the host ran that file with no lock at its next start. A box with a write grant on the folder that holds the Node program removed the program and wrote another file under its name.
+
+The loader reads `LD_LIBRARY_PATH` when `tts-box`, `tts` and the programs above start, and the host passes its environment on to each. A library that a box put in such a folder would be loaded with no lock. That is read from how the loader works, and no run showed it.
+
+The host reads `PATH` and `LD_LIBRARY_PATH` once, at its start, and judges the manifest by those values. It cannot know the environment of a later start or of an install.
 
 With a memory group the list also holds:
 
