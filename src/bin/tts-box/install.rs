@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, id};
 
 use crate::json::{DEPTH, Json};
-use crate::path::{beside, flag, real};
+use crate::path::{beside, flag, links, real, settled};
 
 const ENTRY: &str = include_str!("entry.mjs");
 const RESOLVER: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
@@ -36,18 +36,47 @@ fn parsed<'a>(path: &Path, bytes: &'a [u8]) -> Result<Json<'a>, Failed> {
     json.ok_or_else(|| refused(path, "not valid JSON"))
 }
 
-pub fn node() -> Result<PathBuf, String> {
+fn here() -> Result<PathBuf, String> {
+    env::current_dir().map_err(|error| error.to_string())
+}
+
+fn named() -> Result<PathBuf, String> {
+    let here = here()?;
     let folders = env::var_os("PATH").unwrap_or_default();
     let found = env::split_paths(&folders)
-        .map(|folder| folder.join("node"))
-        .find(|file| file.is_file())
-        .ok_or("no node on PATH")?;
-    real(&found)
+        .map(|folder| here.join(folder).join("node"))
+        .find(|file| file.is_file());
+    found.ok_or("no node on PATH".to_string())
+}
+
+pub fn node() -> Result<PathBuf, String> {
+    real(&named()?)
+}
+
+fn shipped(node: &Path) -> PathBuf {
+    let prefix = node.ancestors().nth(2).unwrap_or(node);
+    prefix.join("lib/node_modules/npm")
+}
+
+pub fn programs() -> Result<Vec<PathBuf>, String> {
+    let here = here()?;
+    let named = named()?;
+    let mut found = vec![named.clone(), shipped(&real(&named)?)];
+    for name in ["PATH", "LD_LIBRARY_PATH"] {
+        let folders = env::var_os(name);
+        let folders = folders.iter().flat_map(env::split_paths);
+        found.extend(folders.map(|folder| here.join(folder)));
+    }
+    let mut kept = Vec::new();
+    for path in found {
+        links(&path, &mut kept);
+        kept.push(settled(&path));
+    }
+    Ok(kept)
 }
 
 fn npm(node: &Path) -> Result<PathBuf, Failed> {
-    let prefix = node.ancestors().nth(2).unwrap_or(node);
-    let folder = prefix.join("lib/node_modules/npm");
+    let folder = shipped(node);
     let file = folder.join("package.json");
     let bytes = fs::read(&file).map_err(|error| refused(&file, error))?;
     let package = parsed(&file, &bytes)?;
