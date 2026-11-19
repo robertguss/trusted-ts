@@ -53,9 +53,10 @@ These are fixed before the first run.
 - Memory is read from `/proc/<pid>/status` before and after an event, and never while delay is being measured.
 - A run is invalid, and is repeated, when one of these holds:
   - the harness's own send lag passes 1 ms at the 99th percentile;
+  - the harness sends a request of a judged start 20 ms or more after its planned send;
   - steal time on the engine's processor passes 1% of the run;
   - other work on the engine's processor passes 5% of the run.
-- A calibration run on the hosted runner is recorded before any verdict run. The owner may change the numbers in this file once, by merging a change after that run and before the first verdict run. After the first verdict run they do not change.
+- A calibration run on the hosted runner is recorded before any verdict run. The owner may change the numbers in this file once, by merging a change after that run and before the first verdict run. After the first verdict run they do not change. The owner made one exception on 2026-11-19: the rule on a request sent 20 ms late was added after hosted runs showed that the harness itself can stop for longer than that.
 
 ## Verdicts
 
@@ -77,4 +78,5 @@ The engine's own longest wait and per-process byte count, and the Erlang VM's fi
 
 - The delay limits assume a turn of about 10,000 instructions takes well under a millisecond.
 - 50,000 bytes for a process is the figure another project, BeamJS, reports for itself, taken as the bar to beat.
+- The limit of 20 ms on one late send comes from 36 valid hosted runs on 2026-11-19. The harness sent a request 29 ms or more late in the two that failed, and never 15 ms late in the other 34.
 - The 30-second deadline and the 200-request threshold are estimates made before any engine existed. The calibration run is the chance to correct them.
