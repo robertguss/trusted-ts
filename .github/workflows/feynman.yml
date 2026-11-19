@@ -31,3 +31,11 @@ jobs:
         run: bunx feynman check ask --without keepsTheAsk --only everyAskAnswered || echo "exit $?"
       - name: The ask where the host keeps an answered call
         run: bunx feynman check ask --without forgetsTheAnswered --only oneAnswerEach || echo "exit $?"
+      - name: The flow as the host does it now
+        run: bunx feynman check flow || echo "exit $?"
+      - name: The flow where the host waits in its writes to the engine
+        run: bunx feynman check flow --without buffersItsWrites --only everyRequestAnswered || echo "exit $?"
+      - name: The flow where the host reads its caller without limit
+        run: bunx feynman check flow --without room --only theHostHoldsLittle || echo "exit $?"
+      - name: The flow with a caller that writes everything before it reads
+        run: bunx feynman check flow --without theCallerReads --only everyRequestAnswered || echo "exit $?"
