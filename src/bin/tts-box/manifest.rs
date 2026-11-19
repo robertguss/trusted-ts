@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::group;
+use crate::install::programs;
 use crate::json::{DEPTH, Json, Kind};
 use crate::path::{beside, flag, real};
 use tts::runtime::Config;
@@ -171,8 +172,11 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
     let listed = list(json.get("boxes").unwrap(), "boxes")?;
-    if matches!(bound, Bound::Group(_)) && !listed.is_empty() {
-        guarded.extend(group::guarded()?);
+    if !listed.is_empty() {
+        guarded.extend(programs()?);
+        if matches!(bound, Bound::Group(_)) {
+            guarded.extend(group::guarded()?);
+        }
     }
     let mut boxes = Vec::new();
     let mut paths = Vec::new();

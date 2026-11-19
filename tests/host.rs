@@ -846,6 +846,102 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
 }
 
 #[test]
+fn a_write_path_that_reaches_a_program_of_the_tool_is_refused() {
+    let folder = bad();
+    let asker = [("asker", ASKER, r#"["bad"]"#)];
+    let path = std::env::var("PATH").unwrap();
+    let first = |folder: &Path| format!("{}:{path}", folder.display());
+
+    let (around, lib, work, tool) = (fresh("around"), fresh("lib"), fresh("work"), fresh("tool"));
+    let (store, shelf) = (fresh("store"), fresh("shelf"));
+    let (hold, there, through) = (fresh("hold"), fresh("there"), fresh("through"));
+    for made in [
+        around.join("first"),
+        work.join("programs"),
+        tool.join("bin"),
+        tool.join("lib/node_modules/npm"),
+        there.join("bin"),
+    ] {
+        fs::create_dir_all(made).unwrap();
+    }
+    fs::write(around.join("first/file"), "").unwrap();
+    fs::copy(node(), tool.join("bin/node")).unwrap();
+    symlink(&tool, store.join("now")).unwrap();
+    symlink(store.join("now/bin/node"), shelf.join("node")).unwrap();
+    symlink(&there, hold.join("via")).unwrap();
+    symlink(hold.join("via"), through.join("p")).unwrap();
+
+    type Set<'a> = &'a dyn Fn(&mut Command);
+    let cases: [(Set, Vec<PathBuf>); 6] = [
+        (
+            &|host| {
+                host.env("PATH", first(&around.join("first")));
+            },
+            vec![
+                around.join("first"),
+                around.join("first/file"),
+                around.clone(),
+            ],
+        ),
+        (
+            &|host| {
+                host.env("LD_LIBRARY_PATH", &lib);
+            },
+            vec![lib.clone()],
+        ),
+        (
+            &|host| {
+                host.env("PATH", format!(":{path}")).current_dir(&work);
+            },
+            vec![work.clone()],
+        ),
+        (
+            &|host| {
+                host.env("PATH", first(Path::new("programs")))
+                    .current_dir(&work);
+            },
+            vec![work.join("programs")],
+        ),
+        (
+            &|host| {
+                host.env("PATH", first(&shelf));
+            },
+            vec![
+                tool.join("bin"),
+                tool.join("lib/node_modules/npm"),
+                tool.join("lib"),
+                tool.clone(),
+                store.clone(),
+            ],
+        ),
+        (
+            &|host| {
+                host.env("PATH", first(&through.join("p/bin")));
+            },
+            vec![hold.clone()],
+        ),
+    ];
+    for rest in ["", r#","limits":{"addressSpace":2147483648}"#] {
+        for (set, reached) in &cases {
+            let hosted = |write: &Path| {
+                let manifest = world(&asker, &[held("bad", &folder, &writing(write))], rest);
+                let mut host = hosting(Command::new(BOX), &manifest);
+                set(&mut host);
+                host
+            };
+            for write in reached {
+                refusing(hosted(write), "the write path");
+            }
+            let mut session = Session::run(hosted(&fresh("free")));
+            assert_eq!(
+                session.call(1, "bad", "count", "[]"),
+                r#""reply":{"from":"box","tag":0,"ok":1}"#
+            );
+        }
+    }
+}
+
+#[test]
 fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
     let folder = bad();
     let asker = [("asker", ASKER, r#"["bad"]"#)];
