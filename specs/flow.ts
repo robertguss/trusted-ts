@@ -5,7 +5,7 @@ const PIPE = 1;
 const ROOM = 2;
 const MAILBOX = 1;
 const WAITING = 1;
-const HELD = ROOM - 1 + PIPE + PIPE + MAILBOX + 1 + PIPE + WAITING;
+const HELD = ROOM - 1 + PIPE + PIPE + MAILBOX + PIPE + WAITING;
 
 type Line = "message" | "answer";
 type Reply = "reply" | "ask";
