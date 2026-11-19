@@ -188,6 +188,28 @@ fn unlocked(arguments: &[&str]) -> String {
     said(command)
 }
 
+fn scoped(properties: &[&str]) -> Command {
+    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--scope", "-q", "--collect"]);
+    for property in properties {
+        command.args(["-p", property]);
+    }
+    command.arg("--").stdin(Stdio::null());
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        command.env("XDG_RUNTIME_DIR", runtime);
+    }
+    command
+}
+
+fn grouped(properties: &[&str], memory: &str) -> Command {
+    let mut command = scoped(properties);
+    command.arg(BOX).arg("run").arg(id().to_string());
+    command.arg(fresh("box")).arg(format!("--memory={memory}"));
+    command.arg("--").arg(node());
+    command
+}
+
 fn flag(name: &str, path: &Path) -> String {
     format!("--{name}={}", path.display())
 }
@@ -305,22 +327,30 @@ const connect = (options) => new Promise((done) => {{
   try {{ const socket = net.connect(options); socket.on('connect', () => {{ socket.destroy(); done('open') }}); socket.on('error', (error) => done(error.code)) }} catch (error) {{ done(error.code) }} }});
 const send = () => new Promise((done) => {{
   try {{ const socket = dgram.createSocket('udp4'); socket.on('error', (error) => done(error.code)); socket.send('x', {udp}, '127.0.0.1', (error) => {{ socket.close(); done(error ? error.code : 'open') }}) }} catch (error) {{ done(error.code) }} }});
-(async () => console.log(await connect({{ port: {tcp}, host: '127.0.0.1' }}), await send(), await connect({{ path: {unix:?} }})))()"#,
+const listen = () => new Promise((done) => {{
+  try {{ const server = net.createServer(); server.on('error', (error) => done(error.code)); server.listen(0, '127.0.0.1', () => server.close(() => done('open'))) }} catch (error) {{ done(error.code) }} }});
+(async () => console.log(await connect({{ port: {tcp}, host: '127.0.0.1' }}), await send(), await connect({{ path: {unix:?} }}), await listen()))()"#,
         tcp = tcp.local_addr().unwrap().port(),
         udp = udp.local_addr().unwrap().port(),
         unix = path.display().to_string(),
     );
     let quiet = |error: std::io::Error| error.kind() == ErrorKind::WouldBlock;
     let mut packet = [0u8; 8];
-    assert_eq!(js(&[], &script), "ENOSYS ENOSYS ENOSYS");
+    assert_eq!(js(&[], &script), "ENOSYS ENOSYS ENOSYS ENOSYS");
     assert!(tcp.accept().is_err_and(quiet));
     assert!(udp.recv(&mut packet).is_err_and(quiet));
     assert!(unix.accept().is_err_and(quiet));
-    assert_eq!(js(&["--net".to_string()], &script), "open open EPERM");
+    assert_eq!(
+        js(&["--net".to_string()], &script),
+        "open open EPERM ENOSYS"
+    );
+    assert!(tcp.accept().is_ok());
+    let both = ["--net".to_string(), "--listen".to_string()];
+    assert_eq!(js(&both, &script), "open open EPERM open");
     assert!(tcp.accept().is_ok());
     assert!(udp.recv(&mut packet).is_ok());
     assert!(unix.accept().is_err_and(quiet));
-    assert_eq!(free(&script), "open open open");
+    assert_eq!(free(&script), "open open open open");
 }
 
 #[test]
@@ -336,7 +366,7 @@ const listen = () => new Promise((done) => {{
 (async () => console.log(await connect({port}), await connect(443), await listen()))()"#,
         port = tcp.local_addr().unwrap().port(),
     );
-    let open = js(&["--net".to_string()], &script);
+    let open = js(&["--net".to_string(), "--listen".to_string()], &script);
     let [first, https, third] = open.split(' ').collect::<Vec<_>>()[..] else {
         panic!("{open}");
     };
@@ -444,6 +474,47 @@ fn native_code_in_a_box_makes_no_process_and_no_namespace() {
         let locked = native(&[], &[wanted]);
         assert!(locked.starts_with("refused"), "{wanted}: {locked}");
     }
+}
+
+#[test]
+fn a_box_cannot_pass_or_raise_its_limits() {
+    let limits = [
+        "--address-space=268435456".to_string(),
+        "--descriptors=64".to_string(),
+    ];
+    assert_eq!(
+        native(&limits, &["address-space"]),
+        "limit 268435456 268435456\nsoft refused 22\nhard refused 1\nprivate refused 12\nshared refused 12"
+    );
+    assert!(native(&[], &["address-space"]).ends_with("\nprivate ok\nshared ok"));
+    assert_eq!(
+        native(&limits, &["descriptors"]),
+        "limit 64 64\nsoft refused 22\nhard refused 1\nheld 63\nmore refused 24"
+    );
+    assert!(native(&[], &["descriptors"]).ends_with("\nheld 129\nmore ok"));
+}
+
+#[test]
+fn a_box_cannot_set_its_core_dump_filter_back() {
+    assert_eq!(unlocked(&["dump-filter"]), "ok");
+    assert_eq!(native(&[], &["dump-filter"]), "refused 13");
+}
+
+#[test]
+fn every_thread_of_a_box_shares_its_descriptors() {
+    assert_eq!(unlocked(&["thread", "own"]), "ok");
+    assert_eq!(native(&[], &["thread", "shared"]), "ok");
+    assert_eq!(native(&[], &["thread", "own"]), "refused 1");
+}
+
+#[test]
+fn a_box_cannot_make_a_socket_buffer_or_a_pipe_larger() {
+    let free = "send ok\nreceive ok\nkeepalive ok\npipe ok\nretries ok";
+    assert_eq!(unlocked(&["buffers", "tcp"]), free);
+    assert_eq!(
+        native(&["--net".to_string()], &["buffers", "tcp"]),
+        "send refused 1\nreceive refused 1\nkeepalive ok\npipe refused 1\nretries ok"
+    );
 }
 
 #[test]
@@ -571,6 +642,28 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
             vec![path, "--install", "--net"],
             "cannot be used with --net",
         ),
+        (vec![path, "--listen"], "--listen needs --net"),
+        (
+            vec![path, "--address-space=0"],
+            "not a whole number above 0",
+        ),
+        (
+            vec![path, "--address-space=abc"],
+            "not a whole number above 0",
+        ),
+        (vec![path, "--address-space="], "not a whole number above 0"),
+        (
+            vec![path, "--address-space=1", "--address-space=2"],
+            "given twice",
+        ),
+        (vec![path, "--descriptors=0"], "not a whole number above 0"),
+        (
+            vec![path, "--descriptors=8", "--descriptors=8"],
+            "given twice",
+        ),
+        (vec![path, "--memory=0"], "not a whole number above 0"),
+        (vec![path, "--memory=x"], "not a whole number above 0"),
+        (vec![path, "--memory=1", "--memory=1"], "given twice"),
     ];
     for (arguments, reason) in wrong {
         let mut command = Command::new(BOX);
@@ -581,8 +674,55 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
 }
 
 #[test]
-fn a_box_runs_threads_at_the_lowest_priority_and_is_first_to_be_killed() {
-    let mut command = launch(&fresh("box"), &[]);
+fn the_launcher_starts_a_box_only_in_a_memory_group_that_holds_its_limit() {
+    let limited = ["MemoryMax=268435456", "MemorySwapMax=0"];
+    let refused = |mut command: Command, reasons: &[&str]| {
+        let output = command.args(["-p", "1"]).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(error.lines().count(), 1, "{error}");
+        for reason in reasons {
+            assert!(error.contains(reason), "{error}");
+        }
+    };
+    refused(
+        grouped(&limited, "134217728"),
+        &["memory.max", "268435456", "134217728"],
+    );
+    refused(
+        grouped(&limited[..1], "268435456"),
+        &["memory.swap.max", "max"],
+    );
+    let mut alone = launch(&fresh("box"), &["--memory=268435456".to_string()]);
+    alone.arg(node());
+    refused(alone, &["memory.max"]);
+
+    let script = "const fs = require('fs');
+const group = '/sys/fs/cgroup' + fs.readFileSync('/proc/self/cgroup', 'utf8').trim().slice(3);
+let wrote = 'written';
+try { fs.writeFileSync(group + '/memory.max', 'max') } catch (error) { wrote = error.code }
+console.log(fs.readFileSync(group + '/memory.max', 'utf8').trim(), wrote)";
+    let mut held = grouped(&limited, "268435456");
+    held.args(["-e", script]);
+    assert_eq!(said(held), "268435456 EACCES");
+    let mut free = scoped(&limited);
+    free.arg(node()).args(["-e", script]);
+    assert_eq!(said(free), "max written");
+    assert_eq!(js(&[], &reading(Path::new("/proc/self/cgroup"))), "EACCES");
+
+    let mut rounded = grouped(&["MemoryMax=1000000000", "MemorySwapMax=0"], "1000000000");
+    rounded.args(["-e", script]);
+    assert_eq!(said(rounded), "999997440 EACCES");
+}
+
+#[test]
+fn a_box_runs_threads_under_its_limits_at_the_lowest_priority_and_is_first_to_be_killed() {
+    let limits = [
+        "--address-space=3221225472".to_string(),
+        "--descriptors=128".to_string(),
+    ];
+    let mut command = launch(&fresh("box"), &limits);
     command.arg(node()).args(["-e", "const { Worker } = require('worker_threads');
 new Worker('require(\"worker_threads\").parentPort.postMessage(42)', { eval: true }).on('message', (value) => { console.log(value); process.stdin.resume() })"]);
     let mut child = command
@@ -604,12 +744,16 @@ new Worker('require(\"worker_threads\").parentPort.postMessage(42)', { eval: tru
         .collect();
     assert_eq!(fields[16], "19");
     assert_eq!(about("oom_score_adj"), "1000\n");
-    assert!(
-        about("limits")
-            .lines()
-            .any(|line| line.starts_with("Max core file size")
-                && line.split_whitespace().nth(4) == Some("0"))
-    );
+    assert_eq!(about("coredump_filter"), "00000000\n");
+    let limits = about("limits");
+    let limit = |name: &str| {
+        let line = limits.lines().find(|line| line.starts_with(name)).unwrap();
+        let mut fields = line[name.len()..].split_whitespace();
+        (fields.next().unwrap(), fields.next().unwrap())
+    };
+    assert_eq!(limit("Max core file size"), ("0", "0"));
+    assert_eq!(limit("Max address space"), ("3221225472", "3221225472"));
+    assert_eq!(limit("Max open files"), ("128", "128"));
     drop(child.stdin.take());
     let mut rest = String::new();
     output.read_to_string(&mut rest).unwrap();

@@ -14,6 +14,7 @@ use landlock::{
 
 use crate::filter;
 use crate::grant::Grant;
+use crate::group;
 
 const REQUIRED: ABI = ABI::V6;
 const SYSTEM: [&str; 6] = [
@@ -73,18 +74,35 @@ fn detach(grant: &Grant) -> Result<(), String> {
     if unsafe { libc::getppid() } != grant.parent {
         return Err(format!("process {} is not the parent", grant.parent));
     }
-    let none = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let limited = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
-    checked(limited, "core dumps cannot be turned off")?;
+    limit(
+        libc::RLIMIT_CORE,
+        Some(0),
+        "core dumps cannot be turned off",
+    )?;
     let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
     checked(lowered, "the priority cannot be lowered")?;
     fs::write("/proc/self/oom_score_adj", "1000")
         .map_err(|error| format!("the out-of-memory mark cannot be set: {error}"))?;
+    fs::write("/proc/self/coredump_filter", "0")
+        .map_err(|error| format!("the core-dump filter cannot be set: {error}"))?;
     let fixed = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     checked(fixed, "new privileges cannot be turned off")
+}
+
+fn limit(
+    resource: libc::__rlimit_resource_t,
+    wanted: Option<u64>,
+    what: &str,
+) -> Result<(), String> {
+    let Some(wanted) = wanted else {
+        return Ok(());
+    };
+    let both = libc::rlimit64 {
+        rlim_cur: wanted,
+        rlim_max: wanted,
+    };
+    let set = unsafe { libc::prlimit64(0, resource, &both, std::ptr::null_mut()) };
+    checked(set, what)
 }
 
 fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, String> {
@@ -97,7 +115,7 @@ fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, 
     Ok(PathBeneath::new(opened, fitting))
 }
 
-fn confine(grant: &Grant, program: &Path) -> Result<(), String> {
+fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Result<(), String> {
     let failed = |error: landlock::RulesetError| format!("Landlock: {error}");
     let read = AccessFs::from_read(REQUIRED);
     let write = read
@@ -125,7 +143,13 @@ fn confine(grant: &Grant, program: &Path) -> Result<(), String> {
         .iter()
         .map(PathBuf::as_path)
         .chain([program, grant.folder.as_path()])
-        .chain(grant.read.iter().map(PathBuf::as_path));
+        .chain(
+            group
+                .iter()
+                .flatten()
+                .chain(&grant.read)
+                .map(PathBuf::as_path),
+        );
     for path in readable {
         created = created.add_rule(rule(path, read)?).map_err(failed)?;
     }
@@ -149,13 +173,16 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         .iter()
         .filter_map(|name| env::var_os(name).map(|value| (name, value)))
         .collect();
+    let group = grant.memory.map(group::held).transpose()?;
     detach(grant)?;
-    confine(grant, &program)?;
-    filter::install(grant.net || grant.install)?;
-    let error = Command::new(&program)
-        .args(arguments)
-        .env_clear()
-        .envs(kept)
-        .exec();
+    confine(grant, &program, &group)?;
+    filter::install(grant.net || grant.install, grant.listen)?;
+    let mut command = Command::new(&program);
+    command.args(arguments).env_clear().envs(kept);
+    let space = "the address-space limit cannot be set";
+    limit(libc::RLIMIT_AS, grant.address_space, space)?;
+    let open = "the limit on open descriptors cannot be set";
+    limit(libc::RLIMIT_NOFILE, grant.descriptors, open)?;
+    let error = command.exec();
     Err(format!("{}: {error}", program.display()))
 }

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::group;
 use crate::json::{DEPTH, Json, Kind};
 use crate::path::{beside, flag, real};
 use tts::runtime::Config;
@@ -21,6 +22,11 @@ pub struct Boxed {
     pub flags: Vec<OsString>,
 }
 
+pub enum Bound {
+    Group(u64),
+    Space(u64),
+}
+
 pub struct Manifest {
     pub tts: PathBuf,
     pub flags: Vec<String>,
@@ -28,6 +34,8 @@ pub struct Manifest {
     pub boxes: Vec<Boxed>,
     pub deadline: Duration,
     pub waiting: usize,
+    pub bound: Bound,
+    pub descriptors: u64,
     pub line: usize,
     pub depth: usize,
 }
@@ -66,12 +74,13 @@ fn texts(json: &Json, place: &str) -> Result<Vec<String>, String> {
     items.map(|item| text(item, place)).collect()
 }
 
-fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> {
-    let Some(json) = json else {
-        return Ok(default);
-    };
+fn whole(json: &Json, place: &str) -> Result<u64, String> {
     let count = json.whole().filter(|count| *count > 0);
     count.ok_or_else(|| format!("{place} must be a whole number above 0"))
+}
+
+fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> {
+    json.map_or(Ok(default), |json| whole(json, place))
 }
 
 fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(), String> {
@@ -90,7 +99,7 @@ fn granted(
     paths: &mut Vec<(bool, PathBuf)>,
 ) -> Result<Vec<OsString>, String> {
     let parts = ["read", "write", "env", "net"];
-    let grant = object(grant, "a grant", &parts, &[])?;
+    let grant = object(grant, "a grant", &parts, &["listen"])?;
     let mut flags = Vec::new();
     for part in ["read", "write"] {
         for path in texts(grant.get(part).unwrap(), part)? {
@@ -102,11 +111,20 @@ fn granted(
     for variable in texts(grant.get("env").unwrap(), "env")? {
         flags.push(OsString::from(format!("--env={variable}")));
     }
-    match grant.get("net").unwrap().kind {
-        Kind::Bool(true) => flags.push(OsString::from("--net")),
-        Kind::Bool(false) => {}
+    let net = match grant.get("net").unwrap().kind {
+        Kind::Bool(net) => net,
         _ => return Err("net must be true or false".to_string()),
+    };
+    let listen = match grant.get("listen").map(|listen| &listen.kind) {
+        None => false,
+        Some(Kind::Bool(listen)) => *listen,
+        Some(_) => return Err("listen must be true or false".to_string()),
+    };
+    if listen && !net {
+        return Err("listen needs net".to_string());
     }
+    flags.extend(net.then(|| OsString::from("--net")));
+    flags.extend(listen.then(|| OsString::from("--listen")));
     Ok(flags)
 }
 
@@ -127,19 +145,38 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         return Err(format!("flags: {odd} is not a flag of tts run"));
     }
     let limits = match json.get("limits") {
-        Some(limits) => Some(object(limits, "limits", &[], &["deadline", "waiting"])?),
+        Some(limits) => {
+            let keys = [
+                "deadline",
+                "waiting",
+                "memory",
+                "addressSpace",
+                "descriptors",
+            ];
+            Some(object(limits, "limits", &[], &keys)?)
+        }
         None => None,
     };
     let of = |key: &str| limits.and_then(|limits| limits.get(key));
     let deadline = count(of("deadline"), "limits.deadline", 5000)?;
     let waiting = count(of("waiting"), "limits.waiting", 64)?;
+    let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
+    let bound = match (of("memory"), of("addressSpace")) {
+        (Some(_), Some(_)) => return Err("limits names both memory and addressSpace".to_string()),
+        (None, Some(space)) => Bound::Space(whole(space, "limits.addressSpace")?),
+        (memory, None) => Bound::Group(count(memory, "limits.memory", 1_073_741_824)?),
+    };
 
     let own = env::current_exe().map_err(|error| error.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
+    let listed = list(json.get("boxes").unwrap(), "boxes")?;
+    if matches!(bound, Bound::Group(_)) && !listed.is_empty() {
+        guarded.extend(group::guarded()?);
+    }
     let mut boxes = Vec::new();
     let mut paths = Vec::new();
-    for found in list(json.get("boxes").unwrap(), "boxes")? {
+    for found in listed {
         let keys = ["name", "folder", "lockfile", "grant"];
         let found = object(found, "a box", &keys, &[])?;
         let name = text(found.get("name").unwrap(), "a box's name")?;
@@ -218,5 +255,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         boxes,
         deadline: Duration::from_millis(deadline),
         waiting: waiting as usize,
+        bound,
+        descriptors,
     })
 }

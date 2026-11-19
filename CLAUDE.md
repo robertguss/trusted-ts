@@ -9,7 +9,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
 - `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
-`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `b1133ad243e66f55e1a9e502bdd7467481a42b42`, and `contract/boxes.md` at commit `c9e32f46ee80c1d133d2972aaf1e683820dd6b4a`.
+`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `b1133ad243e66f55e1a9e502bdd7467481a42b42`, and `contract/boxes.md` at commit `3e09c872ff0d8cd70a46427e27593e7aaa3352d6`.
 
 ## Rules for any session working here
 
@@ -24,7 +24,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `src/engine/` runs bytecode inside one capped memory region per process and copies the state into a fresh region at the end of each turn.
 - `src/runtime/` serves the line protocol: it reads requests, takes turns between processes and commits each turn before its reply is written.
 - `src/main.rs` is the command line. `src/overflow.rs` turns a native stack overflow while compiling into a refusal.
-- `src/bin/tts-box/` is the tool `tts-box`. `lock.rs` and `filter.rs` lock a program before it starts. `install.rs` fills a box folder with npm under that lock, and `entry.mjs` answers calls inside the box. `host.rs` runs the strict processes and the boxes that a manifest names, and passes each ask to its box and each answer back.
+- `src/bin/tts-box/` is the tool `tts-box`. `lock.rs` and `filter.rs` lock a program before it starts, and `lock.rs` sets the limits on address space and open descriptors that its flags give. `install.rs` fills a box folder with npm under that lock, and `entry.mjs` answers calls inside the box. `host.rs` runs the strict processes and the boxes that a manifest names, and passes each ask to its box and each answer back. `manifest.rs` reads the manifest and chooses how each box's memory is bounded: a memory group, or an address-space limit when the manifest names one. `group.rs` holds what a memory group needs: the launcher's check of its own group, the command that starts a box in a scope of the user's systemd, and the folders that no write grant may reach.
 - `tests/` holds the integration tests, and `corpus/` the programs whose replies are compared with Node's.
 - `examples/boxes/plain/` holds a package and the box folder that installs it. `examples/ask/` holds a strict process that asks that box, with its manifest.
 - `sim/` holds the simulator. `generate.mjs` turns a seed into programs, engine flags and a schedule of requests, and `run.mjs` checks one engine run of them. `host.mjs` does both for `tts-box host`, with the packages in `sim/boxes/` installed as boxes. `drive.mjs` sends a schedule and gathers the replies for either.
@@ -58,6 +58,8 @@ The verdict on a pushed commit is measured on a hosted runner in about ten minut
 
 The simulator runs honest generated programs beside hostile neighbours and fails a seed when an honest reply differs from the reference's, when the engine exits with an error or writes to standard error, or when its peak resident memory passes 16 MiB plus three times `--total`. Run it on the debug build, whose assertions are the second check. `--seeds=<first>..<last>` picks the seeds, and a failed seed keeps its programs in the folder it prints.
 
-With `--host` the simulator runs strict askers that each own one box. An honest asker's reply holds every answer its box gave, and must equal what the same functions give in Node. A hostile box hangs, exits, floods or writes a line that is not an answer, and its asker must still get exactly one reply. A seed also fails when a box outlives the host or the host's peak resident memory passes 32 MiB.
+With `--host` the simulator runs strict askers that each own one box. An honest asker's reply holds every answer its box gave, and must equal what the same functions give in Node. A hostile box hangs, exits, floods, takes memory, fills TCP connections or writes a line that is not an answer, and its asker must still get exactly one reply. A seed also fails when a box outlives the host, when a living box is not alone in a memory group of the manifest's limit, or when the host's peak resident memory passes 32 MiB.
+
+A box runs in a memory group by default, so `cargo test` and the host simulator need a running systemd of the user and `systemd-run` on `PATH`. The host looks for that systemd under `/run/user/<uid>` when its environment names neither `XDG_RUNTIME_DIR` nor `DBUS_SESSION_BUS_ADDRESS`, and the launcher tests do the same for the scopes they start themselves. One test reads the kernel's count of ended processes for the user's scopes. Another host on the machine whose box the kernel ends at the same moment fails it.
 
 A corpus program is `corpus/<name>.ts` with its requests in `corpus/<name>.jsonl`, and follows section 7 of the contract. Add `--verbose` to `compare.mjs` to see each difference. The runtime drops work in flight at the end of its input, so piping a script into `tts run` loses replies: keep the input open, as `compare.mjs` does.

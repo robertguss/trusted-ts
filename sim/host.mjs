@@ -10,6 +10,7 @@ import { random } from "./generate.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const BOUND = 32 << 20;
 const DEADLINE = 2000;
+const MEMORY = 64 << 20;
 const ERRORS = ["box_dead", "timeout", "box_busy"];
 
 const ASKER = `type Step = { box: string; fn: string; args: (number | string)[] };
@@ -72,10 +73,10 @@ export function generate(seed) {
   const processes = [];
   const boxes = [];
   const actors = [];
-  const pair = (role, kind, count, steps) => {
+  const pair = (role, kind, count, steps, net = false) => {
     const at = processes.length + 1;
     processes.push({ name: `p${at}`, program: "asker.ts", boxes: [`b${at}`] });
-    boxes.push({ name: `b${at}`, kind });
+    boxes.push({ name: `b${at}`, kind, net });
     const send = () => ({ role, to: `p${at}`, steps: Array.from({ length: 1 + int(3) }, () => steps(`b${at}`)) });
     actors.push(Array.from({ length: count }, send));
   };
@@ -92,8 +93,8 @@ export function generate(seed) {
     });
   }
   for (let n = 0; n < int(3); n += 1) {
-    const fault = pick(["hang", "leave", "stall", "garbage", "flood"]);
-    pair("hostile", "hostile", 3 + int(20), (own) => ({ box: own, fn: fault, args: [] }));
+    const fault = pick(["hang", "leave", "stall", "garbage", "flood", "hog", "fill"]);
+    pair("hostile", "hostile", 3 + int(20), (own) => ({ box: own, fn: fault, args: [] }), fault === "fill");
   }
   const requests = [];
   while (actors.some((actor) => actor.length > 0)) {
@@ -103,7 +104,7 @@ export function generate(seed) {
     requests.push(request);
   }
   const flags = [`--fuel=${pick([17, 100, 1000, 10000])}`, `--poll-lines=${pick([1, 4, 64])}`];
-  const limits = { deadline: DEADLINE, waiting };
+  const limits = { deadline: DEADLINE, waiting, memory: MEMORY };
   return { files: [{ name: "asker.ts", text: ASKER }], flags, limits, processes, boxes, requests, window: 1 + int(Math.min(waiting, 16)) };
 }
 
@@ -140,6 +141,21 @@ async function expected(request) {
   return `{"id":${request.id},"reply":${JSON.stringify(seen)}}`;
 }
 
+function loose(pid) {
+  const read = (file) => {
+    try {
+      return readFileSync(file, "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
+  const living = () => read(`/proc/${pid}/cmdline`).includes("entry.mjs");
+  if (!living()) return false;
+  const group = join("/sys/fs/cgroup", read(`/proc/${pid}/cgroup`).slice(3));
+  const held = ["cgroup.procs", "memory.max", "memory.swap.max"].map((file) => read(join(group, file)));
+  return held.join(" ") !== `${pid} ${MEMORY} 0` && living();
+}
+
 function judge(request, reply) {
   const body = /^\{"id":(\d+),"reply":(\[.*\])\}$/.exec(reply ?? "");
   if (body === null || Number(body[1]) !== request.id) return false;
@@ -152,8 +168,8 @@ export async function simulate(seed, tool, { timeoutMs = 60000 } = {}) {
   const held = install(tool);
   const folder = mkdtempSync(join(tmpdir(), `tts-sim-host-${seed}-`));
   for (const file of plan.files) writeFileSync(join(folder, file.name), file.text);
-  const grant = { read: [], write: [], env: [], net: false };
-  const boxes = plan.boxes.map((box) => ({ name: box.name, ...held[box.kind], grant }));
+  const grant = (net) => ({ read: [], write: [], env: [], net, listen: net });
+  const boxes = plan.boxes.map((box) => ({ name: box.name, ...held[box.kind], grant: grant(box.net) }));
   const manifest = { processes: plan.processes, boxes, flags: plan.flags, limits: plan.limits };
   writeFileSync(join(folder, "manifest.json"), JSON.stringify(manifest));
 
@@ -173,6 +189,8 @@ export async function simulate(seed, tool, { timeoutMs = 60000 } = {}) {
   try {
     peak = Number(/VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${child.pid}/status`, "utf8"))[1]) * 1024;
     children = readFileSync(`/proc/${child.pid}/task/${child.pid}/children`, "utf8").trim().split(/\s+/);
+    const free = children.filter(loose);
+    if (free.length > 0) failures.push(`boxes ${free.join(" ")} are not alone in a memory group of ${MEMORY}`);
   } catch {
     failures.push("the host was gone before its memory could be read");
   }

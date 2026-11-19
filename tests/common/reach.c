@@ -5,13 +5,17 @@
 #include <linux/sched.h>
 #include <linux/seccomp.h>
 #include <mqueue.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ipc.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -21,6 +25,11 @@
 #define SOCKET_I386 359
 #define KEYCTL_GET_KEYRING_ID 0
 #define KEY_SPEC_SESSION_KEYRING -3
+#define HALF_GIB (512L << 20)
+#define THREAD (CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM)
+
+static volatile int ran;
+static char stack[1 << 16];
 
 static long modern(long number, long first, long second, long third) {
   long result = syscall(number, first, second, third, 0, 0, 0);
@@ -40,6 +49,32 @@ static void say(const char *name, long result) {
   if (name) printf("%s ", name);
   if (result < 0) printf("refused %ld\n", -result);
   else printf("ok\n");
+}
+
+static long done(int result) {
+  return result == -1 ? -errno : 0;
+}
+
+static void raise_limit(int resource) {
+  struct rlimit now;
+  getrlimit(resource, &now);
+  printf("limit %llu %llu\n", (unsigned long long)now.rlim_cur, (unsigned long long)now.rlim_max);
+  if (now.rlim_max == RLIM_INFINITY) return;
+  struct rlimit soft = {now.rlim_max + 1, now.rlim_max};
+  struct rlimit hard = {now.rlim_max + 1, now.rlim_max + 1};
+  say("soft", done(setrlimit(resource, &soft)));
+  say("hard", done(setrlimit(resource, &hard)));
+}
+
+static void map(const char *name, int kind) {
+  void *made = mmap(NULL, HALF_GIB, PROT_READ | PROT_WRITE, kind | MAP_ANONYMOUS, -1, 0);
+  say(name, made == MAP_FAILED ? -errno : 0);
+  if (made != MAP_FAILED) munmap(made, HALF_GIB);
+}
+
+static int runs(void *unused) {
+  ran = 1;
+  return 0;
 }
 
 static long child_ends(long result) {
@@ -117,6 +152,46 @@ int main(int count, char **arguments) {
     result = modern(SYS_unshare, CLONE_NEWUSER, 0, 0);
   } else if (!strcmp(reach, "setown")) {
     result = modern(SYS_fcntl, 0, F_SETOWN, parent);
+  } else if (!strcmp(reach, "address-space")) {
+    raise_limit(RLIMIT_AS);
+    map("private", MAP_PRIVATE);
+    map("shared", MAP_SHARED);
+    return 0;
+  } else if (!strcmp(reach, "descriptors")) {
+    int held = 3;
+    int pair[2];
+    raise_limit(RLIMIT_NOFILE);
+    result = 0;
+    while (held < 128 && result == 0) {
+      result = done(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+      if (result == 0) held += 2;
+    }
+    printf("held %d\n", held);
+    say("more", result);
+    return 0;
+  } else if (!strcmp(reach, "thread")) {
+    int shared = strcmp(arguments[2], "own") ? CLONE_FILES : 0;
+    result = done(clone(runs, stack + sizeof stack, THREAD | shared, NULL));
+    while (result == 0 && !ran) usleep(1000);
+  } else if (!strcmp(reach, "buffers")) {
+    int pair[2];
+    int pipes[2];
+    int size = 1 << 20;
+    int on = 1;
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    pipe(pipes);
+    say("send", done(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size)));
+    say("receive", done(setsockopt(pair[0], SOL_SOCKET, SO_RCVBUF, &size, sizeof size)));
+    say("keepalive", done(setsockopt(pair[0], SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on)));
+    say("pipe", done(fcntl(pipes[1], F_SETPIPE_SZ, size)));
+    if (count > 2) {
+      int retries = 3;
+      int made = socket(AF_INET, SOCK_STREAM, 0);
+      say("retries", done(setsockopt(made, IPPROTO_TCP, TCP_SYNCNT, &retries, sizeof retries)));
+    }
+    return 0;
+  } else if (!strcmp(reach, "dump-filter")) {
+    result = done(open("/proc/self/coredump_filter", O_WRONLY));
   } else {
     fprintf(stderr, "%s: not a reach\n", reach);
     return 2;
