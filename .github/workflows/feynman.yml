@@ -1,0 +1,30 @@
+name: feynman
+
+on:
+  push:
+    branches: [exp/feynman-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun --version
+      - run: bun add -d @leostera/feynman@0.16.0
+      - run: bunx feynman list
+      - name: The API as the package ships it
+        run: |
+          wc -l node_modules/@leostera/feynman/src/spec/dsl.ts
+          grep -n "when\|finalState\|defineVariable\|eventually\|fair" node_modules/@leostera/feynman/src/spec/dsl.ts | cut -c1-240 | head -120
+          ls node_modules/@leostera/feynman/examples | head -80
+      - name: The start as the host does it now
+        run: bunx feynman check host-start || echo "exit $?"
+      - name: The start as the host did it before
+        run: bunx feynman check host-start --without readsEachReply || echo "exit $?"
