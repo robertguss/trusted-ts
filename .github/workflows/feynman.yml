@@ -29,3 +29,5 @@ jobs:
         run: bunx feynman check ask --without deadlines --brief || echo "exit $?"
       - name: The ask where the host forgets a spoiled call
         run: bunx feynman check ask --without keepsTheAsk --only everyAskAnswered || echo "exit $?"
+      - name: The ask where the host keeps an answered call
+        run: bunx feynman check ask --without forgetsTheAnswered --only oneAnswerEach || echo "exit $?"

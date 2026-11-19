@@ -18,6 +18,9 @@ const deadlines = defineRule("deadlines", {
 const keepsTheAsk = defineRule("keepsTheAsk", {
   description: "The host keeps an ask whose line names it and holds no result, so that ending the box answers it.",
 });
+const forgetsTheAnswered = defineRule("forgetsTheAnswered", {
+  description: "The host forgets an ask once it has passed its result on.",
+});
 
 type Open = { open: Record<string, string>; alive: boolean };
 type Said = (tag: string, body: "ok" | "timeout" | "box_dead" | "box_busy") => void;
@@ -56,7 +59,7 @@ const Host = defineActor({
         const say: Said = (tag, body) => ctx.send(ctx.the(Engine), Answer, { tag, body });
         const tag = state.open[String(msg.id)];
         if (tag === undefined) return end(state, say);
-        delete state.open[String(msg.id)];
+        if (forgetsTheAnswered.on) delete state.open[String(msg.id)];
         say(tag, "ok");
       },
     },
@@ -217,6 +220,7 @@ const answersOf = (w: { the(actor: typeof Engine): { state: { asked: string[]; a
 const oneAnswerEach = defineProperty("oneAnswerEach", {
   description: "No ask gets two answers.",
   always: (w) => answersOf(w).every((got) => got.length <= 1),
+  needs: [forgetsTheAnswered],
 });
 
 const everyAskAnswered = defineProperty("everyAskAnswered", {
