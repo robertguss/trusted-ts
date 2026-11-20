@@ -1,0 +1,16 @@
+{"id":1,"op":"spawn","kind":"voting","name":"voting1"}
+{"id":2,"op":"send","to":"voting1","msg":{"kind":"tally"}}
+{"id":3,"op":"send","to":"voting1","msg":{"kind":"cast","voter":"ann","choice":"red"}}
+{"id":4,"op":"send","to":"voting1","msg":{"kind":"cast","voter":"ben","choice":"green"}}
+{"id":5,"op":"send","to":"voting1","msg":{"kind":"cast","voter":"ann","choice":"blue"}}
+{"id":6,"op":"send","to":"voting1","msg":{"kind":"cast","voter":"cat","choice":"purple"}}
+{"id":7,"op":"send","to":"voting1","msg":{"kind":"tally"}}
+{"id":8,"op":"send","to":"voting1","msg":{"kind":"cast","voter":"dan","choice":"red"}}
+{"id":9,"op":"send","to":"voting1","msg":{"kind":"cast","voter":"eve","choice":"red"}}
+{"id":10,"op":"send","to":"voting1","msg":{"kind":"status"}}
+{"id":11,"op":"send","to":"voting1","msg":{"kind":"tally"}}
+{"id":12,"op":"send","to":"voting1","msg":{"kind":"close"}}
+{"id":13,"op":"send","to":"voting1","msg":{"kind":"close"}}
+{"id":14,"op":"send","to":"voting1","msg":{"kind":"cast","voter":"fay","choice":"blue"}}
+{"id":15,"op":"send","to":"voting1","msg":{"kind":"status"}}
+{"id":16,"op":"send","to":"voting1","msg":{"kind":"tally"}}

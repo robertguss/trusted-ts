@@ -1,0 +1,19 @@
+{"id":1,"op":"spawn","kind":"kv","name":"kv1"}
+{"id":2,"op":"send","to":"kv1","msg":{"kind":"list"}}
+{"id":3,"op":"send","to":"kv1","msg":{"kind":"set","key":"user:1","value":"ada"}}
+{"id":4,"op":"send","to":"kv1","msg":{"kind":"set","key":"user:2","value":"grace"}}
+{"id":5,"op":"send","to":"kv1","msg":{"kind":"set","key":"config:debug","value":true}}
+{"id":6,"op":"send","to":"kv1","msg":{"kind":"set","key":"config:retries","value":3}}
+{"id":7,"op":"send","to":"kv1","msg":{"kind":"set","key":"config:proxy","value":null}}
+{"id":8,"op":"send","to":"kv1","msg":{"kind":"set","key":"","value":1}}
+{"id":9,"op":"send","to":"kv1","msg":{"kind":"set","key":"user:1","value":"ada lovelace"}}
+{"id":10,"op":"send","to":"kv1","msg":{"kind":"get","key":"user:1"}}
+{"id":11,"op":"send","to":"kv1","msg":{"kind":"get","key":"config:proxy"}}
+{"id":12,"op":"send","to":"kv1","msg":{"kind":"get","key":"nothing"}}
+{"id":13,"op":"send","to":"kv1","msg":{"kind":"list"}}
+{"id":14,"op":"send","to":"kv1","msg":{"kind":"list","prefix":"config:"}}
+{"id":15,"op":"send","to":"kv1","msg":{"kind":"delete","key":"user:2"}}
+{"id":16,"op":"send","to":"kv1","msg":{"kind":"delete","key":"user:2"}}
+{"id":17,"op":"send","to":"kv1","msg":{"kind":"list","prefix":"user:"}}
+{"id":18,"op":"send","to":"kv1","msg":{"kind":"clear"}}
+{"id":19,"op":"send","to":"kv1","msg":{"kind":"list"}}

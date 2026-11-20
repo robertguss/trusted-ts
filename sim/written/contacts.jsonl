@@ -1,0 +1,17 @@
+{"id":1,"op":"spawn","kind":"contacts","name":"contacts1"}
+{"id":2,"op":"send","to":"contacts1","msg":{"kind":"all"}}
+{"id":3,"op":"send","to":"contacts1","msg":{"kind":"add","name":"Ada Lovelace","email":"ada@example.com"}}
+{"id":4,"op":"send","to":"contacts1","msg":{"kind":"add","name":"Alan Turing","phone":"555-0101"}}
+{"id":5,"op":"send","to":"contacts1","msg":{"kind":"add","name":"Ada L.","phone":"555-0199","email":"ada@example.com"}}
+{"id":6,"op":"send","to":"contacts1","msg":{"kind":"add","name":"Grace Hopper"}}
+{"id":7,"op":"send","to":"contacts1","msg":{"kind":"add","name":""}}
+{"id":8,"op":"send","to":"contacts1","msg":{"kind":"update","id":2,"email":"alan@example.org"}}
+{"id":9,"op":"send","to":"contacts1","msg":{"kind":"update","id":4,"phone":"555-0300","email":"grace@example.net"}}
+{"id":10,"op":"send","to":"contacts1","msg":{"kind":"update","id":4}}
+{"id":11,"op":"send","to":"contacts1","msg":{"kind":"update","id":77,"phone":"1"}}
+{"id":12,"op":"send","to":"contacts1","msg":{"kind":"lookup","term":"A"}}
+{"id":13,"op":"send","to":"contacts1","msg":{"kind":"lookup","term":"555-01"}}
+{"id":14,"op":"send","to":"contacts1","msg":{"kind":"lookup","term":"zzz"}}
+{"id":15,"op":"send","to":"contacts1","msg":{"kind":"dedupe"}}
+{"id":16,"op":"send","to":"contacts1","msg":{"kind":"dedupe"}}
+{"id":17,"op":"send","to":"contacts1","msg":{"kind":"all"}}

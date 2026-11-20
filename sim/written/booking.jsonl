@@ -1,0 +1,17 @@
+{"id":1,"op":"spawn","kind":"booking","name":"booking1"}
+{"id":2,"op":"send","to":"booking1","msg":{"kind":"schedule"}}
+{"id":3,"op":"send","to":"booking1","msg":{"kind":"book","room":"A","start":9,"end":11,"who":"ann"}}
+{"id":4,"op":"send","to":"booking1","msg":{"kind":"book","room":"A","start":11,"end":12,"who":"bob"}}
+{"id":5,"op":"send","to":"booking1","msg":{"kind":"book","room":"A","start":10,"end":13,"who":"cy"}}
+{"id":6,"op":"send","to":"booking1","msg":{"kind":"book","room":"B","start":10,"end":13,"who":"cy"}}
+{"id":7,"op":"send","to":"booking1","msg":{"kind":"book","room":"B","start":14,"end":14,"who":"dee"}}
+{"id":8,"op":"send","to":"booking1","msg":{"kind":"book","room":"B","start":9.5,"end":10,"who":"dee"}}
+{"id":9,"op":"send","to":"booking1","msg":{"kind":"book","room":"B","start":20,"end":26,"who":"dee"}}
+{"id":10,"op":"send","to":"booking1","msg":{"kind":"conflicts","room":"A","start":8,"end":12}}
+{"id":11,"op":"send","to":"booking1","msg":{"kind":"conflicts","room":"A","start":12,"end":14}}
+{"id":12,"op":"send","to":"booking1","msg":{"kind":"schedule","room":"A"}}
+{"id":13,"op":"send","to":"booking1","msg":{"kind":"cancel","id":1,"who":"bob"}}
+{"id":14,"op":"send","to":"booking1","msg":{"kind":"cancel","id":1,"who":"ann"}}
+{"id":15,"op":"send","to":"booking1","msg":{"kind":"cancel","id":1,"who":"ann"}}
+{"id":16,"op":"send","to":"booking1","msg":{"kind":"book","room":"A","start":10,"end":13,"who":"cy"}}
+{"id":17,"op":"send","to":"booking1","msg":{"kind":"schedule"}}

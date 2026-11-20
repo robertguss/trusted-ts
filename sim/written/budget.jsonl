@@ -1,0 +1,16 @@
+{"id":1,"op":"spawn","kind":"budget","name":"budget1"}
+{"id":2,"op":"send","to":"budget1","msg":{"kind":"summary"}}
+{"id":3,"op":"send","to":"budget1","msg":{"kind":"record","category":"food","amount":45.5}}
+{"id":4,"op":"send","to":"budget1","msg":{"kind":"record","category":"rent","amount":1200}}
+{"id":5,"op":"send","to":"budget1","msg":{"kind":"record","category":"food","amount":-3}}
+{"id":6,"op":"send","to":"budget1","msg":{"kind":"cap","category":"food","limit":100}}
+{"id":7,"op":"send","to":"budget1","msg":{"kind":"cap","category":"fun","limit":0}}
+{"id":8,"op":"send","to":"budget1","msg":{"kind":"record","category":"food","amount":30}}
+{"id":9,"op":"send","to":"budget1","msg":{"kind":"record","category":"food","amount":40}}
+{"id":10,"op":"send","to":"budget1","msg":{"kind":"record","category":"rent","amount":0}}
+{"id":11,"op":"send","to":"budget1","msg":{"kind":"summary"}}
+{"id":12,"op":"send","to":"budget1","msg":{"kind":"uncap","category":"food"}}
+{"id":13,"op":"send","to":"budget1","msg":{"kind":"record","category":"food","amount":10}}
+{"id":14,"op":"send","to":"budget1","msg":{"kind":"cap","category":"travel","limit":500}}
+{"id":15,"op":"send","to":"budget1","msg":{"kind":"record","category":"travel","amount":250}}
+{"id":16,"op":"send","to":"budget1","msg":{"kind":"summary"}}

@@ -1,0 +1,17 @@
+{"id":1,"op":"spawn","kind":"todo","name":"todo1"}
+{"id":2,"op":"send","to":"todo1","msg":{"kind":"list"}}
+{"id":3,"op":"send","to":"todo1","msg":{"kind":"add","title":"write report"}}
+{"id":4,"op":"send","to":"todo1","msg":{"kind":"add","title":"buy milk"}}
+{"id":5,"op":"send","to":"todo1","msg":{"kind":"add","title":"call the bank"}}
+{"id":6,"op":"send","to":"todo1","msg":{"kind":"add","title":""}}
+{"id":7,"op":"send","to":"todo1","msg":{"kind":"toggle","id":2}}
+{"id":8,"op":"send","to":"todo1","msg":{"kind":"toggle","id":99}}
+{"id":9,"op":"send","to":"todo1","msg":{"kind":"edit","id":1,"title":"write quarterly report"}}
+{"id":10,"op":"send","to":"todo1","msg":{"kind":"edit","id":3,"title":""}}
+{"id":11,"op":"send","to":"todo1","msg":{"kind":"list","status":"open"}}
+{"id":12,"op":"send","to":"todo1","msg":{"kind":"list","status":"done"}}
+{"id":13,"op":"send","to":"todo1","msg":{"kind":"delete","id":1}}
+{"id":14,"op":"send","to":"todo1","msg":{"kind":"delete","id":1}}
+{"id":15,"op":"send","to":"todo1","msg":{"kind":"toggle","id":2}}
+{"id":16,"op":"send","to":"todo1","msg":{"kind":"add","title":"water plants"}}
+{"id":17,"op":"send","to":"todo1","msg":{"kind":"list","status":"all"}}

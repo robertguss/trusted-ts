@@ -1,0 +1,19 @@
+{"id":1,"op":"spawn","kind":"workflow","name":"workflow1"}
+{"id":2,"op":"send","to":"workflow1","msg":{"kind":"show","id":100}}
+{"id":3,"op":"send","to":"workflow1","msg":{"kind":"create","title":"Fix login redirect"}}
+{"id":4,"op":"send","to":"workflow1","msg":{"kind":"create","title":""}}
+{"id":5,"op":"send","to":"workflow1","msg":{"kind":"create","title":"Update docs"}}
+{"id":6,"op":"send","to":"workflow1","msg":{"kind":"transition","id":100,"to":"in_progress"}}
+{"id":7,"op":"send","to":"workflow1","msg":{"kind":"assign","id":100,"user":"ada"}}
+{"id":8,"op":"send","to":"workflow1","msg":{"kind":"transition","id":100,"to":"in_progress"}}
+{"id":9,"op":"send","to":"workflow1","msg":{"kind":"transition","id":100,"to":"done"}}
+{"id":10,"op":"send","to":"workflow1","msg":{"kind":"comment","id":100,"author":"ada","text":"Reproduced on staging"}}
+{"id":11,"op":"send","to":"workflow1","msg":{"kind":"comment","id":100,"author":"bob","text":""}}
+{"id":12,"op":"send","to":"workflow1","msg":{"kind":"transition","id":100,"to":"review"}}
+{"id":13,"op":"send","to":"workflow1","msg":{"kind":"transition","id":100,"to":"in_progress"}}
+{"id":14,"op":"send","to":"workflow1","msg":{"kind":"transition","id":100,"to":"review"}}
+{"id":15,"op":"send","to":"workflow1","msg":{"kind":"transition","id":100,"to":"done"}}
+{"id":16,"op":"send","to":"workflow1","msg":{"kind":"transition","id":101,"to":"closed"}}
+{"id":17,"op":"send","to":"workflow1","msg":{"kind":"assign","id":101,"user":"bob"}}
+{"id":18,"op":"send","to":"workflow1","msg":{"kind":"comment","id":999,"author":"bob","text":"hello"}}
+{"id":19,"op":"send","to":"workflow1","msg":{"kind":"show","id":100}}
