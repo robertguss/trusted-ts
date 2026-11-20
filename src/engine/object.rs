@@ -181,7 +181,13 @@ impl Region {
         self.set(self.buffer(array) + 1 + at, item.bits());
     }
 
-    pub fn push(&mut self, meter: &mut Meter, array: Value, item: Value) -> Result<usize, End> {
+    pub fn push(
+        &mut self,
+        meter: &mut Meter,
+        array: Value,
+        item: Value,
+        fuel: &mut i64,
+    ) -> Result<usize, End> {
         let at = array.index();
         let len = self.array_len(array);
         let room = high(self.get(at + 1));
@@ -197,6 +203,7 @@ impl Region {
             self.words_mut(0, to + 1 + grown)
                 .copy_within(from..from + len, to + 1);
             self.set(at + 1, pair(to, grown));
+            *fuel -= len as i64 / 2;
         }
         self.set(at, header(ARR, len + 1));
         self.set_item(array, len, item);

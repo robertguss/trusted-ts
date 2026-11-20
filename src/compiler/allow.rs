@@ -51,6 +51,135 @@ pub fn refuse_operator<T>(span: Span, operator: &str) -> Allowed<T> {
     refuse(span, format!("the operator {operator} is not allowed"))
 }
 
+pub const MAX_NESTING: usize = 256;
+const MAX_STEPS: usize = 512;
+
+pub fn too_deep<T>(at: usize) -> Allowed<T> {
+    refuse(Span::empty(at as u32), "the program is nested too deeply")
+}
+
+fn next_char(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+pub fn nesting(source: &str) -> Allowed<()> {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut brackets = 0usize;
+    let mut steps = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => i += 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i = next_char(bytes, i);
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        i += 2;
+                        break;
+                    }
+                    i = next_char(bytes, i);
+                }
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i = next_char(bytes, i);
+                        }
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i = next_char(bytes, i);
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i = next_char(bytes, i);
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                        brackets += 1;
+                        steps += 1;
+                        if brackets > MAX_NESTING || steps > MAX_STEPS {
+                            return too_deep(i + 1);
+                        }
+                        i += 2;
+                        break;
+                    }
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        break;
+                    }
+                    i = next_char(bytes, i);
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                brackets += 1;
+                steps = if bytes[i] == b'{' { 0 } else { steps + 1 };
+                if brackets > MAX_NESTING || steps > MAX_STEPS {
+                    return too_deep(i);
+                }
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                brackets = brackets.saturating_sub(1);
+                if bytes[i] == b'}' {
+                    steps = 0;
+                }
+                i += 1;
+            }
+            b';' | b',' => {
+                steps = 0;
+                i += 1;
+            }
+            b if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 => {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return too_deep(i);
+                }
+                i = next_char(bytes, i);
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || bytes[i] == b'$'
+                        || bytes[i] >= 0x80)
+                {
+                    i = next_char(bytes, i);
+                }
+            }
+            _ => {
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return too_deep(i);
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 const REFUSED_PROPERTIES: &[&str] = &[
     "__defineGetter__",
     "__defineSetter__",
@@ -172,12 +301,27 @@ pub fn annotation(
     annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
+    annotation_at(annotation, aliases, 0)
+}
+
+fn annotation_at(
+    annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
+    aliases: &HashSet<&str>,
+    depth: usize,
+) -> Allowed<()> {
     annotation.as_ref().map_or(Ok(()), |annotation| {
-        type_of(&annotation.type_annotation, aliases)
+        type_at(&annotation.type_annotation, aliases, depth)
     })
 }
 
 pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
+    type_at(ty, aliases, 0)
+}
+
+fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
+    if depth > MAX_NESTING {
+        return too_deep(ty.span().start as usize);
+    }
     match ty {
         TSType::TSNumberKeyword(_)
         | TSType::TSStringKeyword(_)
@@ -216,7 +360,7 @@ pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
         TSType::TSUnionType(union) => union
             .types
             .iter()
-            .try_for_each(|member| type_of(member, aliases)),
+            .try_for_each(|member| type_at(member, aliases, depth + 1)),
         TSType::TSTypeLiteral(literal) => {
             literal.members.iter().try_for_each(|member| match member {
                 TSSignature::TSPropertySignature(property)
@@ -224,7 +368,7 @@ pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
                         && !property.readonly
                         && matches!(property.key, PropertyKey::StaticIdentifier(_)) =>
                 {
-                    annotation(&property.type_annotation, aliases)
+                    annotation_at(&property.type_annotation, aliases, depth + 1)
                 }
                 other => refuse(
                     other.span(),
@@ -232,7 +376,7 @@ pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
                 ),
             })
         }
-        TSType::TSArrayType(array) => type_of(&array.element_type, aliases),
+        TSType::TSArrayType(array) => type_at(&array.element_type, aliases, depth + 1),
         TSType::TSTupleType(tuple) => {
             tuple
                 .element_types
@@ -244,10 +388,10 @@ pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
                         element.span(),
                         "only plain elements are allowed in a tuple type",
                     ),
-                    plain => type_of(plain.to_ts_type(), aliases),
+                    plain => type_at(plain.to_ts_type(), aliases, depth + 1),
                 })
         }
-        TSType::TSParenthesizedType(inner) => type_of(&inner.type_annotation, aliases),
+        TSType::TSParenthesizedType(inner) => type_at(&inner.type_annotation, aliases, depth + 1),
         other => refuse_kind(other),
     }
 }

@@ -18,6 +18,9 @@ pub struct Context<'a, 'n> {
     pub aliases: HashSet<&'a str>,
     pub names: &'n mut Names,
     pub program: Program,
+    pub numbers: HashMap<u64, u32>,
+    pub texts: HashMap<Box<[u16]>, u32>,
+    pub shapes: HashMap<Box<[u32]>, u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +43,7 @@ struct Emitter<'a, 'c, 'n> {
     most_slots: u32,
     depth: u32,
     most_depth: u32,
+    nesting: usize,
 }
 
 pub fn function<'a>(
@@ -58,6 +62,7 @@ pub fn function<'a>(
         most_slots: 0,
         depth: 0,
         most_depth: 0,
+        nesting: 0,
     };
     for name in &params {
         emitter.declare(name, false);
@@ -171,6 +176,16 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn statement(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
+        if self.nesting >= allow::MAX_NESTING {
+            return allow::too_deep(statement.span().start as usize);
+        }
+        self.nesting += 1;
+        let result = self.statement_inner(statement);
+        self.nesting -= 1;
+        result
+    }
+
+    fn statement_inner(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
         match statement {
             Statement::VariableDeclaration(declaration) => self.declaration(declaration)?,
             Statement::ExpressionStatement(statement) => match &statement.expression {
@@ -393,17 +408,42 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn expression(&mut self, expression: &'a Expression<'a>) -> Allowed<()> {
+        if self.nesting >= allow::MAX_NESTING {
+            return allow::too_deep(expression.span().start as usize);
+        }
+        self.nesting += 1;
+        let result = self.expression_inner(expression);
+        self.nesting -= 1;
+        result
+    }
+
+    fn expression_inner(&mut self, expression: &'a Expression<'a>) -> Allowed<()> {
         match expression {
             Expression::NumericLiteral(literal) => {
-                self.context.program.numbers.push(allow::number(literal)?);
-                self.emit(Op::Number(self.context.program.numbers.len() as u32 - 1));
+                let value = allow::number(literal)?;
+                let at = *self
+                    .context
+                    .numbers
+                    .entry(value.to_bits())
+                    .or_insert_with(|| {
+                        let at = self.context.program.numbers.len() as u32;
+                        self.context.program.numbers.push(value);
+                        at
+                    });
+                self.emit(Op::Number(at));
             }
             Expression::StringLiteral(literal) => {
-                self.context
-                    .program
-                    .texts
-                    .push(literal.value.encode_utf16().collect());
-                self.emit(Op::Text(self.context.program.texts.len() as u32 - 1));
+                let units: Box<[u16]> = literal.value.encode_utf16().collect();
+                let at = match self.context.texts.get(&units) {
+                    Some(&at) => at,
+                    None => {
+                        let at = self.context.program.texts.len() as u32;
+                        self.context.program.texts.push(units.clone());
+                        self.context.texts.insert(units, at);
+                        at
+                    }
+                };
+                self.emit(Op::Text(at));
             }
             Expression::BooleanLiteral(literal) => {
                 self.emit(if literal.value { Op::True } else { Op::False })
@@ -421,8 +461,17 @@ impl<'a> Emitter<'a, '_, '_> {
                     keys.push(key);
                     self.expression(value)?;
                 }
-                self.context.program.shapes.push(keys.into());
-                self.emit(Op::Object(self.context.program.shapes.len() as u32 - 1));
+                let shape: Box<[u32]> = keys.into();
+                let at = match self.context.shapes.get(&shape) {
+                    Some(&at) => at,
+                    None => {
+                        let at = self.context.program.shapes.len() as u32;
+                        self.context.program.shapes.push(shape.clone());
+                        self.context.shapes.insert(shape, at);
+                        at
+                    }
+                };
+                self.emit(Op::Object(at));
             }
             Expression::ArrayExpression(array) => {
                 for element in &array.elements {

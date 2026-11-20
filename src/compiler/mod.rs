@@ -41,6 +41,7 @@ pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
 }
 
 fn parse(source: &str, names: &mut Names) -> Allowed<Program> {
+    allow::nesting(source)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
     match parsed.diagnostics.errors().next() {
@@ -81,6 +82,9 @@ fn translate<'a>(
         aliases: HashSet::new(),
         names,
         program: Program::default(),
+        numbers: HashMap::new(),
+        texts: HashMap::new(),
+        shapes: HashMap::new(),
     };
     let mut alias_defs: HashMap<&str, Option<&TSType>> = HashMap::new();
     for statement in &program.body {
@@ -189,6 +193,18 @@ fn starting_state<'a>(
 }
 
 fn constant(expression: &Expression, image: &mut Image, names: &mut Names) -> Allowed<Value> {
+    constant_at(expression, image, names, 0)
+}
+
+fn constant_at(
+    expression: &Expression,
+    image: &mut Image,
+    names: &mut Names,
+    depth: usize,
+) -> Allowed<Value> {
+    if depth > allow::MAX_NESTING {
+        return allow::too_deep(expression.span().start as usize);
+    }
     Ok(match expression {
         Expression::NumericLiteral(literal) => Value::number(allow::number(literal)?),
         Expression::StringLiteral(literal) => {
@@ -211,7 +227,7 @@ fn constant(expression: &Expression, image: &mut Image, names: &mut Names) -> Al
                 if entries.iter().any(|entry| entry.0 == key) {
                     return refuse(span, format!("the key {name} is repeated"));
                 }
-                entries.push((key, constant(value, image, names)?));
+                entries.push((key, constant_at(value, image, names, depth + 1)?));
             }
             image.object(entries.into_iter())
         }
@@ -219,7 +235,7 @@ fn constant(expression: &Expression, image: &mut Image, names: &mut Names) -> Al
             let mut items = Vec::new();
             for element in &array.elements {
                 match element.as_expression() {
-                    Some(item) => items.push(constant(item, image, names)?),
+                    Some(item) => items.push(constant_at(item, image, names, depth + 1)?),
                     None => {
                         return refuse(element.span(), "the starting state must be constant data");
                     }

@@ -141,7 +141,7 @@ pub fn build<'a>(
         types: Vec::new(),
         ready: HashMap::new(),
     };
-    let root = builder.prepare(&annotation.type_annotation)?;
+    let root = builder.prepare(&annotation.type_annotation, 0)?;
     Ok(MessageType {
         root,
         types: builder.types,
@@ -265,14 +265,18 @@ impl<'a> Builder<'a, '_> {
         seen: &mut HashSet<&'a str>,
         path: &mut Vec<&'a str>,
         out: &mut Vec<&'a TSType<'a>>,
+        depth: usize,
     ) -> Allowed<()> {
+        if depth > allow::MAX_NESTING {
+            return allow::too_deep(ty.span().start as usize);
+        }
         match ty {
             TSType::TSParenthesizedType(inner) => {
-                self.flatten(&inner.type_annotation, seen, path, out)
+                self.flatten(&inner.type_annotation, seen, path, out, depth + 1)
             }
             TSType::TSUnionType(union) => {
                 for member in &union.types {
-                    self.flatten(member, seen, path, out)?;
+                    self.flatten(member, seen, path, out, depth + 1)?;
                 }
                 Ok(())
             }
@@ -294,7 +298,7 @@ impl<'a> Builder<'a, '_> {
                     return refuse(id.span, format!("the type {name} is declared twice"));
                 };
                 path.push(name);
-                let result = self.flatten(target, seen, path, out);
+                let result = self.flatten(target, seen, path, out, depth + 1);
                 path.pop();
                 result
             }
@@ -305,9 +309,15 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
-    fn literals_of(&self, ty: &'a TSType<'a>) -> Allowed<Option<Vec<Literal>>> {
+    fn literals_of(&self, ty: &'a TSType<'a>, depth: usize) -> Allowed<Option<Vec<Literal>>> {
         let mut flat = Vec::new();
-        self.flatten(ty, &mut HashSet::new(), &mut Vec::new(), &mut flat)?;
+        self.flatten(
+            ty,
+            &mut HashSet::new(),
+            &mut Vec::new(),
+            &mut flat,
+            depth + 1,
+        )?;
         let mut values = Vec::new();
         for member in flat {
             match member {
@@ -323,7 +333,7 @@ impl<'a> Builder<'a, '_> {
         Ok(Some(values))
     }
 
-    fn member_info(&self, ty: &'a TSType<'a>) -> Allowed<MemberInfo<'a>> {
+    fn member_info(&self, ty: &'a TSType<'a>, depth: usize) -> Allowed<MemberInfo<'a>> {
         match ty {
             TSType::TSNumberKeyword(_)
             | TSType::TSStringKeyword(_)
@@ -340,7 +350,7 @@ impl<'a> Builder<'a, '_> {
                     let literals = if optional {
                         None
                     } else {
-                        self.literals_of(field_ty)?
+                        self.literals_of(field_ty, depth + 1)?
                     };
                     props.push(Prop {
                         name,
@@ -354,7 +364,7 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
-    fn build_single(&mut self, ty: &'a TSType<'a>) -> Allowed<Type> {
+    fn build_single(&mut self, ty: &'a TSType<'a>, depth: usize) -> Allowed<Type> {
         Ok(match ty {
             TSType::TSNumberKeyword(_) => Type::Number,
             TSType::TSStringKeyword(_) => Type::String,
@@ -362,7 +372,9 @@ impl<'a> Builder<'a, '_> {
             TSType::TSNullKeyword(_) => Type::Null,
             TSType::TSUndefinedKeyword(_) => Type::Undefined,
             TSType::TSLiteralType(literal) => Type::Literal(literal_of(&literal.literal)?),
-            TSType::TSArrayType(array) => Type::Array(self.prepare(&array.element_type)?),
+            TSType::TSArrayType(array) => {
+                Type::Array(self.prepare(&array.element_type, depth + 1)?)
+            }
             TSType::TSTupleType(tuple) => {
                 let mut elements = Vec::with_capacity(tuple.element_types.len());
                 for element in &tuple.element_types {
@@ -375,7 +387,7 @@ impl<'a> Builder<'a, '_> {
                                 "only plain elements are allowed in a tuple type",
                             );
                         }
-                        plain => elements.push(self.prepare(plain.to_ts_type())?),
+                        plain => elements.push(self.prepare(plain.to_ts_type(), depth + 1)?),
                     }
                 }
                 Type::Tuple(elements.into_boxed_slice())
@@ -387,7 +399,7 @@ impl<'a> Builder<'a, '_> {
                 let mut required = 0;
                 for (index, (name, optional, field_ty)) in raw.into_iter().enumerate() {
                     let key = self.names.intern_str(name);
-                    let ty = self.prepare(field_ty)?;
+                    let ty = self.prepare(field_ty, depth + 1)?;
                     if !optional {
                         required += 1;
                     }
@@ -405,13 +417,16 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
-    fn prepare(&mut self, ty: &'a TSType<'a>) -> Allowed<u32> {
+    fn prepare(&mut self, ty: &'a TSType<'a>, depth: usize) -> Allowed<u32> {
+        if depth > allow::MAX_NESTING {
+            return allow::too_deep(ty.span().start as usize);
+        }
         let key = self.unwrap_key(ty) as *const TSType<'a> as usize;
         if let Some(&id) = self.ready.get(&key) {
             return Ok(id);
         }
         let mut list = Vec::new();
-        self.flatten(ty, &mut HashSet::new(), &mut Vec::new(), &mut list)?;
+        self.flatten(ty, &mut HashSet::new(), &mut Vec::new(), &mut list, depth)?;
         if let [only] = list.as_slice() {
             let only_key = *only as *const TSType<'a> as usize;
             if let Some(&id) = self.ready.get(&only_key) {
@@ -421,13 +436,13 @@ impl<'a> Builder<'a, '_> {
             let id = self.reserve();
             self.ready.insert(key, id);
             self.ready.insert(only_key, id);
-            let built = self.build_single(only)?;
+            let built = self.build_single(only, depth + 1)?;
             self.types[id as usize] = built;
             return Ok(id);
         }
         let mut infos = Vec::with_capacity(list.len());
         for &member in &list {
-            infos.push(self.member_info(member)?);
+            infos.push(self.member_info(member, depth + 1)?);
         }
         for i in 0..infos.len() {
             for j in (i + 1)..infos.len() {
@@ -467,7 +482,7 @@ impl<'a> Builder<'a, '_> {
                     }
                 }
             }
-            let member_ty = self.prepare(member)?;
+            let member_ty = self.prepare(member, depth + 1)?;
             members.push(Member {
                 ty: member_ty,
                 tags: tags.into_boxed_slice(),
