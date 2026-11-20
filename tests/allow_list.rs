@@ -54,7 +54,7 @@ fn outcome(source: &str) -> String {
 
 fn in_handler(statements: &str) -> String {
     outcome(&format!(
-        "export const start = 0;\nexport function handle(state, msg) {{\n{statements}\n  return [state, msg];\n}}\n"
+        "export const start = 0;\nexport function handle(state, msg: number) {{\n{statements}\n  return [state, msg];\n}}\n"
     ))
 }
 
@@ -166,7 +166,7 @@ fn refused_constructs_are_named_with_their_position() {
 
 #[test]
 fn top_level_rules_are_enforced() {
-    let handle = "export function handle(state, msg) { return [state, msg]; }";
+    let handle = "export function handle(state, msg: number) { return [state, msg]; }";
     let table = [
         (
             format!("let x = 1;\nexport const start = 0;\n{handle}"),
@@ -230,8 +230,7 @@ fn top_level_rules_are_enforced() {
 
 #[test]
 fn the_starting_state_must_be_constant_data() {
-    let handle =
-        "export function handle(state, msg) { return [state, msg]; }\nfunction f() { return 1; }";
+    let handle = "export function handle(state, msg: number) { return [state, msg]; }\nfunction f() { return 1; }";
     let with = |start: &str| outcome(&format!("export const start = {start};\n{handle}"));
     assert_eq!(
         with(
@@ -257,5 +256,95 @@ fn the_starting_state_must_be_constant_data() {
             refusal.starts_with("1:") && refusal.ends_with(message),
             "{start} gave {refusal}"
         );
+    }
+}
+
+#[test]
+fn message_type_rules_are_enforced() {
+    let with = |aliases: &str, ty: &str| {
+        outcome(&format!(
+            "{aliases}export const start = 0;\nexport function handle(state: number, msg: {ty}) {{ return [state, msg]; }}\n"
+        ))
+    };
+
+    // AE12: missing message parameter or missing type on it
+    let missing_param =
+        outcome("export const start = 0;\nexport function handle(state) { return [state, 0]; }\n");
+    assert!(
+        missing_param.contains("handle has no parameter for the message"),
+        "{missing_param}"
+    );
+    let untyped_param = outcome(
+        "export const start = 0;\nexport function handle(state, payload) { return [state, payload]; }\n",
+    );
+    assert!(
+        untyped_param.contains("payload") && untyped_param.contains("no type"),
+        "{untyped_param}"
+    );
+
+    // AE13 and non-apart unions
+    let ae13 = with("", "{ a: number[] } | { a: string[] }");
+    assert!(
+        ae13.contains("{ a: number[] }") && ae13.contains("{ a: string[] }"),
+        "{ae13}"
+    );
+    for (aliases, ty, expected) in [
+        ("", "number[] | string[]", "number[]"),
+        ("", "number[] | [number]", "number[]"),
+        ("", "[number] | [string]", "[number]"),
+        ("", "{ a?: number } | { b?: number }", "{ a?: number }"),
+        (
+            "",
+            "{ a: number; b?: string } | { a: number }",
+            "{ a: number }",
+        ),
+        ("", "{ a: 'x' } | { a?: 'y' }", "{ a: 'x' }"),
+        (
+            "type A = { x: number };\ntype B = { x: string };\n",
+            "A | B",
+            "{ x: number }",
+        ),
+        (
+            "type A = B | number;\ntype B = A;\n",
+            "A",
+            "the type A stands for itself",
+        ),
+        (
+            "type A = number;\ntype A = string;\n",
+            "{ a: A }",
+            "the type A is declared twice",
+        ),
+        (
+            "",
+            "{ a: number; a: string }[]",
+            "the key a is declared twice",
+        ),
+        ("", "[{ a }]", "the key a has no type"),
+    ] {
+        let got = with(aliases, ty);
+        assert!(got.contains(expected), "{aliases}{ty} gave {got}");
+    }
+
+    // Accepted forms
+    let envelopes = r#"
+type In =
+  | { from: "caller"; msg: number }
+  | { from: "box"; tag: number; ok: number }
+  | { from: "box"; tag: number; error: string; code?: string; text?: string };
+"#;
+    let chain_40: String = std::iter::once("type T0 = number;\n".to_string())
+        .chain((1..=40).map(|n| format!("type T{n} = T{} | T{};\n", n - 1, n - 1)))
+        .collect();
+    let unreached = "type Dup = number;\ntype Dup = string;\ntype BadKey = { a: number; a: string };\ntype NoType = { a };\nfunction helper(x: { a: number[] } | { a: string[] }) { return x; }\n";
+    for (aliases, ty) in [
+        ("", "[number] | [number, number]"),
+        ("", r#"{ kind: "add"; n: number } | { kind: "list" }"#),
+        (envelopes, "In"),
+        ("type Loop = { next: Loop | null };\n", "Loop"),
+        (&chain_40, "T40"),
+        ("", r#"{ t: null; a: number } | { t: "x"; a: string }"#),
+        (unreached, "number"),
+    ] {
+        assert_eq!(with(aliases, ty), "compiled", "{aliases}{ty}");
     }
 }

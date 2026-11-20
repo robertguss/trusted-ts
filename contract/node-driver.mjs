@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { messageType, misfit } from "./fits.mjs";
 
 const files = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
 const kinds = new Map();
@@ -23,7 +25,11 @@ for (const file of files) {
   }
   if (!("start" in module)) refuse(`${file}: missing export: start`);
   if (typeof module.handle !== "function") refuse(`${file}: missing export: handle`);
-  kinds.set(kind, module);
+  try {
+    kinds.set(kind, { module, type: messageType(readFileSync(file, "utf8")) });
+  } catch (error) {
+    refuse(`${file}: ${error.message}`);
+  }
 }
 
 function fail(id, error) {
@@ -40,9 +46,10 @@ function spawn(request) {
   if (cap !== undefined && !(Number.isInteger(cap) && cap >= 1)) return fail(id, "bad_request");
   if (!kinds.has(kind)) return fail(id, "unknown_kind");
   if (processes.has(name)) return fail(id, "name_taken");
-  const module = kinds.get(kind);
+  const { module, type } = kinds.get(kind);
   processes.set(name, {
     handle: module.handle,
+    type,
     state: structuredClone(module.start),
     reason: null,
     handled: 0,
@@ -56,6 +63,8 @@ function send(request) {
   const target = processes.get(to);
   if (target === undefined) return fail(id, "unknown_name");
   if (target.reason !== null) return ended(id, target.reason);
+  const at = misfit(target.type, request.msg);
+  if (at !== undefined) return JSON.stringify({ id, error: "bad_message", at });
   let result;
   try {
     result = target.handle(target.state, request.msg);

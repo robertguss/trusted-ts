@@ -25,6 +25,11 @@ struct Chain {
     process: usize,
 }
 
+struct Sent {
+    chain: Chain,
+    from_box: Option<String>,
+}
+
 struct Ask {
     chain: Chain,
     tag: String,
@@ -46,7 +51,7 @@ struct Host {
     input: Writer,
     output: Lines,
     boxes: Vec<Held>,
-    chains: HashMap<u64, Chain>,
+    chains: HashMap<u64, Sent>,
     next: u64,
 }
 
@@ -98,14 +103,23 @@ impl Host {
 
     fn gone(&mut self) -> ! {
         let asks = self.boxes.iter_mut().flat_map(|held| held.open.values());
-        let callers = self.chains.values().chain(asks.map(|ask| &ask.chain));
+        let callers = self
+            .chains
+            .values()
+            .map(|sent| &sent.chain)
+            .chain(asks.map(|ask| &ask.chain));
         for chain in callers {
             fail(chain.caller, "engine_gone");
         }
         self.finish(1);
     }
 
-    fn send(&mut self, chain: Chain, envelope: &str) -> Result<(), Chain> {
+    fn send(
+        &mut self,
+        chain: Chain,
+        envelope: &str,
+        from_box: Option<String>,
+    ) -> Result<(), Chain> {
         let line = format!(
             r#"{{"id":{},"op":"send","to":{},"msg":{envelope}}}"#,
             self.next,
@@ -114,21 +128,22 @@ impl Host {
         if line.len() > self.manifest.line || !fits(&line, self.manifest.depth) {
             return Err(chain);
         }
-        self.chains.insert(self.next, chain);
+        self.chains.insert(self.next, Sent { chain, from_box });
         self.next += 1;
         self.input.push(&line);
         Ok(())
     }
 
     fn deliver(&mut self, chain: Chain, envelope: &str) {
-        if let Err(chain) = self.send(chain, envelope) {
+        if let Err(chain) = self.send(chain, envelope, None) {
             fail(chain.caller, "too_large");
         }
     }
 
-    fn answer(&mut self, chain: Chain, tag: &str, body: &str) {
+    fn answer(&mut self, chain: Chain, tag: &str, body: &str, from_box: bool) {
         let envelope = |body: &str| format!(r#"{{"from":"box","tag":{tag},{body}}}"#);
-        if let Err(chain) = self.send(chain, &envelope(body)) {
+        let from_box = from_box.then(|| tag.to_string());
+        if let Err(chain) = self.send(chain, &envelope(body), from_box) {
             self.deliver(chain, &envelope(r#""error":"too_large""#));
         }
     }
@@ -138,7 +153,7 @@ impl Host {
         held.alive = false;
         let _ = held.child.kill();
         for ask in std::mem::take(&mut held.open).into_values() {
-            self.answer(ask.chain, &ask.tag, r#""error":"box_dead""#);
+            self.answer(ask.chain, &ask.tag, r#""error":"box_dead""#, false);
         }
     }
 
@@ -153,7 +168,7 @@ impl Host {
                 .collect();
             for id in &late {
                 let ask = self.boxes[index].open.remove(id).unwrap();
-                self.answer(ask.chain, &ask.tag, r#""error":"timeout""#);
+                self.answer(ask.chain, &ask.tag, r#""error":"timeout""#, false);
             }
             if !late.is_empty() {
                 self.kill(index);
@@ -188,14 +203,14 @@ impl Host {
             .iter()
             .find(|index| self.manifest.boxes[**index].name == name);
         let Some(&index) = found else {
-            return self.answer(chain, tag.raw, r#""error":"no_box""#);
+            return self.answer(chain, tag.raw, r#""error":"no_box""#, false);
         };
         let held = &mut self.boxes[index];
         if !held.alive {
-            return self.answer(chain, tag.raw, r#""error":"box_dead""#);
+            return self.answer(chain, tag.raw, r#""error":"box_dead""#, false);
         }
         if held.open.len() >= self.manifest.waiting {
-            return self.answer(chain, tag.raw, r#""error":"box_busy""#);
+            return self.answer(chain, tag.raw, r#""error":"box_busy""#, false);
         }
         let call = format!(
             r#"{{"id":{},"fn":{},"args":{}}}"#,
@@ -214,17 +229,26 @@ impl Host {
     fn replied(&mut self, line: Option<Vec<u8>>) {
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
-        let (Some(json), Some(chain)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
+        let (Some(json), Some(sent)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
             self.gone();
         };
+        let chain = sent.chain;
         if let Some(error) = json.get("error") {
+            if error.text() == Some("bad_message")
+                && let Some(tag) = sent.from_box
+            {
+                return self.answer(chain, &tag, r#""error":"bad_answer""#, false);
+            }
             let reason = json.get("reason");
             let reason = reason.map_or(String::new(), |reason| {
                 format!(r#","reason":{}"#, reason.raw)
             });
+            let at = json
+                .get("at")
+                .map_or(String::new(), |at| format!(r#","at":{}"#, at.raw));
             let caller = chain.caller;
             return say(&format!(
-                r#"{{"id":{caller},"error":{}{reason}}}"#,
+                r#"{{"id":{caller},"error":{}{reason}{at}}}"#,
                 error.raw
             ));
         }
@@ -252,7 +276,7 @@ impl Host {
         let asked = json.as_ref().and_then(|json| json.get("id")?.whole());
         let open = &mut self.boxes[index].open;
         match (body, asked.and_then(|id| open.remove(&id))) {
-            (Some(body), Some(ask)) => self.answer(ask.chain, &ask.tag, &body),
+            (Some(body), Some(ask)) => self.answer(ask.chain, &ask.tag, &body, !deep),
             (_, ask) => {
                 open.extend(asked.zip(ask));
                 self.kill(index);

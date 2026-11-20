@@ -15,8 +15,15 @@ use boxes::{BOX, PLAIN, beside, fresh, installed, node, pack, runtime};
 
 static KILLS: Mutex<()> = Mutex::new(());
 
-const ASKER: &str = "export const start = { asked: 0 };
-export function handle(state, msg) {
+const ASKER: &str = "type Val = number | string | boolean | null | Val[];
+type RawAsk = { box: string; fn: string; args: Val[] | number; tag?: number | string | number[]; more?: number };
+type Raw = number | {} | { reply: number | null; more?: number } | { ask: RawAsk };
+type In =
+  | { from: 'caller'; msg: { raw: Raw } | { box: string; fn: string; args: Val[] } }
+  | { from: 'box'; tag: number | string; ok: Val }
+  | { from: 'box'; tag: number | string; error: string; code?: string; text?: string };
+export const start = { asked: 0 };
+export function handle(state, msg: In) {
   if (msg.from === 'caller') {
     if (msg.msg.raw !== undefined) {
       return [state, msg.msg.raw];
@@ -29,13 +36,17 @@ export function handle(state, msg) {
 ";
 
 const ECHO: &str = "export const start = 0;
-export function handle(state, msg) {
+export function handle(state, msg: { from: 'caller'; msg: number }) {
   return [state + 1, { reply: [state, msg.msg] }];
 }
 ";
 
-const HOG: &str = "export const start = 0;
-export function handle(state, msg) {
+const HOG: &str = "type In =
+  | { from: 'caller'; msg: number }
+  | { from: 'box'; tag: string; ok: number }
+  | { from: 'box'; tag: string; error: string; code?: string; text?: string };
+export const start = 0;
+export function handle(state, msg: In) {
   if (msg.from === 'caller') {
     return [state, { ask: { box: 'bad', fn: 'wait', args: [50, 1], tag: 'held' } }];
   }
@@ -324,7 +335,7 @@ fn the_worked_example_gives_the_lines_the_contract_shows() {
     let forged = r#"{"from":"box","tag":0,"ok":5}"#;
     assert_eq!(
         session.ask(8, "asker", forged),
-        r#""reply":{"from":"box","tag":1,"ok":null}"#
+        r#""error":"bad_message","at":["msg"]"#
     );
     assert_eq!(session.ask(9, "nobody", "1"), r#""error":"unknown_name""#);
     session.write(r#"{"id":10,"op":"stats"}"#);
@@ -1053,4 +1064,102 @@ fn the_host_starts_nothing_from_a_manifest_it_cannot_trust() {
     refused(&world(&same, &boxes, ""), "two processes are named asker");
     let ambient = [("asker", "export const start = process;\n", r#"["bad"]"#)];
     refused(&world(&ambient, &boxes, ""), "the engine did not start");
+}
+
+#[test]
+fn box_answers_and_caller_messages_are_checked_at_the_crossing() {
+    let liar = "export const ok = (v) => v;\nexport const extra = () => ({ a: 1, secret: 'LEAKED_EXTRA' });\nexport const fail = () => { throw new Error('boom'); };\nexport const hang = () => new Promise(() => {});\n";
+    let module = r#","type":"module","exports":"./index.js""#;
+    let folder = installed(&pack("liar", module, &[("index.js", liar)]));
+    let boxes = [held("liar", &folder, EMPTY)];
+
+    // AE2, AE3, box_error code mismatch, and wrong-kind flood without killing box
+    let strict_asker = r#"
+type In =
+  | { from: "caller"; msg: "ok_num" | "ok_str" | "extra" | "fail" | "bad_tag" }
+  | { from: "box"; tag: number; ok: number | { a: number } }
+  | { from: "box"; tag: number; error: "bad_answer" | "timeout" | "box_dead" | "box_busy" | "no_box" | "too_large" }
+  | { from: "box"; tag: number; error: "box_error"; code: "allowed"; text?: string };
+export const start = { asked: 0 };
+export function handle(state: { asked: number }, msg: In) {
+  if (msg.from === "caller") {
+    const tag = state.asked;
+    if (msg.msg === "ok_num") return [{ asked: tag + 1 }, { ask: { box: "liar", fn: "ok", args: [42], tag } }];
+    if (msg.msg === "ok_str") return [{ asked: tag + 1 }, { ask: { box: "liar", fn: "ok", args: ["SECRET_STR"], tag } }];
+    if (msg.msg === "extra") return [{ asked: tag + 1 }, { ask: { box: "liar", fn: "extra", args: [], tag } }];
+    if (msg.msg === "fail") return [{ asked: tag + 1 }, { ask: { box: "liar", fn: "fail", args: [], tag } }];
+    return [{ asked: tag + 1 }, { ask: { box: "liar", fn: "ok", args: [1], tag: "wrong_tag_kind" } }];
+  }
+  return [state, { reply: msg }];
+}
+"#;
+    // AE6: asker whose type has no member for an error answer
+    let no_error_asker = r#"
+type In =
+  | { from: "caller"; msg: "hang" }
+  | { from: "box"; tag: number; ok: number };
+export const start = 0;
+export function handle(state: number, msg: In) {
+  if (msg.from === "caller") {
+    return [state + 1, { ask: { box: "liar", fn: "hang", args: [], tag: state } }];
+  }
+  return [state, { reply: msg }];
+}
+"#;
+    let boxes2 = [held("liar", &folder, EMPTY), held("liar2", &folder, EMPTY)];
+    let processes = [
+        ("strict", strict_asker, r#"["liar"]"#),
+        ("noerr", no_error_asker, r#"["liar2"]"#),
+    ];
+    let limits = r#","limits":{"deadline":300}"#;
+    let mut session = Session::start(&world(&processes, &boxes2, limits));
+
+    // Caller misfit where caller member types msg with literals only -> place starts with "msg"
+    assert_eq!(
+        session.ask(1, "strict", r#""unknown""#),
+        r#""error":"bad_message","at":["msg"]"#
+    );
+
+    // AE2: box answers string where number expected -> bad_answer, never string
+    let r2 = session.ask(2, "strict", r#""ok_str""#);
+    assert_eq!(r2, r#""reply":{"from":"box","tag":0,"error":"bad_answer"}"#);
+    assert!(!r2.contains("SECRET_STR"));
+
+    // AE3: box answers object with undeclared key -> bad_answer, no leak
+    let r3 = session.ask(3, "strict", r#""extra""#);
+    assert_eq!(r3, r#""reply":{"from":"box","tag":1,"error":"bad_answer"}"#);
+    assert!(!r3.contains("LEAKED_EXTRA"));
+
+    // box_error whose code ("threw") is not admitted by code: "allowed" -> bad_answer
+    assert_eq!(
+        session.ask(4, "strict", r#""fail""#),
+        r#""reply":{"from":"box","tag":2,"error":"bad_answer"}"#
+    );
+
+    // Asker asks with a tag its own type cannot hold -> ok refused, bad_answer refused -> one bad_message
+    assert_eq!(
+        session.ask(5, "strict", r#""bad_tag""#),
+        r#""error":"bad_message","at":["tag"]"#
+    );
+
+    // Flood wrong-kind answers to several open asks -> each gets bad_answer, box stays alive
+    for id in 10..15 {
+        session.send(id, "strict", r#""ok_str""#);
+    }
+    for id in 10..15 {
+        let reply = session.reply(id);
+        assert!(reply.contains(r#""error":"bad_answer""#), "{id}: {reply}");
+    }
+    // Box is still alive and answers a valid call
+    assert_eq!(
+        session.ask(20, "strict", r#""ok_num""#),
+        r#""reply":{"from":"box","tag":9,"ok":42}"#
+    );
+
+    // AE6: box times out and asker has no error member -> caller gets bad_message, handle does not run
+    let r_ae6 = session.ask(21, "noerr", r#""hang""#);
+    assert_eq!(r_ae6, r#""error":"bad_message","at":[]"#);
+
+    drop(boxes);
+    assert_eq!(session.end().0, Some(0));
 }

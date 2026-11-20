@@ -7,7 +7,7 @@ use tts::engine::value::Value;
 
 const SHAPES: &str = r#"
 export const start = 0;
-export function handle(state, msg) {
+export function handle(state, msg: number) {
   if (msg === 0) {
     const shared = { n: 1, text: "kept", list: [1, "two", [3]] };
     const ring = { name: "ring", next: null, also: shared };

@@ -16,11 +16,16 @@
 {"id":16,"error":"no_memory"}
 {"id":17,"ok":true}
 {"id":null,"error":"bad_request"}
-{"id":19,"reply":2}
+{"id":19,"error":"bad_message","at":[]}
 {"id":20,"error":"bad_reply"}
 {"id":null,"error":"too_large"}
 {"id":22,"reply":"heard b (3)"}
 {"id":23,"ok":true}
 {"id":24,"error":"no_memory"}
 {"id":25,"reply":1}
-{"id":26,"stats":{"live":3,"ended":3,"reserved":4325376}}
+{"id":26,"stats":{"state":"idle","cap":65536,"used":{"max":1184},"queued":0,"handled":1}}
+{"id":27,"error":"bad_message","at":["n"]}
+{"id":28,"stats":{"state":"idle","cap":65536,"used":{"max":1184},"queued":0,"handled":1}}
+{"id":29,"reply":1}
+{"id":30,"stats":{"state":"idle","cap":65536,"used":{"max":1184},"queued":0,"handled":2}}
+{"id":31,"stats":{"live":3,"ended":3,"reserved":4325376}}

@@ -1,5 +1,7 @@
 type State = { count: number; history: number[] };
 type Box = { value: number };
+type Slot = { box: Box };
+type Loose = { box: Box | null };
 type Msg =
   | { kind: "add"; n: number }
   | { kind: "get" }
@@ -7,6 +9,10 @@ type Msg =
   | { kind: "open"; box: Box };
 
 export const start: State = { count: 0, history: [] };
+
+function empty(slot: Loose) {
+  slot.box = null;
+}
 
 export function handle(state: State, msg: Msg): [State, number | number[]] {
   if (msg.kind === "add") {
@@ -18,7 +24,11 @@ export function handle(state: State, msg: Msg): [State, number | number[]] {
     return [state, state.history];
   }
   if (msg.kind === "open") {
-    return [state, msg.box.value];
+    const slot: Slot = { box: msg.box };
+    if (msg.box.value < 0) {
+      empty(slot);
+    }
+    return [state, slot.box.value];
   }
   return [state, state.count];
 }

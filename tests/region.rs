@@ -15,7 +15,7 @@ function deep(n, a, b, c) {
   }
   return deep(n - 1, a, b, c);
 }
-export function handle(state, msg) {
+export function handle(state, msg: number) {
   if (msg === 0) { return { a: 1, b: 2, c: 3, d: 4, e: 5 }; }
   if (msg === 1) { return [1, 2, 3, 4, 5, 6, 7]; }
   if (msg === 2) { return "seventeen letters"; }
@@ -69,13 +69,13 @@ fn values_and_frames_cost_no_more_than_the_contract_allows() {
 #[test]
 fn recursion_ends_with_stack_and_gives_its_frames_back() {
     let mut lab = Lab::new(
-        "export const start = 0;\nfunction f(n) { return 1 + f(n + 1); }\nexport function handle(state, msg) { return f(0); }",
+        "export const start = 0;\nfunction f(n) { return 1 + f(n + 1); }\nexport function handle(state, msg: number) { return f(0); }",
         1 << 22,
     );
     assert_eq!(lab.run(0.0), Err(End::Stack));
     let pending = format!("{}f(n + 1){}", "(1 + ".repeat(60), ")".repeat(60));
     let wide = format!(
-        "export const start = 0;\nfunction f(n) {{ if (n < 0) {{ return 0; }} return {pending}; }}\nexport function handle(state, msg) {{ if (msg === 0) {{ return f(0); }} let i = 0; while (i < 100000) {{ f(-2); i = i + 1; }} return i; }}"
+        "export const start = 0;\nfunction f(n) {{ if (n < 0) {{ return 0; }} return {pending}; }}\nexport function handle(state, msg: number) {{ if (msg === 0) {{ return f(0); }} let i = 0; while (i < 100000) {{ f(-2); i = i + 1; }} return i; }}"
     );
     let mut lab = Lab::new(&wide, 1 << 22);
     assert_eq!(lab.run(0.0), Err(End::Stack));
@@ -93,7 +93,7 @@ function deep(n) {
   if (n === 0) { return 0.5; }
   return deep(n - 1) + 0.25;
 }
-export function handle(state, msg) {
+export function handle(state, msg: number) {
   const sum = deep(msg);
   const fill = [];
   while (fill.length < 12) {
@@ -124,7 +124,7 @@ export function handle(state, msg) {
 fn memory_ends_are_contained_and_give_the_reservation_back() {
     let hog = r#"
 export const start = { items: [], text: "x" };
-export function handle(state, msg) {
+export function handle(state, msg: string) {
   if (msg === "hold") { return [state, 1]; }
   if (msg === "big") { return [state, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].length]; }
   if (msg === "double") { while (true) { state.text = state.text + state.text; } }

@@ -14,9 +14,12 @@ const MEMORY = 64 << 20;
 const ERRORS = ["box_dead", "timeout", "box_busy"];
 
 const ASKER = `type Step = { box: string; fn: string; args: (number | string)[] };
-type Open = { tag: number; steps: Step[]; seen: (number | string | (number | string)[])[] };
+type BoxReply =
+  | { from: "box"; tag: number; ok: number | string }
+  | { from: "box"; tag: number; error: string; code?: string; text?: string };
+type Open = { tag: number; steps: Step[]; seen: BoxReply[] };
 type State = { next: number; open: Open[] };
-type In = { from: string; msg: Step[]; tag: number; ok: number | string; error?: string; code?: string };
+type In = { from: "caller"; msg: Step[] } | BoxReply;
 
 function ask(open: Open) {
   const step = open.steps[open.seen.length];
@@ -50,13 +53,7 @@ export function handle(state: State, msg: In) {
   if (found === null) {
     return [state, { reply: "no ask was open under this tag" }];
   }
-  if (msg.code !== undefined) {
-    found.seen.push(msg.code);
-  } else if (msg.error !== undefined) {
-    found.seen.push(msg.error);
-  } else {
-    found.seen.push([msg.ok]);
-  }
+  found.seen.push(msg);
   if (found.seen.length === found.steps.length) {
     state.open = rest;
   }
@@ -92,15 +89,31 @@ export function generate(seed) {
       return { box: own, fn: "size", args: [value()] };
     });
   }
-  for (let n = 0; n < int(3); n += 1) {
-    const fault = pick(["hang", "leave", "stall", "garbage", "flood", "hog", "fill"]);
-    pair("hostile", "hostile", 3 + int(20), (own) => ({ box: own, fn: fault, args: [] }), fault === "fill");
+  for (let n = 0; n < 1 + int(2); n += 1) {
+    const fault = pick(["lie", "lie", "hang", "leave", "stall", "garbage", "flood", "hog", "fill"]);
+    const at = processes.length + 1;
+    processes.push({ name: `p${at}`, program: "asker.ts", boxes: [`b${at}`] });
+    boxes.push({ name: `b${at}`, kind: "hostile", net: fault === "fill" });
+    const count = 3 + int(20);
+    const send = () => ({
+      role: "hostile",
+      fault,
+      to: `p${at}`,
+      steps: Array.from({ length: 1 + int(3) }, () => ({ box: `b${at}`, fn: fault, args: [] })),
+    });
+    actors.push(Array.from({ length: count }, send));
   }
   const requests = [];
   while (actors.some((actor) => actor.length > 0)) {
     const request = pick(actors.filter((actor) => actor.length > 0)).shift();
     request.id = requests.length + 1;
-    request.line = `{"id":${request.id},"op":"send","to":"${request.to}","msg":${JSON.stringify(request.steps)}}`;
+    if (request.role === "honest" && rand() < 0.15) {
+      request.misfit = true;
+      const bad = pick(['"wrong"', '[{"box":1,"fn":"add","args":[]}]', '[{"box":"b1","fn":"add","args":[],"extra":1}]']);
+      request.line = `{"id":${request.id},"op":"send","to":"${request.to}","msg":${bad}}`;
+    } else {
+      request.line = `{"id":${request.id},"op":"send","to":"${request.to}","msg":${JSON.stringify(request.steps)}}`;
+    }
     requests.push(request);
   }
   const flags = [`--fuel=${pick([17, 100, 1000, 10000])}`, `--poll-lines=${pick([1, 4, 64])}`];
@@ -131,14 +144,33 @@ function install(tool) {
 }
 
 async function expected(request) {
+  if (request.misfit) return null;
   const own = `b${request.to.slice(1)}`;
   const seen = [];
   for (const step of request.steps) {
-    if (step.box !== own) seen.push("no_box");
-    else if (!Object.hasOwn(honest, step.fn)) seen.push("no_function");
-    else seen.push([await honest[step.fn](...step.args)]);
+    if (step.box !== own) seen.push({ error: "no_box" });
+    else if (!Object.hasOwn(honest, step.fn)) seen.push({ error: "box_error", code: "no_function" });
+    else seen.push({ ok: await honest[step.fn](...step.args) });
   }
-  return `{"id":${request.id},"reply":${JSON.stringify(seen)}}`;
+  return seen;
+}
+
+function sameHonest(request, reply, want) {
+  if (request.misfit) {
+    const parsed = JSON.parse(reply ?? "null");
+    return parsed?.id === request.id && parsed?.error === "bad_message" && Array.isArray(parsed?.at) && parsed.at[0] === "msg";
+  }
+  const parsed = JSON.parse(reply ?? "null");
+  if (parsed?.id !== request.id || !Array.isArray(parsed?.reply) || parsed.reply.length !== want.length) return false;
+  const tag = parsed.reply[0]?.tag;
+  if (typeof tag !== "number") return false;
+  return parsed.reply.every((entry, at) => {
+    if (entry?.from !== "box" || entry?.tag !== tag) return false;
+    const w = want[at];
+    if ("ok" in w) return Object.hasOwn(entry, "ok") && JSON.stringify(entry.ok) === JSON.stringify(w.ok);
+    if ("code" in w) return entry.error === w.error && entry.code === w.code;
+    return entry.error === w.error;
+  });
 }
 
 function loose(pid) {
@@ -160,7 +192,11 @@ function judge(request, reply) {
   const body = /^\{"id":(\d+),"reply":(\[.*\])\}$/.exec(reply ?? "");
   if (body === null || Number(body[1]) !== request.id) return false;
   const seen = JSON.parse(body[2]);
-  return seen.length === request.steps.length && seen.every((entry) => ERRORS.includes(entry));
+  if (seen.length !== request.steps.length) return false;
+  if (request.fault === "lie") {
+    return seen.every((entry) => entry?.from === "box" && (entry?.error === "bad_answer" || entry?.error === "box_busy") && !("ok" in entry));
+  }
+  return seen.every((entry) => entry?.from === "box" && ERRORS.includes(entry?.error));
 }
 
 export async function simulate(seed, tool, { timeoutMs = 60000 } = {}) {
@@ -211,7 +247,7 @@ export async function simulate(seed, tool, { timeoutMs = 60000 } = {}) {
       continue;
     }
     const want = await expected(request);
-    if (want !== reply) failures.push(`${request.line.slice(0, 300)}\n  node: ${want.slice(0, 300)}\n  this: ${reply?.slice(0, 300)}`);
+    if (!sameHonest(request, reply, want)) failures.push(`${request.line.slice(0, 300)}\n  want: ${JSON.stringify(want)?.slice(0, 300)}\n  this: ${reply?.slice(0, 300)}`);
   }
   if (code !== 0) failures.push(`the host exited with ${code}`);
   if (said !== "") failures.push(`the host wrote to standard error: ${said.slice(0, 600)}`);

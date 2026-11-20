@@ -1,5 +1,6 @@
 use std::fmt::Write;
 
+use super::check::Segment;
 use super::json::{Bad, Reader, Sink};
 use crate::engine::End;
 use crate::engine::image::Image;
@@ -108,6 +109,29 @@ pub fn ended(id: f64, reason: End) -> Vec<u8> {
         reason.as_str()
     )
     .into_bytes()
+}
+
+pub fn bad_message(id: f64, at: &[Segment], names: &Names, limit: usize) -> Vec<u8> {
+    let mut out = format!("{},\"error\":\"bad_message\",\"at\":[", open(Some(id)));
+    for (i, segment) in at.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match *segment {
+            Segment::Key(key) => quote(names.units(key), &mut out, limit),
+            Segment::Index(index) => {
+                let _ = write!(out, "{index}");
+            }
+        }
+        if out.len() > limit {
+            return failure(Some(id), "too_large");
+        }
+    }
+    out.push_str("]}");
+    if out.len() > limit {
+        return failure(Some(id), "too_large");
+    }
+    out.into_bytes()
 }
 
 pub fn done(id: f64, body: &str) -> Vec<u8> {

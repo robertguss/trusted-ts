@@ -1,9 +1,10 @@
 use std::mem;
 
+use super::check::{Check, Outcome};
 use super::commit::Commit;
 use super::encode::Limits;
 use super::mailbox::Mailbox;
-use super::protocol::ended;
+use super::protocol::{bad_message, ended};
 use super::{Runtime, Slot};
 use crate::compiler::bytecode::Program;
 use crate::engine::End;
@@ -14,6 +15,7 @@ use crate::engine::value::Value;
 pub enum Phase {
     Waiting,
     Idle,
+    Checking(Box<Check>),
     Running,
     Committing(Box<Commit>),
     Releasing(Release),
@@ -40,7 +42,7 @@ impl Process {
     pub fn status(&self) -> &'static str {
         match self.phase {
             Phase::Committing(_) => "committing",
-            Phase::Running => "ready",
+            Phase::Checking(_) | Phase::Running => "ready",
             _ if self.mailbox.len() == 0 => "idle",
             _ => "ready",
         }
@@ -61,16 +63,40 @@ impl Process {
                     self.phase = Phase::Idle;
                 }
                 Phase::Idle => {
-                    let Some(message) = self.mailbox.take(&mut self.machine.meter) else {
+                    let Some(message) = self.mailbox.front() else {
                         break;
                     };
-                    (self.current, self.phase) = (message.id, Phase::Running);
-                    let msg = self
-                        .machine
-                        .region
-                        .load(&mut self.machine.meter, &message.image)?;
-                    self.fuel -= message.image.bytes() as i64 / 16;
-                    self.machine.start(program, [self.state, msg])?;
+                    self.phase =
+                        Phase::Checking(Box::new(Check::new(&program.message, &message.image)));
+                }
+                Phase::Checking(check) => {
+                    let Some(message) = self.mailbox.front() else {
+                        self.phase = Phase::Idle;
+                        continue;
+                    };
+                    match check.step(&program.message, &message.image, &mut self.fuel) {
+                        Outcome::Pending => break,
+                        Outcome::Misfit(place) => {
+                            let message = self.mailbox.take(&mut self.machine.meter).unwrap();
+                            self.phase = Phase::Idle;
+                            return Ok(Some(bad_message(
+                                message.id,
+                                &place,
+                                limits.names,
+                                limits.line,
+                            )));
+                        }
+                        Outcome::Fits => {
+                            let message = self.mailbox.take(&mut self.machine.meter).unwrap();
+                            (self.current, self.phase) = (message.id, Phase::Running);
+                            let msg = self
+                                .machine
+                                .region
+                                .load(&mut self.machine.meter, &message.image)?;
+                            self.fuel -= message.image.bytes() as i64 / 16;
+                            self.machine.start(program, [self.state, msg])?;
+                        }
+                    }
                 }
                 Phase::Running => match self.machine.run(program, &mut self.fuel) {
                     Step::Paused => break,

@@ -175,7 +175,7 @@ test("the reference driver reports counters and no memory figures", async () => 
     '{"id":2,"op":"spawn","kind":"counter","name":"c","cap":4096}',
     '{"id":3,"op":"send","to":"c","msg":{"kind":"get"}}',
     '{"id":4,"op":"stats","name":"c"}',
-    '{"id":5,"op":"send","to":"c","msg":null}',
+    '{"id":5,"op":"send","to":"c","msg":{"kind":"open","box":{"value":-1}}}',
     '{"id":6,"op":"stats","name":"c"}',
     '{"id":7,"op":"stats"}',
     '{"id":8,"op":"stats","name":"nobody"}',
@@ -198,17 +198,17 @@ test("the reference driver reports counters and no memory figures", async () => 
 
 test("the limits part accepts memory use at the bound and refuses a byte more, another wrong field or a null line", async () => {
   const expected = readFileSync(join(here, "smoke", "limits.expected.jsonl"), "utf8");
-  const atBound = expected.replace('{"max":33216}', "33216");
+  const atBound = expected.replace(/\{"max":(\d+)\}/g, "$1");
   const refused = {
-    "over-bound": expected.replace('{"max":33216}', "33217"),
+    "over-bound": atBound.replace('"used":33216', '"used":33217'),
     "wrong-count": atBound.replace('"queued":0,"handled":1}}', '"queued":0,"handled":2}}'),
-    "null-line": expected.replace(/^.*\{"max":33216\}.*$/m, "null"),
+    "null-line": atBound.replace(/^.*"used":33216.*$/m, "null"),
   };
   const replayer = `node ${join(work, "replay.mjs")}`;
   writeFileSync(join(work, "at-bound.jsonl"), atBound);
   assert.deepEqual(await runPart("limits", `${replayer} ${join(work, "at-bound.jsonl")}`, []), []);
   for (const [name, text] of Object.entries(refused)) {
-    assert.notEqual(text, name === "wrong-count" ? atBound : expected, name);
+    assert.notEqual(text, atBound, name);
     writeFileSync(join(work, `${name}.jsonl`), text);
     const differences = await runPart("limits", `${replayer} ${join(work, `${name}.jsonl`)}`, []);
     assert.equal(differences.length, 1, name);

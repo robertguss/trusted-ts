@@ -28,6 +28,10 @@ impl Mailbox {
         true
     }
 
+    pub fn front(&self) -> Option<&Message> {
+        self.queue.front()
+    }
+
     pub fn take(&mut self, meter: &mut Meter) -> Option<Message> {
         let message = self.queue.pop_front()?;
         meter.refund(message.image.bytes() + SLOT);

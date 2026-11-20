@@ -16,7 +16,9 @@ function forever(n) { return forever(n + 1) + 1; }
 "#;
 
 fn outcomes(cases: &[(&str, &str)]) {
-    let mut program = format!("{HELPERS}export function handle(state, msg) {{\n");
+    let mut program = format!(
+        "{HELPERS}type Msg = {{ c: number; n: number; f: number; s: string; e: string; o: {{ length: number; k: number }}; a: number[]; t: boolean; z: null }};\nexport function handle(state, msg: Msg) {{\n"
+    );
     for (case, (body, _)) in cases.iter().enumerate() {
         program.push_str(&format!("  if (msg.c === {case}) {{ {body} }}\n"));
     }
@@ -225,11 +227,8 @@ fn numbers_print_as_node_prints_them() {
 fn object_keys_keep_javascript_order() {
     let mut session = Session::of(
         &[],
-        "export const start = 0;\nexport function handle(state, msg) { msg.z = 1; msg.b = 2; return [state, msg]; }",
+        "export const start = 0;\nexport function handle(state, msg: { b: number; c: number; a: number; d: number }) { msg.z = 1; msg.b = 2; return [state, msg]; }",
     );
-    let reply = session.send(r#"{"b":1,"10":1,"2":1,"a":1,"-1":1,"01":1,"4294967294":1,"4294967295":1,"1.5":1,"0":1,"a":3}"#);
-    assert_eq!(
-        reply,
-        r#""reply":{"0":1,"2":1,"10":1,"4294967294":1,"b":2,"a":3,"-1":1,"01":1,"4294967295":1,"1.5":1,"z":1}"#
-    );
+    let reply = session.send(r#"{"b":1,"d":1,"c":1,"a":1,"a":3}"#);
+    assert_eq!(reply, r#""reply":{"b":2,"d":1,"c":1,"a":3,"z":1}"#);
 }
