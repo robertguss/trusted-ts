@@ -1,3 +1,4 @@
+use super::message::MessageType;
 use crate::engine::image::Image;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum Op {
 }
 
 pub struct Function {
+    pub name: String,
     pub code: Vec<Op>,
     pub params: u32,
     pub slots: u32,
@@ -53,6 +55,7 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub handle: u32,
     pub start: Image,
+    pub message: MessageType,
     pub numbers: Vec<f64>,
     pub texts: Vec<Box<[u16]>>,
     pub shapes: Vec<Box<[u32]>>,

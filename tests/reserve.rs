@@ -43,7 +43,7 @@ fn a_used_up_range_still_serves_every_process_and_says_so() {
 fn run_refuses_to_start_when_the_range_cannot_be_reserved() {
     let program = source(
         "p",
-        "export const start = 0;\nexport function handle(state, msg) { return [state, msg]; }",
+        "export const start = 0;\nexport function handle(state, msg: number) { return [state, msg]; }",
     );
     let limited = Command::new("sh")
         .args([

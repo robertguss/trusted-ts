@@ -1,0 +1,19 @@
+{"id":1,"op":"spawn","kind":"bookmarks","name":"bookmarks1"}
+{"id":2,"op":"send","to":"bookmarks1","msg":{"kind":"folders"}}
+{"id":3,"op":"send","to":"bookmarks1","msg":{"kind":"add","url":"https://example.com","title":"Example"}}
+{"id":4,"op":"send","to":"bookmarks1","msg":{"kind":"add","url":"https://example.com","title":"Example again"}}
+{"id":5,"op":"send","to":"bookmarks1","msg":{"kind":"add","url":"https://news.site","title":"News","folder":"reading"}}
+{"id":6,"op":"send","to":"bookmarks1","msg":{"kind":"folder","name":"reading"}}
+{"id":7,"op":"send","to":"bookmarks1","msg":{"kind":"folder","name":"reading"}}
+{"id":8,"op":"send","to":"bookmarks1","msg":{"kind":"folder","name":""}}
+{"id":9,"op":"send","to":"bookmarks1","msg":{"kind":"add","url":"https://news.site","title":"News","folder":"reading"}}
+{"id":10,"op":"send","to":"bookmarks1","msg":{"kind":"add","url":"https://docs.dev","title":"Docs","folder":"reading"}}
+{"id":11,"op":"send","to":"bookmarks1","msg":{"kind":"list","folder":"reading"}}
+{"id":12,"op":"send","to":"bookmarks1","msg":{"kind":"move","url":"https://example.com","folder":"reading"}}
+{"id":13,"op":"send","to":"bookmarks1","msg":{"kind":"move","url":"https://example.com","folder":"archive"}}
+{"id":14,"op":"send","to":"bookmarks1","msg":{"kind":"move","url":"https://nowhere.test","folder":"reading"}}
+{"id":15,"op":"send","to":"bookmarks1","msg":{"kind":"lookup","url":"https://docs.dev"}}
+{"id":16,"op":"send","to":"bookmarks1","msg":{"kind":"lookup","url":"https://nowhere.test"}}
+{"id":17,"op":"send","to":"bookmarks1","msg":{"kind":"list","folder":"inbox"}}
+{"id":18,"op":"send","to":"bookmarks1","msg":{"kind":"list","folder":"archive"}}
+{"id":19,"op":"send","to":"bookmarks1","msg":{"kind":"folders"}}

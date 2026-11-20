@@ -1,12 +1,14 @@
 mod allow;
 pub mod bytecode;
 mod emit;
+pub mod message;
 
 use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    self, BindingPattern, Declaration, Expression, Function, Statement, VariableDeclarationKind,
+    self, BindingPattern, Declaration, Expression, Function, Statement, TSType,
+    VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
@@ -46,7 +48,7 @@ fn parse(source: &str, names: &mut Names) -> Allowed<Program> {
             at: error.labels.first().map_or(0, |label| label.offset()),
             what: error.message.to_string(),
         }),
-        None => translate(&parsed.program, names),
+        None => translate(source, &parsed.program, names),
     }
 }
 
@@ -61,7 +63,11 @@ fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, b
     }
 }
 
-fn translate<'a>(program: &'a ast::Program<'a>, names: &mut Names) -> Allowed<Program> {
+fn translate<'a>(
+    source: &'a str,
+    program: &'a ast::Program<'a>,
+    names: &mut Names,
+) -> Allowed<Program> {
     let first = program.hashbang.as_ref().map(|hashbang| hashbang.span);
     if let Some(span) = first.or(program.directives.first().map(|directive| directive.span)) {
         return refuse(
@@ -76,6 +82,7 @@ fn translate<'a>(program: &'a ast::Program<'a>, names: &mut Names) -> Allowed<Pr
         names,
         program: Program::default(),
     };
+    let mut alias_defs: HashMap<&str, Option<&TSType>> = HashMap::new();
     for statement in &program.body {
         if let Some((function, _)) = top_function(statement) {
             let name = function.id.as_ref().map_or("", |id| id.name.as_str());
@@ -86,10 +93,16 @@ fn translate<'a>(program: &'a ast::Program<'a>, names: &mut Names) -> Allowed<Pr
             context.functions.entry(name).or_insert(entry);
             context.arity.push(entry.1);
         } else if let Statement::TSTypeAliasDeclaration(alias) = statement {
-            context.aliases.insert(alias.id.name.as_str());
+            let name = alias.id.name.as_str();
+            context.aliases.insert(name);
+            alias_defs
+                .entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(&alias.type_annotation));
         }
     }
-    let (mut start, mut handle) = (false, false);
+    let mut start = false;
+    let mut handle: Option<&Function> = None;
     for statement in &program.body {
         if let Some((function, exported)) = top_function(statement) {
             let name = function.id.as_ref().map_or("", |id| id.name.as_str());
@@ -113,7 +126,8 @@ fn translate<'a>(program: &'a ast::Program<'a>, names: &mut Names) -> Allowed<Pr
             let compiled = emit::function(&mut context, function)?;
             context.program.functions.push(compiled);
             if exported {
-                (context.program.handle, handle) = (index, true);
+                context.program.handle = index;
+                handle = Some(function);
             }
             continue;
         }
@@ -144,9 +158,12 @@ fn translate<'a>(program: &'a ast::Program<'a>, names: &mut Names) -> Allowed<Pr
         }
     }
     match (start, handle) {
-        (true, true) => Ok(context.program),
+        (true, Some(handle)) => {
+            context.program.message = message::build(source, handle, &alias_defs, context.names)?;
+            Ok(context.program)
+        }
         (false, _) => refuse(Span::default(), "missing export: start"),
-        (_, false) => refuse(Span::default(), "missing export: handle"),
+        (_, None) => refuse(Span::default(), "missing export: handle"),
     }
 }
 

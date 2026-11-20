@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 use super::names::LENGTH;
 use super::number::{as_index, units_of};
@@ -178,18 +179,35 @@ impl Machine {
         }
     }
 
-    fn compare(&self, a: Value, b: Value, fuel: &mut i64) -> Result<Option<Ordering>, End> {
+    fn unsupported(&self, program: &Program, situation: u8) -> End {
+        static LOG: OnceLock<bool> = OnceLock::new();
+        if *LOG.get_or_init(|| {
+            std::env::var_os("TTS_LOG_UNSUPPORTED").is_some_and(|value| !value.is_empty())
+        }) {
+            let name = &program.functions[self.function as usize].name;
+            eprintln!("unsupported situation={situation} fn={name}");
+        }
+        End::Unsupported
+    }
+
+    fn compare(
+        &self,
+        program: &Program,
+        a: Value,
+        b: Value,
+        fuel: &mut i64,
+    ) -> Result<Option<Ordering>, End> {
         match (a.tag(), b.tag()) {
             (Tag::Number, Tag::Number) => Ok(a.as_number().partial_cmp(&b.as_number())),
             (Tag::Str, Tag::Str) => {
                 let (left, right) = self.texts(a, b, fuel);
                 Ok(Some(left.cmp(right)))
             }
-            _ => Err(End::Unsupported),
+            _ => Err(self.unsupported(program, 3)),
         }
     }
 
-    fn add(&mut self, a: Value, b: Value, fuel: &mut i64) -> Result<Value, End> {
+    fn add(&mut self, program: &Program, a: Value, b: Value, fuel: &mut i64) -> Result<Value, End> {
         let mut digits = [0; 32];
         let parts = match (a.tag(), b.tag()) {
             (Tag::Str, Tag::Str) => [Part::Held(a), Part::Held(b)],
@@ -201,40 +219,49 @@ impl Machine {
                 Part::Units(units_of(a.as_number().unwrap_or(0.0), &mut digits)),
                 Part::Held(b),
             ],
-            _ => return Err(End::Unsupported),
+            _ => return Err(self.unsupported(program, 1)),
         };
         let joined = self.region.join(&mut self.meter, parts)?;
         *fuel -= self.region.units(joined).len() as i64 / 8;
         Ok(joined)
     }
 
-    fn arithmetic(&mut self, apply: impl Fn(f64, f64) -> f64) -> Result<(), End> {
+    fn arithmetic(
+        &mut self,
+        program: &Program,
+        apply: impl Fn(f64, f64) -> f64,
+    ) -> Result<(), End> {
         let b = self.pop();
         let a = self.pop();
         match (a.as_number(), b.as_number()) {
             (Some(x), Some(y)) => self.push(Value::number(apply(x, y))),
-            _ => return Err(End::Unsupported),
+            _ => return Err(self.unsupported(program, 2)),
         }
         Ok(())
     }
 
-    fn ordered(&mut self, fuel: &mut i64, accept: impl Fn(Ordering) -> bool) -> Result<(), End> {
+    fn ordered(
+        &mut self,
+        program: &Program,
+        fuel: &mut i64,
+        accept: impl Fn(Ordering) -> bool,
+    ) -> Result<(), End> {
         let b = self.pop();
         let a = self.pop();
-        let order = self.compare(a, b, fuel)?;
+        let order = self.compare(program, a, b, fuel)?;
         self.push(Value::boolean(order.is_some_and(accept)));
         Ok(())
     }
 
-    fn element(&self, array: Value, index: Value) -> Result<usize, End> {
+    fn element(&self, program: &Program, array: Value, index: Value) -> Result<usize, End> {
         match array.tag() {
             Tag::Undefined | Tag::Null => Err(End::Error),
             Tag::Arr => index
                 .as_number()
                 .and_then(as_index)
                 .map(|at| at as usize)
-                .ok_or(End::Unsupported),
-            _ => Err(End::Unsupported),
+                .ok_or_else(|| self.unsupported(program, 5)),
+            _ => Err(self.unsupported(program, 4)),
         }
     }
 
@@ -309,14 +336,14 @@ impl Machine {
                     let target = self.pop();
                     match target.tag() {
                         Tag::Obj => self.region.put(&mut self.meter, target, key, value, fuel)?,
-                        Tag::Arr => return Err(End::Unsupported),
+                        Tag::Arr => return Err(self.unsupported(program, 7)),
                         _ => return Err(End::Error),
                     }
                 }
                 Op::Index => {
                     let index = self.pop();
                     let array = self.pop();
-                    let at = self.element(array, index)?;
+                    let at = self.element(program, array, index)?;
                     let inside = at < self.region.array_len(array);
                     self.push(if inside {
                         self.region.item(array, at)
@@ -331,11 +358,11 @@ impl Machine {
                     if matches!(array.tag(), Tag::Number | Tag::True | Tag::False | Tag::Str) {
                         return Err(End::Error);
                     }
-                    let at = self.element(array, index)?;
+                    let at = self.element(program, array, index)?;
                     match at.cmp(&self.region.array_len(array)) {
                         Ordering::Less => self.region.set_item(array, at, value),
                         Ordering::Equal => drop(self.region.push(&mut self.meter, array, value)?),
-                        Ordering::Greater => return Err(End::Unsupported),
+                        Ordering::Greater => return Err(self.unsupported(program, 6)),
                     }
                 }
                 Op::Receiver => {
@@ -379,25 +406,29 @@ impl Machine {
                 }
                 Op::Neg => {
                     let value = self.pop();
-                    self.push(Value::number(-value.as_number().ok_or(End::Unsupported)?));
+                    self.push(Value::number(
+                        -value
+                            .as_number()
+                            .ok_or_else(|| self.unsupported(program, 2))?,
+                    ));
                 }
                 Op::Add => {
                     let b = self.pop();
                     let a = self.pop();
                     let sum = match (a.as_number(), b.as_number()) {
                         (Some(x), Some(y)) => Value::number(x + y),
-                        _ => self.add(a, b, fuel)?,
+                        _ => self.add(program, a, b, fuel)?,
                     };
                     self.push(sum);
                 }
-                Op::Sub => self.arithmetic(|x, y| x - y)?,
-                Op::Mul => self.arithmetic(|x, y| x * y)?,
-                Op::Div => self.arithmetic(|x, y| x / y)?,
-                Op::Rem => self.arithmetic(|x, y| x % y)?,
-                Op::Lt => self.ordered(fuel, Ordering::is_lt)?,
-                Op::Le => self.ordered(fuel, Ordering::is_le)?,
-                Op::Gt => self.ordered(fuel, Ordering::is_gt)?,
-                Op::Ge => self.ordered(fuel, Ordering::is_ge)?,
+                Op::Sub => self.arithmetic(program, |x, y| x - y)?,
+                Op::Mul => self.arithmetic(program, |x, y| x * y)?,
+                Op::Div => self.arithmetic(program, |x, y| x / y)?,
+                Op::Rem => self.arithmetic(program, |x, y| x % y)?,
+                Op::Lt => self.ordered(program, fuel, Ordering::is_lt)?,
+                Op::Le => self.ordered(program, fuel, Ordering::is_le)?,
+                Op::Gt => self.ordered(program, fuel, Ordering::is_gt)?,
+                Op::Ge => self.ordered(program, fuel, Ordering::is_ge)?,
                 Op::Eq | Op::Ne => {
                     let b = self.pop();
                     let a = self.pop();

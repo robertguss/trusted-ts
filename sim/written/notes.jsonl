@@ -1,0 +1,17 @@
+{"id":1,"op":"spawn","kind":"notes","name":"notes1"}
+{"id":2,"op":"send","to":"notes1","msg":{"kind":"count"}}
+{"id":3,"op":"send","to":"notes1","msg":{"kind":"create","text":"Ship the beta"}}
+{"id":4,"op":"send","to":"notes1","msg":{"kind":"create","text":"Read the paper","tags":["reading","research","reading"]}}
+{"id":5,"op":"send","to":"notes1","msg":{"kind":"create","text":"Plan offsite","tags":["work"]}}
+{"id":6,"op":"send","to":"notes1","msg":{"kind":"create","text":""}}
+{"id":7,"op":"send","to":"notes1","msg":{"kind":"append","id":1,"text":"before Friday"}}
+{"id":8,"op":"send","to":"notes1","msg":{"kind":"append","id":9,"text":"nope"}}
+{"id":9,"op":"send","to":"notes1","msg":{"kind":"tag","id":1,"tag":"work"}}
+{"id":10,"op":"send","to":"notes1","msg":{"kind":"tag","id":1,"tag":"work"}}
+{"id":11,"op":"send","to":"notes1","msg":{"kind":"tag","id":7,"tag":"work"}}
+{"id":12,"op":"send","to":"notes1","msg":{"kind":"bytag","tag":"work"}}
+{"id":13,"op":"send","to":"notes1","msg":{"kind":"bytag","tag":"reading"}}
+{"id":14,"op":"send","to":"notes1","msg":{"kind":"bytag","tag":"missing"}}
+{"id":15,"op":"send","to":"notes1","msg":{"kind":"get","id":2}}
+{"id":16,"op":"send","to":"notes1","msg":{"kind":"get","id":1}}
+{"id":17,"op":"send","to":"notes1","msg":{"kind":"count"}}

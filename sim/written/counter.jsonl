@@ -1,0 +1,16 @@
+{"id":1,"op":"spawn","kind":"counter","name":"counter1"}
+{"id":2,"op":"send","to":"counter1","msg":{"kind":"get"}}
+{"id":3,"op":"send","to":"counter1","msg":{"kind":"add","n":5}}
+{"id":4,"op":"send","to":"counter1","msg":{"kind":"add","n":12.5}}
+{"id":5,"op":"send","to":"counter1","msg":{"kind":"subtract","n":3}}
+{"id":6,"op":"send","to":"counter1","msg":{"kind":"subtract","n":100}}
+{"id":7,"op":"send","to":"counter1","msg":{"kind":"history"}}
+{"id":8,"op":"send","to":"counter1","msg":{"kind":"history","last":2}}
+{"id":9,"op":"send","to":"counter1","msg":{"kind":"history","last":50}}
+{"id":10,"op":"send","to":"counter1","msg":{"kind":"history","last":0}}
+{"id":11,"op":"send","to":"counter1","msg":{"kind":"reset"}}
+{"id":12,"op":"send","to":"counter1","msg":{"kind":"add","n":1}}
+{"id":13,"op":"send","to":"counter1","msg":{"kind":"reset","to":42}}
+{"id":14,"op":"send","to":"counter1","msg":{"kind":"subtract","n":0}}
+{"id":15,"op":"send","to":"counter1","msg":{"kind":"history","last":3}}
+{"id":16,"op":"send","to":"counter1","msg":{"kind":"get"}}

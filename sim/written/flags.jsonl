@@ -1,0 +1,17 @@
+{"id":1,"op":"spawn","kind":"flags","name":"flags1"}
+{"id":2,"op":"send","to":"flags1","msg":{"kind":"check","flag":"dark_mode","user":"ann"}}
+{"id":3,"op":"send","to":"flags1","msg":{"kind":"describe","flag":"dark_mode"}}
+{"id":4,"op":"send","to":"flags1","msg":{"kind":"set","flag":"dark_mode","percent":50}}
+{"id":5,"op":"send","to":"flags1","msg":{"kind":"set","flag":"beta","percent":120}}
+{"id":6,"op":"send","to":"flags1","msg":{"kind":"set","flag":"beta","percent":0,"allow":["ann","bob"]}}
+{"id":7,"op":"send","to":"flags1","msg":{"kind":"check","flag":"beta","user":"ann"}}
+{"id":8,"op":"send","to":"flags1","msg":{"kind":"check","flag":"beta","user":"carol"}}
+{"id":9,"op":"send","to":"flags1","msg":{"kind":"check","flag":"dark_mode","user":"bob"}}
+{"id":10,"op":"send","to":"flags1","msg":{"kind":"check","flag":"dark_mode","user":"alexander"}}
+{"id":11,"op":"send","to":"flags1","msg":{"kind":"disable","flag":"dark_mode"}}
+{"id":12,"op":"send","to":"flags1","msg":{"kind":"check","flag":"dark_mode","user":"bob"}}
+{"id":13,"op":"send","to":"flags1","msg":{"kind":"enable","flag":"dark_mode"}}
+{"id":14,"op":"send","to":"flags1","msg":{"kind":"enable","flag":"ghost"}}
+{"id":15,"op":"send","to":"flags1","msg":{"kind":"set","flag":"dark_mode","percent":100}}
+{"id":16,"op":"send","to":"flags1","msg":{"kind":"check","flag":"dark_mode","user":"alexander"}}
+{"id":17,"op":"send","to":"flags1","msg":{"kind":"describe","flag":"beta"}}

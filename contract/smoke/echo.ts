@@ -7,7 +7,7 @@ type Msg =
   | { kind: "sum"; to: number }
   | { kind: "dive"; depth: number }
   | { kind: "loop" }
-  | { kind: "back" }
+  | { kind: "back"; b?: number; __proto__?: number; v?: number[][][][] }
   | { kind: "fill"; n: number }
   | { kind: "grow" }
   | { kind: "long"; n: number }

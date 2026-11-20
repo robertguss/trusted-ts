@@ -31,7 +31,7 @@ function sumOfSquares(to: number): number {
   return total;
 }
 
-export function handle(state: State, msg: { kind: string; n: number }): [State, number | string | State | (Node | null)[]] {
+export function handle(state: State, msg: { kind: string; n?: number }): [State, number | string | State | (Node | null)[]] {
   if (msg.kind === "squares") {
     state.total = state.total + sumOfSquares(msg.n);
     return [state, state.total];
@@ -91,7 +91,7 @@ fn ten_million_steps_or_calls_leave_the_region_as_it_began() {
     let loops = r#"
 export const start = 0;
 function one(x) { return x + 1; }
-export function handle(state, msg) {
+export function handle(state, msg: number) {
   let i = 0;
   let total = 0;
   while (i < 10000000) {

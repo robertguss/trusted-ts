@@ -23,4 +23,9 @@
 {"id":23,"op":"spawn","kind":"counter","name":"last","cap":65536}
 {"id":24,"op":"spawn","kind":"counter","name":"extra","cap":65536}
 {"id":25,"op":"send","to":"big","msg":{"kind":"add","n":1}}
-{"id":26,"op":"stats"}
+{"id":26,"op":"stats","name":"big"}
+{"id":27,"op":"send","to":"big","msg":{"kind":"add","n":"1"}}
+{"id":28,"op":"stats","name":"big"}
+{"id":29,"op":"send","to":"big","msg":{"kind":"get"}}
+{"id":30,"op":"stats","name":"big"}
+{"id":31,"op":"stats"}

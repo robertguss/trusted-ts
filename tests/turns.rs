@@ -7,7 +7,7 @@ use common::{Session, source};
 const WORKER: &str = r#"
 export const start = { runs: 0 };
 function square(x) { return x * x; }
-export function handle(state, msg) {
+export function handle(state, msg: { kind: string; to?: number }) {
   state.runs = state.runs + 1;
   if (msg.kind === "spin") { while (true) {} }
   if (msg.kind === "hog") { const held = []; while (true) { held.push([state.runs, "held"]); } }
@@ -31,7 +31,7 @@ function wide(n) {{
   if (n === 0) {{ return 0; }}
   return wide(n - 1);
 }}
-export function handle(state, msg) {{
+export function handle(state, msg: number) {{
   wide({calls});
   return [state + 1, state];
 }}"

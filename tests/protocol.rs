@@ -8,7 +8,7 @@ use common::{Session, TTS, source};
 const BOX: &str = r#"
 export const start = { kept: [0], n: 0 };
 function spin() { while (true) {} }
-export function handle(state, msg) {
+export function handle(state, msg: string | number | number[][] | { keep: boolean; items: number[] }) {
   state.n = state.n + 1;
   if (msg === "spin") { spin(); }
   if (msg === "end") { return 0; }
@@ -245,7 +245,7 @@ fn a_message_that_does_not_fit_the_cap_is_refused() {
 fn keys_no_program_names_are_held_and_charged_by_the_process() {
     let keeper = r#"
 export const start = { kept: 0 };
-export function handle(state, msg) {
+export function handle(state, msg: "show" | [{ zz: number; aa: number; bb: number; kept: number }, { zz: number }]) {
   if (msg === "show") { return [state, state.kept]; }
   state.kept = msg[0];
   return [state, msg[1]];
@@ -253,12 +253,12 @@ export function handle(state, msg) {
 "#;
     let mut session = Session::of(&["--cap=4096"], keeper);
     assert_eq!(
-        session.send(r#"[{"zz":1,"10":2,"2":3,"zz":4,"kept":5},{"zz":6}]"#),
+        session.send(r#"[{"zz":1,"aa":2,"bb":3,"zz":4,"kept":5},{"zz":6}]"#),
         r#""reply":{"zz":6}"#
     );
     assert_eq!(
         session.send(r#""show""#),
-        r#""reply":{"2":3,"10":2,"zz":4,"kept":5}"#
+        r#""reply":{"zz":4,"aa":2,"bb":3,"kept":5}"#
     );
     let long = "k".repeat(3000);
     assert_eq!(
@@ -375,7 +375,7 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
     );
     let broken = source(
         "broken",
-        "export const start = 0;\nexport function handle(state, msg) {\n  for (;;) {}\n}\n",
+        "export const start = 0;\nexport function handle(state, msg: number) {\n  for (;;) {}\n}\n",
     );
     let (status, output, error) = refused(&["run", broken.to_str().unwrap()]);
     assert_eq!((status, output.as_str()), (Some(2), ""));
@@ -386,7 +386,7 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
     let nested = source(
         "nested",
         &format!(
-            "export const start = 0;\nexport function handle(state, msg) {{\n  return [state, {}1{}];\n}}\n",
+            "export const start = 0;\nexport function handle(state, msg: number) {{\n  return [state, {}1{}];\n}}\n",
             "(".repeat(50000),
             ")".repeat(50000)
         ),

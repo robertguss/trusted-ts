@@ -1,6 +1,7 @@
 import { writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
 
+export const lie = () => ({ wrong: "kind", extra: [1, 2, 3] });
 export const hang = () => new Promise(() => {});
 export const leave = () => process.exit(0);
 export const stall = () => {

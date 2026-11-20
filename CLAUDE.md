@@ -9,7 +9,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
 - `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
-`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `213c7b784dd27e34faefa09e8f0f9d31a41de72f`.
+`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `438ad2694d522b467f9c47ac1295a7a029151a7e`.
 
 ## Rules for any session working here
 
@@ -20,14 +20,14 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 
 ## Layout
 
-- `src/compiler/` turns one TypeScript file into bytecode, or refuses it. `allow.rs` holds the language rules of section 2 of the contract.
-- `src/engine/` runs bytecode inside one capped memory region per process and copies the state into a fresh region at the end of each turn.
-- `src/runtime/` serves the line protocol: it reads requests, takes turns between processes and commits each turn before its reply is written.
+- `src/compiler/` turns one TypeScript file into bytecode, or refuses it. `allow.rs` holds the language rules of section 2 of the contract, and `message.rs` keeps the message type of `handle` and enforces section 2.8.
+- `src/engine/` runs bytecode inside one capped memory region per process and copies the state into a fresh region at the end of each turn. With `TTS_LOG_UNSUPPORTED` set, `interp.rs` logs each `unsupported` end's section 3.6 situation and function name to standard error.
+- `src/runtime/` serves the line protocol: it reads requests, takes turns between processes, checks each message against its type in `check.rs` before `handle` runs, and commits each turn before its reply is written.
 - `src/main.rs` is the command line. `src/overflow.rs` turns a native stack overflow while compiling into a refusal.
 - `src/bin/tts-box/` is the tool `tts-box`. `lock.rs` and `filter.rs` lock a program before it starts, and `lock.rs` sets the limits on address space and open descriptors that its flags give. `install.rs` fills a box folder with npm under that lock, and names the places where the tool finds the programs it runs, which no write grant may reach. `entry.mjs` answers calls inside the box. `host.rs` runs the strict processes and the boxes that a manifest names, and passes each ask to its box and each answer back. `manifest.rs` reads the manifest and chooses how each box's memory is bounded: a memory group, or an address-space limit when the manifest names one. `group.rs` holds what a memory group needs: the launcher's check of its own group, the command that starts a box in a scope of the user's systemd, and the folders that no write grant may reach.
 - `tests/` holds the integration tests, and `corpus/` the programs whose replies are compared with Node's.
 - `examples/boxes/plain/` holds a package and the box folder that installs it. `examples/ask/` holds a strict process that asks that box, with its manifest.
-- `sim/` holds the simulator. `generate.mjs` turns a seed into programs, engine flags and a schedule of requests, and `run.mjs` checks one engine run of them. `host.mjs` does both for `tts-box host`, with the packages in `sim/boxes/` installed as boxes. `drive.mjs` sends a schedule and gathers the replies for either.
+- `sim/` holds the simulator and measurements. `generate.mjs` turns a seed into programs, engine flags and a schedule of requests, `misfit.mjs` mutates a share of messages so they do not fit their declared type, and `run.mjs` checks one engine run of them. `host.mjs` does both for `tts-box host`, with the packages in `sim/boxes/` installed as boxes. `drive.mjs` sends a schedule and gathers the replies for either. `measure.mjs` runs the slice 3 measurements (R12, R13, R14), and `sim/written/` holds the agent-written programs for R13.
 - `docs/solutions/` holds lessons from problems already solved. Read them before changing the area they cover.
 
 ## Build and test

@@ -1,0 +1,19 @@
+{"id":1,"op":"spawn","kind":"queue","name":"queue1"}
+{"id":2,"op":"send","to":"queue1","msg":{"kind":"dequeue"}}
+{"id":3,"op":"send","to":"queue1","msg":{"kind":"peek"}}
+{"id":4,"op":"send","to":"queue1","msg":{"kind":"enqueue","id":"j1","payload":"resize image"}}
+{"id":5,"op":"send","to":"queue1","msg":{"kind":"enqueue","id":"j2","payload":"send email"}}
+{"id":6,"op":"send","to":"queue1","msg":{"kind":"enqueue","id":"j2","payload":"send email again"}}
+{"id":7,"op":"send","to":"queue1","msg":{"kind":"enqueue","id":"j3","payload":"build report"}}
+{"id":8,"op":"send","to":"queue1","msg":{"kind":"enqueue","id":"j4","payload":"overflow"}}
+{"id":9,"op":"send","to":"queue1","msg":{"kind":"peek"}}
+{"id":10,"op":"send","to":"queue1","msg":{"kind":"dequeue"}}
+{"id":11,"op":"send","to":"queue1","msg":{"kind":"fail","id":"j1"}}
+{"id":12,"op":"send","to":"queue1","msg":{"kind":"fail","id":"j1"}}
+{"id":13,"op":"send","to":"queue1","msg":{"kind":"retry","id":"j1"}}
+{"id":14,"op":"send","to":"queue1","msg":{"kind":"retry","id":"j2"}}
+{"id":15,"op":"send","to":"queue1","msg":{"kind":"dequeue"}}
+{"id":16,"op":"send","to":"queue1","msg":{"kind":"ack","id":"j2"}}
+{"id":17,"op":"send","to":"queue1","msg":{"kind":"dequeue"}}
+{"id":18,"op":"send","to":"queue1","msg":{"kind":"fail","id":"j3"}}
+{"id":19,"op":"send","to":"queue1","msg":{"kind":"sizes"}}

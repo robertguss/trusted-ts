@@ -1,3 +1,4 @@
+mod check;
 mod commit;
 mod encode;
 mod io;

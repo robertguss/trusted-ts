@@ -1,0 +1,20 @@
+{"id":1,"op":"spawn","kind":"playlist","name":"playlist1"}
+{"id":2,"op":"send","to":"playlist1","msg":{"kind":"current"}}
+{"id":3,"op":"send","to":"playlist1","msg":{"kind":"next"}}
+{"id":4,"op":"send","to":"playlist1","msg":{"kind":"add","id":"t1","title":"Intro"}}
+{"id":5,"op":"send","to":"playlist1","msg":{"kind":"add","id":"t2","title":"Verse"}}
+{"id":6,"op":"send","to":"playlist1","msg":{"kind":"add","id":"t3","title":"Chorus"}}
+{"id":7,"op":"send","to":"playlist1","msg":{"kind":"add","id":"t2","title":"Verse again"}}
+{"id":8,"op":"send","to":"playlist1","msg":{"kind":"current"}}
+{"id":9,"op":"send","to":"playlist1","msg":{"kind":"previous"}}
+{"id":10,"op":"send","to":"playlist1","msg":{"kind":"next"}}
+{"id":11,"op":"send","to":"playlist1","msg":{"kind":"move","from":0,"to":2}}
+{"id":12,"op":"send","to":"playlist1","msg":{"kind":"move","from":1,"to":7}}
+{"id":13,"op":"send","to":"playlist1","msg":{"kind":"next"}}
+{"id":14,"op":"send","to":"playlist1","msg":{"kind":"next"}}
+{"id":15,"op":"send","to":"playlist1","msg":{"kind":"mode","mode":"all"}}
+{"id":16,"op":"send","to":"playlist1","msg":{"kind":"next"}}
+{"id":17,"op":"send","to":"playlist1","msg":{"kind":"previous"}}
+{"id":18,"op":"send","to":"playlist1","msg":{"kind":"mode","mode":"one"}}
+{"id":19,"op":"send","to":"playlist1","msg":{"kind":"next"}}
+{"id":20,"op":"send","to":"playlist1","msg":{"kind":"list"}}

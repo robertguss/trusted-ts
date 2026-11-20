@@ -1,10 +1,10 @@
 # The slice 1 contract
 
-Contract version: 1
+Contract version: 2
 
 This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line. The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
 
-The reference for what a program means is `node-driver.mjs` in this folder, run on Node 24. The reference has no limits and no memory accounting. For those, this file is the only source.
+The reference for what a program means is `node-driver.mjs` in this folder, run on Node 24. `fits.mjs` beside it makes the reference's test of a message (section 3.7). The reference has no limits and no memory accounting. For those, this file is the only source.
 
 ## 1. The tool
 
@@ -37,7 +37,7 @@ A file holds, in any order:
 - `type` aliases without type parameters.
 - `function` declarations: named, not `async`, not generators, without type parameters. Each parameter is a plain name with an optional `?` and an optional type. A return type is optional.
 - Exactly one `export const start: T = <constant data>;`. The type is optional.
-- Exactly one `export function handle(state, msg)`, which follows the rules for function declarations.
+- Exactly one `export function handle(state, msg)`, which follows the rules for function declarations. Its second parameter must have a type, which is the message type (section 2.8).
 
 Nothing else may be exported, and nothing may be imported. Functions exist only at the top level.
 
@@ -75,7 +75,7 @@ Inside a function:
 
 ### 2.4 Types
 
-Type syntax is erased and never changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, literal types, the name of a declared alias, unions, object types made of plain properties (a property may be optional), array types `T[]`, tuple types and parentheses.
+Type syntax is erased, with one exception: the message type is kept, and every message is tested against it (sections 2.8 and 3.7). No other type changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, literal types, the name of a declared alias, unions, object types made of plain properties (a property may be optional), array types `T[]`, tuple types and parentheses.
 
 ### 2.5 Names
 
@@ -91,15 +91,44 @@ These names may not be written after a dot or as a key in an object literal. The
 
 `__defineGetter__` `__defineSetter__` `__lookupGetter__` `__lookupSetter__` `__proto__` `anchor` `at` `big` `blink` `bold` `charAt` `charCodeAt` `codePointAt` `concat` `constructor` `copyWithin` `endsWith` `entries` `every` `fill` `filter` `find` `findIndex` `findLast` `findLastIndex` `fixed` `flat` `flatMap` `fontcolor` `fontsize` `forEach` `hasOwnProperty` `includes` `indexOf` `isPrototypeOf` `isWellFormed` `italics` `join` `keys` `lastIndexOf` `link` `localeCompare` `map` `match` `matchAll` `normalize` `padEnd` `padStart` `pop` `propertyIsEnumerable` `push` `reduce` `reduceRight` `repeat` `replace` `replaceAll` `reverse` `search` `shift` `slice` `small` `some` `sort` `splice` `split` `startsWith` `strike` `sub` `substr` `substring` `sup` `toExponential` `toFixed` `toLocaleLowerCase` `toLocaleString` `toLocaleUpperCase` `toLowerCase` `toPrecision` `toReversed` `toSorted` `toSpliced` `toString` `toUpperCase` `toWellFormed` `trim` `trimEnd` `trimLeft` `trimRight` `trimStart` `unshift` `valueOf` `values` `with`
 
-`push` is on the list and is allowed only in the call form of section 2.3. A message may carry a key with one of these names. The program cannot read that key, and it still travels inside the state and into a reply.
+`push` is on the list and is allowed only in the call form of section 2.3. A message type may declare a key with one of these names, and a message may then carry it. The program cannot read that key, and it still travels inside the state and into a reply.
 
 ### 2.7 Some things that are therefore refused
 
 `for`, `break`, `continue`, `switch`, `? :`, `+=`, `-=`, `++`, `--`, `==`, `!=`, `typeof`, `in`, `instanceof`, `as`, `satisfies`, a `!` after an expression, optional chaining, template literals, regular expressions, spread, destructuring, closures, arrow functions, function expressions, a function used as a value, classes, `throw`, `try`, `interface`, `enum`, generics, hexadecimal and other non-decimal numbers, `let` without an initialiser, two names in one declaration, an empty statement, any global such as `Math` or `JSON`, and any method other than `push`.
 
+### 2.8 The message type
+
+The message type is the type of `handle`'s second parameter. It is the one type the engine keeps, and section 3.7 says how every message is tested against it. A `?` on that parameter changes nothing.
+
+In this section a type reaches every type written inside it, and every type that an alias it names stands for.
+
+A file is refused when:
+
+- `handle` has no second parameter, or that parameter has no type;
+- an alias that the message type reaches is declared twice;
+- an object type that the message type reaches declares a key twice, or a key with no type;
+- an alias that the message type reaches stands for itself with no object, array or tuple type between, as in `type A = B | number; type B = A;`;
+- a union that the message type reaches has two members that are not apart.
+
+`tsc` refuses the second, third and fourth of these too.
+
+**The members of a union.** Parentheses are dropped, and each alias is replaced by the type it stands for. A member that is itself a union is replaced by its own members, in their place. An alias that the same union has already taken in adds nothing. What is left is a list of members, none of them a union. A type that is left with one member is that member, and is not a union.
+
+**Apart.** A member that is `number`, `string`, `boolean`, `null`, `undefined` or a literal type is apart from every other member. For two members of the other kinds:
+
+- An object type and an array or tuple type are apart.
+- Two tuple types are apart when their lengths differ.
+- An array type is not apart from another array type, nor from a tuple type.
+- Two object types are apart when one requires a key that the other does not declare, or when a key that both require holds only literals in each and no literal is in both.
+
+A key is required when it is not optional. A key holds only literals when every member of its type is a literal type or `null`, where `boolean` stands for `true | false`. Two literals are the same when `===` says so.
+
+**Tag keys.** A tag key of an object member of a union is a key that the member requires and that holds only literals, when another object member of the same union also requires that key and it holds only literals there too.
+
 ## 3. What a program does
 
-The engine behaves as JavaScript does, or it stops the process and says so. It never picks a behaviour from a static type.
+The engine behaves as JavaScript does, or it stops the process and says so. It never picks a behaviour from a static type, except that it refuses a message that does not fit the message type (section 3.7).
 
 ### 3.1 Values
 
@@ -149,7 +178,7 @@ A call passes its arguments in order. A missing argument arrives as `undefined`,
 ### 3.4 A process
 
 - A process is made from a kind. Its first state is its own copy of the kind's `start`.
-- For each message the engine calls `handle(state, msg)`. If the result is not an array, the process ends with `error`. Otherwise element 0 is the new state and element 1 is the reply, and a missing element is `undefined`.
+- For each message that fits the message type (section 3.7) the engine calls `handle(state, msg)`. If the result is not an array, the process ends with `error`. Otherwise element 0 is the new state and element 1 is the reply, and a missing element is `undefined`.
 - A message is the JSON value sent to the process. JSON `null` arrives as `null`.
 - A process handles one message at a time, in the order they arrived.
 - Identity inside the state survives from one message to the next: two keys that held the same object still hold the same object, and a cycle stays a cycle.
@@ -184,6 +213,54 @@ The `error` cases of section 3.5 come first: `null[1.5]` and `"abc"[1.5] = 0` en
 
 JavaScript itself throws in some of situations 1 to 3, when an operand is an object whose `toString` and `valueOf` keys hold no function. The engine does not look for that: every operand of the wrong kind ends with `unsupported`.
 
+### 3.7 A message and its type
+
+Before `handle` runs for a message, the engine tests the message against the message type (section 2.8). `handle` runs only when the message fits. A message that does not fit gets `bad_message` (section 4.2). The process's state, its memory and the messages queued behind are as if that message had never been sent.
+
+| Type | A value fits when |
+|---|---|
+| `number` | It is a number. Every JSON number is one, read as section 4.1 says, so a number out of range fits as an infinity. |
+| `string` | It is a string. |
+| `boolean` | It is `true` or `false`. |
+| `null` | It is `null`. |
+| `undefined` | Never. JSON has no such value. |
+| A literal type | `===` says it is the literal. |
+| `T[]` | It is an array and every element fits `T`. |
+| A tuple type | It is an array with exactly as many elements as the tuple has types, and each element fits the type at its position. |
+| An object type | It is an object, it holds every required key, it holds no key the type does not declare, and the value of each declared key it holds fits that key's type. An array is not an object, and neither is `null`. |
+| A union | It fits the member that one look picks. |
+
+**One look.** The members of a union are tried in their order, and the first that passes is picked. The value must then fit that member. When no member passes, the value does not fit. One look does not read inside the value, except for tag keys:
+
+- `number`, `string`, `boolean`, `null` and a literal type pass when the value fits. `undefined` never passes.
+- An array type passes when the value is an array. A tuple type passes when the value is an array of the tuple's length.
+- An object type passes when the value is an object, holds every key the member requires, holds no key the member does not declare, and holds one of the key's literals in each tag key.
+
+**The place.** A message that does not fit has a place: where the test first fails. A place is a JSON array of key names and indexes that leads from the message to a value inside it, and the message itself is `[]`. The test goes in this order and stops at the first failure:
+
+1. A union: when no member passes one look, the place is the value. Otherwise the test goes on with the picked member.
+2. `number`, `string`, `boolean`, `null`, `undefined` or a literal type: when the value does not fit, the place is the value.
+3. An array type: when the value is not an array, the place is the value. Then the elements are tested in order, and the place of element `i` is the array's place followed by `i`.
+4. A tuple type: when the value is not an array of the tuple's length, the place is the value. Then the elements are tested in order.
+5. An object type: when the value is not an object, or holds a key the type does not declare, the place is the value. Then the declared keys are taken in the order the type declares them. A required key that is missing fails, and its place is the object's place followed by the key's name. An optional key that is missing is passed over. A key that is present is tested at the object's place followed by its name.
+
+A place holds names that the program declared and positions in the message. It never holds a key or a value that the sender chose.
+
+| Message type | Message | Place |
+|---|---|---|
+| `number` | `"abc"` | `[]` |
+| `{ a: { b: number } }` | `{"a":{"b":"x"}}` | `["a","b"]` |
+| `{ a: number; b?: string }` | `{"b":"x"}` | `["a"]` |
+| `{ a: number }` | `{"a":1,"z":2}` | `[]` |
+| `{ list: [number, string][] }` | `{"list":[[1,"x"],[2,3]]}` | `["list",1,1]` |
+| `{ kind: "add"; n: number } \| { kind: "list" }` | `{"kind":"list","n":1}` | `[]` |
+| `{ kind: "add"; n: number } \| { kind: "list" }` | `{"kind":"add","n":"1"}` | `["n"]` |
+| `{ from: "caller"; msg: "inc" \| "dec" } \| { from: "box"; ok: number }` | `{"from":"caller","msg":"up"}` | `["msg"]` |
+
+In the last row `from` is a tag key and `msg` is not, so one look picks the first member and the test fails inside it.
+
+The test is part of the process's turn. It takes its share of `--fuel` as a handler's instructions do, and a test that outlasts its turn goes on in the process's next one. Its work is bounded by the size of the message times the size of the message type.
+
 ## 4. The line protocol
 
 `tts run` reads requests on standard input and writes replies on standard output. A request is one JSON object on one line of UTF-8 text that ends with a newline. A reply is one JSON object on one line.
@@ -217,6 +294,7 @@ Replies are written with no spaces, with their keys in the order shown.
 | `{"id":3,"stats":{…}}` | The answer to `stats` (section 4.4). |
 | `{"id":2,"error":"<code>"}` | The request failed. |
 | `{"id":2,"error":"ended","reason":"<reason>"}` | The process has ended. `reason` is one of the four in section 3.5. |
+| `{"id":2,"error":"bad_message","at":<place>}` | The message does not fit the message type. `at` is the place of section 3.7. |
 
 Error codes, and the order in which a request is checked:
 
@@ -231,6 +309,7 @@ Error codes, and the order in which a request is checked:
 | `unknown_name` | `send` or `stats` names a process that was never spawned. |
 | `ended` | `send` names a process that has ended. |
 | `mailbox_full` | The process already has as many queued messages as the mailbox limit allows, or the message does not fit in what is left of the process's cap. The process is not affected. |
+| `bad_message` | The message does not fit the process's message type (section 3.7). The test is made when the process reaches the message, so until then the message waits in the mailbox and counts there like any other. The process is not affected. |
 | `bad_reply` | The reply value holds a cycle, or the reply line would be nested deeper than the JSON depth limit. |
 
 The JSON depth of a line counts the outer object as 1 and adds 1 for each object or array inside another.
@@ -239,6 +318,7 @@ The JSON depth of a line counts the outer object as 1 and adds 1 for each object
 
 - Replies may come in any order. A reader matches each reply to its request by `id`.
 - When a process ends, the request it was handling gets `ended`, and then each request queued for it gets `ended`, in the order they arrived.
+- A message is tested when its process reaches it. A message that does not fit gets `bad_message`, and the process goes on to the next message with its state as it was.
 - After `handle` returns, the engine keeps the new state before it answers. A `bad_reply` or `too_large` reply therefore leaves the new state in place, and the next message sees it.
 - Each reply is written whole and flushed at once. A write may block, so a reader must keep reading.
 - At the end of input `tts` exits with status 0 at once and writes no partial line. Work still in flight is dropped. A reader that wants a reply keeps the input open until it has it.
@@ -253,7 +333,7 @@ With `name` the value is `{"state":"<state>","cap":<bytes>,"used":<bytes>,"queue
 
 - `state` is `idle` (nothing to do), `ready` (a message waits or a handler is paused), `running`, `committing` or `ended`.
 - `used` is the number of bytes of the cap in use now. For an idle process that is its state plus the process's own overhead.
-- `queued` is the number of messages waiting. `handled` is the number of messages answered with a reply.
+- `queued` is the number of messages waiting. `handled` is the number of messages answered with a reply. A message that got `bad_message` is not counted.
 
 The reference driver has no memory accounting and reports `cap`, `used` and `reserved` as `null`.
 
@@ -318,6 +398,8 @@ Each limit is a flag of `tts run`. The defaults are part of this contract.
 
 - They stay inside every default limit of section 6, sized by the bounds of section 5.
 - They avoid every situation of section 3.6. An `unsupported` reply is a difference.
+- A script may send a message that does not fit the message type. Its `bad_message` reply is compared like any other.
+- The message type and the aliases it reaches are written without escape sequences in names, and each string literal type is a JavaScript string literal in strict mode.
 - A recursion either stays under 5,000 calls deep or never stops. (Node's own stack ends near 10,000 calls.)
 - They are valid UTF-8, and each request has a different `id`.
 
@@ -338,4 +420,4 @@ Programs are type-checked by the standard `tsc` from the npm package `typescript
 
 `--noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --erasableSyntaxOnly --types '' --target esnext --module nodenext`
 
-`tsc` refuses a project file together with file arguments, so `tts check` passes these settings as flags. Type-checking never changes what `tts run` does.
+`tsc` refuses a project file together with file arguments, so `tts check` passes these settings as flags. Type-checking never changes what `tts run` does. The test of section 3.7 reads the message type from the program's text and needs no type checker.

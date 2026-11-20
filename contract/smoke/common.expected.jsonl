@@ -15,7 +15,7 @@
 {"id":15,"reply":1000}
 {"id":16,"error":"bad_reply"}
 {"id":17,"reply":"heard again (3)"}
-{"id":18,"reply":[{"1":"y","2":"x","kind":"back","b":4,"__proto__":3}]}
+{"id":18,"reply":[{"kind":"back","b":4,"__proto__":3}]}
 {"id":null,"error":"bad_request"}
 {"id":20,"error":"unknown_op"}
 {"id":21,"error":"unknown_name"}
@@ -24,12 +24,22 @@
 {"id":24,"error":"bad_request"}
 {"id":null,"error":"bad_request"}
 {"id":null,"error":"bad_request"}
-{"id":27,"error":"ended","reason":"error"}
-{"id":28,"error":"ended","reason":"error"}
-{"id":29,"error":"name_taken"}
-{"id":30,"error":"ended","reason":"stack"}
-{"id":31,"error":"ended","reason":"stack"}
-{"id":32,"reply":1}
-{"id":33,"error":"ended","reason":"error"}
-{"id":34,"ok":true}
-{"id":35,"reply":[null,"Infinity",null]}
+{"id":27,"error":"bad_message","at":["box"]}
+{"id":28,"reply":2.5}
+{"id":29,"error":"ended","reason":"error"}
+{"id":30,"error":"ended","reason":"error"}
+{"id":31,"error":"name_taken"}
+{"id":32,"error":"ended","reason":"stack"}
+{"id":33,"error":"ended","reason":"stack"}
+{"id":34,"reply":1}
+{"id":35,"error":"bad_message","at":[]}
+{"id":36,"error":"bad_message","at":["box","value"]}
+{"id":37,"error":"bad_message","at":["box","value"]}
+{"id":38,"error":"bad_message","at":[]}
+{"id":39,"error":"bad_message","at":["box"]}
+{"id":40,"reply":1}
+{"id":41,"ok":true}
+{"id":42,"reply":[null,"Infinity",null]}
+{"id":43,"error":"bad_message","at":["text"]}
+{"id":44,"error":"bad_message","at":["v",1,0,0,1]}
+{"id":45,"reply":"heard hi (1)"}

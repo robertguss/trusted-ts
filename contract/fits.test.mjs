@@ -1,0 +1,164 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { messageType, misfit } from "./fits.mjs";
+import { runScript } from "./session.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const driver = join(here, "node-driver.mjs");
+const tsc = join(here, "..", "node_modules", "typescript", "bin", "tsc");
+const flags = ["--noEmit", "--strict", "--noUncheckedIndexedAccess", "--exactOptionalPropertyTypes", "--erasableSyntaxOnly", "--types", "", "--target", "esnext", "--module", "nodenext", "--pretty", "false"];
+const program = (type, aliases = "") => `${aliases}export const start = 0;\n\nexport function handle(state: number, msg: ${type}) {\n  return [state + 1, msg];\n}\n`;
+const place = (type, message) => misfit(messageType(program(type)), JSON.parse(message));
+let work;
+
+const literals = '"a" | 1 | -2 | true | null';
+const kinds = '{ kind: "add"; n: number } | { kind: "list" }';
+const envelopes = '{ from: "caller"; msg: "inc" | "dec" } | { from: "box"; tag: number; ok: number }';
+const tuples = "number | [number] | [number, number]";
+const stricter = "the type checker accepts it";
+const rows = [
+  ["number", '"abc"', []],
+  ["number", "1e400"],
+  ["number", "-0"],
+  ["string", "1", []],
+  ["boolean", "false"],
+  ["boolean", "0", []],
+  ["null", "null"],
+  ["null", "0", []],
+  [literals, "-2"],
+  [literals, "null"],
+  [literals, "2", []],
+  [literals, "false", []],
+  ["{ a: { b: number } }", '{"a":{"b":"x"}}', ["a", "b"]],
+  ["{ a: number; b?: string }", '{"b":"x"}', ["a"]],
+  ["{ a: number; b?: string }", '{"a":1}'],
+  ["{ a: number; b?: string }", '{"a":1,"b":null}', ["b"]],
+  ["{ a: number }", '{"a":1,"z":2}', []],
+  ["{ a: number }", "[1]", []],
+  ["{ a: number }", "null", []],
+  ["{ a?: number }", "[]", []],
+  ["{ toString: number } | number", "{}", []],
+  ["{ a: undefined }", '{"a":null}', ["a"]],
+  ["number[]", "[]"],
+  ["number[]", '{"0":1}', []],
+  ["{ list: [number, string][] }", '{"list":[[1,"x"],[2,3]]}', ["list", 1, 1]],
+  ["{ list: [number, string][] }", '{"list":[[1,"x"],[2]]}', ["list", 1]],
+  ["[number, string]", '[1,"x",2]', []],
+  ["[]", "[]"],
+  [kinds, '{"kind":"list"}'],
+  [kinds, '{"kind":"list","n":1}', []],
+  [kinds, '{"kind":"add","n":"1"}', ["n"]],
+  [kinds, '{"kind":"add"}', []],
+  [kinds, '{"kind":"other"}', []],
+  [`{ inner: (${kinds})[] }`, '{"inner":[{"kind":"list"},{"kind":"other"}]}', ["inner", 1]],
+  [envelopes, '{"from":"caller","msg":"foo"}', ["msg"]],
+  [envelopes, '{"from":"box","tag":0,"ok":1}'],
+  ['{ k: "a"; f: boolean } | { k: "b" }', '{"k":"a","f":3}', ["f"]],
+  ['{ k: "a"; o?: "x" } | { k: "b" }', '{"k":"a","o":"y"}', ["o"]],
+  ["{ a: number } | { b: number }", '{"a":1,"b":2}', [], stricter],
+  ["{ a: number } | { a: number; b: number }", '{"a":1,"b":2}'],
+  ['{ ok: boolean; v: number } | { ok: "no"; v: string }', '{"ok":"no","v":1}', ["v"]],
+  ['{ ok: boolean; v: number } | { ok: "no"; v: string }', '{"ok":false,"v":"x"}', ["v"]],
+  ['{ at: null; v: number } | { at: "x"; v: string }', '{"at":"x","v":1}', ["v"]],
+  ['{ a: "x"; b: "p"; v: number } | { a: "x"; b: "q"; v: string }', '{"a":"x","b":"q","v":1}', ["v"]],
+  ["number | string[] | { a: number }", '["x",1]', [1]],
+  [tuples, "[1,2]"],
+  [tuples, "[1,2,3]", []],
+];
+
+before(() => {
+  work = mkdtempSync(join(tmpdir(), "fits-test-"));
+});
+
+after(() => rmSync(work, { recursive: true }));
+
+test("a message fits its type or fails at the place the contract gives", () => {
+  for (const [type, message, at] of rows) assert.deepEqual(place(type, message), at, `${message} against ${type}`);
+});
+
+test("the type checker refuses each misfit written as a literal, but for an undeclared key in a union it cannot tell apart", () => {
+  const file = join(work, "literals.ts");
+  writeFileSync(file, rows.map(([type, message], row) => `const v${row}: ${type} = ${message};`).join("\n") + "\nexport {};\n");
+  const checked = spawnSync(process.execPath, [tsc, ...flags, file], { encoding: "utf8" });
+  const refused = new Set([...checked.stdout.matchAll(/\((\d+),\d+\): error/g)].map((found) => Number(found[1]) - 1));
+  assert.notEqual(refused.size, 0, checked.stdout + checked.stderr);
+  for (const [row, [type, message, at, note]] of rows.entries()) {
+    assert.equal(refused.has(row), at !== undefined && note !== stricter, `${message} against ${type}`);
+  }
+});
+
+test("a value nested 60 deep in a type that names itself fits, and a wrong leaf has a place 60 long", () => {
+  const type = messageType(program("Chain", "type Chain = { next: Chain } | null;\n"));
+  const nested = (leaf) => JSON.parse('{"next":'.repeat(60) + leaf + "}".repeat(60));
+  assert.equal(misfit(type, nested("null")), undefined);
+  assert.deepEqual(misfit(type, nested("7")), Array(60).fill("next"));
+});
+
+test("the message type is read past comments, quotes of both kinds, parentheses and an alias declared after its use", () => {
+  const source = [
+    "type Msg = /* a | comment */ { kind: 'it\\'s'; list: Later[] } // | number",
+    "  | Wrapped;",
+    "export const start = 0;",
+    "export function handle(state: number, msg?: Msg) {",
+    "  return [state, msg];",
+    "}",
+    'type Later = (number | "x")[];',
+    "type Wrapped = ((null));",
+    "",
+  ].join("\n");
+  const type = messageType(source);
+  assert.equal(misfit(type, { kind: "it's", list: [[1, "x"], []] }), undefined);
+  assert.equal(misfit(type, null), undefined);
+  assert.deepEqual(misfit(type, { kind: "its", list: [] }), ["kind"]);
+  assert.deepEqual(misfit(type, { kind: "it's", list: [[1], ["y"]] }), ["list", 1, 0]);
+  assert.deepEqual(misfit(type, 1), []);
+});
+
+test("a file is refused for a message type that is missing, loops, or reaches an alias or a key declared twice or a key with no type", () => {
+  const refused = {
+    "handle has no parameter for the message": "export const start = 0;\nexport function handle(state: number) {\n  return [state, 1];\n}\n",
+    "the message parameter of handle has no type": "export const start = 0;\nexport function handle(state: number, msg) {\n  return [state, msg];\n}\n",
+    "the type A stands for itself": program("A", "type A = B | number;\ntype B = A;\n"),
+    "the type A is declared twice": program("{ a: A }", "type A = number;\ntype A = string;\n"),
+    "the key a is declared twice": program("{ a: number; a: string }[]"),
+    "the key a has no type": program("[{ a }]"),
+  };
+  for (const [message, source] of Object.entries(refused)) assert.throws(() => messageType(source), { message }, message);
+  const unreached = "type A = number;\ntype A = string;\ntype B = { a: number; a: string };\ntype C = { a };\n";
+  assert.equal(misfit(messageType(program("number", unreached)), 1), undefined);
+});
+
+test("the reference driver answers a misfit with its place, names nothing the sender chose, and leaves the process as it was", async () => {
+  const file = join(work, "seen.ts");
+  writeFileSync(file, "type Msg = number | { a: { b: number } };\n\nexport const start = 0;\n\nexport function handle(state: number, msg: Msg) {\n  return [state + 1, state];\n}\n");
+  const replies = await runScript(`node ${driver}`, [file], [
+    '{"id":1,"op":"spawn","kind":"seen","name":"s"}',
+    '{"id":2,"op":"send","to":"s","msg":"abc"}',
+    '{"id":3,"op":"send","to":"s","msg":{"a":{"b":"secret"}}}',
+    '{"id":4,"op":"send","to":"s","msg":{"a":{"b":1},"secret":2}}',
+    '{"id":5,"op":"send","to":"s","msg":5}',
+    '{"id":6,"op":"stats","name":"s"}',
+  ]);
+  assert.deepEqual(replies, [
+    '{"id":1,"ok":true}',
+    '{"id":2,"error":"bad_message","at":[]}',
+    '{"id":3,"error":"bad_message","at":["a","b"]}',
+    '{"id":4,"error":"bad_message","at":[]}',
+    '{"id":5,"reply":0}',
+    '{"id":6,"stats":{"state":"idle","cap":null,"used":null,"queued":0,"handled":1}}',
+  ]);
+});
+
+test("the reference driver refuses a file whose handle has no message type", () => {
+  const file = join(work, "bare.ts");
+  writeFileSync(file, "export const start = 0;\nexport function handle(state, msg) {\n  return [state, msg];\n}\n");
+  const run = spawnSync(process.execPath, [driver, file], { encoding: "utf8" });
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /bare\.ts: the message parameter of handle has no type/);
+  assert.equal(run.stdout, "");
+});

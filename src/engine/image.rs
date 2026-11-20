@@ -65,6 +65,33 @@ impl Image {
         self.root = root;
         self.words.shrink_to_fit();
     }
+
+    pub fn root(&self) -> Value {
+        self.root
+    }
+
+    pub fn units(&self, text: Value) -> &[u16] {
+        let at = text.index();
+        let len = high(self.words[at]);
+        unsafe { std::slice::from_raw_parts(self.words[at + 1..].as_ptr().cast::<u16>(), len) }
+    }
+
+    pub fn array_len(&self, array: Value) -> usize {
+        high(self.words[array.index()])
+    }
+
+    pub fn array_item(&self, array: Value, index: usize) -> Value {
+        Value::from_bits(self.words[array.index() + 3 + index])
+    }
+
+    pub fn object_len(&self, object: Value) -> usize {
+        high(self.words[object.index()])
+    }
+
+    pub fn object_entry(&self, object: Value, index: usize) -> (u64, Value) {
+        let at = object.index() + 2 + 2 * index;
+        (self.words[at], Value::from_bits(self.words[at + 1]))
+    }
 }
 
 impl Region {

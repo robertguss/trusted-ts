@@ -1,10 +1,10 @@
 # The box contract
 
-Box contract version: 3
+Box contract version: 4
 
 This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/` and the guard pass line in `slices/2/guard/`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
 
-`contract.md` in this folder is unchanged and still governs `tts`. A strict program under the host is an ordinary program of contract version 1, and the host talks to `tts run` by that contract's line protocol.
+`contract.md` in this folder governs `tts`, at contract version 2. A strict program under the host is an ordinary program of that contract, and the host talks to `tts run` by its line protocol.
 
 A box is one process that runs Node under a lock. It holds one package the owner added and every package that one needs. All of them share the box's grant.
 
@@ -328,8 +328,8 @@ The manifest is one JSON file. It names the strict processes, the boxes, each bo
 
 | Key | Meaning |
 |---|---|
-| `flags` | Flags for `tts run`, each written `--name=value` as section 6 of contract version 1 lists them. Optional. |
-| `processes` | The strict processes. `name` is the process's name. `program` is its file, and the kind is that file's name as contract version 1 says. `boxes` names the boxes handed to this process. |
+| `flags` | Flags for `tts run`, each written `--name=value` as section 6 of contract version 2 lists them. Optional. |
+| `processes` | The strict processes. `name` is the process's name. `program` is its file, and the kind is that file's name as contract version 2 says. `boxes` names the boxes handed to this process. |
 | `boxes` | The boxes. `folder` is the box folder an install made. `lockfile` is the approved hash, in the form of section 3.4. `grant` holds the parts of section 2.3. The keys `read`, `write`, `env` and `net` are required. `listen` is optional and is false when left out, and a grant whose `listen` is true and whose `net` is false is refused. |
 | `limits` | `deadline` is the time one ask may take, in milliseconds. `waiting` is the number of asks one box may have open. `memory` is the limit of each box's memory group, in bytes, and `descriptors` is the number of descriptors each box may have open, as section 2.8 says. Each is a whole number above 0, and each is optional, with the default shown above. `addressSpace` is a fifth key with no default: the address space each box may hold, in bytes. One value serves every box. |
 
@@ -419,13 +419,13 @@ A machine that cannot give these runs its boxes under `limits.addressSpace`.
 
 ### 6.2 The caller
 
-A request is one JSON object on one line, and a reply is one JSON object on one line, as in contract version 1.
+A request is one JSON object on one line, and a reply is one JSON object on one line, as in contract version 2.
 
 | Line | Meaning |
 |---|---|
-| `{"id":7,"op":"send","to":"asker","msg":21}` | A message for a process. `id`, `to` and `msg` follow section 4.1 of contract version 1. |
+| `{"id":7,"op":"send","to":"asker","msg":21}` | A message for a process. `id`, `to` and `msg` follow section 4.1 of contract version 2. |
 | `{"id":7,"reply":<value>}` | The process answered. |
-| `{"id":7,"error":"<code>"}` | The request failed. `ended` adds `"reason":"<reason>"`, as in contract version 1. |
+| `{"id":7,"error":"<code>"}` | The request failed. `ended` adds `"reason":"<reason>"` and `bad_message` adds `"at":<place>`, as in contract version 2. |
 
 Error codes, in the order a request is checked. The line limit and the JSON depth limit are the engine's, taken from `--line` and `--json-depth` in the manifest's flags or from their defaults.
 
@@ -437,10 +437,11 @@ Error codes, in the order a request is checked. The line limit and the JSON dept
 | `unknown_name` | `to` is not a process of the manifest. |
 | `too_large` | The line the host would send to the engine is longer than the line limit or nested deeper than the JSON depth limit. That line holds the envelope of section 6.3, which adds under 100 bytes and one level. |
 | `ended`, `mailbox_full`, `bad_reply`, `too_large` | The engine answered a line of this request with that error. The host passes it on with the caller's `id`. |
+| `bad_message` | The engine refused a line of this request, because it does not fit the process's message type: the caller's message, or an envelope that carries one of the host's own error names (section 6.4). The host passes it on with the caller's `id` and the engine's `at`. The message that the engine tests is the envelope of section 6.3, so the place of a misfit inside the caller's own message starts with `"msg"`. |
 | `bad_return` | The process returned something that is neither a reply nor an ask (section 6.3). |
 | `engine_gone` | The engine exited (section 6.5). |
 
-A request gets at most one reply. It gets none while its process never returns, as in contract version 1.
+A request gets at most one reply. It gets none while its process never returns, as in contract version 2.
 
 ### 6.3 What a strict process receives and returns
 
@@ -454,6 +455,8 @@ Under the host, every message a process receives is an envelope, with its keys i
 
 A caller's message always arrives inside a caller envelope, so a caller cannot pose as a box.
 
+Every envelope is a message of contract version 2. The engine tests it against the process's message type before `handle` runs, so a process under the host declares a message type that holds the envelopes it means to receive.
+
 The reply element of what `handle` returns must be one of two shapes:
 
 | Shape | Meaning |
@@ -461,13 +464,13 @@ The reply element of what `handle` returns must be one of two shapes:
 | `{ reply: <value> }` | An object whose one key is `reply`. The caller's request ends with that value. |
 | `{ ask: { box, fn, args, tag } }` | An object whose one key is `ask`, holding exactly those four keys. `box` and `fn` are strings and `args` is an array. `tag` is a number, or a string of at most 64 code units. |
 
-Anything else ends the caller's request with `bad_return`. A reply of `undefined` loses its key on the way out of the engine, so `{ reply: undefined }` is a `bad_return`. The new state is kept in every case, as in contract version 1.
+Anything else ends the caller's request with `bad_return`. A reply of `undefined` loses its key on the way out of the engine, so `{ reply: undefined }` is a `bad_return`. The new state is kept in every case, as in contract version 2.
 
 ### 6.4 An ask
 
 A caller's request stays open across asks. The host sends the answer to an ask to the same process as a new message. What the process returns for that message is the next step of the same request: a reply ends it, and another ask goes on.
 
-Every ask gets exactly one envelope. `tag` comes back unchanged, and the process uses it to tell its open asks apart.
+For every ask exactly one envelope reaches `handle`, or the caller's request ends with an error. `tag` comes back unchanged, and the process uses it to tell its open asks apart.
 
 Error names of an envelope:
 
@@ -479,8 +482,11 @@ Error names of an envelope:
 | `timeout` | The box did not answer within `deadline`. The host kills the box. |
 | `too_large` | The engine line that would carry the answer is longer than the line limit or nested deeper than the JSON depth limit. The box is not harmed. |
 | `box_error` | The box answered with an error. The envelope adds `"code":"<the box's code>"`, and `"text":"<the box's text>"` when the box sent one. |
+| `bad_answer` | The envelope that would carry what the box said does not fit the process's message type, and the engine refused it: an `ok` envelope, or a `box_error` envelope with its `code` and `text`. The process gets this envelope in its place and never sees the answer. The box is not harmed. |
 
 `error` always holds one of the host's own names. What a box says travels in `code` and `text`, so a box cannot pose as the host.
+
+An envelope that carries only one of the host's own names, `bad_answer` among them, can be refused too, when the process's message type has no member for it. The host then ends the caller's request with `bad_message` (section 6.2), and `handle` does not run for that ask.
 
 The host kills a box, and every ask open on it gets `box_dead`, when the box:
 
@@ -511,7 +517,7 @@ Nothing a box does delays a process that has no ask open on it. The host never w
 type In =
   | { from: "caller"; msg: number }
   | { from: "box"; tag: number; ok: number }
-  | { from: "box"; tag: number; error: string };
+  | { from: "box"; tag: number; error: string; code?: string; text?: string };
 
 type State = { asked: number };
 

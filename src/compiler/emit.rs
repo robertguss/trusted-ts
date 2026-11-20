@@ -69,6 +69,10 @@ pub fn function<'a>(
     emitter.emit(Op::Undefined);
     emitter.emit(Op::Return);
     Ok(bytecode::Function {
+        name: function
+            .id
+            .as_ref()
+            .map_or_else(String::new, |id| id.name.to_string()),
         code: emitter.code,
         params: params.len() as u32,
         slots: emitter.most_slots,

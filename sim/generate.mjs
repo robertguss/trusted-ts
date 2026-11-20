@@ -1,6 +1,11 @@
+import { misfit } from "./misfit.mjs";
+
 const PRELUDE = `type Box = { a: number; b: string; xs: number[]; c?: number; d?: string; next?: Box };
 type Extra = { w: number };
-type Msg = { k: number; t: string; f: boolean; ns: number[]; bad: Extra; extra: Extra };
+type Chain = { v: number; next: Chain | null };
+type Msg =
+  | { kind: "work"; k: number; t: string; f: boolean; ns: number[]; pair: [number, string]; note?: string; chain: Chain | null; extra: Extra }
+  | { kind: "peek"; tag: [string, boolean]; chain?: Chain };
 type State = { n: number; s: string; f: boolean; xs: number[]; p: Box; q: Box; boxes: Box[]; last: Extra | null };
 function index(n: number): number {
   if (n !== n) { return 0; }
@@ -289,6 +294,15 @@ function program(rand) {
 
   const branches = 2 + int(5);
   lines.push("export function handle(state: State, msg: Msg) {");
+  lines.push('  if (msg.kind === "peek") {');
+  lines.push("    let total: number = 0;");
+  lines.push("    let cur: Chain | null | undefined = msg.chain;");
+  lines.push("    while (cur !== undefined && cur !== null) {");
+  lines.push("      total = total + cur.v;");
+  lines.push("      cur = cur.next;");
+  lines.push("    }");
+  lines.push("    return [state, [msg.tag, total, state.n]];");
+  lines.push("  }");
   for (let k = 0; k < branches; k += 1) {
     cost = { steps: 0, bytes: 0, pushes: 0 };
     budget = { steps: 20000, bytes: 300000, pushes: 20 };
@@ -304,10 +318,16 @@ function program(rand) {
       { code: "msg.t", type: "str", len: 20 },
       { code: "msg.f", type: "bool" },
       { code: "msg.ns", type: "nums" },
+      { code: "msg.pair[0]", type: "num" },
+      { code: "msg.pair[1]", type: "str", len: 20 },
+      { code: "msg.extra.w", type: "num" },
     ]];
-    lines.push(`  if (msg.k === ${k}) {`, "    const seen: (number | string | boolean)[] = [];", ...block(3, "    "), `    ${result()}`, "  }");
+    const body = block(3, "    ");
+    lines.push(`  if (msg.k === ${k}) {`, "    const seen: (number | string | boolean)[] = [];", ...body);
+    if (!body.returned) lines.push(`    ${result()}`);
+    lines.push("  }");
   }
-  lines.push(`  if (msg.k === ${branches}) {`, "    return [state, msg.bad.w];", "  }", "  return [state, state];", "}");
+  lines.push("  return [state, [msg.pair, orEmpty(msg.note), msg.extra.w, state.n]];", "}");
 
   scope = [];
   const start = `{ n: ${pick(NUMBERS)}, s: ${literal("str", 40).code}, f: ${pick(["true", "false"])}, xs: ${literal("nums").code}, p: ${literal("box").code}, q: ${literal("box").code}, boxes: [], last: null }`;
@@ -330,27 +350,28 @@ function messages(rand) {
     return pick(TOKENS);
   };
   const text = (most) => `"${Array.from({ length: int(most + 1) }, () => pick(UNITS)).join("")}"`;
-  const json = (depth) => {
-    const roll = int(depth > 0 ? 8 : 5);
-    if (roll === 0) return number();
-    if (roll === 1) return text(12);
-    if (roll === 2) return pick(["true", "false"]);
-    if (roll === 3) return "null";
-    if (roll === 4) return pick(["[]", "{}"]);
-    const items = Array.from({ length: int(5) }, () => json(depth - 1));
-    if (roll === 5) return `[${items.join(",")}]`;
-    return `{${items.map((item) => `${JSON.stringify(pick(KEYS))}:${item}`).join(",")}}`;
+  const chain = (depth) => {
+    if (depth <= 0) return "null";
+    return `{"v":${number()},"next":${chain(depth - 1)}}`;
   };
-  return (branches) => {
-    const roll = rand();
-    const k = roll < 0.03 ? branches : roll < 0.18 ? branches + 1 : int(branches);
-    const ns = Array.from({ length: int(6) }, number);
-    const bad = rand() < 0.3 ? "null" : `{"w":${number()}}`;
-    return `{"k":${k},"t":${text(10)},"f":${pick(["true", "false"])},"ns":[${ns.join(",")}],"bad":${bad},"extra":${json(4)}}`;
+  return (branches, { allowMisfit = true } = {}) => {
+    let raw;
+    if (rand() < 0.2) {
+      const opt = rand() < 0.5 ? `,"chain":${chain(1 + int(3))}` : "";
+      raw = `{"kind":"peek","tag":[${text(8)},${pick(["true", "false"])}]${opt}}`;
+    } else {
+      const roll = rand();
+      const k = roll < 0.15 ? branches : int(branches);
+      const ns = Array.from({ length: int(6) }, number);
+      const note = rand() < 0.4 ? `,"note":${text(8)}` : "";
+      const ch = rand() < 0.4 ? "null" : chain(1 + int(3));
+      raw = `{"kind":"work","k":${k},"t":${text(10)},"f":${pick(["true", "false"])},"ns":[${ns.join(",")}],"pair":[${number()},${text(8)}]${note},"chain":${ch},"extra":{"w":${number()}}}`;
+    }
+    return allowMisfit && rand() < 0.25 ? misfit(raw, rand) : raw;
   };
 }
 
-export function generate(seed) {
+export function generate(seed, { misfits = true } = {}) {
   const rand = random(seed);
   const int = (n) => Math.floor(rand() * n);
   const pick = (list) => list[int(list.length)];
@@ -375,7 +396,7 @@ export function generate(seed) {
     files.push({ name: `h${kind}.ts`, text: made.text });
     for (let copy = 0; copy < 1 + int(2); copy += 1) {
       const process = spawn(`h${kind}`, "honest");
-      const sends = Array.from({ length: 10 + int(25) }, () => send(process.name, "honest", message(made.branches)));
+      const sends = Array.from({ length: 10 + int(25) }, () => send(process.name, "honest", message(made.branches, { allowMisfit: misfits })));
       actors.push([process.request, ...sends]);
     }
   }

@@ -1,7 +1,7 @@
 type In =
   | { from: "caller"; msg: number }
   | { from: "box"; tag: number; ok: number }
-  | { from: "box"; tag: number; error: string };
+  | { from: "box"; tag: number; error: string; code?: string; text?: string };
 
 type State = { asked: number };
 
