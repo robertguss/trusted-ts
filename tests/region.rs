@@ -189,3 +189,28 @@ fn a_region_hands_out_no_more_than_it_holds() {
     assert_eq!(region.reserve_stack(12), Ok(()));
     assert_eq!(region.bump(1), Err(End::Memory));
 }
+
+#[test]
+fn repeated_string_literals_in_a_loop_reuse_one_allocation_per_turn() {
+    let program = r#"
+export const start = { seen: "init", count: 0 };
+export function handle(state, msg: string) {
+  let i = 0;
+  let hits = 0;
+  while (i < 200000) {
+    if (msg === "stop") {
+      hits = hits + 1;
+    } else if (msg !== "other") {
+      hits = hits + 2;
+    }
+    i = i + 1;
+  }
+  state.seen = "done";
+  state.count = state.count + hits;
+  return [state, [state.seen, state.count]];
+}
+"#;
+    let mut session = Session::of(&["--cap=65536", "--fuel=50000"], program);
+    assert_eq!(session.send(r#""stop""#), r#""reply":["done",200000]"#);
+    assert_eq!(session.send(r#""go""#), r#""reply":["done",600000]"#);
+}

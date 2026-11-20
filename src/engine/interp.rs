@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use super::names::LENGTH;
@@ -34,6 +35,7 @@ pub enum Step {
 pub struct Machine {
     pub region: Region,
     pub meter: Meter,
+    literals: HashMap<u32, Value>,
     depth_limit: u32,
     function: u32,
     pc: u32,
@@ -49,6 +51,7 @@ impl Machine {
         Machine {
             region,
             meter,
+            literals: HashMap::new(),
             depth_limit,
             function: HOST,
             pc: 0,
@@ -61,6 +64,7 @@ impl Machine {
     }
 
     pub fn start(&mut self, program: &Program, arguments: [Value; 2]) -> Result<(), End> {
+        self.literals = HashMap::new();
         let params = program.functions[program.handle as usize].params as usize;
         self.reserve(params.max(arguments.len()), usize::MAX)?;
         for (slot, argument) in arguments.into_iter().enumerate() {
@@ -77,7 +81,10 @@ impl Machine {
         match self.execute(program, fuel) {
             Ok(Some(value)) => Step::Returned(value),
             Ok(None) => Step::Paused,
-            Err(end) => Step::Ended(end),
+            Err(end) => {
+                self.literals = HashMap::new();
+                Step::Ended(end)
+            }
         }
     }
 
@@ -130,6 +137,7 @@ impl Machine {
         self.depth -= 1;
         self.release(high(frame), bound(function));
         if high(from) as u32 == HOST {
+            self.literals = HashMap::new();
             self.release(0, usize::MAX);
             return Some(result);
         }
@@ -276,9 +284,16 @@ impl Machine {
             match op {
                 Op::Number(at) => self.push(Value::number(program.numbers[at as usize])),
                 Op::Text(at) => {
-                    let units = &program.texts[at as usize];
-                    *fuel -= units.len() as i64 / 8;
-                    let text = self.region.new_string(&mut self.meter, units)?;
+                    let text = match self.literals.get(&at).copied() {
+                        Some(text) => text,
+                        None => {
+                            let units = &program.texts[at as usize];
+                            *fuel -= units.len() as i64 / 8;
+                            let text = self.region.new_string(&mut self.meter, units)?;
+                            self.literals.insert(at, text);
+                            text
+                        }
+                    };
                     self.push(text);
                 }
                 Op::Undefined => self.push(Value::UNDEFINED),
@@ -361,7 +376,9 @@ impl Machine {
                     let at = self.element(program, array, index)?;
                     match at.cmp(&self.region.array_len(array)) {
                         Ordering::Less => self.region.set_item(array, at, value),
-                        Ordering::Equal => drop(self.region.push(&mut self.meter, array, value)?),
+                        Ordering::Equal => {
+                            let _ = self.region.push(&mut self.meter, array, value, fuel)?;
+                        }
                         Ordering::Greater => return Err(self.unsupported(program, 6)),
                     }
                 }
@@ -376,8 +393,7 @@ impl Machine {
                     if array.tag() != Tag::Arr {
                         return Err(End::Error);
                     }
-                    let len = self.region.push(&mut self.meter, array, item)?;
-                    *fuel -= len as i64 / 64;
+                    let len = self.region.push(&mut self.meter, array, item, fuel)?;
                     self.push(Value::number(len as f64));
                 }
                 Op::Call(callee) => self.enter(program, callee)?,

@@ -108,3 +108,36 @@ export function handle(state, msg: number) {
         assert_eq!((lab.machine.region.heap_bytes(), lab.used()), before);
     }
 }
+
+#[test]
+fn push_and_index_append_both_charge_linear_fuel() {
+    let program = r#"
+export const start = 0;
+export function handle(state, msg: number) {
+  const a = [];
+  let i = 0;
+  if (msg === 0) {
+    while (i < 40000) {
+      a.push(i);
+      i = i + 1;
+    }
+  } else {
+    while (i < 40000) {
+      a[a.length] = i;
+      i = i + 1;
+    }
+  }
+  return a.length;
+}
+"#;
+    for msg in [0.0, 1.0] {
+        let mut lab = Lab::new(program, 1 << 22);
+        lab.start(msg);
+        let mut fuel = 600_000;
+        let step = lab.machine.run(&lab.program, &mut fuel);
+        assert!(
+            matches!(step, tts::engine::interp::Step::Returned(v) if v.as_number() == Some(40000.0)),
+            "msg {msg} did not finish in one linear fuel budget (remaining fuel {fuel})"
+        );
+    }
+}

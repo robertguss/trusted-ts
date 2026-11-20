@@ -348,3 +348,107 @@ type In =
         assert_eq!(with(aliases, ty), "compiled", "{aliases}{ty}");
     }
 }
+
+#[test]
+fn deep_nesting_is_refused_safely_and_constants_are_deduplicated() {
+    let alias_chain: String = std::iter::once("type T0 = number;\n".to_string())
+        .chain((1..=400).map(|n| format!("type T{n} = T{}[];\n", n - 1)))
+        .collect();
+    let deep_cases = [
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ return [state, {}1{}]; }}",
+            "(".repeat(50000),
+            ")".repeat(50000)
+        ),
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ return [state, 1{}]; }}",
+            " + 1".repeat(50000)
+        ),
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ return [state, {}1]; }}",
+            "!".repeat(50000)
+        ),
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ return [state, {}msg]; }}",
+            "typeof ".repeat(50000)
+        ),
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ {}return [state, msg]; }}",
+            "if (msg) ".repeat(50000)
+        ),
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ const x = `${{{}1{}}}`; return [state, msg]; }}",
+            "(".repeat(50000),
+            ")".repeat(50000)
+        ),
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ const x: {}number{} = 1; return [state, x]; }}",
+            "A<".repeat(50000),
+            ">".repeat(50000)
+        ),
+        format!(
+            "type T = number{};\nexport const start = 0;\nexport function handle(state, msg: number) {{ return [state, msg]; }}",
+            "[]".repeat(400)
+        ),
+        format!(
+            "{alias_chain}export const start = 0;\nexport function handle(state, msg: T400) {{ return [state, msg]; }}"
+        ),
+        format!(
+            "export const start = {}0{};\nexport function handle(state, msg: number) {{ return [state, msg]; }}",
+            "[".repeat(50000),
+            "]".repeat(50000)
+        ),
+        format!(
+            "export const start = \"unterminated\nexport function handle(state, msg: number) {{ return [state, {}1{}]; }}",
+            "(".repeat(50000),
+            ")".repeat(50000)
+        ),
+    ];
+    for case in &deep_cases {
+        let refusal = outcome(case);
+        assert!(
+            refusal.ends_with("the program is nested too deeply"),
+            "unexpected outcome: {refusal}"
+        );
+    }
+
+    for boundary in [
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ return [state, {}true]; }}",
+            "!".repeat(240)
+        ),
+        format!(
+            "export const start = 0;\nexport function handle(state, msg: number) {{ return [state, {}msg]; }}",
+            "typeof ".repeat(500)
+        ),
+    ] {
+        let result = outcome(&boundary);
+        assert!(!result.is_empty());
+    }
+
+    let parens_in_strings_and_comments = format!(
+        "// {}\n/* é {} */\nexport const start = \"é\\n{}\";\nexport function handle(state, msg: number) {{ const s = '{}'; return [state, s]; }}",
+        "(".repeat(5000),
+        "(".repeat(5000),
+        "(".repeat(5000),
+        "(".repeat(5000),
+    );
+    assert_eq!(outcome(&parens_in_strings_and_comments), "compiled");
+
+    let repeated = r#"
+function helper(x) {
+  const o = { a: 42, b: "same" };
+  return [o, 42, "same", x];
+}
+export const start = 0;
+export function handle(state, msg: number) {
+  const first = { a: 42, b: "same" };
+  const second = { a: 42, b: "same" };
+  return [state, [helper(42), first, second, "same"]];
+}
+"#;
+    let program = compile(repeated, &mut Names::default()).unwrap();
+    assert_eq!(program.numbers.len(), 1);
+    assert_eq!(program.texts.len(), 1);
+    assert_eq!(program.shapes.len(), 1);
+}

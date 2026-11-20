@@ -396,7 +396,7 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
     assert_eq!(
         error,
         format!(
-            "{}:1:1: the program is nested too deeply\n",
+            "{}:3:272: the program is nested too deeply\n",
             nested.display()
         )
     );
