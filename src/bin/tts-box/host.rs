@@ -16,6 +16,7 @@ use super::http::{
 use super::install::node;
 use super::json::{Json, Kind, clipped, fits, quoted};
 use super::manifest::{self, Bound, Manifest};
+use super::mcp;
 use super::peer::{Lines, Writer, read, unblock};
 
 const CALLER: usize = 0;
@@ -60,8 +61,18 @@ struct Held {
     alive: bool,
 }
 
+enum Mode {
+    Line,
+    Mcp {
+        tools_json: String,
+        calls: HashMap<u64, String>,
+        next_caller: u64,
+    },
+}
+
 struct Host {
     manifest: Manifest,
+    mode: Mode,
     engine: Child,
     input: Writer,
     output: Lines,
@@ -83,8 +94,11 @@ fn say(line: &str) {
     }
 }
 
-fn fail(caller: u64, code: &str) {
-    say(&format!(r#"{{"id":{caller},"error":"{code}"}}"#));
+fn mcp_error(rpc_id: &str, code: i32, message: &str) {
+    say(&format!(
+        r#"{{"jsonrpc":"2.0","id":{rpc_id},"error":{{"code":{code},"message":{}}}}}"#,
+        quoted(message)
+    ));
 }
 
 fn watch(fd: Option<&OwnedFd>, events: i16) -> libc::pollfd {
@@ -121,6 +135,39 @@ fn valid_tag(tag: &Json) -> bool {
 }
 
 impl Host {
+    fn emit_reply(&mut self, caller: u64, value_raw: &str) {
+        match &mut self.mode {
+            Mode::Line => say(&format!(r#"{{"id":{caller},"reply":{value_raw}}}"#)),
+            Mode::Mcp { calls, .. } => {
+                if let Some(rpc_id) = calls.remove(&caller) {
+                    let text = quoted(value_raw);
+                    say(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{text}}}],"isError":false}}}}"#
+                    ));
+                }
+            }
+        }
+    }
+
+    fn emit_error_detail(&mut self, caller: u64, error_fields: &str) {
+        match &mut self.mode {
+            Mode::Line => say(&format!(r#"{{"id":{caller},{error_fields}}}"#)),
+            Mode::Mcp { calls, .. } => {
+                if let Some(rpc_id) = calls.remove(&caller) {
+                    let payload = format!("{{{error_fields}}}");
+                    let text = quoted(&payload);
+                    say(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{text}}}],"isError":true}}}}"#
+                    ));
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, caller: u64, code: &str) {
+        self.emit_error_detail(caller, &format!(r#""error":"{code}""#));
+    }
+
     fn finish(&mut self, status: i32) -> ! {
         let boxes = self.boxes.iter_mut().map(|held| &mut held.child);
         for child in boxes.chain([&mut self.engine]) {
@@ -131,16 +178,17 @@ impl Host {
     }
 
     fn gone(&mut self) -> ! {
-        let asks = self.boxes.iter_mut().flat_map(|held| held.open.values());
-        let https = self.http_open.values().map(|pending| &pending.chain);
-        let callers = self
+        let asks = self.boxes.iter().flat_map(|held| held.open.values());
+        let https = self.http_open.values().map(|pending| pending.chain.caller);
+        let callers: Vec<u64> = self
             .chains
             .values()
-            .map(|sent| &sent.chain)
-            .chain(asks.map(|ask| &ask.chain))
-            .chain(https);
-        for chain in callers {
-            fail(chain.caller, "engine_gone");
+            .map(|sent| sent.chain.caller)
+            .chain(asks.map(|ask| ask.chain.caller))
+            .chain(https)
+            .collect();
+        for caller in callers {
+            self.fail(caller, "engine_gone");
         }
         self.finish(1);
     }
@@ -167,7 +215,7 @@ impl Host {
 
     fn deliver(&mut self, chain: Chain, envelope: &str) {
         if let Err(chain) = self.send(chain, envelope, None) {
-            fail(chain.caller, "too_large");
+            self.fail(chain.caller, "too_large");
         }
     }
 
@@ -241,7 +289,7 @@ impl Host {
         let (Some(name), Some(function), Some(arguments), Some(tag)) =
             (part("box"), part("fn"), part("args"), part("tag"))
         else {
-            return fail(chain.caller, "bad_return");
+            return self.fail(chain.caller, "bad_return");
         };
         let (Some(name), Some(_), Some(_), true, 4) = (
             name.text(),
@@ -250,7 +298,7 @@ impl Host {
             valid_tag(tag),
             ask.entries().len(),
         ) else {
-            return fail(chain.caller, "bad_return");
+            return self.fail(chain.caller, "bad_return");
         };
         let handed = &self.manifest.processes[chain.process].boxes;
         let found = handed
@@ -285,7 +333,7 @@ impl Host {
 
     fn http_call(&mut self, chain: Chain, call: &Json) {
         if !matches!(call.kind, Kind::Object(_)) {
-            return fail(chain.caller, "bad_return");
+            return self.fail(chain.caller, "bad_return");
         }
         let allowed_keys = [
             "origin", "method", "path", "headers", "body", "json", "parse", "tag",
@@ -295,7 +343,7 @@ impl Host {
             .iter()
             .any(|(key, _)| !allowed_keys.contains(&key.as_str()))
         {
-            return fail(chain.caller, "bad_return");
+            return self.fail(chain.caller, "bad_return");
         }
         let (Some(origin_val), Some(method_val), Some(path_val), Some(tag)) = (
             call.get("origin"),
@@ -303,7 +351,7 @@ impl Host {
             call.get("path"),
             call.get("tag"),
         ) else {
-            return fail(chain.caller, "bad_return");
+            return self.fail(chain.caller, "bad_return");
         };
         let (Some(origin_name), Some(method), Some(path), true) = (
             origin_val.text(),
@@ -311,48 +359,48 @@ impl Host {
             path_val.text(),
             valid_tag(tag),
         ) else {
-            return fail(chain.caller, "bad_return");
+            return self.fail(chain.caller, "bad_return");
         };
         if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
-            return fail(chain.caller, "bad_return");
+            return self.fail(chain.caller, "bad_return");
         }
         let parse_json = match call.get("parse") {
             None => false,
             Some(v) => match v.text() {
                 Some("text") => false,
                 Some("json") => true,
-                _ => return fail(chain.caller, "bad_return"),
+                _ => return self.fail(chain.caller, "bad_return"),
             },
         };
         let mut req_headers = Vec::new();
         if let Some(hdrs) = call.get("headers") {
             let Some(items) = hdrs.items() else {
-                return fail(chain.caller, "bad_return");
+                return self.fail(chain.caller, "bad_return");
             };
             for tuple in items {
                 let Some([k, v]) = tuple.items() else {
-                    return fail(chain.caller, "bad_return");
+                    return self.fail(chain.caller, "bad_return");
                 };
                 let (Some(k_str), Some(v_str)) = (k.text(), v.text()) else {
-                    return fail(chain.caller, "bad_return");
+                    return self.fail(chain.caller, "bad_return");
                 };
                 req_headers.push((k_str.to_string(), v_str.to_string()));
             }
         }
         let (payload, default_json_ct) = match (call.get("body"), call.get("json")) {
-            (Some(_), Some(_)) => return fail(chain.caller, "bad_return"),
+            (Some(_), Some(_)) => return self.fail(chain.caller, "bad_return"),
             (Some(b), None) => {
                 let Some(text) = b.text() else {
-                    return fail(chain.caller, "bad_return");
+                    return self.fail(chain.caller, "bad_return");
                 };
                 if matches!(method, "GET" | "HEAD") {
-                    return fail(chain.caller, "bad_return");
+                    return self.fail(chain.caller, "bad_return");
                 }
                 (Some(text.as_bytes().to_vec()), false)
             }
             (None, Some(j)) => {
                 if matches!(method, "GET" | "HEAD") {
-                    return fail(chain.caller, "bad_return");
+                    return self.fail(chain.caller, "bad_return");
                 }
                 (Some(j.raw.as_bytes().to_vec()), true)
             }
@@ -496,22 +544,14 @@ impl Host {
             let at = json
                 .get("at")
                 .map_or(String::new(), |at| format!(r#","at":{}"#, at.raw));
-            let caller = chain.caller;
-            return say(&format!(
-                r#"{{"id":{caller},"error":{}{reason}{at}}}"#,
-                error.raw
-            ));
+            let detail = format!(r#""error":{}{reason}{at}"#, error.raw);
+            return self.emit_error_detail(chain.caller, &detail);
         }
         match json.get("reply").map_or(&[][..], Json::entries) {
-            [(key, value)] if key == "reply" => {
-                say(&format!(
-                    r#"{{"id":{},"reply":{}}}"#,
-                    chain.caller, value.raw
-                ));
-            }
+            [(key, value)] if key == "reply" => self.emit_reply(chain.caller, value.raw),
             [(key, value)] if key == "ask" => self.ask(chain, value),
             [(key, value)] if key == "http" => self.http_call(chain, value),
-            _ => fail(chain.caller, "bad_return"),
+            _ => self.fail(chain.caller, "bad_return"),
         }
     }
 
@@ -536,6 +576,9 @@ impl Host {
     }
 
     fn asked(&mut self, line: Option<Vec<u8>>) {
+        if matches!(self.mode, Mode::Mcp { .. }) {
+            return self.mcp_asked(line);
+        }
         if line.is_none() {
             return say(r#"{"id":null,"error":"too_large"}"#);
         }
@@ -545,21 +588,108 @@ impl Host {
             return say(r#"{"id":null,"error":"bad_request"}"#);
         };
         let Some(op) = json.get("op").and_then(Json::text) else {
-            return fail(caller, "bad_request");
+            return self.fail(caller, "bad_request");
         };
         if op != "send" {
-            return fail(caller, "unknown_op");
+            return self.fail(caller, "unknown_op");
         }
         let (Some(to), Some(message)) = (json.get("to").and_then(Json::text), json.get("msg"))
         else {
-            return fail(caller, "bad_request");
+            return self.fail(caller, "bad_request");
         };
         let processes = &self.manifest.processes;
         let Some(process) = processes.iter().position(|process| process.name == to) else {
-            return fail(caller, "unknown_name");
+            return self.fail(caller, "unknown_name");
         };
         let envelope = format!(r#"{{"from":"caller","msg":{}}}"#, message.raw);
         self.deliver(Chain { caller, process }, &envelope);
+    }
+
+    fn mcp_asked(&mut self, line: Option<Vec<u8>>) {
+        let Some(json) = parsed(&line, self.manifest.depth) else {
+            return mcp_error("null", -32700, "Parse error");
+        };
+        if !matches!(json.kind, Kind::Object(_)) {
+            return mcp_error("null", -32600, "Invalid Request");
+        }
+        let rpc_id = match json.get("id") {
+            None => None,
+            Some(v) if matches!(v.kind, Kind::Number(_) | Kind::String(_) | Kind::Null) => {
+                Some(v.raw)
+            }
+            Some(_) => return mcp_error("null", -32600, "Invalid Request"),
+        };
+        let valid_rpc = json.get("jsonrpc").and_then(Json::text) == Some("2.0");
+        let method = json.get("method").and_then(Json::text);
+        let (true, Some(method)) = (valid_rpc, method) else {
+            return mcp_error(rpc_id.unwrap_or("null"), -32600, "Invalid Request");
+        };
+        let Some(rpc_id) = rpc_id else {
+            // JSON-RPC 2.0 notification (e.g. `notifications/initialized`) produces no reply.
+            return;
+        };
+        match method {
+            "initialize" => {
+                let wanted = json
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Json::text);
+                let version = match wanted {
+                    Some("2024-11-05") => "2024-11-05",
+                    Some("2025-03-26") => "2025-03-26",
+                    _ => "2024-11-05",
+                };
+                let commit = env!("TTS_COMMIT");
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"protocolVersion":"{version}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"tts-box","version":"{commit}"}}}}}}"#
+                ));
+            }
+            "ping" => say(&format!(
+                r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{}}}}"#
+            )),
+            "tools/list" => {
+                let Mode::Mcp { tools_json, .. } = &self.mode else {
+                    return;
+                };
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"tools":{tools_json}}}}}"#
+                ));
+            }
+            "tools/call" => {
+                let Some(params) = json
+                    .get("params")
+                    .filter(|p| matches!(p.kind, Kind::Object(_)))
+                else {
+                    return mcp_error(rpc_id, -32602, "Invalid params");
+                };
+                let Some(name) = params.get("name").and_then(Json::text) else {
+                    return mcp_error(rpc_id, -32602, "Invalid params");
+                };
+                let Some(process) = self
+                    .manifest
+                    .processes
+                    .iter()
+                    .position(|proc| proc.name == name)
+                else {
+                    return mcp_error(rpc_id, -32602, "Unknown tool");
+                };
+                let args_raw = params.get("arguments").map_or("{}", |args| args.raw);
+                let caller = match &mut self.mode {
+                    Mode::Mcp {
+                        calls, next_caller, ..
+                    } => {
+                        let id_num = *next_caller;
+                        *next_caller += 1;
+                        calls.insert(id_num, rpc_id.to_string());
+                        id_num
+                    }
+                    Mode::Line => unreachable!(),
+                };
+                let envelope = format!(r#"{{"from":"caller","msg":{args_raw}}}"#);
+                self.deliver(Chain { caller, process }, &envelope);
+            }
+            _ => mcp_error(rpc_id, -32601, "Method not found"),
+        }
     }
 
     fn serve(&mut self, mut caller: Lines) -> ! {
@@ -802,7 +932,7 @@ fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
     Ok((rx, Arc::new(tx)))
 }
 
-pub fn run(file: &Path) -> Result<Infallible, String> {
+fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
     let failed = |error: io::Error| error.to_string();
     let manifest = manifest::read(file)?;
     let tls = if manifest.http.iter().any(|origin| origin.https) {
@@ -815,6 +945,15 @@ pub fn run(file: &Path) -> Result<Infallible, String> {
     if matches!(manifest.bound, Bound::Group { .. }) && !manifest.boxes.is_empty() {
         trial(&own, &node, &manifest)?;
     }
+    let mode = if mcp_mode {
+        Mode::Mcp {
+            tools_json: mcp::build_tools_json(&manifest)?,
+            calls: HashMap::new(),
+            next_caller: 1,
+        }
+    } else {
+        Mode::Line
+    };
     let (engine, input, output) = engine(&manifest)?;
     let mut boxes = Vec::new();
     for index in 0..manifest.boxes.len() {
@@ -826,6 +965,7 @@ pub fn run(file: &Path) -> Result<Infallible, String> {
     let caller = Lines::new(caller, manifest.line);
     let mut host = Host {
         manifest,
+        mode,
         engine,
         input,
         output,
@@ -840,4 +980,12 @@ pub fn run(file: &Path) -> Result<Infallible, String> {
         next: 1,
     };
     host.serve(caller)
+}
+
+pub fn run(file: &Path) -> Result<Infallible, String> {
+    start_with_mode(file, false)
+}
+
+pub fn run_mcp(file: &Path) -> Result<Infallible, String> {
+    start_with_mode(file, true)
 }

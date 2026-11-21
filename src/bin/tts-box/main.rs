@@ -8,6 +8,7 @@ mod install;
 mod json;
 mod lock;
 mod manifest;
+mod mcp;
 mod path;
 mod peer;
 
@@ -21,7 +22,7 @@ use std::process::exit;
 use grant::Grant;
 use install::Failed;
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box host <manifest> | tts-box status | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box host <manifest> | tts-box mcp <manifest> | tts-box status | tts-box --version";
 
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments
@@ -43,6 +44,11 @@ fn main() {
         }
         Some("host") if arguments.len() == 2 => {
             let Err(message) = host::run(Path::new(&arguments[1]));
+            eprintln!("tts-box: {message}");
+            2
+        }
+        Some("mcp") if arguments.len() == 2 => {
+            let Err(message) = host::run_mcp(Path::new(&arguments[1]));
             eprintln!("tts-box: {message}");
             2
         }
