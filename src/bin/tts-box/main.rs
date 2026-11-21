@@ -1,3 +1,4 @@
+mod add;
 mod filter;
 mod grant;
 mod group;
@@ -19,7 +20,7 @@ use std::process::exit;
 use grant::Grant;
 use install::Failed;
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes>] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install] -- <program> [argument]... | tts-box install <source> <folder> | tts-box host <manifest> | tts-box status | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes>] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box host <manifest> | tts-box status | tts-box --version";
 
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments
@@ -44,6 +45,20 @@ fn main() {
             eprintln!("tts-box: {message}");
             2
         }
+        Some("add") => match add::add(&arguments[1..], USAGE) {
+            Ok(stamp) => {
+                println!("{stamp}");
+                0
+            }
+            Err(Failed::Refused(message)) => {
+                eprintln!("tts-box: {message}");
+                2
+            }
+            Err(Failed::Npm(error)) => {
+                stderr().write_all(&error).unwrap();
+                1
+            }
+        },
         Some("install") if arguments.len() == 3 => {
             match install::install(Path::new(&arguments[1]), Path::new(&arguments[2])) {
                 Ok(()) => 0,

@@ -39,11 +39,14 @@ node contract/smoke/run.mjs "target/release/tts run"
 node contract/compare.mjs corpus "target/release/tts run"
 ```
 
-### Installing and running a boxed npm package
+### Adding, installing, and running a boxed npm package
 
 ```sh
-# Install a locked npm package into a box folder under Landlock + seccomp
-target/release/tts-box install examples/boxes/plain/box
+# Resolve a package under the install lock (7-day release-age cooldown by default)
+target/release/tts-box add boxes/plain-src file:plain-1.0.0.tgz
+
+# Install a locked npm package (and optional adapter.mjs) into a box folder under Landlock + seccomp
+target/release/tts-box install examples/boxes/plain/box examples/boxes/plain/installed
 
 # Run a manifest of strict processes alongside their granted boxes
 target/release/tts-box host examples/ask/manifest.json

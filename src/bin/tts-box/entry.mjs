@@ -1,4 +1,4 @@
-import { readFileSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 Object.defineProperty(process, 'stdout', { get: () => process.stderr });
@@ -10,8 +10,14 @@ function send(line) {
   }
 }
 
-const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
-const exported = await import(Object.keys(manifest.dependencies)[0]);
+const adapter = new URL('./adapter.mjs', import.meta.url);
+let exported;
+if (existsSync(adapter)) {
+  exported = await import(adapter.href);
+} else {
+  const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+  exported = await import(Object.keys(manifest.dependencies)[0]);
+}
 
 function holder(name) {
   if (Object.hasOwn(exported, name)) {
