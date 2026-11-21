@@ -217,7 +217,7 @@ pub fn is_blocked_ip(ip: IpAddr, allow_private: bool) -> bool {
     }
 }
 
-pub fn check_resolved_ips(addrs: &[SocketAddr], allow_private: bool) -> Option<SocketAddr> {
+pub fn check_resolved_ips(addrs: &[SocketAddr], allow_private: bool) -> Option<&[SocketAddr]> {
     if addrs.is_empty()
         || addrs
             .iter()
@@ -225,7 +225,7 @@ pub fn check_resolved_ips(addrs: &[SocketAddr], allow_private: bool) -> Option<S
     {
         return None;
     }
-    Some(addrs[0])
+    Some(addrs)
 }
 
 pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
@@ -477,15 +477,33 @@ pub fn execute(spec: HttpSpec, tls: Option<&Arc<rustls::ClientConfig>>) -> HttpR
         return HttpResult::Err("blocked_address");
     };
     let addrs: Vec<SocketAddr> = addrs_iter.collect();
-    let Some(target) = check_resolved_ips(&addrs, spec.allow_private) else {
+    let Some(targets) = check_resolved_ips(&addrs, spec.allow_private) else {
         return HttpResult::Err("blocked_address");
     };
-    let Some(connect_wait) = remaining(spec.deadline) else {
-        return HttpResult::Err("timeout");
-    };
-    let tcp = match TcpStream::connect_timeout(&target, connect_wait) {
-        Ok(tcp) => tcp,
-        Err(error) => return HttpResult::Err(classify_io(&error, spec.deadline)),
+    let mut connected: Option<TcpStream> = None;
+    let mut last_err: Option<io::Error> = None;
+    for target in targets {
+        let Some(connect_wait) = remaining(spec.deadline) else {
+            return HttpResult::Err("timeout");
+        };
+        match TcpStream::connect_timeout(target, connect_wait) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => {
+                if Instant::now() >= spec.deadline {
+                    return HttpResult::Err("timeout");
+                }
+                last_err = Some(error);
+            }
+        }
+    }
+    let Some(tcp) = connected else {
+        let code = last_err
+            .as_ref()
+            .map_or("network_error", |err| classify_io(err, spec.deadline));
+        return HttpResult::Err(code);
     };
     let Some(io_wait) = remaining(spec.deadline) else {
         return HttpResult::Err("timeout");

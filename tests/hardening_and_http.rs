@@ -409,7 +409,11 @@ fn generate_test_ca_and_localhost_cert(dir: &Path) -> (PathBuf, Arc<rustls::Serv
     let srv_csr = dir.join("srv.csr");
     let srv_pem = dir.join("srv.pem");
     let ext = dir.join("ext.cnf");
-    fs::write(&ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n").unwrap();
+    fs::write(
+        &ext,
+        "basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n",
+    )
+    .unwrap();
 
     let run_ossl = |args: &[&str]| {
         let status = Command::new("openssl")
@@ -435,6 +439,10 @@ fn generate_test_ca_and_localhost_cert(dir: &Path) -> (PathBuf, Arc<rustls::Serv
         "2",
         "-subj",
         "/CN=TestCA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
     ]);
     run_ossl(&[
         "req",
