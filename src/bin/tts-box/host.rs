@@ -38,8 +38,8 @@ struct Ask {
 
 struct Held {
     child: Child,
-    input: Writer,
-    output: Lines,
+    input: Option<Writer>,
+    output: Option<Lines>,
     error: Option<OwnedFd>,
     open: BTreeMap<u64, Ask>,
     alive: bool,
@@ -152,6 +152,9 @@ impl Host {
         let held = &mut self.boxes[index];
         held.alive = false;
         let _ = held.child.kill();
+        held.input = None;
+        held.output = None;
+        held.error = None;
         for ask in std::mem::take(&mut held.open).into_values() {
             self.answer(ask.chain, &ask.tag, r#""error":"box_dead""#, false);
         }
@@ -212,11 +215,14 @@ impl Host {
         if held.open.len() >= self.manifest.waiting {
             return self.answer(chain, tag.raw, r#""error":"box_busy""#, false);
         }
+        let Some(input) = held.input.as_mut() else {
+            return self.answer(chain, tag.raw, r#""error":"box_dead""#, false);
+        };
         let call = format!(
             r#"{{"id":{},"fn":{},"args":{}}}"#,
             self.next, function.raw, arguments.raw
         );
-        held.input.push(&call);
+        input.push(&call);
         let asked = Ask {
             chain,
             tag: tag.raw.to_string(),
@@ -318,7 +324,11 @@ impl Host {
                 self.gone();
             }
             for index in 0..self.boxes.len() {
-                if self.boxes[index].alive && !self.boxes[index].input.flush() {
+                if self.boxes[index]
+                    .input
+                    .as_mut()
+                    .is_some_and(|input| !input.flush())
+                {
                     self.kill(index);
                 }
             }
@@ -332,14 +342,17 @@ impl Host {
                 ),
             ];
             for held in &self.boxes {
-                let live = |wanted: bool, fd| (held.alive && wanted).then_some(fd);
-                fds.push(watch(live(true, &held.output.fd), libc::POLLIN));
                 fds.push(watch(
-                    held.error.as_ref().filter(|_| held.alive),
+                    held.output.as_ref().map(|output| &output.fd),
                     libc::POLLIN,
                 ));
-                let waiting = held.input.pending() > 0;
-                fds.push(watch(live(waiting, &held.input.fd), libc::POLLOUT));
+                fds.push(watch(held.error.as_ref(), libc::POLLIN));
+                let input = held
+                    .input
+                    .as_ref()
+                    .filter(|input| input.pending() > 0)
+                    .map(|input| &input.fd);
+                fds.push(watch(input, libc::POLLOUT));
             }
             let deadlines = self.boxes.iter().flat_map(|held| held.open.values());
             let wait = deadlines.map(|ask| ask.deadline).min().map_or(-1, |first| {
@@ -363,8 +376,10 @@ impl Host {
                     let error = held.error.take();
                     held.error = error.filter(|error| read(error, &mut scratch).is_some());
                 }
-                if held.alive && ready(OUTPUT + EACH * index) {
-                    let (lines, open) = held.output.pull();
+                if ready(OUTPUT + EACH * index)
+                    && let Some(output) = held.output.as_mut()
+                {
+                    let (lines, open) = output.pull();
                     for line in lines {
                         if self.boxes[index].alive {
                             self.answered(index, line);
@@ -484,8 +499,8 @@ fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Resu
     }
     Ok(Held {
         child,
-        input: Writer::new(input),
-        output: Lines::new(output, manifest.line),
+        input: Some(Writer::new(input)),
+        output: Some(Lines::new(output, manifest.line)),
         error: Some(error),
         open: BTreeMap::new(),
         alive: true,

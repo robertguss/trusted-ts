@@ -124,6 +124,17 @@ fn fresh(name: &str) -> PathBuf {
     folder
 }
 
+fn short_dir(name: &str) -> PathBuf {
+    let unique = format!(
+        "tts-{name}-{}-{}",
+        id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let folder = std::env::temp_dir().join(unique);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
 fn node() -> &'static str {
     static NODE: OnceLock<String> = OnceLock::new();
     NODE.get_or_init(|| {
@@ -316,7 +327,8 @@ fn a_box_sees_only_the_environment_variables_its_grant_names() {
 fn a_box_reaches_a_listener_only_when_its_grant_turns_the_network_on() {
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let path = fresh("socket").join("s");
+    let folder = short_dir("sock");
+    let path = folder.join("s");
     let unix = UnixListener::bind(&path).unwrap();
     tcp.set_nonblocking(true).unwrap();
     udp.set_nonblocking(true).unwrap();
@@ -351,6 +363,8 @@ const listen = () => new Promise((done) => {{
     assert!(udp.recv(&mut packet).is_ok());
     assert!(unix.accept().is_err_and(quiet));
     assert_eq!(free(&script), "open open open open");
+    drop(unix);
+    let _ = fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -411,7 +425,7 @@ fn native_code_in_a_box_makes_no_socket_that_leaves_it() {
 
 #[test]
 fn native_code_in_a_box_reaches_no_socket_file_through_a_pair() {
-    let folder = fresh("sockets");
+    let folder = short_dir("pair");
     let (datagram, stream) = (folder.join("datagram"), folder.join("stream"));
     let heard = UnixDatagram::bind(&datagram).unwrap();
     let listener = UnixListener::bind(&stream).unwrap();
@@ -439,6 +453,7 @@ fn native_code_in_a_box_reaches_no_socket_file_through_a_pair() {
     }
     assert!(heard.recv(&mut [0; 8]).is_err());
     assert!(listener.accept().is_err());
+    let _ = fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -467,13 +482,41 @@ fn native_code_in_a_box_touches_nothing_outside_it() {
 
 #[test]
 fn native_code_in_a_box_makes_no_process_and_no_namespace() {
-    for wanted in ["fork", "clone", "clone3"] {
+    for wanted in ["fork", "clone", "clone3", "clone-untraced"] {
         assert_eq!(unlocked(&[wanted]), "ok", "{wanted}");
     }
-    for wanted in ["fork", "clone", "clone3", "clone-namespace", "unshare"] {
+    for wanted in [
+        "fork",
+        "clone",
+        "clone3",
+        "clone-namespace",
+        "clone-untraced",
+        "unshare",
+    ] {
         let locked = native(&[], &[wanted]);
         assert!(locked.starts_with("refused"), "{wanted}: {locked}");
     }
+    let names = [
+        "fcntl",
+        "ioctl",
+        "prctl",
+        "prlimit",
+        "socketpair",
+        "sockopt-level",
+        "sockopt-name",
+        "socket-domain",
+        "socket-type",
+        "socket-proto",
+    ];
+    let free = names.map(|name| format!("{name} ok")).join("\n");
+    let denied = names
+        .map(|name| format!("{name} refused {}", libc::EPERM))
+        .join("\n");
+    assert_eq!(unlocked(&["high-bits", "net"]), free);
+    assert_eq!(
+        native(&["--net".to_string()], &["high-bits", "net"]),
+        denied
+    );
 }
 
 #[test]
@@ -728,6 +771,7 @@ new Worker('require(\"worker_threads\").parentPort.postMessage(42)', { eval: tru
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());

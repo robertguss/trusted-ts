@@ -19,13 +19,21 @@ const fn one_of(argument: u32, values: &'static [u32]) -> Test {
 type Call = (c_long, &'static [Test]);
 
 const THREAD: u32 = (libc::CLONE_THREAD | libc::CLONE_FILES) as u32;
+const THREAD_OPTIONAL: u32 = (libc::CLONE_VM
+    | libc::CLONE_FS
+    | libc::CLONE_SIGHAND
+    | libc::CLONE_SYSVSEM
+    | libc::CLONE_SETTLS
+    | libc::CLONE_PARENT_SETTID
+    | libc::CLONE_CHILD_CLEARTID
+    | libc::CLONE_DETACHED) as u32;
 
 const CHECKED: [Call; 6] = [
     (
         libc::SYS_clone,
         &[Test {
             argument: 0,
-            mask: THREAD,
+            mask: !THREAD_OPTIONAL,
             values: &[THREAD],
         }],
     ),
@@ -265,6 +273,10 @@ fn equal(value: u32, hit: usize, miss: usize) -> sock_filter {
 
 fn setsockopt() -> Vec<sock_filter> {
     let mut block = vec![
+        load(16 + 8 + 4),
+        equal(0, 0, BUFFERS.len() + 6),
+        load(16 + 16 + 4),
+        equal(0, 0, BUFFERS.len() + 4),
         load(16 + 8),
         equal(libc::SOL_SOCKET as u32, 0, BUFFERS.len() + 1),
         load(16 + 16),
@@ -290,6 +302,8 @@ pub fn program(net: bool, listen: bool) -> Vec<sock_filter> {
     for (call, tests) in calls {
         let mut block = Vec::new();
         for test in tests {
+            block.push(load(16 + 8 * test.argument + 4));
+            block.push(equal(0, 0, test.values.len() + 2));
             block.push(load(16 + 8 * test.argument));
             block.push(step(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, test.mask));
             for (at, value) in test.values.iter().enumerate() {

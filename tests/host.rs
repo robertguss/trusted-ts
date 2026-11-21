@@ -7,13 +7,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use boxes::{BOX, PLAIN, beside, fresh, installed, node, pack, runtime};
 
-static KILLS: Mutex<()> = Mutex::new(());
+static SLICES: AtomicUsize = AtomicUsize::new(0);
 
 const ASKER: &str = "type Val = number | string | boolean | null | Val[];
 type RawAsk = { box: string; fn: string; args: Val[] | number; tag?: number | string | number[]; more?: number };
@@ -431,7 +432,19 @@ fn a_box_that_misbehaves_is_ended_and_harms_only_its_asker() {
         let processes = [("asker", ASKER, r#"["bad"]"#), ("echo", ECHO, "[]")];
         let mut session = Session::start(&world(&processes, &boxes, ""));
         let pid = pid_of(&session.call(1, "bad", "pid", "[]"));
+        let host_pid = session.child.id();
+        let open_fds = || {
+            fs::read_dir(format!("/proc/{host_pid}/fd"))
+                .unwrap()
+                .count()
+        };
+        let fds_before = open_fds();
         assert_eq!(session.call(2, "bad", fault, "[]"), dead(1), "{fault}");
+        assert_eq!(
+            open_fds() + 3,
+            fds_before,
+            "{fault}: dead-box pipes stayed open"
+        );
         assert!(gone_within_a_second(&pid), "{fault}");
         assert_eq!(session.call(3, "bad", "count", "[]"), dead(2), "{fault}");
         assert_eq!(session.ask(4, "echo", "7"), r#""reply":[0,7]"#);
@@ -490,20 +503,41 @@ fn a_box_runs_alone_in_a_memory_group_with_the_limits_the_manifest_gives() {
 
 #[test]
 fn a_box_that_takes_all_its_memory_is_ended_alone() {
-    let _alone = KILLS.lock();
     let dead = |tag: u8| format!(r#""reply":{{"from":"box","tag":{tag},"error":"box_dead"}}"#);
     let cases = [
         ("268435456", EMPTY, "hog", "[]"),
         ("67108864", NET, "fill", "[28]"),
     ];
+    let path = std::env::var("PATH").unwrap_or_default();
+    let real = Command::new("sh")
+        .args(["-c", "command -v systemd-run"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_string();
     for (memory, grant, fault, arguments) in cases {
+        let slice = format!(
+            "tts_oom_{}_{}.slice",
+            std::process::id(),
+            SLICES.fetch_add(1, Ordering::Relaxed)
+        );
+        let shim = fresh("slice");
+        let wrapper = format!("#!/bin/sh\nexec '{real}' --slice={slice} \"$@\"\n");
+        let script = shim.join("systemd-run");
+        fs::write(&script, wrapper).unwrap();
+        let chmod = Command::new("chmod")
+            .args(["+x", script.to_str().unwrap()])
+            .status();
+        assert!(chmod.unwrap().success());
         let boxes = [held("bad", &bad(), grant), held("other", &bad(), EMPTY)];
         let processes = [
             ("asker", ASKER, r#"["bad"]"#),
             ("second", ASKER, r#"["other"]"#),
         ];
         let limits = format!(r#","limits":{{"memory":{memory},"deadline":10000}}"#);
-        let mut session = Session::start(&world(&processes, &boxes, &limits));
+        let manifest = world(&processes, &boxes, &limits);
+        let mut command = hosting(Command::new(BOX), &manifest);
+        command.env("PATH", format!("{}:{path}", shim.display()));
+        let mut session = Session::run(command);
         let group = group_of(&pid_of(&session.call(1, "bad", "pid", "[]")));
         let before = kills(&group);
         assert_eq!(session.call(2, "bad", fault, arguments), dead(1), "{fault}");
@@ -533,7 +567,6 @@ fn the_host_starts_nothing_where_no_box_can_start_in_a_memory_group() {
     let lone = standing_in(&manifest, reported, &folder);
     assert_eq!(refusing(lone, "systemd-run"), 1);
 
-    let _alone = KILLS.lock();
     let ambient = [("asker", "export const start = process;\n", r#"["bad"]"#)];
     let low = world(&ambient, &boxes, r#","limits":{"memory":1048576}"#);
     let low = hosting(Command::new(BOX), &low);

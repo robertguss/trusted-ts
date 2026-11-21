@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -173,6 +174,36 @@ int main(int count, char **arguments) {
     int shared = strcmp(arguments[2], "own") ? CLONE_FILES : 0;
     result = done(clone(runs, stack + sizeof stack, THREAD | shared, NULL));
     while (result == 0 && !ran) usleep(1000);
+  } else if (!strcmp(reach, "clone-untraced")) {
+    result = done(clone(runs, stack + sizeof stack, THREAD | CLONE_FILES | CLONE_UNTRACED, NULL));
+    while (result == 0 && !ran) usleep(1000);
+  } else if (!strcmp(reach, "high-bits")) {
+    long high = 1L << 32;
+    int pair[2];
+    int ready = 0;
+    int on = 1;
+    char name[16] = {0};
+    struct rlimit now;
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    say("fcntl", modern(SYS_fcntl, 0, high | F_GETFD, 0));
+    say("ioctl", modern(SYS_ioctl, pair[0], high | FIONREAD, (long)&ready));
+    say("prctl", modern(SYS_prctl, high | PR_GET_NAME, (long)name, 0));
+    say("prlimit", syscall(SYS_prlimit64, high, RLIMIT_NOFILE, NULL, &now) == -1 ? -errno : 0);
+    say("socketpair", syscall(SYS_socketpair, high | AF_UNIX, SOCK_STREAM, 0, pair) == -1 ? -errno : 0);
+    say("sockopt-level", syscall(SYS_setsockopt, pair[0], high | SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on) == -1 ? -errno : 0);
+    say("sockopt-name", syscall(SYS_setsockopt, pair[0], SOL_SOCKET, high | SO_KEEPALIVE, &on, sizeof on) == -1 ? -errno : 0);
+    if (count > 2) {
+      long domain = modern(SYS_socket, high | AF_INET, SOCK_STREAM, 0);
+      if (domain >= 0) close((int)domain);
+      say("socket-domain", domain);
+      long kind = modern(SYS_socket, AF_INET, high | SOCK_STREAM, 0);
+      if (kind >= 0) close((int)kind);
+      say("socket-type", kind);
+      long proto = modern(SYS_socket, AF_INET, SOCK_STREAM, high | IPPROTO_TCP);
+      if (proto >= 0) close((int)proto);
+      say("socket-proto", proto);
+    }
+    return 0;
   } else if (!strcmp(reach, "buffers")) {
     int pair[2];
     int pipes[2];
