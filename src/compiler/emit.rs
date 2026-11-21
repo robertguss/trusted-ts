@@ -9,8 +9,8 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 
 use super::allow::{self, Allowed, refuse, refuse_kind, refuse_operator};
-use super::bytecode::{self, Op, Program};
-use crate::engine::names::Names;
+use tts_kernel::bytecode::{self, Op, Program};
+use tts_kernel::names::Names;
 
 pub struct Context<'a, 'n> {
     pub functions: HashMap<&'a str, (u32, u32)>,

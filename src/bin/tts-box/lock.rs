@@ -12,9 +12,9 @@ use landlock::{
     PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, make_bitflags,
 };
 
-use crate::filter;
-use crate::grant::Grant;
-use crate::group;
+use super::filter;
+use super::grant::Grant;
+use super::group;
 
 const REQUIRED: ABI = ABI::V6;
 const SYSTEM: [&str; 6] = [

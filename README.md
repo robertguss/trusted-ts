@@ -51,13 +51,13 @@ target/release/tts-box host examples/ask/manifest.json
 
 ## Verification Gates
 
-Every change must pass all 13 CI gates (`.github/workflows/ci.yml`):
+Every change must pass all runtime, simulator, architectural, protocol-model, and formal symbolic verification gates (`.github/workflows/ci.yml`):
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo llvm-cov --fail-under-lines 85
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo llvm-cov --workspace --fail-under-lines 85
 cargo build --release
 target/release/tts-box status
 target/release/tts check corpus/*.ts
@@ -67,6 +67,10 @@ cargo build
 node sim/run.mjs --seeds=1..100 "target/debug/tts run"
 node sim/run.mjs --host --seeds=1..30 target/debug/tts-box
 npm test
+cargo atlas policy --policy .config/architecture.toml
+cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
+./specs/node_modules/.bin/tsmodel check
+cargo kani -p tts-kernel
 ```
 
 ## Specifications & Roadmap

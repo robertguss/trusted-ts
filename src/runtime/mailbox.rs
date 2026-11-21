@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
-use crate::engine::Meter;
-use crate::engine::image::Image;
+use tts_kernel::Meter;
+use tts_kernel::image::Image;
 
 const SLOT: usize = 64;
 

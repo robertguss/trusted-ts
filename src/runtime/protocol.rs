@@ -2,11 +2,9 @@ use std::fmt::Write;
 
 use super::check::Segment;
 use super::json::{Bad, Reader, Sink};
-use crate::engine::End;
-use crate::engine::image::Image;
-use crate::engine::names::Names;
-
-const MAX_ID: f64 = 9007199254740992.0;
+use tts_kernel::image::Image;
+use tts_kernel::names::Names;
+use tts_kernel::{End, MAX_ID};
 
 #[derive(Default)]
 pub enum Field<T> {

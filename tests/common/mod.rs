@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tts::compiler::bytecode::Program;
 use tts::compiler::compile;
 use tts::engine::interp::{Machine, Step};
-use tts::engine::names::Names;
-use tts::engine::region::Region;
-use tts::engine::value::{Tag, Value};
-use tts::engine::{End, Meter};
+use tts_kernel::bytecode::Program;
+use tts_kernel::names::Names;
+use tts_kernel::region::Region;
+use tts_kernel::value::{Tag, Value};
+use tts_kernel::{End, Meter};
 
 pub const TTS: &str = env!("CARGO_BIN_EXE_tts");
 static NEXT: AtomicUsize = AtomicUsize::new(0);

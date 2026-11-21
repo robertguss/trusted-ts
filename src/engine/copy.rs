@@ -1,11 +1,11 @@
 use std::iter::successors;
 
-use super::object::{
+use tts_kernel::object::{
     FWD, array_words, header, high, kind, low, object_words, str_words, write_object,
 };
-use super::region::Region;
-use super::value::{Tag, Value};
-use super::{End, Meter};
+use tts_kernel::region::Region;
+use tts_kernel::value::{Tag, Value};
+use tts_kernel::{End, Meter};
 
 #[derive(Default)]
 pub struct Copier {

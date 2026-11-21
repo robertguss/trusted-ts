@@ -1,4 +1,5 @@
 use tts::runtime::json::{Bad, Reader};
+use tts_kernel::MAX_ID;
 
 pub const DEPTH: usize = 64;
 
@@ -144,7 +145,7 @@ impl<'a> Json<'a> {
     pub fn whole(&self) -> Option<u64> {
         match self.kind {
             Kind::Number(number) if number >= 0.0 && number.fract() == 0.0 => {
-                (number <= 9_007_199_254_740_992.0).then_some(number as u64)
+                (number <= MAX_ID).then_some(number as u64)
             }
             _ => None,
         }

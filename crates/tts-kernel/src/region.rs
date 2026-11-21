@@ -253,3 +253,45 @@ impl Releases {
         self.bytes -= PIECE - budget;
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use std::mem::ManuallyDrop;
+
+    use super::{MAX_BYTES, Region};
+
+    #[kani::proof]
+    fn heap_and_stack_never_alias() {
+        let mut backing = [0u64; 16];
+        let words: usize = kani::any();
+        kani::assume((1..=MAX_BYTES / 8).contains(&words));
+
+        let mut region = ManuallyDrop::new(Region {
+            base: backing.as_mut_ptr(),
+            words,
+            heap: 0,
+            stack: 0,
+            deepest: 0,
+        });
+
+        let h1: usize = kani::any();
+        let s1: usize = kani::any();
+        let h2: usize = kani::any();
+        let s2: usize = kani::any();
+
+        let _ = region.bump(h1);
+        assert!(region.heap + region.stack <= region.words);
+        let _ = region.reserve_stack(s1);
+        assert!(region.heap + region.stack <= region.words);
+        let _ = region.bump(h2);
+        assert!(region.heap + region.stack <= region.words);
+        let _ = region.reserve_stack(s2);
+        assert!(region.heap + region.stack <= region.words);
+
+        if region.heap > 0 && region.stack > 0 {
+            let highest_heap = region.heap - 1;
+            let lowest_stack = region.words - region.stack;
+            assert!(highest_heap < lowest_stack);
+        }
+    }
+}

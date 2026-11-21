@@ -5,11 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
-use tts::compiler::bytecode::Program;
 use tts::compiler::compile;
-use tts::engine::names::Names;
-use tts::engine::region::{self, RESERVE};
 use tts::runtime::{Config, Kind, serve};
+use tts_kernel::bytecode::Program;
+use tts_kernel::names::Names;
+use tts_kernel::region::{self, RESERVE};
 
 const TSC_FLAGS: [&str; 11] = [
     "--noEmit",

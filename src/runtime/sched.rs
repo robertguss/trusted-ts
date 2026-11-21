@@ -6,11 +6,11 @@ use super::encode::Limits;
 use super::mailbox::Mailbox;
 use super::protocol::{bad_message, ended};
 use super::{Runtime, Slot};
-use crate::compiler::bytecode::Program;
-use crate::engine::End;
 use crate::engine::interp::{Machine, Step};
-use crate::engine::region::{PIECE, Release};
-use crate::engine::value::Value;
+use tts_kernel::End;
+use tts_kernel::bytecode::Program;
+use tts_kernel::region::{PIECE, Release};
+use tts_kernel::value::Value;
 
 pub enum Phase {
     Waiting,

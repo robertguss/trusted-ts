@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use crate::compiler::message::{Literal, MessageType, Type};
-use crate::engine::image::Image;
-use crate::engine::value::{Tag, Value};
+use tts_kernel::image::Image;
+use tts_kernel::message::{Literal, MessageType, Type};
+use tts_kernel::value::{Tag, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Segment {

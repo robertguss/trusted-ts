@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use crate::path::{links, settled};
+use super::path::{links, settled};
 
 const TREE: &str = "/sys/fs/cgroup";
 const OWN: &str = "/proc/self/cgroup";

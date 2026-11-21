@@ -1,11 +1,11 @@
 use std::mem::size_of;
 
 use super::protocol::{open, quote};
-use crate::engine::names::Names;
-use crate::engine::object::{FWD, high, kind};
-use crate::engine::region::Region;
-use crate::engine::value::{Tag, Value};
-use crate::engine::{End, Meter};
+use tts_kernel::names::Names;
+use tts_kernel::object::{FWD, high, kind};
+use tts_kernel::region::Region;
+use tts_kernel::value::{Tag, Value};
+use tts_kernel::{End, Meter};
 
 struct Frame {
     head: usize,

@@ -1,5 +1,5 @@
 use tts::compiler::compile;
-use tts::engine::names::Names;
+use tts_kernel::names::Names;
 
 const ALLOWED: &str = r#"
 type Pair = [number, string];

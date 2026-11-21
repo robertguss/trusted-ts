@@ -91,3 +91,61 @@ impl Value {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::{NAN, Tag, Value};
+
+    #[kani::proof]
+    fn number_roundtrip_and_canonical_nan() {
+        let bits: u64 = kani::any();
+        let by: u32 = kani::any();
+        let n = f64::from_bits(bits);
+        let v = Value::number(n);
+        assert_eq!(v.tag(), Tag::Number);
+        assert!(!v.is_ref());
+        assert!(!v.is_nullish());
+        assert_eq!(v.rebase(by as usize), v);
+        let recovered = v.as_number().expect("every number decodes");
+        if n.is_nan() {
+            assert_eq!(v.bits(), NAN);
+            assert!(recovered.is_nan());
+        } else {
+            assert_eq!(recovered.to_bits(), bits);
+        }
+    }
+
+    #[kani::proof]
+    fn reference_and_singleton_disjointness() {
+        let tag = match kani::any::<u8>() % 3 {
+            0 => Tag::Str,
+            1 => Tag::Arr,
+            _ => Tag::Obj,
+        };
+        let index: u32 = kani::any();
+        let next: u32 = kani::any();
+        let by: u32 = kani::any();
+        kani::assume((index as u64) + (by as u64) <= u32::MAX as u64);
+
+        let v = Value::reference(tag, index as usize);
+        assert_eq!(v.tag(), tag);
+        assert!(v.is_ref());
+        assert!(!v.is_nullish());
+        assert!(v.as_number().is_none());
+        assert_eq!(v.index(), index as usize);
+        assert_ne!(v, Value::UNDEFINED);
+        assert_ne!(v, Value::NULL);
+        assert_ne!(v, Value::FALSE);
+        assert_ne!(v, Value::TRUE);
+
+        let moved = v.with_index(next as usize);
+        assert_eq!(moved.tag(), tag);
+        assert!(moved.is_ref());
+        assert_eq!(moved.index(), next as usize);
+
+        let rebased = v.rebase(by as usize);
+        assert_eq!(rebased.tag(), tag);
+        assert!(rebased.is_ref());
+        assert_eq!(rebased.index(), (index + by) as usize);
+    }
+}
