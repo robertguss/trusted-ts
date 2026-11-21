@@ -1,0 +1,44 @@
+schema = 1
+provenance = "authored"
+authority = [
+  { fact = "NaN-boxed runtime values", home = "crates/tts-kernel/src/value.rs::Value" },
+  { fact = "process memory region", home = "crates/tts-kernel/src/region.rs::Region" },
+  { fact = "power-of-two buddy allocator", home = "crates/tts-kernel/src/arena.rs::Buddy" },
+  { fact = "compiled bytecode program", home = "crates/tts-kernel/src/bytecode.rs::Program" },
+  { fact = "bytecode instruction", home = "crates/tts-kernel/src/bytecode.rs::Op" },
+  { fact = "message structural schema", home = "crates/tts-kernel/src/message.rs::MessageType" },
+  { fact = "request id bound", home = "crates/tts-kernel/src/lib.rs::MAX_ID" },
+  { fact = "seccomp BPF generator", home = "crates/tts-kernel/src/seccomp.rs::write_program" },
+]
+
+[population]
+core = ["tts-kernel", "tts"]
+
+[size]
+core_token_lines = 9500
+crate = { "tts-kernel" = 2500, tts = 7000 }
+
+[surface]
+"tts-kernel" = 200
+tts = 250
+
+[crate_graph]
+rule = [
+  { name = "tts-kernel", allowed = [], law = "tts-kernel is the verified zero-dependency representation and seccomp kernel" },
+  { name = "tts", allowed = ["tts-kernel"], law = "tts builds compiler, engine, runtime, and box host over tts-kernel" },
+]
+
+[[stage_order]]
+crate = "tts"
+stages = ["compiler", "engine", "runtime", "bin"]
+
+[stage_reads.tts]
+runtime = { reads = ["engine"] }
+bin = { reads = ["runtime"] }
+
+[concentration]
+population = ["tts-kernel", "tts"]
+entry_lines = 300
+file_lines = 1200
+conventional_names = ["json", "message", "common"]
+header_uncited = { "tts-kernel" = 10, tts = 35 }

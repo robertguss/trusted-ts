@@ -1,5 +1,6 @@
+use super::image::Image;
 use super::message::MessageType;
-use crate::engine::image::Image;
+use super::region::SPARE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -50,6 +51,10 @@ pub struct Function {
     pub frame: u32,
 }
 
+pub fn bound(function: &Function) -> usize {
+    256 + 16 * function.slots as usize
+}
+
 #[derive(Default)]
 pub struct Program {
     pub functions: Vec<Function>,
@@ -59,4 +64,13 @@ pub struct Program {
     pub numbers: Vec<f64>,
     pub texts: Vec<Box<[u16]>>,
     pub shapes: Vec<Box<[u32]>>,
+}
+
+impl Program {
+    pub fn spare(&self, depth: u32) -> usize {
+        let over =
+            |function: &Function| (function.frame as usize * 8).saturating_sub(bound(function));
+        let worst = self.functions.iter().map(over).max().unwrap_or(0);
+        worst.saturating_mul(depth as usize).min(SPARE)
+    }
 }

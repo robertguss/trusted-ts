@@ -20,11 +20,14 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 
 ## Layout
 
+- `crates/tts-kernel/` holds the zero-cycle core shared by the compiler, engine, runtime, and box launcher: NaN-boxed `Value`, power-of-two `Buddy` allocator, process `Region` and `Image`, `Names`, `Object`/`Array` layouts, bytecode `Program`/`Op`, structural `MessageType`, `MAX_ID`, and the 64-bit `seccomp` BPF program builder, evaluator, and Kani formal proof harnesses (`#[cfg(kani)]`). It depends only on `libc`.
 - `src/compiler/` turns one TypeScript file into bytecode, or refuses it. `allow.rs` holds the language rules of section 2 of the contract and the nesting guard, and `message.rs` keeps the message type of `handle` and enforces section 2.8.
 - `src/engine/` runs bytecode inside one capped memory region per process and copies the state into a fresh region at the end of each turn. With `TTS_LOG_UNSUPPORTED` set, `interp.rs` logs each `unsupported` end's section 3.6 situation and function name to standard error.
 - `src/runtime/` serves the line protocol: it reads requests, takes turns between processes, checks each message against its type in `check.rs` before `handle` runs, and commits each turn before its reply is written.
 - `src/main.rs` is the command line.
 - `src/bin/tts-box/` is the tool `tts-box`. `lock.rs` and `filter.rs` lock a program before it starts, and `lock.rs` sets the limits on address space and open descriptors that its flags give. `install.rs` fills a box folder with npm under that lock, and names the places where the tool finds the programs it runs, which no write grant may reach. `entry.mjs` answers calls inside the box. `host.rs` runs the strict processes and the boxes that a manifest names, and passes each ask to its box and each answer back. `manifest.rs` reads the manifest and chooses how each box's memory is bounded: a memory group, or an address-space limit when the manifest names one. `group.rs` holds what a memory group needs: the launcher's check of its own group, the command that starts a box in a scope of the user's systemd, and the folders that no write grant may reach.
+- `.config/architecture.toml` declares the workspace crate graph, single-home type authorities, size/surface ratchets, and forward-only `compiler -> engine -> runtime -> bin` stage order checked by `cargo atlas`.
+- `specs/` holds the `@tsmodel/tsmodel` executable protocol models (`host-start.ts`, `ask.ts`, `flow.ts`) anchored to `src/` via `tsmodel.lock`.
 - `tests/` holds the integration tests, and `corpus/` the programs whose replies are compared with Node's.
 - `examples/boxes/plain/` holds a package and the box folder that installs it. `examples/ask/` holds a strict process that asks that box, with its manifest.
 - `sim/` holds the simulator and measurements. `generate.mjs` turns a seed into programs, engine flags and a schedule of requests, `misfit.mjs` mutates a share of messages so they do not fit their declared type, and `run.mjs` checks one engine run of them. `host.mjs` does both for `tts-box host`, with the packages in `sim/boxes/` installed as boxes. `drive.mjs` sends a schedule and gathers the replies for either. `measure.mjs` runs the slice 3 measurements (R12, R13, R14), and `sim/written/` holds the agent-written programs for R13.
@@ -38,9 +41,9 @@ Every gate must pass before a pull request, and `.github/workflows/ci.yml` runs 
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo llvm-cov --fail-under-lines 85
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo llvm-cov --workspace --fail-under-lines 85
 cargo build --release
 target/release/tts-box status
 target/release/tts check corpus/*.ts
@@ -50,6 +53,10 @@ cargo build
 node sim/run.mjs --seeds=1..100 "target/debug/tts run"
 node sim/run.mjs --host --seeds=1..30 target/debug/tts-box
 npm test
+cargo atlas policy --policy .config/architecture.toml
+cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
+./specs/node_modules/.bin/tsmodel check
+cargo kani -p tts-kernel
 ```
 
 One test file runs with `cargo test --test <name>`, where the name is a file in `tests/`.

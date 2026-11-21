@@ -1,4 +1,4 @@
-use tts::engine::region::{Region, Releases};
+use tts_kernel::region::{Region, Releases};
 
 #[test]
 fn a_block_taken_again_reads_zero_at_both_ends() {

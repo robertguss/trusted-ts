@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 use common::{TTS, source};
-use tts::engine::region::{MAX_BYTES, RESERVE};
+use tts_kernel::region::{MAX_BYTES, RESERVE};
 
 #[test]
 fn a_used_up_range_still_serves_every_process_and_says_so() {

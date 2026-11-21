@@ -2,29 +2,16 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use super::names::LENGTH;
-use super::number::{as_index, units_of};
-use super::object::{Part, high, low, pair};
-use super::region::{Region, SPARE};
-use super::value::{Tag, Value};
-use super::{End, Meter};
-use crate::compiler::bytecode::{Function, Op, Program};
+use super::number::units_of;
+use tts_kernel::bytecode::{Op, Program, bound};
+use tts_kernel::names::{LENGTH, as_index};
+use tts_kernel::object::{Part, high, low, pair};
+use tts_kernel::region::{Region, SPARE};
+use tts_kernel::value::{Tag, Value};
+use tts_kernel::{End, Meter};
 
 const HOST: u32 = u32::MAX;
 const RECORD: usize = 2;
-
-fn bound(function: &Function) -> usize {
-    256 + 16 * function.slots as usize
-}
-
-impl Program {
-    pub fn spare(&self, depth: u32) -> usize {
-        let over =
-            |function: &Function| (function.frame as usize * 8).saturating_sub(bound(function));
-        let worst = self.functions.iter().map(over).max().unwrap_or(0);
-        worst.saturating_mul(depth as usize).min(SPARE)
-    }
-}
 
 pub enum Step {
     Paused,

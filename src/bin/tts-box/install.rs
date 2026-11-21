@@ -4,8 +4,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, id};
 
-use crate::json::{DEPTH, Json};
-use crate::path::{beside, flag, links, real, settled};
+use super::json::{DEPTH, Json};
+use super::path::{beside, flag, links, real, settled};
 
 const ENTRY: &str = include_str!("entry.mjs");
 const RESOLVER: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];

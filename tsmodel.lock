@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "sources": {
+    "src/bin/tts-box/host.rs#Host::answer": "de770f1bf843",
+    "src/bin/tts-box/host.rs#Host::answered": "331ebb35f9d7",
+    "src/bin/tts-box/host.rs#Host::ask": "a9d2c9ecede8",
+    "src/bin/tts-box/host.rs#Host::asked": "dbcc08869f85",
+    "src/bin/tts-box/host.rs#Host::expire": "985f466fec01",
+    "src/bin/tts-box/host.rs#Host::kill": "cfb7439b9bb3",
+    "src/bin/tts-box/host.rs#Host::replied": "83615ae01cb9",
+    "src/bin/tts-box/host.rs#Host::serve": "af9ff3f578d6",
+    "src/bin/tts-box/host.rs#engine": "e9a78b127106",
+    "src/bin/tts-box/host.rs#say": "187b985cb5f1",
+    "src/bin/tts-box/peer.rs#Lines::pull": "5ee6a3397a65",
+    "src/bin/tts-box/peer.rs#Writer::flush": "af2e1c912e6a",
+    "src/runtime/mod.rs#Runtime::send": "37d8e7064fe1",
+    "src/runtime/mod.rs#Runtime::spawn": "7d03134beb5c",
+    "src/runtime/mod.rs#serve": "2884b5425094",
+    "src/runtime/sched.rs#Process::advance": "d89f6523d919"
+  }
+}

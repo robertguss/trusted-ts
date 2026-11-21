@@ -7,11 +7,11 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio, exit, id};
 use std::time::Instant;
 
-use crate::group;
-use crate::install::node;
-use crate::json::{Json, Kind, clipped, fits, quoted};
-use crate::manifest::{self, Bound, Manifest};
-use crate::peer::{Lines, Writer, read, unblock};
+use super::group;
+use super::install::node;
+use super::json::{Json, Kind, clipped, fits, quoted};
+use super::manifest::{self, Bound, Manifest};
+use super::peer::{Lines, Writer, read, unblock};
 
 const CALLER: usize = 0;
 const ENGINE: usize = 1;

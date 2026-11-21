@@ -2,11 +2,11 @@ use std::mem;
 
 use super::encode::{Encoder, Limits, Progress};
 use super::protocol::failure;
-use crate::engine::End;
 use crate::engine::copy::{Copier, forward};
 use crate::engine::interp::Machine;
-use crate::engine::region::Region;
-use crate::engine::value::{Tag, Value};
+use tts_kernel::End;
+use tts_kernel::region::Region;
+use tts_kernel::value::{Tag, Value};
 
 pub struct Commit {
     pub fresh: Region,

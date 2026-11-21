@@ -702,6 +702,14 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "ryu-js",
+ "tts-kernel",
+]
+
+[[package]]
+name = "tts-kernel"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

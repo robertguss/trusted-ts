@@ -1,5 +1,4 @@
 mod allow;
-pub mod bytecode;
 mod emit;
 pub mod message;
 
@@ -13,13 +12,13 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::UnaryOperator;
+use tts_kernel::bytecode::Program;
+use tts_kernel::image::Image;
+use tts_kernel::names::Names;
+use tts_kernel::value::Value;
 
 use self::allow::{Allowed, Refused, refuse};
-use self::bytecode::Program;
 use self::emit::Context;
-use crate::engine::image::Image;
-use crate::engine::names::Names;
-use crate::engine::value::Value;
 
 #[derive(Debug)]
 pub struct Refusal {

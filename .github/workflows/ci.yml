@@ -11,18 +11,33 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 24.20.0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
       - run: npm ci
+      - run: bun install --cwd specs --frozen-lockfile
       - run: rustup toolchain install
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@0.9.1
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-atlas
+          key: cargo-atlas-0.19.0-${{ runner.os }}-${{ runner.arch }}
+      - run: |
+          if [ ! -x ~/.cargo/bin/cargo-atlas ]; then
+            rustup toolchain install 1.99.1 --profile minimal
+            cargo +1.99.1 install --locked cargo-atlas --version 0.19.0
+          fi
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo llvm-cov --fail-under-lines 85
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo llvm-cov --workspace --fail-under-lines 85
       - run: cargo build --release
       - run: target/release/tts-box status
       - run: target/release/tts check corpus/*.ts
@@ -32,3 +47,10 @@ jobs:
       - run: node sim/run.mjs --seeds=1..100 "target/debug/tts run"
       - run: node sim/run.mjs --host --seeds=1..30 target/debug/tts-box
       - run: npm test
+      - run: cargo atlas policy --policy .config/architecture.toml
+      - run: cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
+      - run: ./specs/node_modules/.bin/tsmodel check
+      - uses: model-checking/kani-github-action@v1.1
+        with:
+          kani-version: 0.68.0
+          args: -p tts-kernel

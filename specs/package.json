@@ -1,0 +1,7 @@
+{
+  "name": "tts-specs",
+  "private": true,
+  "devDependencies": {
+    "@tsmodel/tsmodel": "0.17.0"
+  }
+}

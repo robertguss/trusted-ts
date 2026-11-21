@@ -13,11 +13,11 @@ use self::io::{Input, Line, Output};
 use self::mailbox::{Mailbox, Message};
 use self::protocol::{Field, Request, done, ended, failure, is, valid_id};
 use self::sched::{Phase, Process};
-use crate::compiler::bytecode::Program;
 use crate::engine::interp::Machine;
-use crate::engine::names::Names;
-use crate::engine::region::{Region, Releases};
-use crate::engine::{End, Meter};
+use tts_kernel::bytecode::Program;
+use tts_kernel::names::Names;
+use tts_kernel::region::{Region, Releases};
+use tts_kernel::{End, Meter};
 
 const OVERHEAD: usize = 512;
 

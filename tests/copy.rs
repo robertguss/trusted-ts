@@ -2,8 +2,8 @@ mod common;
 
 use common::{Lab, show};
 use tts::engine::copy::{Copier, forward};
-use tts::engine::region::Region;
-use tts::engine::value::Value;
+use tts_kernel::region::Region;
+use tts_kernel::value::Value;
 
 const SHAPES: &str = r#"
 export const start = 0;

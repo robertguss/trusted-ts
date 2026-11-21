@@ -5,10 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::group;
-use crate::install::programs;
-use crate::json::{DEPTH, Json, Kind};
-use crate::path::{beside, flag, real};
+use super::group;
+use super::install::programs;
+use super::json::{DEPTH, Json, Kind};
+use super::path::{beside, flag, real};
 use tts::runtime::Config;
 
 pub struct Process {

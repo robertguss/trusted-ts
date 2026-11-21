@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
-use crate::engine::image::Image;
-use crate::engine::names::Names;
-use crate::engine::number::key_index;
-use crate::engine::value::Value;
+use tts_kernel::image::Image;
+use tts_kernel::names::{Names, key_index};
+use tts_kernel::value::Value;
 
 pub struct Bad;
 
