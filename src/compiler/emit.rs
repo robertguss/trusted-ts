@@ -99,26 +99,8 @@ fn declared_in<'a>(statements: &'a [Statement<'a>]) -> HashSet<&'a str> {
 
 impl<'a> Emitter<'a, '_, '_> {
     fn emit(&mut self, op: Op) {
-        let (pops, pushes) = match op {
-            Op::Number(_)
-            | Op::Text(_)
-            | Op::Undefined
-            | Op::Null
-            | Op::True
-            | Op::False
-            | Op::Load(_) => (0, 1),
-            Op::Store(_) | Op::Pop | Op::JumpIfNot(_) | Op::And(_) | Op::Or(_) | Op::Return => {
-                (1, 0)
-            }
-            Op::Object(shape) => (self.context.program.shapes[shape as usize].len() as u32, 1),
-            Op::Array(len) => (len, 1),
-            Op::Get(_) | Op::Length | Op::Not | Op::Neg => (1, 1),
-            Op::Receiver | Op::Jump(_) => (0, 0),
-            Op::Set(_) => (2, 0),
-            Op::SetIndex => (3, 0),
-            Op::Call(callee) => (self.context.arity[callee as usize], 1),
-            _ => (2, 1),
-        };
+        let (pops, pushes) =
+            bytecode::stack_effect(op, &self.context.program.shapes, &self.context.arity);
         self.depth = self.depth - pops + pushes;
         self.most_depth = self.most_depth.max(self.depth);
         self.code.push(op);

@@ -163,6 +163,8 @@ fn translate<'a>(
     match (start, handle) {
         (true, Some(handle)) => {
             context.program.message = message::build(source, handle, &alias_defs, context.names)?;
+            debug_assert!(context.program.verify_stack_safety());
+            debug_assert!(context.program.message.is_well_formed());
             Ok(context.program)
         }
         (false, _) => refuse(Span::default(), "missing export: start"),

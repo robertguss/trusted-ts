@@ -1,0 +1,10 @@
+name = "tts-proofs"
+version = "0.1.0"
+defaultTargets = ["TtsProofs", "tts-lean-check"]
+
+[[lean_lib]]
+name = "TtsProofs"
+
+[[lean_exe]]
+name = "tts-lean-check"
+root = "Main"
