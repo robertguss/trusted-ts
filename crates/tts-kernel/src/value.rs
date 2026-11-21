@@ -1,7 +1,28 @@
-const TAGGED: u64 = 0xFFF8_0000_0000_0000;
-const NAN: u64 = 0x7FF8_0000_0000_0000;
-const FIRST_REF: u64 = TAGGED | 5 << 48;
+#[cfg(verus_keep_ghost)]
+#[allow(unused_imports)]
+use vstd::prelude::*;
 
+use crate::verus_kernel;
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    Number,
+    Undefined,
+    Null,
+    False,
+    True,
+    Str,
+    Arr,
+    Obj,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Value(u64);
+
+#[cfg(verus_keep_ghost)]
+vstd::prelude::verus! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tag {
     Number,
@@ -15,14 +36,11 @@ pub enum Tag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Value(u64);
+pub struct Value(pub u64);
+}
 
 impl Value {
-    pub const UNDEFINED: Value = Value(TAGGED | 1 << 48);
-    pub const NULL: Value = Value(TAGGED | 2 << 48);
-    pub const FALSE: Value = Value(TAGGED | 3 << 48);
-    pub const TRUE: Value = Value(TAGGED | 4 << 48);
-
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn number(n: f64) -> Value {
         if n.is_nan() {
             Value(NAN)
@@ -31,24 +49,182 @@ impl Value {
         }
     }
 
-    pub fn boolean(b: bool) -> Value {
-        if b { Value::TRUE } else { Value::FALSE }
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    pub fn as_number(self) -> Option<f64> {
+        (self.0 & TAGGED != TAGGED).then(|| f64::from_bits(self.0))
     }
+}
 
-    pub fn reference(tag: Tag, index: usize) -> Value {
-        Value(TAGGED | (tag as u64) << 48 | index as u64)
+verus_kernel! {
+pub const TAGGED: u64 = 0xFFF8_0000_0000_0000;
+pub const NAN: u64 = 0x7FF8_0000_0000_0000;
+pub const FIRST_REF: u64 = 0xFFFD_0000_0000_0000;
+
+pub open spec fn is_ref_tag(tag: Tag) -> bool {
+    matches!(tag, Tag::Str | Tag::Arr | Tag::Obj)
+}
+
+pub open spec fn tag_code_spec(tag: Tag) -> u64 {
+    match tag {
+        Tag::Number => 0,
+        Tag::Undefined => 1,
+        Tag::Null => 2,
+        Tag::False => 3,
+        Tag::True => 4,
+        Tag::Str => 5,
+        Tag::Arr => 6,
+        Tag::Obj => 7,
     }
+}
 
-    pub fn from_bits(bits: u64) -> Value {
-        Value(bits)
+fn tag_code(tag: Tag) -> (c: u64)
+    ensures c == tag_code_spec(tag),
+{
+    match tag {
+        Tag::Number => 0,
+        Tag::Undefined => 1,
+        Tag::Null => 2,
+        Tag::False => 3,
+        Tag::True => 4,
+        Tag::Str => 5,
+        Tag::Arr => 6,
+        Tag::Obj => 7,
     }
+}
 
-    pub fn bits(self) -> u64 {
+#[verifier::bit_vector]
+proof fn lemma_ref_bits(code: u64, idx: u64)
+    requires
+        5 <= code && code <= 7,
+        idx <= 0xFFFF_FFFFu64,
+    ensures
+        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) >= 0xFFFD_0000_0000_0000u64,
+        ((0xFFF8_0000_0000_0000u64 | (code << 48) | idx) & 0xFFF8_0000_0000_0000u64)
+            == 0xFFF8_0000_0000_0000u64,
+        (((0xFFF8_0000_0000_0000u64 | (code << 48) | idx) >> 48) & 7u64) == code,
+        ((0xFFF8_0000_0000_0000u64 | (code << 48) | idx) as u32 as u64) == idx,
+        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFF9_0000_0000_0000u64,
+        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFFA_0000_0000_0000u64,
+        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFFB_0000_0000_0000u64,
+        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFFC_0000_0000_0000u64,
+{
+}
+
+#[verifier::bit_vector]
+proof fn lemma_with_index_bits(bits: u64, next: u64)
+    requires
+        bits >= 0xFFFD_0000_0000_0000u64,
+        next <= 0xFFFF_FFFFu64,
+    ensures
+        ((bits & !0xFFFF_FFFFu64) | next) >= 0xFFFD_0000_0000_0000u64,
+        (((bits & !0xFFFF_FFFFu64) | next) & 0xFFF8_0000_0000_0000u64)
+            == (bits & 0xFFF8_0000_0000_0000u64),
+        ((((bits & !0xFFFF_FFFFu64) | next) >> 48) & 7u64) == ((bits >> 48) & 7u64),
+        (((bits & !0xFFFF_FFFFu64) | next) as u32 as u64) == next,
+{
+}
+
+#[verifier::bit_vector]
+pub proof fn lemma_u32_word_is_never_ref(key: u32)
+    ensures
+        (key as u64) < 0xFFFD_0000_0000_0000u64,
+        ((key as u64) & 0xFFF8_0000_0000_0000u64) != 0xFFF8_0000_0000_0000u64,
+{
+}
+
+impl Value {
+    pub const UNDEFINED: Value = Value(0xFFF9_0000_0000_0000);
+    pub const NULL: Value = Value(0xFFFA_0000_0000_0000);
+    pub const FALSE: Value = Value(0xFFFB_0000_0000_0000);
+    pub const TRUE: Value = Value(0xFFFC_0000_0000_0000);
+
+    pub closed spec fn bits_spec(self) -> u64 {
         self.0
     }
 
-    pub fn tag(self) -> Tag {
-        if self.0 & TAGGED != TAGGED {
+    pub open spec fn is_ref_spec(self) -> bool {
+        self.bits_spec() >= FIRST_REF
+    }
+
+    pub open spec fn index_spec(self) -> usize {
+        (self.bits_spec() as u32) as usize
+    }
+
+    pub open spec fn tag_spec(self) -> Tag {
+        if (self.bits_spec() & TAGGED) != TAGGED {
+            Tag::Number
+        } else {
+            let k = (self.bits_spec() >> 48) & 7;
+            if k == 1 {
+                Tag::Undefined
+            } else if k == 2 {
+                Tag::Null
+            } else if k == 3 {
+                Tag::False
+            } else if k == 4 {
+                Tag::True
+            } else if k == 5 {
+                Tag::Str
+            } else if k == 6 {
+                Tag::Arr
+            } else if k == 7 {
+                Tag::Obj
+            } else {
+                Tag::Number
+            }
+        }
+    }
+
+    pub fn boolean(b: bool) -> (v: Value)
+        ensures
+            b ==> v == Value::TRUE,
+            !b ==> v == Value::FALSE,
+            !v.is_ref_spec(),
+    {
+        if b {
+            Value::TRUE
+        } else {
+            Value::FALSE
+        }
+    }
+
+    pub fn reference(tag: Tag, index: usize) -> (v: Value)
+        requires
+            is_ref_tag(tag),
+            index <= u32::MAX as usize,
+        ensures
+            v.is_ref_spec(),
+            v.tag_spec() == tag,
+            v.index_spec() == index,
+            v != Value::UNDEFINED,
+            v != Value::NULL,
+            v != Value::FALSE,
+            v != Value::TRUE,
+    {
+        let code = tag_code(tag);
+        let idx = index as u64;
+        proof {
+            lemma_ref_bits(code, idx);
+        }
+        Value(TAGGED | (code << 48) | idx)
+    }
+
+    pub fn from_bits(bits: u64) -> (v: Value)
+        ensures v.bits_spec() == bits,
+    {
+        Value(bits)
+    }
+
+    pub fn bits(self) -> (b: u64)
+        ensures b == self.bits_spec(),
+    {
+        self.0
+    }
+
+    pub fn tag(self) -> (t: Tag)
+        ensures t == self.tag_spec(),
+    {
+        if (self.0 & TAGGED) != TAGGED {
             return Tag::Number;
         }
         match (self.0 >> 48) & 7 {
@@ -63,33 +239,59 @@ impl Value {
         }
     }
 
-    pub fn as_number(self) -> Option<f64> {
-        (self.0 & TAGGED != TAGGED).then(|| f64::from_bits(self.0))
-    }
-
-    pub fn is_ref(self) -> bool {
+    pub fn is_ref(self) -> (r: bool)
+        ensures r == self.is_ref_spec(),
+    {
         self.0 >= FIRST_REF
     }
 
-    pub fn is_nullish(self) -> bool {
-        self == Value::UNDEFINED || self == Value::NULL
+    pub fn is_nullish(self) -> (n: bool)
+        ensures n == (self.bits_spec() == 0xFFF9_0000_0000_0000u64 || self.bits_spec() == 0xFFFA_0000_0000_0000u64),
+    {
+        self.0 == 0xFFF9_0000_0000_0000 || self.0 == 0xFFFA_0000_0000_0000
     }
 
-    pub fn index(self) -> usize {
+    pub fn index(self) -> (idx: usize)
+        ensures idx == self.index_spec(),
+    {
         self.0 as u32 as usize
     }
 
-    pub fn with_index(self, index: usize) -> Value {
-        Value(self.0 & !0xFFFF_FFFF | index as u64)
+    pub fn with_index(self, index: usize) -> (v: Value)
+        requires
+            self.is_ref_spec(),
+            index <= u32::MAX as usize,
+        ensures
+            v.is_ref_spec(),
+            v.tag_spec() == self.tag_spec(),
+            v.index_spec() == index,
+    {
+        let next = index as u64;
+        proof {
+            lemma_with_index_bits(self.0, next);
+        }
+        Value((self.0 & !0xFFFF_FFFF) | next)
     }
 
-    pub fn rebase(self, by: usize) -> Value {
+    pub fn rebase(self, by: usize) -> (v: Value)
+        requires
+            !self.is_ref_spec() || (self.index_spec() + by <= u32::MAX as usize),
+        ensures
+            !self.is_ref_spec() ==> v == self,
+            self.is_ref_spec() ==> v.bits_spec() == self.bits_spec() + (by as u64),
+    {
         if self.is_ref() {
-            Value(self.0 + by as u64)
+            let b = self.0;
+            let add = by as u64;
+            proof {
+                assert(((b as u32 as u64) <= 0xFFFF_FFFFu64 - add) ==> b <= 0xFFFF_FFFF_FFFF_FFFFu64 - add) by (bit_vector);
+            }
+            Value(b + add)
         } else {
             self
         }
     }
+}
 }
 
 #[cfg(kani)]

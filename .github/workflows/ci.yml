@@ -29,10 +29,23 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-atlas
           key: cargo-atlas-0.19.0-${{ runner.os }}-${{ runner.arch }}
+      - uses: actions/cache@v6
+        with:
+          path: ~/.verus/verus-x86-linux
+          key: verus-0.2026.11.02.8bf68ee-${{ runner.os }}-${{ runner.arch }}
       - run: |
+          rustup toolchain install 1.99.1 --profile minimal
           if [ ! -x ~/.cargo/bin/cargo-atlas ]; then
-            rustup toolchain install 1.99.1 --profile minimal
             cargo +1.99.1 install --locked cargo-atlas --version 0.19.0
+          fi
+          if [ ! -x ~/.verus/verus-x86-linux/verus ]; then
+            mkdir -p ~/.verus
+            curl -fsSL -o ~/.verus/verus.zip \
+              https://github.com/verus-lang/verus/releases/download/release/0.2026.11.02.8bf68ee/verus-0.2026.11.02.8bf68ee-x86-linux.zip
+            echo "f3a0119292df8855e4435da8130bee1873b0e6a60c306accf81a08ea687bba3c  $HOME/.verus/verus.zip" | sha256sum -c -
+            unzip -q ~/.verus/verus.zip -d ~/.verus
+            chmod +x ~/.verus/verus-x86-linux/verus ~/.verus/verus-x86-linux/rust_verify ~/.verus/verus-x86-linux/z3
+            rm -f ~/.verus/verus.zip
           fi
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -50,6 +63,7 @@ jobs:
       - run: cargo atlas policy --policy .config/architecture.toml
       - run: cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
       - run: ./specs/node_modules/.bin/tsmodel check
+      - run: ./scripts/verify-verus.sh
       - uses: model-checking/kani-github-action@v1.1
         with:
           kani-version: 0.68.0
