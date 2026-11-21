@@ -136,17 +136,27 @@ impl Process {
 
 impl Runtime {
     pub fn wake(&mut self, id: usize) {
-        if let Slot::Live(process) = &mut self.slots[id]
+        if let Slot::Live {
+            generation,
+            process,
+        } = &mut self.slots[id]
             && !mem::replace(&mut process.queued, true)
         {
-            self.ready.push_back(id);
+            self.ready.push_back((id, *generation));
         }
     }
 
-    pub fn turn(&mut self, id: usize) {
-        let Slot::Live(process) = &mut self.slots[id] else {
+    pub fn turn(&mut self, id: usize, expected_generation: u64) {
+        let Slot::Live {
+            generation,
+            process,
+        } = &mut self.slots[id]
+        else {
             return;
         };
+        if *generation != expected_generation {
+            return;
+        }
         process.queued = false;
         process.fuel = process.fuel.min(0) + self.config.fuel;
         let limits = Limits {
@@ -166,11 +176,16 @@ impl Runtime {
 
     fn end(&mut self, id: usize, reason: End) {
         let record = Slot::Ended {
+            generation: 0,
             reason,
             cap: 0,
             handled: 0,
         };
-        let Slot::Live(process) = mem::replace(&mut self.slots[id], record) else {
+        let Slot::Live {
+            generation,
+            process,
+        } = mem::replace(&mut self.slots[id], record)
+        else {
             return;
         };
         let Process {
@@ -183,6 +198,7 @@ impl Runtime {
             ..
         } = *process;
         self.slots[id] = Slot::Ended {
+            generation,
             reason,
             cap,
             handled,
@@ -195,8 +211,10 @@ impl Runtime {
             .chain(mailbox.ids());
         self.output.extend(waiting.map(|id| ended(id, reason)));
         self.releases.push(machine.region);
-        if let Phase::Committing(commit) = phase {
-            self.releases.push(commit.fresh);
+        match phase {
+            Phase::Committing(commit) => self.releases.push(commit.fresh),
+            Phase::Releasing(release) => self.releases.push_release(release),
+            _ => {}
         }
     }
 }

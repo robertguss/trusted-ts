@@ -1,6 +1,6 @@
 # The slice 1 contract
 
-Contract version: 2
+Contract version: 3
 
 This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line. The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -186,7 +186,7 @@ A call passes its arguments in order. A missing argument arrives as `undefined`,
 
 ### 3.5 Ending
 
-A process that ends handles no more messages. Its name stays taken. It ends for one of these reasons:
+A process that ends on its own handles no more messages, and its name stays taken until `stop` removes it (section 4.1). It ends on its own for one of these four reasons:
 
 | Reason | When |
 |---|---|
@@ -195,7 +195,7 @@ A process that ends handles no more messages. Its name stays taken. It ends for 
 | `memory` | The process would hold more bytes than its cap, or one allocation would pass the single-allocation limit (section 6). |
 | `unsupported` | One of the situations of section 3.6. |
 
-A program cannot catch or see any of these.
+A program cannot catch or see any of these. A fifth reason, `stopped`, appears only in the `ended` replies for the in-flight and queued `send` requests of a live process that a `stop` request removes (section 4.1).
 
 ### 3.6 The `unsupported` situations
 
@@ -273,6 +273,7 @@ Every request line gets exactly one reply line, with one exception: a `send` to 
 |---|---|
 | `{"id":1,"op":"spawn","kind":"counter","name":"c1","cap":65536}` | Start a process of a kind under a new name. `cap` is optional and sets the process's memory cap in bytes. |
 | `{"id":2,"op":"send","to":"c1","msg":{"kind":"add","n":2}}` | Queue a message for a process. |
+| `{"id":5,"op":"stop","name":"c1"}` | Stop and remove a live or ended process, freeing its name, its slot against `--names`, and (if live) its memory and reservation. |
 | `{"id":3,"op":"stats"}` | Report totals for the program. |
 | `{"id":4,"op":"stats","name":"c1"}` | Report one process's counters. |
 
@@ -289,11 +290,11 @@ Replies are written with no spaces, with their keys in the order shown.
 
 | Reply | When |
 |---|---|
-| `{"id":1,"ok":true}` | A `spawn` worked. |
+| `{"id":1,"ok":true}` | A `spawn` or `stop` worked. |
 | `{"id":2,"reply":<value>}` | A message was handled. The line is exactly what JavaScript's `JSON.stringify({id, reply})` gives. A reply of `undefined` leaves the key out, so the line is `{"id":2}`. `NaN` and the infinities are written `null`. |
 | `{"id":3,"stats":{…}}` | The answer to `stats` (section 4.4). |
 | `{"id":2,"error":"<code>"}` | The request failed. |
-| `{"id":2,"error":"ended","reason":"<reason>"}` | The process has ended. `reason` is one of the four in section 3.5. |
+| `{"id":2,"error":"ended","reason":"<reason>"}` | The process has ended. `reason` is one of the four in section 3.5, or `stopped` when `stop` removed a live process while this request was being handled or waiting in its mailbox. |
 | `{"id":2,"error":"bad_message","at":<place>}` | The message does not fit the message type. `at` is the place of section 3.7. |
 
 Error codes, and the order in which a request is checked:
@@ -302,12 +303,12 @@ Error codes, and the order in which a request is checked:
 |---|---|
 | `too_large` | The request line is longer than the line limit: the reply's `id` is `null`, and the rest of that line is thrown away unread, however many reads that takes. Or a reply line would be longer than the line limit (section 4.3): the reply carries the request's `id`. |
 | `bad_request` | The line is not valid UTF-8 or not valid JSON (a line that starts with a byte order mark is not valid JSON), is nested deeper than the JSON depth limit, is not an object, or has no valid `id`: the reply's `id` is `null`. Or the `id` is valid and `op` is not a string, or a key the operation needs is missing or of the wrong kind: the reply carries the `id`. |
-| `unknown_op` | `op` is a string other than `spawn`, `send` and `stats`. |
+| `unknown_op` | `op` is a string other than `spawn`, `send`, `stop` and `stats`. |
 | `unknown_kind` | `spawn` names a kind that was not compiled. |
-| `name_taken` | `spawn` names a process that exists or has ended. |
-| `no_memory` | `spawn` would pass the limit on names, or reserving its cap would make the sum of the caps of the live processes pass the total-memory limit, or the cap cannot hold the kind's starting state. Nothing is created and the name stays free. |
-| `unknown_name` | `send` or `stats` names a process that was never spawned. |
-| `ended` | `send` names a process that has ended. |
+| `name_taken` | `spawn` names a live process, or an ended process that has not been removed by `stop`. |
+| `no_memory` | `spawn` would pass the limit on names currently held (`--names`), or reserving its cap would make the sum of the caps of the live processes pass the total-memory limit, or the cap cannot hold the kind's starting state. Nothing is created and the name stays free. |
+| `unknown_name` | `send`, `stop` or `stats` names a process that does not exist (never spawned, or already removed by `stop`). |
+| `ended` | `send` names an ended process that has not been removed by `stop`. |
 | `mailbox_full` | The process already has as many queued messages as the mailbox limit allows, or the message does not fit in what is left of the process's cap. The process is not affected. |
 | `bad_message` | The message does not fit the process's message type (section 3.7). The test is made when the process reaches the message, so until then the message waits in the mailbox and counts there like any other. The process is not affected. |
 | `bad_reply` | The reply value holds a cycle, or the reply line would be nested deeper than the JSON depth limit. |
@@ -317,7 +318,7 @@ The JSON depth of a line counts the outer object as 1 and adds 1 for each object
 ### 4.3 Order and timing
 
 - Replies may come in any order. A reader matches each reply to its request by `id`.
-- When a process ends, the request it was handling gets `ended`, and then each request queued for it gets `ended`, in the order they arrived.
+- When a process ends on its own, the request it was handling gets `ended`, and then each request queued for it gets `ended`, in the order they arrived. When `stop` removes a live process, any request it was handling (whether checking, running or committing) and then each request queued in its mailbox get `ended` with `"reason":"stopped"`, in arrival order, and `stop` itself gets `{"id":…,"ok":true}`.
 - A message is tested when its process reaches it. A message that does not fit gets `bad_message`, and the process goes on to the next message with its state as it was.
 - After `handle` returns, the engine keeps the new state before it answers. A `bad_reply` or `too_large` reply therefore leaves the new state in place, and the next message sees it.
 - Each reply is written whole and flushed at once. A write may block, so a reader must keep reading.
@@ -327,7 +328,7 @@ The JSON depth of a line counts the outer object as 1 and adds 1 for each object
 
 `stats` is for reports. Only the smoke test compares it: the limits part needs every field exactly as shown, except `used`, which may be any whole number from 0 to the bound shown.
 
-Without `name` the value is `{"live":<n>,"ended":<n>,"reserved":<bytes>}`: the processes alive, the processes ended, and the sum of the caps of the processes alive.
+Without `name` the value is `{"live":<n>,"ended":<n>,"reserved":<bytes>}`: the processes alive, the ended processes not yet removed by `stop`, and the sum of the caps of the processes alive.
 
 With `name` the value is `{"state":"<state>","cap":<bytes>,"used":<bytes>,"queued":<n>,"handled":<n>}`, and an ended process adds `"reason":"<reason>"`.
 
@@ -387,7 +388,7 @@ Each limit is a flag of `tts run`. The defaults are part of this contract.
 | `--alloc` | Size of one allocation, in bytes | 1048576 |
 | `--depth` | Calls active at once in one process | 10000 |
 | `--json-depth` | JSON depth of a request line or a reply line | 64 |
-| `--names` | Names ever spawned, alive and ended | 100000 |
+| `--names` | Names held at once, alive and ended (freed by `stop`) | 100000 |
 | `--fuel` | Instructions a process runs before the next process gets a turn | chosen by the engine |
 
 `--fuel` is the engine's to tune. No program can observe it except as delay.

@@ -29,3 +29,9 @@
 {"id":29,"reply":1}
 {"id":30,"stats":{"state":"idle","cap":65536,"used":{"max":1184},"queued":0,"handled":2}}
 {"id":31,"stats":{"live":3,"ended":3,"reserved":4325376}}
+{"id":32,"ok":true}
+{"id":33,"error":"unknown_name"}
+{"id":34,"ok":true}
+{"id":35,"ok":true}
+{"id":36,"ok":true}
+{"id":37,"stats":{"live":4,"ended":2,"reserved":4390912}}

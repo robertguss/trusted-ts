@@ -29,3 +29,9 @@
 {"id":29,"op":"send","to":"big","msg":{"kind":"get"}}
 {"id":30,"op":"stats","name":"big"}
 {"id":31,"op":"stats"}
+{"id":32,"op":"stop","name":"d"}
+{"id":33,"op":"stats","name":"d"}
+{"id":34,"op":"spawn","kind":"counter","name":"extra","cap":65536}
+{"id":35,"op":"stop","name":"last"}
+{"id":36,"op":"spawn","kind":"counter","name":"last","cap":65536}
+{"id":37,"op":"stats"}

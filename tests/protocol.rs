@@ -451,3 +451,157 @@ fn check_passes_only_what_tsc_and_the_language_rules_both_pass() {
         )
     );
 }
+
+#[test]
+fn stop_drains_live_work_with_stopped_reason_and_preserves_generational_fairness() {
+    // 1. Stopping a spinning live process drains active + queued requests in arrival order with
+    //    `reason: "stopped"`, followed by `{"id":...,"ok":true}`, and frees name + reservation.
+    let mut session = Session::of(&["--cap=65536", "--names=2"], BOX);
+    session.write(&send(10, "p", r#""spin""#));
+    assert!(
+        session
+            .ask(r#"{"id":99,"op":"stats"}"#)
+            .contains(r#""live":1"#)
+    );
+    session.write(&send(11, "p", "1"));
+    session.write(&send(12, "p", "2"));
+    session.write(r#"{"id":13,"op":"stop","name":"p"}"#);
+    let got: Vec<String> = (0..4).map(|_| session.read()).collect();
+    assert_eq!(
+        got,
+        [
+            r#"{"id":10,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":11,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":12,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":13,"ok":true}"#,
+        ]
+    );
+    assert_eq!(
+        session.ask(r#"{"id":14,"op":"stats"}"#),
+        r#"{"id":14,"stats":{"live":0,"ended":0,"reserved":0}}"#
+    );
+    assert_eq!(
+        session.ask(r#"{"id":15,"op":"stop","name":"p"}"#),
+        r#"{"id":15,"error":"unknown_name"}"#
+    );
+
+    // 2. Generational ready-queue fairness: within one poll batch, spawn `victim` (slot 0, gen 0),
+    //    wake it, stop it, and spawn `reborn` (slot 0, gen 1) beside `peer` (slot 1, gen 0).
+    //    `reborn` needs 2 turns at `--fuel=5` to finish `"work"`, while `peer` needs 1 turn for `"ping"`.
+    //    Stale `(slot 0, gen 0)` must be ignored so `reborn` does not get two ready-queue entries
+    //    and finish `"work"` ahead of `peer`'s `"ping"`.
+    let fair_src = source(
+        "fair",
+        r#"export const start = 0;
+export function handle(state: number, msg: "work" | "ping") {
+  if (msg === "work") {
+    let i = 0;
+    while (i < 2) {
+      i = i + 1;
+    }
+    return [state + 1, "done"];
+  }
+  return [state + 1, "pong"];
+}
+"#,
+    );
+    let mut fair = Session::start(&["--fuel=8", "--poll-lines=64"], &[&fair_src]);
+    let batch = concat!(
+        r#"{"id":1,"op":"spawn","kind":"fair","name":"victim"}"#,
+        "\n",
+        r#"{"id":2,"op":"spawn","kind":"fair","name":"peer"}"#,
+        "\n",
+        r#"{"id":3,"op":"send","to":"victim","msg":"work"}"#,
+        "\n",
+        r#"{"id":4,"op":"stop","name":"victim"}"#,
+        "\n",
+        r#"{"id":5,"op":"spawn","kind":"fair","name":"reborn"}"#,
+        "\n",
+        r#"{"id":6,"op":"send","to":"reborn","msg":"work"}"#,
+        "\n",
+        r#"{"id":7,"op":"send","to":"peer","msg":"ping"}"#,
+        "\n",
+    );
+    fair.raw(batch.as_bytes());
+    let replies: Vec<String> = (0..7).map(|_| fair.read()).collect();
+    assert_eq!(replies[0], r#"{"id":1,"ok":true}"#);
+    assert_eq!(replies[1], r#"{"id":2,"ok":true}"#);
+    assert_eq!(replies[2], r#"{"id":3,"error":"ended","reason":"stopped"}"#);
+    assert_eq!(replies[3], r#"{"id":4,"ok":true}"#);
+    assert_eq!(replies[4], r#"{"id":5,"ok":true}"#);
+    // `peer` (id 7) must finish its 1-turn `"ping"` BEFORE `reborn` (id 6) finishes its 2-turn `"work"`.
+    assert_eq!(replies[5], r#"{"id":7,"reply":"pong"}"#, "{replies:?}");
+    assert_eq!(replies[6], r#"{"id":6,"reply":"done"}"#, "{replies:?}");
+}
+
+#[test]
+fn one_million_short_lived_actor_cycles_succeed_under_small_names_cap() {
+    use std::fmt::Write as _;
+    let tiny = source(
+        "tiny",
+        "export const start = 0;\nexport function handle(state: number, msg: number) { return [state + msg, state + msg]; }\n",
+    );
+    let mut session = Session::start(
+        &["--names=1024", "--cap=16384", "--total=67108864"],
+        &[&tiny],
+    );
+    // Run 1,000,000 sequential short-lived actor lifecycles (500 concurrent actors x 2,000 rounds)
+    // under `--names=1024` (`~976x` over the name limit): spawn + send -> await replies -> stop.
+    const BATCH: usize = 500;
+    const ROUNDS: usize = 2000;
+    let mut buf = String::with_capacity(BATCH * 140);
+    let mut req_id: usize = 1;
+    for round in 0..ROUNDS {
+        buf.clear();
+        for i in 0..BATCH {
+            let actor_num = round * BATCH + i;
+            writeln!(
+                buf,
+                r#"{{"id":{req_id},"op":"spawn","kind":"tiny","name":"t{actor_num}"}}"#
+            )
+            .unwrap();
+            req_id += 1;
+            if i == 0 {
+                writeln!(
+                    buf,
+                    r#"{{"id":{req_id},"op":"send","to":"t{actor_num}","msg":7}}"#
+                )
+                .unwrap();
+                req_id += 1;
+            }
+        }
+        session.raw(buf.as_bytes());
+        for _ in 0..(BATCH + 1) {
+            let line = session.read();
+            assert!(
+                line.ends_with(r#""ok":true}"#) || line.ends_with(r#""reply":7}"#),
+                "unexpected spawn/send failure at round {round}: {line}"
+            );
+        }
+        buf.clear();
+        for i in 0..BATCH {
+            let actor_num = round * BATCH + i;
+            writeln!(
+                buf,
+                r#"{{"id":{req_id},"op":"stop","name":"t{actor_num}"}}"#
+            )
+            .unwrap();
+            req_id += 1;
+        }
+        session.raw(buf.as_bytes());
+        for _ in 0..BATCH {
+            let line = session.read();
+            assert!(
+                line.ends_with(r#""ok":true}"#),
+                "unexpected stop failure at round {round}: {line}"
+            );
+        }
+    }
+    let stats = session.ask(r#"{"id":9999999,"op":"stats"}"#);
+    assert_eq!(
+        stats,
+        r#"{"id":9999999,"stats":{"live":0,"ended":0,"reserved":0}}"#
+    );
+    let resident = session.status("VmRSS:");
+    assert!(resident < 32768, "resident {resident} kB");
+}

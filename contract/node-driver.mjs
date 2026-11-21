@@ -87,6 +87,14 @@ function send(request) {
   return line;
 }
 
+function stop(request) {
+  const { id, name } = request;
+  if (typeof name !== "string") return fail(id, "bad_request");
+  if (!processes.has(name)) return fail(id, "unknown_name");
+  processes.delete(name);
+  return JSON.stringify({ id, ok: true });
+}
+
 function stats(request) {
   const { id, name } = request;
   if (name === undefined) {
@@ -123,6 +131,7 @@ function answer(bytes) {
   if (typeof op !== "string") return fail(id, "bad_request");
   if (op === "spawn") return spawn(request);
   if (op === "send") return send(request);
+  if (op === "stop") return stop(request);
   if (op === "stats") return stats(request);
   return fail(id, "unknown_op");
 }

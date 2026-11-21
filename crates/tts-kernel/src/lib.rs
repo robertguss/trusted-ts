@@ -37,6 +37,7 @@ pub enum End {
     Stack,
     Memory,
     Unsupported,
+    Stopped,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -54,6 +55,7 @@ pub enum End {
     Stack,
     Memory,
     Unsupported,
+    Stopped,
 }
 
 pub struct Meter {
@@ -71,6 +73,7 @@ impl End {
             End::Stack => "stack",
             End::Memory => "memory",
             End::Unsupported => "unsupported",
+            End::Stopped => "stopped",
         }
     }
 }

@@ -598,9 +598,13 @@ impl Releases {
 
     pub fn push(&mut self, region: Region) {
         if let Some(release) = Release::of(region) {
-            self.bytes += release.bytes();
-            self.queue.push_back(release);
+            self.push_release(release);
         }
+    }
+
+    pub fn push_release(&mut self, release: Release) {
+        self.bytes += release.bytes();
+        self.queue.push_back(release);
     }
 
     pub fn step(&mut self) {
