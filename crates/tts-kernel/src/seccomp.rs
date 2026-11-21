@@ -2,6 +2,14 @@ use libc::{c_long, sock_filter};
 
 pub const MAX_INSNS: usize = 512;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketMode {
+    Off,
+    TcpOnly,
+    Full,
+}
+
 struct Test {
     argument: u32,
     mask: u32,
@@ -87,7 +95,20 @@ const CHECKED: [Call; 6] = [
     ),
 ];
 
-const SOCKET: Call = (
+const SOCKET_TCP: Call = (
+    libc::SYS_socket,
+    &[
+        one_of(0, &[libc::AF_INET as u32, libc::AF_INET6 as u32]),
+        Test {
+            argument: 1,
+            mask: 0xf,
+            values: &[libc::SOCK_STREAM as u32],
+        },
+        one_of(2, &[0, libc::IPPROTO_TCP as u32]),
+    ],
+);
+
+const SOCKET_FULL: Call = (
     libc::SYS_socket,
     &[
         one_of(0, &[libc::AF_INET as u32, libc::AF_INET6 as u32]),
@@ -409,7 +430,11 @@ impl Cursor<'_> {
     }
 }
 
-pub const fn write_program(net: bool, listen: bool, out: &mut [sock_filter; MAX_INSNS]) -> usize {
+pub const fn write_program(
+    mode: SocketMode,
+    listen: bool,
+    out: &mut [sock_filter; MAX_INSNS],
+) -> usize {
     let mut cursor = Cursor { out, len: 0 };
     cursor.push(load(4));
     cursor.push(equal(X86_64, 1, 0));
@@ -431,8 +456,10 @@ pub const fn write_program(net: bool, listen: bool, out: &mut [sock_filter; MAX_
         cursor.call_block(CHECKED[i].0, CHECKED[i].1);
         i += 1;
     }
-    if net {
-        cursor.call_block(SOCKET.0, SOCKET.1);
+    match mode {
+        SocketMode::Off => {}
+        SocketMode::TcpOnly => cursor.call_block(SOCKET_TCP.0, SOCKET_TCP.1),
+        SocketMode::Full => cursor.call_block(SOCKET_FULL.0, SOCKET_FULL.1),
     }
     if listen {
         cursor.call_block(libc::SYS_listen, &[]);
@@ -459,9 +486,9 @@ pub const fn write_program(net: bool, listen: bool, out: &mut [sock_filter; MAX_
     cursor.len
 }
 
-pub fn program(net: bool, listen: bool) -> Vec<sock_filter> {
+pub fn program(mode: SocketMode, listen: bool) -> Vec<sock_filter> {
     let mut buf = [step(0, 0); MAX_INSNS];
-    let len = write_program(net, listen, &mut buf);
+    let len = write_program(mode, listen, &mut buf);
     buf[..len].to_vec()
 }
 
@@ -519,7 +546,7 @@ pub fn evaluate(code: &[sock_filter], data: &SeccompData) -> u32 {
     panic!("BPF program fell off end without return")
 }
 
-pub fn spec_verdict(net: bool, listen: bool, data: &SeccompData) -> u32 {
+pub fn spec_verdict(mode: SocketMode, listen: bool, data: &SeccompData) -> u32 {
     if data.arch != X86_64 {
         return refuse(libc::ENOSYS);
     }
@@ -570,7 +597,13 @@ pub fn spec_verdict(net: bool, listen: bool, data: &SeccompData) -> u32 {
                     )
                 }),
         ),
-        libc::SYS_socket if net => verdict(
+        libc::SYS_socket if mode == SocketMode::TcpOnly => verdict(
+            u32_arg(0)
+                .is_some_and(|domain| matches!(domain as i32, libc::AF_INET | libc::AF_INET6))
+                && u32_arg(1).is_some_and(|kind| (kind & 0xf) as i32 == libc::SOCK_STREAM)
+                && u32_arg(2).is_some_and(|proto| matches!(proto as i32, 0 | libc::IPPROTO_TCP)),
+        ),
+        libc::SYS_socket if mode == SocketMode::Full => verdict(
             u32_arg(0)
                 .is_some_and(|domain| matches!(domain as i32, libc::AF_INET | libc::AF_INET6))
                 && u32_arg(1).is_some_and(|kind| {
@@ -600,14 +633,20 @@ pub fn spec_verdict(net: bool, listen: bool, data: &SeccompData) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALLOW, NEVER, SeccompData, THREAD, THREAD_OPTIONAL, X86_64, evaluate, program, refuse,
-        spec_verdict,
+        ALLOW, NEVER, SeccompData, SocketMode, THREAD, THREAD_OPTIONAL, X86_64, evaluate, program,
+        refuse, spec_verdict,
     };
 
     #[test]
     fn evaluator_and_spec_agree_across_modes_and_high_bits() {
-        for (net, listen) in [(false, false), (true, false), (true, true)] {
-            let code = program(net, listen);
+        for (mode, listen) in [
+            (SocketMode::Off, false),
+            (SocketMode::TcpOnly, false),
+            (SocketMode::TcpOnly, true),
+            (SocketMode::Full, false),
+            (SocketMode::Full, true),
+        ] {
+            let code = program(mode, listen);
             let check = |nr: i64, arch: u32, args: [u64; 6]| {
                 let data = SeccompData {
                     nr: nr as i32,
@@ -616,7 +655,7 @@ mod tests {
                     args,
                 };
                 let got = evaluate(&code, &data);
-                assert_eq!(got, spec_verdict(net, listen, &data));
+                assert_eq!(got, spec_verdict(mode, listen, &data));
                 got
             };
             assert_eq!(
@@ -665,7 +704,23 @@ mod tests {
                     X86_64,
                     [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
                 ),
-                if net { ALLOW } else { refuse(libc::ENOSYS) }
+                if mode == SocketMode::Off {
+                    refuse(libc::ENOSYS)
+                } else {
+                    ALLOW
+                }
+            );
+            assert_eq!(
+                check(
+                    libc::SYS_socket,
+                    X86_64,
+                    [libc::AF_INET as u64, libc::SOCK_DGRAM as u64, 0, 0, 0, 0]
+                ),
+                match mode {
+                    SocketMode::Off => refuse(libc::ENOSYS),
+                    SocketMode::TcpOnly => refuse(libc::EPERM),
+                    SocketMode::Full => ALLOW,
+                }
             );
             assert_eq!(
                 check(libc::SYS_listen, X86_64, [0; 6]),
@@ -680,18 +735,21 @@ mod proofs {
     use libc::sock_filter;
 
     use super::{
-        MAX_INSNS, NEVER, SeccompData, evaluate, refuse, spec_verdict, step, write_program,
+        MAX_INSNS, NEVER, SeccompData, SocketMode, evaluate, refuse, spec_verdict, step,
+        write_program,
     };
 
-    const fn compiled(net: bool, listen: bool) -> ([sock_filter; MAX_INSNS], usize) {
+    const fn compiled(mode: SocketMode, listen: bool) -> ([sock_filter; MAX_INSNS], usize) {
         let mut buf = [step(0, 0); MAX_INSNS];
-        let len = write_program(net, listen, &mut buf);
+        let len = write_program(mode, listen, &mut buf);
         (buf, len)
     }
 
-    const CODE_OFF: ([sock_filter; MAX_INSNS], usize) = compiled(false, false);
-    const CODE_NET: ([sock_filter; MAX_INSNS], usize) = compiled(true, false);
-    const CODE_LISTEN: ([sock_filter; MAX_INSNS], usize) = compiled(true, true);
+    const CODE_OFF: ([sock_filter; MAX_INSNS], usize) = compiled(SocketMode::Off, false);
+    const CODE_TCP: ([sock_filter; MAX_INSNS], usize) = compiled(SocketMode::TcpOnly, false);
+    const CODE_TCP_LISTEN: ([sock_filter; MAX_INSNS], usize) = compiled(SocketMode::TcpOnly, true);
+    const CODE_NET: ([sock_filter; MAX_INSNS], usize) = compiled(SocketMode::Full, false);
+    const CODE_LISTEN: ([sock_filter; MAX_INSNS], usize) = compiled(SocketMode::Full, true);
 
     #[kani::proof]
     #[kani::unwind(400)]
@@ -704,15 +762,23 @@ mod proofs {
         };
         assert_eq!(
             evaluate(&CODE_OFF.0[..CODE_OFF.1], &data),
-            spec_verdict(false, false, &data)
+            spec_verdict(SocketMode::Off, false, &data)
+        );
+        assert_eq!(
+            evaluate(&CODE_TCP.0[..CODE_TCP.1], &data),
+            spec_verdict(SocketMode::TcpOnly, false, &data)
+        );
+        assert_eq!(
+            evaluate(&CODE_TCP_LISTEN.0[..CODE_TCP_LISTEN.1], &data),
+            spec_verdict(SocketMode::TcpOnly, true, &data)
         );
         assert_eq!(
             evaluate(&CODE_NET.0[..CODE_NET.1], &data),
-            spec_verdict(true, false, &data)
+            spec_verdict(SocketMode::Full, false, &data)
         );
         assert_eq!(
             evaluate(&CODE_LISTEN.0[..CODE_LISTEN.1], &data),
-            spec_verdict(true, true, &data)
+            spec_verdict(SocketMode::Full, true, &data)
         );
     }
 
@@ -729,6 +795,14 @@ mod proofs {
         };
         assert_eq!(
             evaluate(&CODE_OFF.0[..CODE_OFF.1], &data),
+            refuse(libc::ENOSYS)
+        );
+        assert_eq!(
+            evaluate(&CODE_TCP.0[..CODE_TCP.1], &data),
+            refuse(libc::ENOSYS)
+        );
+        assert_eq!(
+            evaluate(&CODE_TCP_LISTEN.0[..CODE_TCP_LISTEN.1], &data),
             refuse(libc::ENOSYS)
         );
         assert_eq!(

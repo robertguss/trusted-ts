@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
@@ -11,6 +12,7 @@ use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
     PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, make_bitflags,
 };
+use tts_kernel::seccomp::SocketMode;
 
 use super::filter;
 use super::grant::Grant;
@@ -137,6 +139,19 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
         created = created
             .add_rule(NetPort::new(443, AccessNet::ConnectTcp))
             .map_err(failed)?;
+    } else if !grant.net {
+        let mut net_ports: BTreeMap<u16, BitFlags<AccessNet>> = BTreeMap::new();
+        for &port in &grant.connect_tcp {
+            *net_ports.entry(port).or_default() |= AccessNet::ConnectTcp;
+        }
+        for &port in &grant.bind_tcp {
+            *net_ports.entry(port).or_default() |= AccessNet::BindTcp;
+        }
+        for (port, access) in net_ports {
+            created = created
+                .add_rule(NetPort::new(port, access))
+                .map_err(failed)?;
+        }
     }
     let fixed = always();
     let readable = fixed
@@ -173,10 +188,21 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         .iter()
         .filter_map(|name| env::var_os(name).map(|value| (name, value)))
         .collect();
-    let group = grant.memory.map(group::held).transpose()?;
+    let group = grant
+        .memory
+        .map(|memory| group::held(memory, grant.tasks, grant.cpu_weight))
+        .transpose()?;
     detach(grant)?;
     confine(grant, &program, &group)?;
-    filter::install(grant.net || grant.install, grant.listen)?;
+    let mode = if grant.net || grant.install {
+        SocketMode::Full
+    } else if !grant.connect_tcp.is_empty() || !grant.bind_tcp.is_empty() {
+        SocketMode::TcpOnly
+    } else {
+        SocketMode::Off
+    };
+    let listen = grant.listen || !grant.bind_tcp.is_empty();
+    filter::install(mode, listen)?;
     let mut command = Command::new(&program);
     command.args(arguments).env_clear().envs(kept);
     let space = "the address-space limit cannot be set";

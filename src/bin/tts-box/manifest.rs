@@ -2,19 +2,50 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::group;
+use super::http::{
+    HttpOrigin, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
+};
 use super::install::programs;
 use super::json::{DEPTH, Json, Kind};
-use super::path::{beside, flag, real};
+use super::path::{beside, flag, links, real, settled};
 use tts::runtime::Config;
+
+const FORBIDDEN_COMPONENTS: [&str; 5] = [".git", ".github", ".ssh", ".npmrc", "CLAUDE.md"];
+const HOME_GUARDED: [&str; 13] = [
+    ".ssh",
+    ".npmrc",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".git-credentials",
+    ".gitconfig",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+];
+const REPO_GUARDED: [&str; 8] = [
+    ".git",
+    ".github",
+    ".claude",
+    ".agents",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "package.json",
+    "package-lock.json",
+];
 
 pub struct Process {
     pub name: String,
     pub program: PathBuf,
     pub boxes: Vec<usize>,
+    pub http: Vec<usize>,
 }
 
 pub struct Boxed {
@@ -24,7 +55,11 @@ pub struct Boxed {
 }
 
 pub enum Bound {
-    Group(u64),
+    Group {
+        memory: u64,
+        tasks: u64,
+        cpu_weight: u64,
+    },
     Space(u64),
 }
 
@@ -33,6 +68,7 @@ pub struct Manifest {
     pub flags: Vec<String>,
     pub processes: Vec<Process>,
     pub boxes: Vec<Boxed>,
+    pub http: Vec<HttpOrigin>,
     pub deadline: Duration,
     pub waiting: usize,
     pub bound: Bound,
@@ -94,19 +130,90 @@ fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(),
     Ok(())
 }
 
+fn tcp_ports(json: Option<&Json>, place: &str) -> Result<Vec<u16>, String> {
+    let Some(json) = json else {
+        return Ok(Vec::new());
+    };
+    let mut ports = Vec::new();
+    for item in list(json, place)? {
+        let port = whole(item, place)
+            .ok()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| format!("{place} must hold TCP ports from 1 to 65535"))?;
+        if ports.contains(&port) {
+            return Err(format!("{place} lists port {port} twice"));
+        }
+        ports.push(port);
+    }
+    Ok(ports)
+}
+
+fn forbidden_component(path: &Path) -> Option<&'static str> {
+    for comp in path.components() {
+        if let Component::Normal(name) = comp
+            && let Some(text) = name.to_str()
+            && let Some(&hit) = FORBIDDEN_COMPONENTS.iter().find(|&&bad| bad == text)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn home_and_workspace(manifest_file: &Path) -> Result<Vec<PathBuf>, String> {
+    let cwd = env::current_dir().map_err(|error| error.to_string())?;
+    let mut candidates = Vec::new();
+    if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
+        let home_dir = cwd.join(home);
+        for entry in HOME_GUARDED {
+            candidates.push(home_dir.join(entry));
+        }
+    }
+    let settled_cwd = settled(&cwd);
+    let mut seen_roots = HashSet::new();
+    for start in [manifest_file, cwd.as_path(), settled_cwd.as_path()] {
+        for ancestor in start.ancestors() {
+            if fs::symlink_metadata(ancestor.join(".git")).is_ok()
+                && seen_roots.insert(ancestor.to_path_buf())
+            {
+                for entry in REPO_GUARDED {
+                    candidates.push(ancestor.join(entry));
+                }
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    for path in candidates {
+        links(&path, &mut kept);
+        kept.push(settled(&path));
+    }
+    Ok(kept)
+}
+
 fn granted(
     grant: &Json,
     base: &Path,
     paths: &mut Vec<(bool, PathBuf)>,
 ) -> Result<Vec<OsString>, String> {
     let parts = ["read", "write", "env", "net"];
-    let grant = object(grant, "a grant", &parts, &["listen"])?;
+    let optional = ["listen", "connectTcp", "bindTcp"];
+    let grant = object(grant, "a grant", &parts, &optional)?;
     let mut flags = Vec::new();
     for part in ["read", "write"] {
-        for path in texts(grant.get(part).unwrap(), part)? {
-            let path = real(&base.join(path))?;
-            flags.push(flag(&format!("--{part}="), &path));
-            paths.push((part == "write", path));
+        for raw_path in texts(grant.get(part).unwrap(), part)? {
+            let joined = base.join(&raw_path);
+            let resolved = real(&joined)?;
+            if part == "write"
+                && let Some(hit) =
+                    forbidden_component(&joined).or_else(|| forbidden_component(&resolved))
+            {
+                return Err(format!(
+                    "the write path {} reaches {hit}",
+                    resolved.display()
+                ));
+            }
+            flags.push(flag(&format!("--{part}="), &resolved));
+            paths.push((part == "write", resolved));
         }
     }
     for variable in texts(grant.get("env").unwrap(), "env")? {
@@ -121,12 +228,104 @@ fn granted(
         Some(Kind::Bool(listen)) => *listen,
         Some(_) => return Err("listen must be true or false".to_string()),
     };
-    if listen && !net {
-        return Err("listen needs net".to_string());
+    let connect_tcp = tcp_ports(grant.get("connectTcp"), "connectTcp")?;
+    let bind_tcp = tcp_ports(grant.get("bindTcp"), "bindTcp")?;
+    if net && (!connect_tcp.is_empty() || !bind_tcp.is_empty()) {
+        return Err("connectTcp and bindTcp cannot be used with net: true".to_string());
+    }
+    if listen && !net && bind_tcp.is_empty() {
+        return Err("listen needs net or bindTcp".to_string());
     }
     flags.extend(net.then(|| OsString::from("--net")));
     flags.extend(listen.then(|| OsString::from("--listen")));
+    for port in connect_tcp {
+        flags.push(OsString::from(format!("--connect-tcp={port}")));
+    }
+    for port in bind_tcp {
+        flags.push(OsString::from(format!("--bind-tcp={port}")));
+    }
     Ok(flags)
+}
+
+fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>, String> {
+    let Some(json) = json else {
+        return Ok(Vec::new());
+    };
+    let mut origins = Vec::new();
+    for item in list(json, "http")? {
+        let item = object(
+            item,
+            "an http entry",
+            &["name", "origin"],
+            &["headers", "allowPrivate"],
+        )?;
+        let name = text(item.get("name").unwrap(), "an http entry's name")?;
+        let allow_private = match item.get("allowPrivate").map(|v| &v.kind) {
+            None => false,
+            Some(Kind::Bool(flag)) => *flag,
+            Some(_) => return Err("allowPrivate must be true or false".to_string()),
+        };
+        let origin_raw = text(item.get("origin").unwrap(), "origin")?;
+        let (https, host, port, host_header) = parse_origin_url(&origin_raw, allow_private)
+            .map_err(|reason| format!("http {name}: {reason}"))?;
+
+        let mut secret_headers = Vec::new();
+        let mut secret_envs = Vec::new();
+        if let Some(headers_obj) = item.get("headers") {
+            if !matches!(headers_obj.kind, Kind::Object(_)) {
+                return Err(format!("http {name}: headers must be an object"));
+            }
+            let mut seen_lower = HashSet::new();
+            for (header_name, spec) in headers_obj.entries() {
+                if !is_header_token(header_name) || is_reserved_header(header_name) {
+                    return Err(format!(
+                        "http {name}: invalid or reserved secret header {header_name}"
+                    ));
+                }
+                if !seen_lower.insert(header_name.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "http {name}: duplicate secret header {header_name}"
+                    ));
+                }
+                let spec = object(spec, "a secret header", &["env"], &["prefix"])?;
+                let env_name = text(spec.get("env").unwrap(), "a secret header's env")?;
+                if env_name.is_empty() {
+                    return Err(format!("http {name}: secret header env must not be empty"));
+                }
+                let prefix = match spec.get("prefix") {
+                    Some(p) => text(p, "a secret header's prefix")?,
+                    None => String::new(),
+                };
+                if !is_header_value(&prefix) {
+                    return Err(format!(
+                        "http {name}: invalid prefix for header {header_name}"
+                    ));
+                }
+                let secret = env::var(&env_name)
+                    .ok()
+                    .filter(|val| !val.is_empty() && is_header_value(val))
+                    .ok_or_else(|| {
+                        format!("http {name}: secret environment variable {env_name} is unset, empty or invalid")
+                    })?;
+                secret_headers.push((header_name.clone(), format!("{prefix}{secret}")));
+                if !secret_envs.contains(&env_name) {
+                    secret_envs.push(env_name);
+                }
+            }
+        }
+        origins.push(HttpOrigin {
+            name,
+            https,
+            host,
+            port,
+            host_header,
+            allow_private,
+            secret_headers,
+            secret_envs,
+        });
+    }
+    unique(origins.iter().map(|o| &o.name), "http entries")?;
+    Ok(origins)
 }
 
 pub fn read(file: &Path) -> Result<Manifest, String> {
@@ -136,7 +335,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
     let keys = ["processes", "boxes"];
-    let json = object(&json, "the manifest", &keys, &["flags", "limits"])?;
+    let json = object(&json, "the manifest", &keys, &["flags", "http", "limits"])?;
 
     let flags = json
         .get("flags")
@@ -151,6 +350,8 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 "deadline",
                 "waiting",
                 "memory",
+                "tasks",
+                "cpuWeight",
                 "addressSpace",
                 "descriptors",
             ];
@@ -162,11 +363,31 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let deadline = count(of("deadline"), "limits.deadline", 5000)?;
     let waiting = count(of("waiting"), "limits.waiting", 64)?;
     let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
-    let bound = match (of("memory"), of("addressSpace")) {
-        (Some(_), Some(_)) => return Err("limits names both memory and addressSpace".to_string()),
-        (None, Some(space)) => Bound::Space(whole(space, "limits.addressSpace")?),
-        (memory, None) => Bound::Group(count(memory, "limits.memory", 1_073_741_824)?),
+    let bound = match of("addressSpace") {
+        Some(space) => {
+            for conflict in ["memory", "tasks", "cpuWeight"] {
+                if of(conflict).is_some() {
+                    return Err(format!("limits names both {conflict} and addressSpace"));
+                }
+            }
+            Bound::Space(whole(space, "limits.addressSpace")?)
+        }
+        None => {
+            let memory = count(of("memory"), "limits.memory", 1_073_741_824)?;
+            let tasks = count(of("tasks"), "limits.tasks", 64)?;
+            let cpu_weight = count(of("cpuWeight"), "limits.cpuWeight", 100)?;
+            if cpu_weight > 10_000 {
+                return Err("limits.cpuWeight must be at most 10000".to_string());
+            }
+            Bound::Group {
+                memory,
+                tasks,
+                cpu_weight,
+            }
+        }
     };
+
+    let http = parse_http_origins(json.get("http"))?;
 
     let own = env::current_exe().map_err(|error| error.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
@@ -174,7 +395,8 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let listed = list(json.get("boxes").unwrap(), "boxes")?;
     if !listed.is_empty() {
         guarded.extend(programs()?);
-        if matches!(bound, Bound::Group(_)) {
+        guarded.extend(home_and_workspace(&file)?);
+        if matches!(bound, Bound::Group { .. }) {
             guarded.extend(group::guarded()?);
         }
     }
@@ -207,7 +429,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let mut processes = Vec::new();
     let mut handed = Vec::new();
     for found in list(json.get("processes").unwrap(), "processes")? {
-        let found = object(found, "a process", &["name", "program", "boxes"], &[])?;
+        let found = object(found, "a process", &["name", "program", "boxes"], &["http"])?;
         let name = text(found.get("name").unwrap(), "a process's name")?;
         let program = real(&base.join(text(found.get("program").unwrap(), "program")?))?;
         let mut held = Vec::new();
@@ -220,11 +442,25 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
             handed.push(index);
             held.push(index);
         }
+        let mut granted_http = Vec::new();
+        if let Some(http_list) = found.get("http") {
+            for wanted in texts(http_list, "a process's http")? {
+                let index = http
+                    .iter()
+                    .position(|origin| origin.name == wanted)
+                    .ok_or_else(|| format!("process {name} names no http origin {wanted}"))?;
+                if granted_http.contains(&index) {
+                    return Err(format!("process {name} lists http origin {wanted} twice"));
+                }
+                granted_http.push(index);
+            }
+        }
         guarded.push(program.clone());
         processes.push(Process {
             name,
             program,
             boxes: held,
+            http: granted_http,
         });
     }
     unique(processes.iter().map(|process| &process.name), "processes")?;
@@ -257,6 +493,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         flags,
         processes,
         boxes,
+        http,
         deadline: Duration::from_millis(deadline),
         waiting: waiting as usize,
         bound,
