@@ -50,6 +50,9 @@ target/release/tts-box install examples/boxes/plain/box examples/boxes/plain/ins
 
 # Run a manifest of strict processes alongside their granted boxes
 target/release/tts-box host examples/ask/manifest.json
+
+# Or expose the manifest's strict processes as stdio MCP tools
+target/release/tts-box mcp examples/ask/manifest.json
 ```
 
 ## Verification Gates

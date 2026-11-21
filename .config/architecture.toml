@@ -34,7 +34,7 @@ stages = ["compiler", "engine", "runtime", "bin"]
 
 [stage_reads.tts]
 runtime = { reads = ["engine"] }
-bin = { reads = ["runtime"] }
+bin = { reads = ["compiler", "runtime"] }
 
 [concentration]
 population = ["tts-kernel", "tts"]
