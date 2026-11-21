@@ -1,0 +1,614 @@
+//! Host-brokered HTTP client with edge secret injection and post-DNS IP blocking (`contract/boxes.md` §6.5).
+
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+
+pub struct HttpOrigin {
+    pub name: String,
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub allow_private: bool,
+    pub secret_headers: Vec<(String, String)>,
+    pub secret_envs: Vec<String>,
+}
+
+pub struct HttpSpec {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub allow_private: bool,
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub secret_headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub default_json_ct: bool,
+    pub deadline: Instant,
+    pub max_body: usize,
+}
+
+pub type HeaderPairs = Vec<(String, String)>;
+
+pub enum HttpResult {
+    Ok {
+        status: u16,
+        headers: HeaderPairs,
+        body: String,
+    },
+    Err(&'static str),
+}
+
+const RESERVED_HEADERS: [&str; 4] = ["host", "content-length", "transfer-encoding", "connection"];
+
+pub fn is_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+pub fn is_header_value(value: &str) -> bool {
+    !value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f)
+}
+
+pub fn is_reserved_header(name: &str) -> bool {
+    RESERVED_HEADERS
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+pub fn parse_origin_url(
+    origin: &str,
+    allow_private: bool,
+) -> Result<(bool, String, u16, String), String> {
+    let (https, rest) = if let Some(rest) = origin.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        if !allow_private {
+            return Err("http:// origin requires allowPrivate: true".to_string());
+        }
+        (false, rest)
+    } else {
+        return Err("origin must start with https:// (or http:// with allowPrivate)".to_string());
+    };
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\' | b'/'))
+    {
+        return Err(format!("invalid origin URL {origin}"));
+    }
+    let default_port = if https { 443 } else { 80 };
+    let (bare_host, bracketed_host, port) = if let Some(v6_rest) = rest.strip_prefix('[') {
+        let Some((v6_str, after)) = v6_rest.split_once(']') else {
+            return Err(format!("invalid IPv6 host in origin {origin}"));
+        };
+        if v6_str.parse::<Ipv6Addr>().is_err() {
+            return Err(format!("invalid IPv6 address in origin {origin}"));
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            parse_port(port_str).ok_or_else(|| format!("invalid port in origin {origin}"))?
+        } else {
+            return Err(format!("invalid authority in origin {origin}"));
+        };
+        (v6_str.to_string(), format!("[{v6_str}]"), port)
+    } else if let Some((h, port_str)) = rest.rsplit_once(':') {
+        let port =
+            parse_port(port_str).ok_or_else(|| format!("invalid port in origin {origin}"))?;
+        if h.is_empty() || h.contains(':') || h.contains('[') || h.contains(']') {
+            return Err(format!("invalid host in origin {origin}"));
+        }
+        (h.to_string(), h.to_string(), port)
+    } else {
+        if rest.contains('[') || rest.contains(']') {
+            return Err(format!("invalid host in origin {origin}"));
+        }
+        (rest.to_string(), rest.to_string(), default_port)
+    };
+    if https && ServerName::try_from(bare_host.clone()).is_err() {
+        return Err(format!("invalid TLS host name in origin {origin}"));
+    }
+    let host_header = if port == default_port {
+        bracketed_host
+    } else {
+        format!("{bracketed_host}:{port}")
+    };
+    Ok((https, bare_host, port, host_header))
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse::<u16>().ok())
+        .flatten()
+        .filter(|p| *p > 0)
+}
+
+pub fn valid_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return false;
+    }
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'#')
+        || path.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let route = path.split('?').next().unwrap_or(path);
+    !route[1..].split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn blocked_v4(ip: Ipv4Addr, allow_private: bool) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let always = a == 0 || (a == 169 && b == 254) || a >= 224;
+    if always {
+        return true;
+    }
+    if !allow_private {
+        let private_or_local = a == 127
+            || a == 10
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || (a == 100 && (64..=127).contains(&b))
+            || (a == 192 && b == 0 && c == 0)
+            || (a == 198 && (b == 18 || b == 19));
+        if private_or_local {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_blocked_ip(ip: IpAddr, allow_private: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => blocked_v4(v4, allow_private),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return blocked_v4(v4, allow_private);
+            }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 embedding IPv4
+            if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                return blocked_v4(v4, allow_private);
+            }
+            // Deprecated IPv4-compatible ::a.b.c.d
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+                return true;
+            }
+            let always = v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            if always {
+                return true;
+            }
+            if !allow_private && (v6.is_loopback() || (segs[0] & 0xfe00) == 0xfc00) {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+pub fn check_resolved_ips(addrs: &[SocketAddr], allow_private: bool) -> Option<&[SocketAddr]> {
+    if addrs.is_empty()
+        || addrs
+            .iter()
+            .any(|addr| is_blocked_ip(addr.ip(), allow_private))
+    {
+        return None;
+    }
+    Some(addrs)
+}
+
+pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let loaded = rustls_native_certs::load_native_certs();
+    for cert in loaded.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty()
+        && let Some(err) = loaded.errors.first()
+    {
+        return Err(format!("TLS root certificates: {err}"));
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| err.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+fn remaining(deadline: Instant) -> Option<Duration> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    (!left.is_zero()).then_some(left)
+}
+
+fn classify_io(error: &io::Error, deadline: Instant) -> &'static str {
+    if Instant::now() >= deadline
+        || matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        )
+    {
+        "timeout"
+    } else {
+        "network_error"
+    }
+}
+
+fn build_request_wire(spec: &HttpSpec) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(256 + spec.body.as_ref().map_or(0, Vec::len));
+    let _ = write!(
+        wire,
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        spec.method, spec.path, spec.host_header
+    );
+    let has_header = |target: &str| {
+        spec.headers
+            .iter()
+            .chain(spec.secret_headers.iter())
+            .any(|(k, _)| k.eq_ignore_ascii_case(target))
+    };
+    if !has_header("accept-encoding") {
+        wire.extend_from_slice(b"Accept-Encoding: identity\r\n");
+    }
+    if spec.default_json_ct && !has_header("content-type") {
+        wire.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    for (k, v) in &spec.headers {
+        let _ = write!(wire, "{k}: {v}\r\n");
+    }
+    for (k, v) in &spec.secret_headers {
+        let _ = write!(wire, "{k}: {v}\r\n");
+    }
+    if let Some(body) = &spec.body {
+        let _ = write!(wire, "Content-Length: {}\r\n", body.len());
+    } else if matches!(spec.method.as_str(), "POST" | "PUT" | "PATCH") {
+        wire.extend_from_slice(b"Content-Length: 0\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    if let Some(body) = &spec.body {
+        wire.extend_from_slice(body);
+    }
+    wire
+}
+
+struct Reader<'r> {
+    stream: &'r mut dyn Read,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Reader<'_> {
+    fn fill_until(&mut self, needle: &[u8], cap: usize) -> Result<usize, &'static str> {
+        let mut scratch = [0u8; 4096];
+        loop {
+            if let Some(pos) = self.buf.windows(needle.len()).position(|w| w == needle) {
+                return Ok(pos);
+            }
+            if self.buf.len() >= cap {
+                return Err("too_large");
+            }
+            let n = self
+                .stream
+                .read(&mut scratch)
+                .map_err(|e| classify_io(&e, self.deadline))?;
+            if n == 0 {
+                return Err("network_error");
+            }
+            self.buf.extend_from_slice(&scratch[..n]);
+        }
+    }
+
+    fn read_exact_capped(&mut self, needed: usize, cap: usize) -> Result<Vec<u8>, &'static str> {
+        if needed > cap {
+            return Err("too_large");
+        }
+        let mut scratch = [0u8; 8192];
+        while self.buf.len() < needed {
+            let n = self
+                .stream
+                .read(&mut scratch)
+                .map_err(|e| classify_io(&e, self.deadline))?;
+            if n == 0 {
+                return Err("network_error");
+            }
+            self.buf.extend_from_slice(&scratch[..n]);
+        }
+        Ok(self.buf.drain(..needed).collect())
+    }
+
+    fn read_to_eof_capped(&mut self, cap: usize) -> Result<Vec<u8>, &'static str> {
+        if self.buf.len() > cap {
+            return Err("too_large");
+        }
+        let mut scratch = [0u8; 8192];
+        loop {
+            let n = self
+                .stream
+                .read(&mut scratch)
+                .map_err(|e| classify_io(&e, self.deadline))?;
+            if n == 0 {
+                return Ok(std::mem::take(&mut self.buf));
+            }
+            if self.buf.len() + n > cap {
+                return Err("too_large");
+            }
+            self.buf.extend_from_slice(&scratch[..n]);
+        }
+    }
+
+    fn read_chunked(&mut self, cap: usize) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        loop {
+            let line_end = self.fill_until(b"\r\n", 4096)?;
+            let line_bytes: Vec<u8> = self.buf.drain(..line_end + 2).collect();
+            let line = std::str::from_utf8(&line_bytes[..line_end]).map_err(|_| "network_error")?;
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16).map_err(|_| "network_error")?;
+            if size == 0 {
+                let trailer_end = self.fill_until(b"\r\n", 16384)?;
+                self.buf.drain(..trailer_end + 2);
+                return Ok(out);
+            }
+            if out.len().saturating_add(size) > cap {
+                return Err("too_large");
+            }
+            let chunk_and_crlf = self.read_exact_capped(size + 2, cap + 2)?;
+            if &chunk_and_crlf[size..] != b"\r\n" {
+                return Err("network_error");
+            }
+            out.extend_from_slice(&chunk_and_crlf[..size]);
+        }
+    }
+}
+
+fn exchange(
+    stream: &mut (impl Read + Write),
+    spec: &HttpSpec,
+    wire: &[u8],
+) -> Result<(u16, HeaderPairs, String), &'static str> {
+    stream
+        .write_all(wire)
+        .and_then(|()| stream.flush())
+        .map_err(|e| classify_io(&e, spec.deadline))?;
+
+    let mut reader = Reader {
+        stream,
+        buf: Vec::new(),
+        deadline: spec.deadline,
+    };
+    let header_end = reader.fill_until(b"\r\n\r\n", 65536)?;
+    let header_block: Vec<u8> = reader.buf.drain(..header_end + 4).collect();
+    let header_text =
+        std::str::from_utf8(&header_block[..header_end]).map_err(|_| "network_error")?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().ok_or("network_error")?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().ok_or("network_error")?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err("network_error");
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|code| code.parse().ok())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or("network_error")?;
+
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((raw_name, raw_value)) = line.split_once(':') else {
+            return Err("network_error");
+        };
+        let name = raw_name.to_ascii_lowercase();
+        if !is_header_token(&name) {
+            return Err("network_error");
+        }
+        let value = raw_value.trim_matches([' ', '\t']).to_string();
+        if !is_header_value(&value) {
+            return Err("network_error");
+        }
+        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if name == "content-length" {
+            let parsed_len: usize = value.parse().map_err(|_| "network_error")?;
+            if let Some(prev) = content_length
+                && prev != parsed_len
+            {
+                return Err("network_error");
+            }
+            content_length = Some(parsed_len);
+        }
+        headers.push((name, value));
+    }
+
+    let bodyless =
+        spec.method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304;
+    let body_bytes = if bodyless {
+        Vec::new()
+    } else if chunked {
+        reader.read_chunked(spec.max_body)?
+    } else if let Some(len) = content_length {
+        reader.read_exact_capped(len, spec.max_body)?
+    } else {
+        reader.read_to_eof_capped(spec.max_body)?
+    };
+    let body = String::from_utf8(body_bytes).map_err(|_| "too_large")?;
+    Ok((status, headers, body))
+}
+
+pub fn execute(spec: HttpSpec, tls: Option<&Arc<rustls::ClientConfig>>) -> HttpResult {
+    if Instant::now() >= spec.deadline {
+        return HttpResult::Err("timeout");
+    }
+    let Ok(addrs_iter) = (spec.host.as_str(), spec.port).to_socket_addrs() else {
+        return HttpResult::Err("blocked_address");
+    };
+    let addrs: Vec<SocketAddr> = addrs_iter.collect();
+    let Some(targets) = check_resolved_ips(&addrs, spec.allow_private) else {
+        return HttpResult::Err("blocked_address");
+    };
+    let mut connected: Option<TcpStream> = None;
+    let mut last_err: Option<io::Error> = None;
+    for target in targets {
+        let Some(connect_wait) = remaining(spec.deadline) else {
+            return HttpResult::Err("timeout");
+        };
+        match TcpStream::connect_timeout(target, connect_wait) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => {
+                if Instant::now() >= spec.deadline {
+                    return HttpResult::Err("timeout");
+                }
+                last_err = Some(error);
+            }
+        }
+    }
+    let Some(tcp) = connected else {
+        let code = last_err
+            .as_ref()
+            .map_or("network_error", |err| classify_io(err, spec.deadline));
+        return HttpResult::Err(code);
+    };
+    let Some(io_wait) = remaining(spec.deadline) else {
+        return HttpResult::Err("timeout");
+    };
+    let _ = tcp.set_read_timeout(Some(io_wait));
+    let _ = tcp.set_write_timeout(Some(io_wait));
+
+    let wire = build_request_wire(&spec);
+    let outcome = if spec.https {
+        let Some(tls_cfg) = tls else {
+            return HttpResult::Err("network_error");
+        };
+        let Ok(server_name) = ServerName::try_from(spec.host.clone()) else {
+            return HttpResult::Err("network_error");
+        };
+        let Ok(conn) = rustls::ClientConnection::new(Arc::clone(tls_cfg), server_name) else {
+            return HttpResult::Err("network_error");
+        };
+        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+        exchange(&mut tls_stream, &spec, &wire)
+    } else {
+        let mut plain = tcp;
+        exchange(&mut plain, &spec, &wire)
+    };
+
+    match outcome {
+        Ok((status, headers, body)) => HttpResult::Ok {
+            status,
+            headers,
+            body,
+        },
+        Err(code) => HttpResult::Err(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, SocketAddr};
+
+    use super::{check_resolved_ips, is_blocked_ip, valid_path};
+
+    #[test]
+    fn post_dns_policy_blocks_imds_always_and_private_by_default() {
+        let check =
+            |s: &str, allow_priv: bool| is_blocked_ip(s.parse::<IpAddr>().unwrap(), allow_priv);
+        for imds in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "fd00:ec2::254",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "64:ff9b::169.254.169.254",
+        ] {
+            assert!(check(imds, false), "{imds} allow_private=false");
+            assert!(check(imds, true), "{imds} allow_private=true");
+        }
+        for local in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fc00::1",
+            "fd12:3456::1",
+        ] {
+            assert!(check(local, false), "{local} allow_private=false");
+            assert!(!check(local, true), "{local} allow_private=true");
+        }
+        assert!(!check("93.184.216.34", false));
+        assert!(!check("2606:2800:220:1:248:1893:25c8:1946", false));
+
+        // Dual-stack: one public + one private must still be blocked when allow_private=false.
+        let mixed: [SocketAddr; 2] = [
+            "93.184.216.34:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        ];
+        assert!(check_resolved_ips(&mixed, false).is_none());
+        assert!(check_resolved_ips(&mixed, true).is_some());
+    }
+
+    #[test]
+    fn path_validation_prevents_traversal_and_authority_override() {
+        assert!(valid_path("/"));
+        assert!(valid_path("/v1/items?cursor=..&limit=10"));
+        for bad in [
+            "",
+            "v1/items",
+            "//evil.example/x",
+            "/a/../b",
+            "/..",
+            "/.",
+            "/a/.",
+            "/a#frag",
+            "/a b",
+            "/a\r\nX:1",
+        ] {
+            assert!(!valid_path(bad), "{bad:?}");
+        }
+    }
+}

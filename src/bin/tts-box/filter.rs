@@ -1,10 +1,10 @@
 use std::io;
 
 use libc::sock_fprog;
-use tts_kernel::seccomp::program;
+use tts_kernel::seccomp::{SocketMode, program};
 
-pub fn install(net: bool, listen: bool) -> Result<(), String> {
-    let code = program(net, listen);
+pub fn install(mode: SocketMode, listen: bool) -> Result<(), String> {
+    let code = program(mode, listen);
     let filter = sock_fprog {
         len: u16::try_from(code.len()).unwrap(),
         filter: code.as_ptr().cast_mut(),

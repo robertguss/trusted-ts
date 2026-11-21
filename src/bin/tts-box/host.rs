@@ -1,13 +1,18 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::env;
 use std::io::{self, Write, stdin, stdout};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio, exit, id};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 
 use super::group;
+use super::http::{
+    self, HttpResult, HttpSpec, is_header_token, is_header_value, is_reserved_header, valid_path,
+};
 use super::install::node;
 use super::json::{Json, Kind, clipped, fits, quoted};
 use super::manifest::{self, Bound, Manifest};
@@ -15,11 +20,13 @@ use super::peer::{Lines, Writer, read, unblock};
 
 const CALLER: usize = 0;
 const ENGINE: usize = 1;
-const OUTPUT: usize = 3;
-const ERROR: usize = 4;
+const HTTP_WAKE: usize = 3;
+const OUTPUT: usize = 4;
+const ERROR: usize = 5;
 const EACH: usize = 3;
 const REAP: i32 = 5;
 
+#[derive(Clone, Copy)]
 struct Chain {
     caller: u64,
     process: usize,
@@ -27,13 +34,21 @@ struct Chain {
 
 struct Sent {
     chain: Chain,
-    from_box: Option<String>,
+    crossing: Option<(&'static str, String)>,
 }
 
 struct Ask {
     chain: Chain,
     tag: String,
     deadline: Instant,
+}
+
+struct PendingHttp {
+    chain: Chain,
+    origin: usize,
+    tag: String,
+    deadline: Instant,
+    parse_json: bool,
 }
 
 struct Held {
@@ -51,6 +66,12 @@ struct Host {
     input: Writer,
     output: Lines,
     boxes: Vec<Held>,
+    http_rx: OwnedFd,
+    http_tx: Arc<OwnedFd>,
+    http_done: Arc<Mutex<VecDeque<(u64, HttpResult)>>>,
+    http_open: BTreeMap<u64, PendingHttp>,
+    http_counts: Vec<usize>,
+    tls: Option<Arc<rustls::ClientConfig>>,
     chains: HashMap<u64, Sent>,
     next: u64,
 }
@@ -91,6 +112,14 @@ fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
     Json::parse(text, depth)
 }
 
+fn valid_tag(tag: &Json) -> bool {
+    match &tag.kind {
+        Kind::Number(_) => true,
+        Kind::String(text) => text.encode_utf16().count() <= 64,
+        _ => false,
+    }
+}
+
 impl Host {
     fn finish(&mut self, status: i32) -> ! {
         let boxes = self.boxes.iter_mut().map(|held| &mut held.child);
@@ -103,11 +132,13 @@ impl Host {
 
     fn gone(&mut self) -> ! {
         let asks = self.boxes.iter_mut().flat_map(|held| held.open.values());
+        let https = self.http_open.values().map(|pending| &pending.chain);
         let callers = self
             .chains
             .values()
             .map(|sent| &sent.chain)
-            .chain(asks.map(|ask| &ask.chain));
+            .chain(asks.map(|ask| &ask.chain))
+            .chain(https);
         for chain in callers {
             fail(chain.caller, "engine_gone");
         }
@@ -118,7 +149,7 @@ impl Host {
         &mut self,
         chain: Chain,
         envelope: &str,
-        from_box: Option<String>,
+        crossing: Option<(&'static str, String)>,
     ) -> Result<(), Chain> {
         let line = format!(
             r#"{{"id":{},"op":"send","to":{},"msg":{envelope}}}"#,
@@ -128,7 +159,7 @@ impl Host {
         if line.len() > self.manifest.line || !fits(&line, self.manifest.depth) {
             return Err(chain);
         }
-        self.chains.insert(self.next, Sent { chain, from_box });
+        self.chains.insert(self.next, Sent { chain, crossing });
         self.next += 1;
         self.input.push(&line);
         Ok(())
@@ -140,12 +171,27 @@ impl Host {
         }
     }
 
-    fn answer(&mut self, chain: Chain, tag: &str, body: &str, from_box: bool) {
-        let envelope = |body: &str| format!(r#"{{"from":"box","tag":{tag},{body}}}"#);
-        let from_box = from_box.then(|| tag.to_string());
-        if let Err(chain) = self.send(chain, &envelope(body), from_box) {
+    fn crossing_answer(
+        &mut self,
+        source: &'static str,
+        chain: Chain,
+        tag: &str,
+        body: &str,
+        checked: bool,
+    ) {
+        let envelope = |part: &str| format!(r#"{{"from":"{source}","tag":{tag},{part}}}"#);
+        let crossing = checked.then(|| (source, tag.to_string()));
+        if let Err(chain) = self.send(chain, &envelope(body), crossing) {
             self.deliver(chain, &envelope(r#""error":"too_large""#));
         }
+    }
+
+    fn answer(&mut self, chain: Chain, tag: &str, body: &str, from_box: bool) {
+        self.crossing_answer("box", chain, tag, body, from_box);
+    }
+
+    fn http_answer(&mut self, chain: Chain, tag: &str, body: &str, from_http: bool) {
+        self.crossing_answer("http", chain, tag, body, from_http);
     }
 
     fn kill(&mut self, index: usize) {
@@ -177,6 +223,17 @@ impl Host {
                 self.kill(index);
             }
         }
+        let late_http: Vec<u64> = self
+            .http_open
+            .iter()
+            .filter(|(_, pending)| pending.deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in late_http {
+            let pending = self.http_open.remove(&id).unwrap();
+            self.http_counts[pending.origin] -= 1;
+            self.http_answer(pending.chain, &pending.tag, r#""error":"timeout""#, false);
+        }
     }
 
     fn ask(&mut self, chain: Chain, ask: &Json) {
@@ -186,17 +243,11 @@ impl Host {
         else {
             return fail(chain.caller, "bad_return");
         };
-        let short = |text: &String| text.encode_utf16().count() <= 64;
-        let tagged = match &tag.kind {
-            Kind::Number(_) => true,
-            Kind::String(text) => short(text),
-            _ => false,
-        };
         let (Some(name), Some(_), Some(_), true, 4) = (
             name.text(),
             function.text(),
             arguments.items(),
-            tagged,
+            valid_tag(tag),
             ask.entries().len(),
         ) else {
             return fail(chain.caller, "bad_return");
@@ -232,6 +283,199 @@ impl Host {
         self.next += 1;
     }
 
+    fn http_call(&mut self, chain: Chain, call: &Json) {
+        if !matches!(call.kind, Kind::Object(_)) {
+            return fail(chain.caller, "bad_return");
+        }
+        let allowed_keys = [
+            "origin", "method", "path", "headers", "body", "json", "parse", "tag",
+        ];
+        if call
+            .entries()
+            .iter()
+            .any(|(key, _)| !allowed_keys.contains(&key.as_str()))
+        {
+            return fail(chain.caller, "bad_return");
+        }
+        let (Some(origin_val), Some(method_val), Some(path_val), Some(tag)) = (
+            call.get("origin"),
+            call.get("method"),
+            call.get("path"),
+            call.get("tag"),
+        ) else {
+            return fail(chain.caller, "bad_return");
+        };
+        let (Some(origin_name), Some(method), Some(path), true) = (
+            origin_val.text(),
+            method_val.text(),
+            path_val.text(),
+            valid_tag(tag),
+        ) else {
+            return fail(chain.caller, "bad_return");
+        };
+        if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return fail(chain.caller, "bad_return");
+        }
+        let parse_json = match call.get("parse") {
+            None => false,
+            Some(v) => match v.text() {
+                Some("text") => false,
+                Some("json") => true,
+                _ => return fail(chain.caller, "bad_return"),
+            },
+        };
+        let mut req_headers = Vec::new();
+        if let Some(hdrs) = call.get("headers") {
+            let Some(items) = hdrs.items() else {
+                return fail(chain.caller, "bad_return");
+            };
+            for tuple in items {
+                let Some([k, v]) = tuple.items() else {
+                    return fail(chain.caller, "bad_return");
+                };
+                let (Some(k_str), Some(v_str)) = (k.text(), v.text()) else {
+                    return fail(chain.caller, "bad_return");
+                };
+                req_headers.push((k_str.to_string(), v_str.to_string()));
+            }
+        }
+        let (payload, default_json_ct) = match (call.get("body"), call.get("json")) {
+            (Some(_), Some(_)) => return fail(chain.caller, "bad_return"),
+            (Some(b), None) => {
+                let Some(text) = b.text() else {
+                    return fail(chain.caller, "bad_return");
+                };
+                if matches!(method, "GET" | "HEAD") {
+                    return fail(chain.caller, "bad_return");
+                }
+                (Some(text.as_bytes().to_vec()), false)
+            }
+            (None, Some(j)) => {
+                if matches!(method, "GET" | "HEAD") {
+                    return fail(chain.caller, "bad_return");
+                }
+                (Some(j.raw.as_bytes().to_vec()), true)
+            }
+            (None, None) => (None, false),
+        };
+
+        let granted = &self.manifest.processes[chain.process].http;
+        let found = granted
+            .iter()
+            .find(|&&idx| self.manifest.http[idx].name == origin_name);
+        let Some(&origin_idx) = found else {
+            return self.http_answer(chain, tag.raw, r#""error":"no_origin""#, false);
+        };
+        if !valid_path(path) {
+            return self.http_answer(chain, tag.raw, r#""error":"bad_path""#, false);
+        }
+        let origin = &self.manifest.http[origin_idx];
+        let bad_hdr = req_headers.iter().any(|(k, v)| {
+            !is_header_token(k)
+                || !is_header_value(v)
+                || is_reserved_header(k)
+                || origin
+                    .secret_headers
+                    .iter()
+                    .any(|(sec_k, _)| sec_k.eq_ignore_ascii_case(k))
+        });
+        if bad_hdr {
+            return self.http_answer(chain, tag.raw, r#""error":"forbidden_header""#, false);
+        }
+        if self.http_counts[origin_idx] >= self.manifest.waiting {
+            return self.http_answer(chain, tag.raw, r#""error":"http_busy""#, false);
+        }
+
+        let call_id = self.next;
+        self.next += 1;
+        let deadline = Instant::now() + self.manifest.deadline;
+        self.http_counts[origin_idx] += 1;
+        self.http_open.insert(
+            call_id,
+            PendingHttp {
+                chain,
+                origin: origin_idx,
+                tag: tag.raw.to_string(),
+                deadline,
+                parse_json,
+            },
+        );
+
+        let spec = HttpSpec {
+            https: origin.https,
+            host: origin.host.clone(),
+            port: origin.port,
+            host_header: origin.host_header.clone(),
+            allow_private: origin.allow_private,
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: req_headers,
+            secret_headers: origin.secret_headers.clone(),
+            body: payload,
+            default_json_ct,
+            deadline,
+            max_body: self.manifest.line,
+        };
+        let tls = self.tls.clone();
+        let done = Arc::clone(&self.http_done);
+        let wake = Arc::clone(&self.http_tx);
+        let spawned = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = http::execute(spec, tls.as_ref());
+                done.lock().unwrap().push_back((call_id, result));
+                let _ = unsafe { libc::write(wake.as_raw_fd(), b"!".as_ptr().cast(), 1) };
+            });
+        if spawned.is_err() {
+            self.http_open.remove(&call_id);
+            self.http_counts[origin_idx] -= 1;
+            self.http_answer(chain, tag.raw, r#""error":"network_error""#, false);
+        }
+    }
+
+    fn http_answered(&mut self, call_id: u64, result: HttpResult) {
+        let Some(pending) = self.http_open.remove(&call_id) else {
+            return;
+        };
+        self.http_counts[pending.origin] -= 1;
+        match result {
+            HttpResult::Err(code) => {
+                let err = format!(r#""error":"{code}""#);
+                self.http_answer(pending.chain, &pending.tag, &err, false);
+            }
+            HttpResult::Ok {
+                status,
+                headers,
+                body,
+            } => {
+                let hdrs: Vec<String> = headers
+                    .iter()
+                    .map(|(k, v)| format!("[{},{}]", quoted(k), quoted(v)))
+                    .collect();
+                let body_json = if pending.parse_json {
+                    match Json::parse(&body, self.manifest.depth) {
+                        Some(parsed_body) => parsed_body.raw.to_string(),
+                        None => {
+                            let err = if Json::parse(&body, 1024).is_some() {
+                                r#""error":"too_large""#
+                            } else {
+                                r#""error":"bad_json""#
+                            };
+                            return self.http_answer(pending.chain, &pending.tag, err, false);
+                        }
+                    }
+                } else {
+                    quoted(&body)
+                };
+                let ok_part = format!(
+                    r#""ok":{{"status":{status},"headers":[{}],"body":{body_json}}}"#,
+                    hdrs.join(",")
+                );
+                self.http_answer(pending.chain, &pending.tag, &ok_part, true);
+            }
+        }
+    }
+
     fn replied(&mut self, line: Option<Vec<u8>>) {
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
@@ -241,9 +485,9 @@ impl Host {
         let chain = sent.chain;
         if let Some(error) = json.get("error") {
             if error.text() == Some("bad_message")
-                && let Some(tag) = sent.from_box
+                && let Some((source, tag)) = sent.crossing
             {
-                return self.answer(chain, &tag, r#""error":"bad_answer""#, false);
+                return self.crossing_answer(source, chain, &tag, r#""error":"bad_answer""#, false);
             }
             let reason = json.get("reason");
             let reason = reason.map_or(String::new(), |reason| {
@@ -266,6 +510,7 @@ impl Host {
                 ));
             }
             [(key, value)] if key == "ask" => self.ask(chain, value),
+            [(key, value)] if key == "http" => self.http_call(chain, value),
             _ => fail(chain.caller, "bad_return"),
         }
     }
@@ -340,6 +585,7 @@ impl Host {
                     (self.input.pending() > 0).then_some(&self.input.fd),
                     libc::POLLOUT,
                 ),
+                watch(Some(&self.http_rx), libc::POLLIN),
             ];
             for held in &self.boxes {
                 fds.push(watch(
@@ -354,11 +600,18 @@ impl Host {
                     .map(|input| &input.fd);
                 fds.push(watch(input, libc::POLLOUT));
             }
-            let deadlines = self.boxes.iter().flat_map(|held| held.open.values());
-            let wait = deadlines.map(|ask| ask.deadline).min().map_or(-1, |first| {
-                let left = first.saturating_duration_since(Instant::now());
-                i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
-            });
+            let box_deadlines = self
+                .boxes
+                .iter()
+                .flat_map(|held| held.open.values().map(|ask| ask.deadline));
+            let http_deadlines = self.http_open.values().map(|pending| pending.deadline);
+            let wait = box_deadlines
+                .chain(http_deadlines)
+                .min()
+                .map_or(-1, |first| {
+                    let left = first.saturating_duration_since(Instant::now());
+                    i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
+                });
             let ended = self.boxes.iter_mut().filter(|held| !held.alive);
             let dying = ended.fold(false, |dying, held| {
                 dying | matches!(held.child.try_wait(), Ok(None))
@@ -370,6 +623,14 @@ impl Host {
             };
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
             let ready = |index: usize| fds[index].revents != 0;
+            if ready(HTTP_WAKE) {
+                while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}
+                let completed: Vec<(u64, HttpResult)> =
+                    self.http_done.lock().unwrap().drain(..).collect();
+                for (call_id, result) in completed {
+                    self.http_answered(call_id, result);
+                }
+            }
             for index in 0..self.boxes.len() {
                 let held = &mut self.boxes[index];
                 if held.alive && ready(ERROR + EACH * index) {
@@ -423,6 +684,11 @@ fn engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
     }
     let mut engine = Command::new(&manifest.tts);
     engine.arg("run").args(&manifest.flags).args(programs);
+    for origin in &manifest.http {
+        for secret_var in &origin.secret_envs {
+            engine.env_remove(secret_var);
+        }
+    }
     engine.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut engine = engine.spawn().map_err(failed)?;
     let mut input = Writer::new(engine.stdin.take().unwrap().into());
@@ -461,12 +727,30 @@ fn engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
 }
 
 fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
-    let (mut command, limit) = match manifest.bound {
-        Bound::Group(memory) => (group::scope(memory, own), format!("--memory={memory}")),
-        Bound::Space(space) => (Command::new(own), format!("--address-space={space}")),
+    let mut command = match manifest.bound {
+        Bound::Group {
+            memory,
+            tasks,
+            cpu_weight,
+        } => {
+            let mut cmd = group::scope(memory, tasks, cpu_weight, own);
+            cmd.arg("run")
+                .arg(id().to_string())
+                .arg(&manifest.boxes[index].folder)
+                .arg(format!("--memory={memory}"))
+                .arg(format!("--tasks={tasks}"))
+                .arg(format!("--cpu-weight={cpu_weight}"));
+            cmd
+        }
+        Bound::Space(space) => {
+            let mut cmd = Command::new(own);
+            cmd.arg("run")
+                .arg(id().to_string())
+                .arg(&manifest.boxes[index].folder)
+                .arg(format!("--address-space={space}"));
+            cmd
+        }
     };
-    command.arg("run").arg(id().to_string());
-    command.arg(&manifest.boxes[index].folder).arg(limit);
     command.arg(format!("--descriptors={}", manifest.descriptors));
     command
 }
@@ -507,12 +791,28 @@ fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Resu
     })
 }
 
+fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
+    let mut ends = [0; 2];
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let (rx, tx) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    unblock(&rx);
+    unblock(&tx);
+    Ok((rx, Arc::new(tx)))
+}
+
 pub fn run(file: &Path) -> Result<Infallible, String> {
     let failed = |error: io::Error| error.to_string();
     let manifest = manifest::read(file)?;
+    let tls = if manifest.http.iter().any(|origin| origin.https) {
+        Some(http::tls_config()?)
+    } else {
+        None
+    };
     let node = node()?;
     let own = env::current_exe().map_err(failed)?;
-    if matches!(manifest.bound, Bound::Group(_)) && !manifest.boxes.is_empty() {
+    if matches!(manifest.bound, Bound::Group { .. }) && !manifest.boxes.is_empty() {
         trial(&own, &node, &manifest)?;
     }
     let (engine, input, output) = engine(&manifest)?;
@@ -520,6 +820,8 @@ pub fn run(file: &Path) -> Result<Infallible, String> {
     for index in 0..manifest.boxes.len() {
         boxes.push(boxed(&own, &node, &manifest, index).map_err(failed)?);
     }
+    let (http_rx, http_tx) = wake_pipe()?;
+    let http_counts = vec![0; manifest.http.len()];
     let caller = stdin().as_fd().try_clone_to_owned().map_err(failed)?;
     let caller = Lines::new(caller, manifest.line);
     let mut host = Host {
@@ -528,6 +830,12 @@ pub fn run(file: &Path) -> Result<Infallible, String> {
         input,
         output,
         boxes,
+        http_rx,
+        http_tx,
+        http_done: Arc::new(Mutex::new(VecDeque::new())),
+        http_open: BTreeMap::new(),
+        http_counts,
+        tls,
         chains: HashMap::new(),
         next: 1,
     };

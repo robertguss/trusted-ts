@@ -706,3 +706,182 @@ new Worker('require(\"worker_threads\").parentPort.postMessage(42)', { eval: tru
     output.read_to_string(&mut rest).unwrap();
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn port_scoped_tcp_grants_allow_only_named_ports_and_refuse_udp() {
+    let allowed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    allowed.set_nonblocking(true).unwrap();
+    other.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let p_ok = allowed.local_addr().unwrap().port();
+    let p_no = other.local_addr().unwrap().port();
+    let p_udp = udp.local_addr().unwrap().port();
+
+    // Reserve a free port for --bind-tcp testing, then release it for the box to bind.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p_bind = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let connect_script = format!(
+        r#"const net = require('net'), dgram = require('dgram');
+const connect = (port) => new Promise((done) => {{
+  const s = net.connect({{ port, host: '127.0.0.1' }});
+  s.on('connect', () => {{ s.destroy(); done('open'); }});
+  s.on('error', (e) => done(e.code));
+}});
+const listen = (port) => new Promise((done) => {{
+  try {{
+    const srv = net.createServer();
+    srv.on('error', (e) => done(e.code));
+    srv.listen(port, '127.0.0.1', () => srv.close(() => done('open')));
+  }} catch (e) {{ done(e.code); }}
+}});
+const udp = () => new Promise((done) => {{
+  try {{
+    const s = dgram.createSocket('udp4');
+    s.on('error', (e) => done(e.code));
+    s.send('x', {p_udp}, '127.0.0.1', (e) => {{ s.close(); done(e ? e.code : 'open'); }});
+  }} catch (e) {{ done(e.code); }}
+}});
+(async () => console.log(await connect({p_ok}), await connect({p_no}), await listen({p_bind}), await udp()))()"#
+    );
+    assert_eq!(
+        js(&[format!("--connect-tcp={p_ok}")], &connect_script),
+        "open EACCES EACCES EPERM"
+    );
+    assert!(allowed.accept().is_ok());
+    assert!(other.accept().is_err());
+
+    let bind_script = format!(
+        r#"const net = require('net'), dgram = require('dgram');
+const listen = (port) => new Promise((done) => {{
+  const srv = net.createServer();
+  srv.on('error', (e) => done(e.code));
+  srv.listen(port, '127.0.0.1', () => srv.close(() => done('open')));
+}});
+const connect = (port) => new Promise((done) => {{
+  const s = net.connect({{ port, host: '127.0.0.1' }});
+  s.on('connect', () => {{ s.destroy(); done('open'); }});
+  s.on('error', (e) => done(e.code));
+}});
+const udp = () => new Promise((done) => {{
+  try {{
+    const s = dgram.createSocket('udp4');
+    s.on('error', (e) => done(e.code));
+    s.bind(0, '127.0.0.1', () => {{ s.close(); done('open'); }});
+  }} catch (e) {{ done(e.code); }}
+}});
+(async () => console.log(await listen({p_bind}), await listen(0), await listen({p_no}), await connect({p_ok}), await udp()))()"#
+    );
+    assert_eq!(
+        js(&[format!("--bind-tcp={p_bind}")], &bind_script),
+        "open EACCES EACCES EACCES EPERM"
+    );
+
+    // Same port in both --bind-tcp and --connect-tcp supports both bind and loopback connect.
+    let loopback_script = format!(
+        r#"const net = require('net');
+const srv = net.createServer((c) => c.end('pong'));
+srv.listen({p_bind}, '127.0.0.1', () => {{
+  const client = net.connect({{ port: {p_bind}, host: '127.0.0.1' }});
+  let data = '';
+  client.on('data', (d) => data += d);
+  client.on('end', () => srv.close(() => console.log(data)));
+}});"#
+    );
+    assert_eq!(
+        js(
+            &[
+                format!("--bind-tcp={p_bind}"),
+                format!("--connect-tcp={p_bind}"),
+            ],
+            &loopback_script
+        ),
+        "pong"
+    );
+
+    // Invalid flag combinations exit with status 2.
+    let folder = fresh("box");
+    let path = folder.to_str().unwrap();
+    for bad in [
+        vec![path, "--connect-tcp=0"],
+        vec![path, "--connect-tcp=65536"],
+        vec![path, "--connect-tcp=80", "--connect-tcp=80"],
+        vec![path, "--bind-tcp=0"],
+        vec![path, "--connect-tcp=80", "--net"],
+        vec![path, "--connect-tcp=80", "--install"],
+        vec![path, "--bind-tcp=80", "--net"],
+        vec![path, "--tasks=64"],
+        vec![path, "--cpu-weight=100"],
+        vec![path, "--memory=268435456", "--cpu-weight=10001"],
+    ] {
+        let mut command = Command::new(BOX);
+        command
+            .arg("run")
+            .arg(id().to_string())
+            .args(&bad)
+            .args(["--", node(), "-p", "1"])
+            .stdin(Stdio::null());
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+    }
+}
+
+#[test]
+fn tasks_and_cpu_weight_are_verified_and_enforced_in_a_memory_group() {
+    let props = [
+        "MemoryMax=268435456",
+        "MemorySwapMax=0",
+        "TasksMax=20",
+        "CPUWeight=25",
+    ];
+    let mut wrong_tasks = grouped(&props, "268435456");
+    // Insert --tasks=32 before `--` by building via scoped directly:
+    let check_refused = |extra_flag: &str, needle: &str| {
+        let mut cmd = scoped(&props);
+        cmd.arg(BOX)
+            .arg("run")
+            .arg(id().to_string())
+            .arg(fresh("box"))
+            .arg("--memory=268435456")
+            .arg(extra_flag)
+            .args(["--", node(), "-p", "1"]);
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains(needle), "{err}");
+    };
+    let _ = &mut wrong_tasks;
+    check_refused("--tasks=32", "pids.max: holds 20, not 32");
+    check_refused("--cpu-weight=50", "cpu.weight: holds 25, not 50");
+
+    let script = r#"const fs = require('fs');
+const { Worker } = require('worker_threads');
+const group = '/sys/fs/cgroup' + fs.readFileSync('/proc/self/cgroup', 'utf8').trim().slice(3);
+const pidsMax = fs.readFileSync(group + '/pids.max', 'utf8').trim();
+const cpuWeight = fs.readFileSync(group + '/cpu.weight', 'utf8').trim();
+const workers = [];
+let hitCap = false;
+for (let i = 0; i < 30; i++) {
+  try {
+    workers.push(new Worker('setInterval(() => {}, 1000)', { eval: true }));
+  } catch {
+    hitCap = true;
+    break;
+  }
+}
+console.log(pidsMax, cpuWeight, hitCap || workers.length < 20);
+process.exit(0);
+"#;
+    let mut cmd = scoped(&props);
+    cmd.arg(BOX)
+        .arg("run")
+        .arg(id().to_string())
+        .arg(fresh("box"))
+        .args(["--memory=268435456", "--tasks=20", "--cpu-weight=25", "--"])
+        .arg(node())
+        .args(["-e", script]);
+    assert_eq!(said(cmd), "20 25 true");
+}

@@ -7,16 +7,26 @@ use super::path::{links, settled};
 const TREE: &str = "/sys/fs/cgroup";
 const OWN: &str = "/proc/self/cgroup";
 
-pub fn held(wanted: u64) -> Result<[PathBuf; 2], String> {
+pub fn held(
+    wanted: u64,
+    tasks: Option<u64>,
+    cpu_weight: Option<u64>,
+) -> Result<[PathBuf; 2], String> {
     let text = fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
     let inner = text.lines().find_map(|line| line.strip_prefix("0::"));
     let inner = inner.ok_or("this process is in no control group of version 2")?;
     let folder = Path::new(TREE).join(inner.trim_start_matches('/'));
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-    let limits = [
+    let mut limits = vec![
         ("memory.max", wanted - wanted % page),
         ("memory.swap.max", 0),
     ];
+    if let Some(tasks) = tasks {
+        limits.push(("pids.max", tasks));
+    }
+    if let Some(weight) = cpu_weight {
+        limits.push(("cpu.weight", weight));
+    }
     for (file, needed) in limits {
         let path = folder.join(file);
         let held =
@@ -71,10 +81,13 @@ pub fn guarded() -> Result<Vec<PathBuf>, String> {
     Ok(kept)
 }
 
-pub fn scope(memory: u64, program: &Path) -> Command {
+pub fn scope(memory: u64, tasks: u64, cpu_weight: u64, program: &Path) -> Command {
     let mut command = user("systemd-run");
-    command.args(["--scope", "-q", "--collect", "-p"]);
-    command.arg(format!("MemoryMax={memory}"));
-    command.args(["-p", "MemorySwapMax=0", "--"]).arg(program);
+    command.args(["--scope", "-q", "--collect"]);
+    command.arg("-p").arg(format!("MemoryMax={memory}"));
+    command.args(["-p", "MemorySwapMax=0"]);
+    command.arg("-p").arg(format!("TasksMax={tasks}"));
+    command.arg("-p").arg(format!("CPUWeight={cpu_weight}"));
+    command.arg("--").arg(program);
     command
 }
