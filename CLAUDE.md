@@ -28,6 +28,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `src/bin/tts-box/` is the tool `tts-box`. `lock.rs` and `filter.rs` lock a program before it starts, and `lock.rs` sets the limits on address space and open descriptors that its flags give. `install.rs` fills a box folder with npm under that lock, and names the places where the tool finds the programs it runs, which no write grant may reach. `entry.mjs` answers calls inside the box. `host.rs` runs the strict processes and the boxes that a manifest names, and passes each ask to its box and each answer back. `manifest.rs` reads the manifest and chooses how each box's memory is bounded: a memory group, or an address-space limit when the manifest names one. `group.rs` holds what a memory group needs: the launcher's check of its own group, the command that starts a box in a scope of the user's systemd, and the folders that no write grant may reach.
 - `.config/architecture.toml` declares the workspace crate graph, single-home type authorities, size/surface ratchets, and forward-only `compiler -> engine -> runtime -> bin` stage order checked by `cargo atlas`.
 - `specs/` holds the `@tsmodel/tsmodel` executable protocol models (`host-start.ts`, `ask.ts`, `flow.ts`) anchored to `src/` via `tsmodel.lock`.
+- `lean/` holds the Lean 4 (`v4.36.0`) soundness proof package (`TtsProofs`): 64-bit NaN-boxing/header bitvector proofs (`NanBox.lean`), crossing validator termination & soundness over cyclic `MessageType`s (`Crossing.lean`), 38-opcode bytecode frame & operand-stack safety (`StackSafety.lean`), and turn/commit fuel-preemption observational equivalence (`Preemption.lean`), audited for zero `sorryAx` via `AxiomAudit.lean`.
 - `tests/` holds the integration tests, and `corpus/` the programs whose replies are compared with Node's.
 - `examples/boxes/plain/` holds a package and the box folder that installs it. `examples/ask/` holds a strict process that asks that box, with its manifest.
 - `sim/` holds the simulator and measurements. `generate.mjs` turns a seed into programs, engine flags and a schedule of requests, `misfit.mjs` mutates a share of messages so they do not fit their declared type, and `run.mjs` checks one engine run of them. `host.mjs` does both for `tts-box host`, with the packages in `sim/boxes/` installed as boxes. `drive.mjs` sends a schedule and gathers the replies for either. `measure.mjs` runs the slice 3 measurements (R12, R13, R14), and `sim/written/` holds the agent-written programs for R13.
@@ -57,6 +58,7 @@ cargo atlas policy --policy .config/architecture.toml
 cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
 ./specs/node_modules/.bin/tsmodel check
 ./scripts/verify-verus.sh
+./scripts/verify-lean.sh
 cargo kani -p tts-kernel
 ```
 

@@ -78,3 +78,81 @@ impl Default for MessageType {
         }
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl MessageType {
+    pub fn is_well_formed(&self) -> bool {
+        let n = self.types.len();
+        if (self.root as usize) >= n {
+            return false;
+        }
+        for ty in &self.types {
+            match ty {
+                Type::Number
+                | Type::String
+                | Type::Boolean
+                | Type::Null
+                | Type::Undefined
+                | Type::Literal(_) => {}
+                Type::Array(elem) => {
+                    if (*elem as usize) >= n {
+                        return false;
+                    }
+                }
+                Type::Tuple(elems) => {
+                    if elems.iter().any(|&e| (e as usize) >= n) {
+                        return false;
+                    }
+                }
+                Type::Object(obj) => {
+                    if obj.by_key.len() != obj.fields.len() {
+                        return false;
+                    }
+                    let req = obj.fields.iter().filter(|f| !f.optional).count();
+                    if req != obj.required {
+                        return false;
+                    }
+                    if obj.fields.iter().any(|f| (f.ty as usize) >= n) {
+                        return false;
+                    }
+                    if obj.by_key.windows(2).any(|w| w[0].0 >= w[1].0) {
+                        return false;
+                    }
+                    for &(key, idx) in obj.by_key.iter() {
+                        let Some(field) = obj.fields.get(idx as usize) else {
+                            return false;
+                        };
+                        if field.key != key {
+                            return false;
+                        }
+                    }
+                }
+                Type::Union(members) => {
+                    for member in members.iter() {
+                        let Some(target) = self.types.get(member.ty as usize) else {
+                            return false;
+                        };
+                        if matches!(target, Type::Union(_)) {
+                            return false;
+                        }
+                        if member.tags.windows(2).any(|w| w[0].field >= w[1].field) {
+                            return false;
+                        }
+                        if let Type::Object(obj) = target {
+                            if member
+                                .tags
+                                .iter()
+                                .any(|t| (t.field as usize) >= obj.fields.len())
+                            {
+                                return false;
+                            }
+                        } else if !member.tags.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}

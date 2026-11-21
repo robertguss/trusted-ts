@@ -71,6 +71,7 @@ cargo atlas policy --policy .config/architecture.toml
 cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
 ./specs/node_modules/.bin/tsmodel check
 ./scripts/verify-verus.sh
+./scripts/verify-lean.sh
 cargo kani -p tts-kernel
 ```
 
