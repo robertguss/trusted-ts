@@ -1,8 +1,8 @@
 # The box contract
 
-Box contract version: 4
+Box contract version: 5
 
-This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/` and the guard pass line in `slices/2/guard/`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
+This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/`, the guard pass line in `slices/2/guard/` and the slice 4 pass line in `slices/4/pass-line.md`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
 
 `contract.md` in this folder governs `tts`, at contract version 2. A strict program under the host is an ordinary program of that contract, and the host talks to `tts run` by its line protocol.
 
@@ -17,23 +17,25 @@ The program is named `tts-box`.
 | Command | What it does |
 |---|---|
 | `tts-box run <parent> <folder> [flags] -- <program> [argument]…` | Locks itself as section 2 says, then replaces itself with the program. |
+| `tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>]` | Resolves one package under the install lock, writes `package.json` and `package-lock.json` (and optional `adapter.mjs`) in `<source>`, prints the stamp of section 3.4, and exits 0, as section 3.5 says. |
 | `tts-box install <source> <folder>` | Makes a box folder from a lockfile, as section 3 says. |
 | `tts-box host <manifest>` | Starts `tts run` and the boxes that a manifest names, then serves the line protocol of section 6 on standard input and output. |
+| `tts-box mcp <manifest>` | Starts `tts run` and the boxes that a manifest names, then serves the Model Context Protocol of section 7 on standard input and output. |
 | `tts-box status` | Prints `landlock <n>`, where `n` is the kernel's Landlock version, then one line `read <path>` for each of the six system paths of section 2.4 that exists. Exits 0. |
 | `tts-box --version` | Prints the 40-character commit hash the binary was built from, then a newline. |
 
 Rules for every command:
 
 - A command that refuses prints one line `tts-box: <reason>` on standard error, writes nothing on standard output and exits with status 2. Each section lists its refusals. A command that refuses has started no box.
-- `tts-box` is built by the same `cargo build --release --locked` as `tts`, and sits beside it at `target/release/tts-box`. The host starts the `tts` that is in its own folder.
-- Install and the host use the first `node` on their `PATH`, at its real path. npm is the one that ships with that Node, in `lib/node_modules/npm` beside Node's `bin` folder.
-- A host whose boxes run in memory groups uses the first `systemd-run` and the first `systemctl` on its `PATH`.
-- Install uses the first `sha256sum` on its `PATH` to make the stamp of section 3.4.
-- The host and install run `systemd-run`, `systemctl` and `sha256sum` with no lock.
+- `tts-box` is built by the same `cargo build --release --locked` as `tts`, and sits beside it at `target/release/tts-box`. The host and `mcp` start the `tts` that is in their own folder.
+- `add`, `install`, `host` and `mcp` use the first `node` on their `PATH`, at its real path. npm is the one that ships with that Node, in `lib/node_modules/npm` beside Node's `bin` folder.
+- A `host` or `mcp` whose boxes run in memory groups uses the first `systemd-run` and the first `systemctl` on its `PATH`.
+- `add` and `install` use the first `sha256sum` on their `PATH` to make the stamp of section 3.4.
+- `host`, `mcp`, `add` and `install` run `systemd-run`, `systemctl` and `sha256sum` with no lock.
 
 ## 2. The lock
 
-`tts-box run` is the launcher. Everything in a box runs behind it, and so does npm during an install.
+`tts-box run` is the launcher. Everything in a box runs behind it, and so does npm during `add` and `install`.
 
 ### 2.1 When the launcher refuses
 
@@ -42,10 +44,12 @@ The launcher starts nothing and exits with status 2 when one of these holds:
 - It runs as root, or holds any capability.
 - Descriptor 0, 1 or 2 is a terminal.
 - `<parent>` is not a whole number above 1, or is not the process that started the launcher.
-- A flag is not one of sections 2.3 and 2.8.
-- `--listen` is given without `--net`.
-- A limit of section 2.8 is not a whole number above 0, or is given twice.
-- `--memory` is given and the launcher's own control group does not hold that limit, as section 2.8 says.
+- A flag is not one of sections 2.3, 2.8 and 3.2.
+- `--connect-tcp=<port>` or `--bind-tcp=<port>` is not a whole number from 1 to 65,535, is given twice for the same port under the same flag, or is given together with `--net` or `--install`.
+- `--listen` is given without `--net` and without `--bind-tcp`.
+- A limit of section 2.8 is not a whole number above 0 (or above 10,000 for `--cpu-weight`), or is given twice.
+- `--tasks` or `--cpu-weight` is given without `--memory`.
+- `--memory`, `--tasks` or `--cpu-weight` is given and the launcher's own control group does not hold those limits, as section 2.8 says.
 - `<folder>`, or a path in a flag, is not absolute or does not exist. `<program>` does not exist.
 - The kernel's Landlock version is below 6, or the kernel reports that it did not enforce every rule.
 - Any step of section 2.2 fails.
@@ -74,23 +78,27 @@ The check of `--memory` is part of step 1. It makes no group and sets no limit: 
 
 ### 2.3 The grant
 
-A grant has five parts. The launcher takes each as a flag, and a manifest writes them as section 5 shows.
+A grant has seven parts. The launcher takes each as a flag, and a manifest writes them as section 5 shows.
 
 | Part | Flag | What it gives |
 |---|---|---|
 | read | `--read=<path>` | For a file: reading it. For a folder: listing it and reading every file under it. |
 | write | `--write=<path>` | Everything read gives, and under a folder also creating, changing, renaming and removing files, folders and symbolic links. |
 | env | `--env=<NAME>` | The variable, with the value the launcher's own environment holds. A name that is not set is skipped. |
-| net | `--net` | The network, as below. |
-| listen | `--listen` | Listening for connections, as below. It needs the network part. |
+| net | `--net` | Unrestricted IPv4 and IPv6 TCP and UDP sockets, as below. |
+| listen | `--listen` | Listening for connections, as below. Needs `--net` or at least one `--bind-tcp`. |
+| connectTcp | `--connect-tcp=<port>` | Connecting out by TCP (`SOCK_STREAM`) to `<port>` (1 to 65,535), and to no other TCP port. Refused together with `--net`. |
+| bindTcp | `--bind-tcp=<port>` | Binding and listening on TCP `<port>` (1 to 65,535), and on no other TCP port. Refused together with `--net`. |
 
 A grant with no part is the empty grant.
 
 A write grant never gives a change of a file's mode, owner, times or extended attributes, and never the making of a device file, a named pipe or a socket file.
 
-With the network off, a box can make no socket that leaves it. A pair of connected sockets inside the box still works, of the stream or the sequenced-packet type. A pair of the datagram type cannot be made in either state, because a datagram socket can send to a socket file outside the box.
+With `--net`, `--connect-tcp` and `--bind-tcp` all absent, a box can make no socket that leaves it. A pair of connected sockets inside the box still works, of the stream or the sequenced-packet type. A pair of the datagram type cannot be made in any state, because a datagram socket can send to a socket file outside the box.
 
-With the network on, a box can make IPv4 and IPv6 sockets, of the stream or datagram type, for TCP or UDP. They reach every address. A box listens for connections only with the listen part. Without it the `listen` call gets `ENOSYS`, so the box can connect out and can take no connection. No other family can be made in either state: no Unix socket, no raw socket and no netlink socket.
+With `--connect-tcp` or `--bind-tcp` (and `--net` off), Landlock restricts all TCP port access (`AccessNet`) to the named ports: `connect` succeeds only to a port given by `--connect-tcp` (other TCP ports get `EACCES`), and `bind` succeeds only on a port given by `--bind-tcp` (other TCP ports, including port 0, get `EACCES`). The system-call filter allows `socket` only for `AF_INET` or `AF_INET6` of the stream type (`SOCK_STREAM`, protocol 0 or TCP), and refuses `SOCK_DGRAM` with `EPERM`, so a port-scoped box cannot send UDP datagrams. `listen` is allowed when at least one `--bind-tcp` port is given, and gets `ENOSYS` when only `--connect-tcp` is given.
+
+With `--net` on, a box can make IPv4 and IPv6 sockets, of the stream or datagram type, for TCP or UDP. They reach every address and port. A box with `--net` listens for connections only with `--listen`. Without it the `listen` call gets `ENOSYS`, so the box can connect out and can take no connection. No other family can be made in any state: no Unix socket, no raw socket and no netlink socket.
 
 The network part gives no file. A box that looks names up also needs the resolver's files in its read part: `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf`.
 
@@ -134,8 +142,8 @@ Allowed with checked arguments:
 | `prlimit64` | The process id is 0, which names the box itself. |
 | `setsockopt` | The level is not `SOL_SOCKET`, or the option is none of `SO_SNDBUF`, `SO_RCVBUF`, `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE`. |
 | `socketpair` | The family is `AF_UNIX` and the type is `SOCK_STREAM` or `SOCK_SEQPACKET`. |
-| `listen` | The grant has the listen part. Without it, `listen` is not on any list. |
-| `socket` | The network is on, the family is `AF_INET` or `AF_INET6`, the type is `SOCK_STREAM` or `SOCK_DGRAM`, and the protocol is 0, TCP or UDP. With the network off, `socket` is not on any list. |
+| `listen` | The grant has `--listen` or at least one `--bind-tcp` port. Without either, `listen` is not on any list. |
+| `socket` | With `--net` or `--install`: the family is `AF_INET` or `AF_INET6`, the type is `SOCK_STREAM` or `SOCK_DGRAM`, and the protocol is 0, TCP or UDP. With `--connect-tcp` or `--bind-tcp` (and `--net` off): the family is `AF_INET` or `AF_INET6`, the type is `SOCK_STREAM`, and the protocol is 0 or TCP (`SOCK_DGRAM` gets `EPERM`). With none of those flags, `socket` is not on any list. |
 
 Never allowed. A later version of this contract may add calls to the lists above. It may not add one of these:
 
@@ -169,28 +177,30 @@ The checks record these reaches and do not judge them.
 16. A memory group does not count huge pages that the machine set aside beforehand. The kernel's guide to control groups says that the memory controller counts them only where the control group tree is mounted with `memory_hugetlb_accounting`. A box may map such pages, because section 2.5 allows `mmap` with any arguments.
 17. A box with a write grant on `/sys/fs/cgroup`, or on a folder from which the user's systemd reads its units, can lift the limit of any memory group of the same user. Section 5 refuses such a grant where the host's own boxes run in memory groups. It does not refuse it for a host that names `limits.addressSpace`, and a box of that host could lift the limit of another host's box. The launcher by itself refuses no write path, so a box that a person starts with `tts-box run`, `--memory` and such a grant can lift its own limit.
 18. A write grant on a file that the user's account runs or reads by itself lets a box run a program outside the lock, the next time the account reads that file. A unit folder of the user's systemd is such a place, and so are a folder of `PATH` and a shell's start file. This holds with either bound. Section 5 refuses the unit folders for a host whose boxes run in memory groups. For every host it refuses the folders of the host's own `PATH` and `LD_LIBRARY_PATH`, the Node program and npm's folder. It names no other such place, and no list of them can be complete. The host's environment can name more files that the loader reads, as `LD_PRELOAD` and `LD_AUDIT` do, and an entry of `LD_LIBRARY_PATH` that holds a `$` name is not guarded. A write grant is safe only on a folder that holds data and no program or settings file. The launcher by itself refuses no write path, and install reads no grant.
-19. A strict process may ask again after every answer, and section 6.4 sets no number of asks for one request. One message from the caller can therefore keep the host and the engine busy without end, with no further request. Measured on 2026-11-19 on the development machine and not promised: the host then used 0.27 of a processor and the engine 0.55, and a second strict process answered as quickly as before.
+19. A strict process may ask again after every answer, and sections 6.4 and 6.5 set no number of asks or HTTP calls for one request. One message from the caller can therefore keep the host and the engine busy without end, with no further request. Measured on 2026-11-19 on the development machine and not promised: the host then used 0.27 of a processor and the engine 0.55, and a second strict process answered as quickly as before.
 
 ### 2.8 Limits
 
-A box's memory is bounded in one of two ways, and the manifest chooses which (section 5). The limit on open descriptors applies with both.
+A box's memory is bounded in one of two ways, and the manifest chooses which (section 5). The limit on open descriptors applies with both. With a memory group, the host also bounds the box's task count and sets its processor weight on the group.
 
-| Bound | What bounds the box's memory | Flags the host passes |
+| Bound | What bounds the box | Flags the host passes |
 |---|---|---|
-| A memory group | The kernel's memory controller, for a control group that holds the box and nothing else. | `--memory` and `--descriptors` |
+| A memory group | The kernel's memory, pids and cpu controllers, for a control group that holds the box and nothing else. | `--memory`, `--tasks`, `--cpu-weight` and `--descriptors` |
 | An address-space limit | The kernel's limit on the address space of the process. | `--address-space` and `--descriptors` |
 
-The launcher takes three more flags.
+The launcher takes five limit flags.
 
 | Flag | What it does |
 |---|---|
 | `--memory=<bytes>` | Checks that the launcher's own control group is a memory group with this limit. |
+| `--tasks=<count>` | Checks that the launcher's own control group has `pids.max` equal to `<count>`. Needs `--memory`. |
+| `--cpu-weight=<weight>` | Checks that the launcher's own control group has `cpu.weight` equal to `<weight>` (1 to 10,000). Needs `--memory`. |
 | `--address-space=<bytes>` | Sets a limit on the address space the box may hold. |
 | `--descriptors=<count>` | Sets a limit on the descriptors the box may have open. |
 
-Each value is a whole number above 0, and each flag may be given once.
+Each value is a whole number above 0 (`--cpu-weight` is at most 10,000), and each flag may be given once.
 
-**A memory group.** A memory group is a control group of version 2 whose `memory.max` holds the limit and whose `memory.swap.max` holds 0. The launcher makes no group. Its starter puts it in one before it runs, and section 6.1 says how the host does that. With `--memory` the launcher reads its own group from `/proc/self/cgroup`. It refuses unless that group's `memory.max` holds the flag's value, rounded down to a whole page, and its `memory.swap.max` holds 0. The kernel keeps a limit in whole pages, so a limit takes effect rounded down to a whole page. The check does not ask who made the group.
+**A memory group.** A memory group is a control group of version 2 whose `memory.max` holds the limit and whose `memory.swap.max` holds 0. The launcher makes no group. Its starter puts it in one before it runs, and section 6.1 says how the host does that. With `--memory` the launcher reads its own group from `/proc/self/cgroup`. It refuses unless that group's `memory.max` holds the flag's value, rounded down to a whole page, and its `memory.swap.max` holds 0. When `--tasks` is also given, it refuses unless that group's `pids.max` holds `<count>`. When `--cpu-weight` is also given, it refuses unless that group's `cpu.weight` holds `<weight>`. The kernel keeps a memory limit in whole pages, so a limit takes effect rounded down to a whole page. The check does not ask who made the group.
 
 The limit counts what the kernel's memory controller counts for the group. The kernel's guide to control groups of version 2 gives the list. It holds the anonymous memory of the box, the pages of files that the box touched first, kernel memory that the box causes, and the buffers of the sockets that the box made, TCP among them. When a box reaches its limit and the kernel can free nothing more of the group, the kernel ends the box. Section 6.4 says what its asker gets.
 
@@ -228,9 +238,9 @@ Measured on 2026-11-17 under the address-space limit and the limit on open descr
 - With the network on, the TCP connections of a box with 64 descriptors took 159 to 257 MB of data that nothing read.
 - On the development machine a process with four open descriptors held 397,197,312 bytes of TCP memory, in 100 connections to its own listener that it had written full and closed.
 
-## 3. Install
+## 3. Install and Add
 
-`tts-box install <source> <folder>` makes the box folder `<folder>` from the two files `package.json` and `package-lock.json` in `<source>`. No code from any package runs during an install.
+`tts-box install <source> <folder>` makes the box folder `<folder>` from the two files `package.json` and `package-lock.json` in `<source>`, and optional `adapter.mjs` in `<source>`. No code from any package runs during an install.
 
 `<source>` may also hold package files, whose names end in `.tgz`. The lockfile names such a file as `file:<name>.tgz` and gives its `integrity`, as it does for a package from the registry. A package of the owner's own is installed this way, with no network.
 
@@ -239,10 +249,13 @@ Measured on 2026-11-17 under the address-space limit and the limit on open descr
 Install changes nothing and exits with status 2 when one of these holds:
 
 - `<folder>` exists, or its parent folder does not.
-- Either file is missing or is not valid JSON.
+- Either `package.json` or `package-lock.json` is missing or is not valid JSON.
+- `<source>/adapter.mjs` exists and is not a regular file (for example, it is a folder or a symbolic link).
 - `package.json` does not name exactly one package under `dependencies`, or it has one of the keys `devDependencies`, `optionalDependencies`, `peerDependencies` or `workspaces`. The one package is the box's package.
 - The lockfile's `lockfileVersion` is not 3.
-- The lockfile's `packages` is missing or empty, or an entry of it, other than the entry `""`, has no `integrity` that starts with `sha512-`.
+- The lockfile's `packages` is missing or empty, or an entry of it, other than the entry `""`:
+  - has no `integrity` that starts with `sha512-`; or
+  - has no `resolved`, or its `resolved` is neither an `https://registry.npmjs.org/` URL ending in `.tgz` nor `file:<name>.tgz` where `<name>` is non-empty, contains no `/`, `\` or `..`, and `<source>/<name>.tgz` is a regular file.
 - npm is older than 11.10.
 
 ### 3.2 The install lock
@@ -265,7 +278,7 @@ The program is Node. Its arguments are npm's `bin/npm-cli.js`, then `ci --ignore
 
 1. Removes a folder `<folder>.staging` left by an earlier install, makes `<folder>.staging/box`, and copies the two files and every `.tgz` file of `<source>` into it. `<staging>` is `<folder>.staging`.
 2. Runs npm under the install lock. If npm ends with an error or by a signal, install removes `<staging>`, passes npm's standard error on, and exits with status 1.
-3. Writes the entry file of section 4 as `<staging>/box/entry.mjs`.
+3. Writes the entry file of section 4 as `<staging>/box/entry.mjs`, and if `<source>/adapter.mjs` exists, copies `<source>/adapter.mjs` to `<staging>/box/adapter.mjs`.
 4. Writes the stamp of section 3.4.
 5. Renames `<staging>/box` to `<folder>`, removes `<staging>` and exits with status 0.
 
@@ -277,9 +290,35 @@ Because the scripts are off, no `preinstall`, `install`, `postinstall` or `prepa
 
 ### 3.4 The stamp
 
-The stamp of the box folder `<folder>` is the file `<folder>.stamp`, beside the folder and not inside it. It holds the SHA-256 hash of the bytes of `<source>/package-lock.json`, as 64 lower-case hexadecimal digits and a newline.
+The stamp of the box folder `<folder>` is the file `<folder>.stamp`, beside the folder and not inside it.
 
-The owner approves a box by writing that hash into the manifest. `sha256sum package-lock.json` prints it.
+- When `<source>/adapter.mjs` does not exist, the stamp holds the SHA-256 hash of the bytes of `<source>/package-lock.json`, as 64 lower-case hexadecimal digits and a newline.
+- When `<source>/adapter.mjs` exists, let `<lock>` be the 64 lower-case hexadecimal SHA-256 digits of `<source>/package-lock.json` and `<adapter>` be the 64 lower-case hexadecimal SHA-256 digits of `<source>/adapter.mjs`. The stamp holds the SHA-256 hash of the 130 ASCII bytes `<lock>\n<adapter>\n`, as 64 lower-case hexadecimal digits and a newline.
+
+The owner approves a box by writing that hash into the manifest. Without an adapter, `sha256sum package-lock.json` prints it. Changing either `package-lock.json` or `adapter.mjs`, or adding or removing `adapter.mjs`, changes the stamp.
+
+### 3.5 `tts-box add`
+
+`tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>]` resolves one package under the install lock of section 3.2 without running package code on the host, writes `package.json` and `package-lock.json` (and copies `<file>` to `<source>/adapter.mjs` when `--adapter` is given) in `<source>`, prints the 64-character stamp of section 3.4 followed by a newline on standard output, and exits with status 0.
+
+`add` changes nothing in `<source>` and exits with status 2 when one of these holds:
+
+- `<source>` exists and is not a folder, or `<source>` does not exist and its parent folder does not exist.
+- `--adapter` is given twice, or `<file>` does not exist or is not a regular file (for example, it is a folder or a symbolic link).
+- `--adapter` is not given and `<source>/adapter.mjs` exists and is not a regular file.
+- `<spec>` is empty, begins with `-`, or names a `git`, `git+`, `github:`, `http:` or `https:` source (a local tarball in `<source>` may be named as `file:<name>.tgz`, where `<name>` contains no `/`, `\` or `..` and `<source>/<name>.tgz` is a regular file).
+- `--before` is given twice, or `<cutoff>` is none of: `<n>d` (whole days, `n >= 0`), `<n>h` (whole hours, `n >= 0`), `YYYY-MM-DD`, or an ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SSZ`.
+- npm is older than 11.10.
+- The resolved `package.json` and `package-lock.json` fail any check of section 3.1.
+
+When `--before` is left out, `add` applies a release-age cooldown of `7d` (`7 * 86,400,000` milliseconds before the current UTC time) and passes `--before=<timestamp>` to npm, refusing newly published versions younger than the cutoff. Passing `--before=0d` or `--before=0h` omits npm's `--before` flag when an operator deliberately approves a newer release.
+
+What `add` does, in order:
+
+1. Removes a folder `<source>.staging` left by an earlier run, makes `<source>.staging/box`, and if `<source>` holds `<name>.tgz` for a `file:<name>.tgz` `<spec>`, copies that `.tgz` file into `<source>.staging/box`.
+2. Writes a minimal `package.json` (`{"name":"box","private":true}`) in `<source>.staging/box` and runs npm through the launcher under the exact install lock of section 3.2, with arguments `install <spec> --save-exact --package-lock-only --ignore-scripts --no-bin-links --allow-git=none --allow-remote=none --no-audit --no-fund --no-update-notifier`, plus `--before=<timestamp>` when the cooldown is non-zero, and cache/config flags inside `<source>.staging`. If npm ends with an error or by a signal, `add` removes `<source>.staging`, passes npm's standard error on, and exits with status 1.
+3. Reads `<source>.staging/box/package.json` and `<source>.staging/box/package-lock.json` (without following symbolic links) and checks them against section 3.1, including `sha512-` integrity and `https://registry.npmjs.org/` or local `file:<name>.tgz` `resolved` URLs on every package entry. If a check fails, `add` removes `<source>.staging` and exits with status 2.
+4. Creates `<source>` if missing, writes `package.json` and `package-lock.json` in `<source>`, copies `<file>` to `<source>/adapter.mjs` when `--adapter=<file>` was given, removes `<source>.staging`, prints the stamp of section 3.4 (incorporating `<source>/adapter.mjs` when present) on standard output, and exits with status 0.
 
 ## 4. Inside a box
 
@@ -294,7 +333,7 @@ A box is started as `node <folder>/entry.mjs` behind the launcher. Install write
 The entry file:
 
 - Keeps standard output for answers before it loads anything. What the package prints with `console.log` or `process.stdout` goes to standard error.
-- Loads the box's package with `import()`, by the name in `package.json`. If the load fails, it exits with status 1.
+- Loads `./adapter.mjs` with `import()` when `<folder>/adapter.mjs` exists; otherwise loads the box's package with `import()`, by the name in `package.json`. If the load fails, it exits with status 1. An adapter runs inside the same box and under the same lock, imports the box's package itself, and exposes plain functions whose arguments and return values are JSON.
 - Looks `fn` up as an own property of the module's exports. If there is none and the `default` export is an object or a function, it looks `fn` up as an own property of that. The value found must be a function. Otherwise the answer is `no_function` and nothing is called.
 - Calls the function as a method of the object it was found on, with the elements of `args` as its arguments. If the result is a promise, it waits for it.
 - Writes the result as `JSON.stringify` does. A result that gives no JSON text, such as `undefined`, a `BigInt` or a value with a cycle, gets the answer `bad_value`.
@@ -306,41 +345,67 @@ Everything in this section runs inside the box. The host trusts none of it, and 
 
 ## 5. The manifest
 
-The manifest is one JSON file. It names the strict processes, the boxes, each box's grant and the approved hash of each box's lockfile.
+The manifest is one JSON file. It names the strict processes, the boxes, each box's grant, the approved stamp of each box, and any host-brokered HTTP origins.
 
 ```json
 {
   "flags": ["--cap=1048576"],
   "processes": [
-    { "name": "asker", "program": "asker.ts", "boxes": ["plain"] }
+    { "name": "asker", "program": "asker.ts", "boxes": ["plain"], "http": ["api"] }
   ],
   "boxes": [
     {
       "name": "plain",
       "folder": "boxes/plain",
       "lockfile": "5f2b…",
-      "grant": { "read": [], "write": [], "env": [], "net": false, "listen": false }
+      "grant": {
+        "read": [],
+        "write": [],
+        "env": [],
+        "net": false,
+        "listen": false,
+        "connectTcp": [],
+        "bindTcp": []
+      }
     }
   ],
-  "limits": { "deadline": 5000, "waiting": 64, "memory": 1073741824, "descriptors": 64 }
+  "http": [
+    {
+      "name": "api",
+      "origin": "https://api.example.com",
+      "headers": {
+        "Authorization": { "env": "API_TOKEN", "prefix": "Bearer " }
+      },
+      "allowPrivate": false
+    }
+  ],
+  "limits": {
+    "deadline": 5000,
+    "waiting": 64,
+    "memory": 1073741824,
+    "tasks": 64,
+    "cpuWeight": 100,
+    "descriptors": 64
+  }
 }
 ```
 
 | Key | Meaning |
 |---|---|
 | `flags` | Flags for `tts run`, each written `--name=value` as section 6 of contract version 2 lists them. Optional. |
-| `processes` | The strict processes. `name` is the process's name. `program` is its file, and the kind is that file's name as contract version 2 says. `boxes` names the boxes handed to this process. |
-| `boxes` | The boxes. `folder` is the box folder an install made. `lockfile` is the approved hash, in the form of section 3.4. `grant` holds the parts of section 2.3. The keys `read`, `write`, `env` and `net` are required. `listen` is optional and is false when left out, and a grant whose `listen` is true and whose `net` is false is refused. |
-| `limits` | `deadline` is the time one ask may take, in milliseconds. `waiting` is the number of asks one box may have open. `memory` is the limit of each box's memory group, in bytes, and `descriptors` is the number of descriptors each box may have open, as section 2.8 says. Each is a whole number above 0, and each is optional, with the default shown above. `addressSpace` is a fifth key with no default: the address space each box may hold, in bytes. One value serves every box. |
+| `processes` | The strict processes. `name` is the process's name. `program` is its file, and the kind is that file's name as contract version 2 says. `boxes` names the boxes handed to this process. `http` is optional (default `[]`) and names the `http` origins handed to this process. Two processes may share one `http` origin name. |
+| `boxes` | The boxes. `folder` is the box folder an install made. `lockfile` is the approved stamp, in the form of section 3.4. `grant` holds the parts of section 2.3. The keys `read`, `write`, `env` and `net` are required. `listen` (default `false`), `connectTcp` (default `[]`) and `bindTcp` (default `[]`) are optional. Each element of `connectTcp` and `bindTcp` is a unique whole number from 1 to 65,535. A grant is refused when `net` is `true` and `connectTcp` or `bindTcp` is non-empty, or when `listen` is `true` and both `net` is `false` and `bindTcp` is empty. |
+| `http` | Host-brokered HTTP origins, optional (default `[]`). Each entry has `name` (unique string), `origin` (`https://<host>[:<port>]`, or `http://<host>[:<port>]` only when `allowPrivate` is `true`, with no userinfo, non-root path, query or fragment), optional `headers` (default `{}`), and optional `allowPrivate` (boolean, default `false`). Each entry of `headers` maps a valid HTTP header token (never `host`, `content-length`, `transfer-encoding` or `connection` in any case, and with no two keys equal ignoring ASCII case) to `{"env":"<NAME>","prefix":"<optional string>"}`. |
+| `limits` | `deadline` is the time one ask or HTTP call may take, in milliseconds. `waiting` is the number of asks one box or one `http` origin may have open. `memory` is the limit of each box's memory group, in bytes, `tasks` is the `pids.max` limit of each box's group, `cpuWeight` is the `cpu.weight` (1 to 10,000) of each box's group, and `descriptors` is the number of descriptors each box may have open, as section 2.8 says. Each is a whole number above 0 (`cpuWeight` at most 10,000), and each is optional, with the default shown above. `addressSpace` is a seventh key with no default: the address space each box may hold, in bytes. One value serves every box. |
 
 The keys of `limits` choose how a box's memory is bounded:
 
 | The manifest names | Each box gets |
 |---|---|
-| neither `memory` nor `addressSpace` | A memory group with the default limit. |
-| `memory` | A memory group with that limit. |
-| `addressSpace` | That address-space limit, and no memory group. |
-| both | Nothing. The manifest is refused. |
+| none of `memory`, `tasks`, `cpuWeight` and `addressSpace` | A memory group with the default `memory`, `tasks` and `cpuWeight`. |
+| one or more of `memory`, `tasks` and `cpuWeight`, and not `addressSpace` | A memory group with those values (and the defaults for the omitted ones). |
+| `addressSpace`, and none of `memory`, `tasks` and `cpuWeight` | That address-space limit, and no memory group. |
+| `addressSpace` together with `memory`, `tasks` or `cpuWeight` | Nothing. The manifest is refused. |
 
 The host never changes from one bound to the other by itself. Where it cannot start a box in a memory group it refuses to start, as section 6.1 says.
 
@@ -349,25 +414,28 @@ A relative path is taken from the manifest's folder. Two processes may share one
 The host starts nothing and exits with status 2 when one of these holds:
 
 - The file is not valid JSON, a required key is missing, a value is of the wrong kind, or a key is not one this section names.
-- A value of `limits` is not a whole number above 0, or `limits` names both `memory` and `addressSpace`.
-- Two processes share a name, or two boxes do.
-- A process names a box the manifest does not hold, or a box is handed out more than once.
+- A value of `limits` is out of range, or `limits` names `addressSpace` together with `memory`, `tasks` or `cpuWeight`.
+- Two processes share a name, two boxes do, or two `http` entries do.
+- A process names a box or an `http` origin the manifest does not hold, a box is handed out more than once, or a process lists the same `http` origin twice.
+- An `http` entry's `origin` is invalid or uses `http://` without `allowPrivate: true`, a header name or `prefix` is invalid or holds `\r`, `\n` or `\0`, or a secret header's `env` variable is unset, empty, or holds `\r`, `\n` or `\0` in the host's environment (the refusal names the variable and never prints its value).
 - A box folder does not exist, its stamp does not exist, or its stamp differs from `lockfile`.
 - A path in a grant does not exist.
-- A write path fails one of the two checks below.
+- A write path fails one of the checks below.
 
-The host resolves every link in each write path. It refuses the manifest when the resolved path is one of these, holds one of these, or lies inside one that is a folder:
+The host resolves every link in each write path. It refuses the manifest when any component of the write path (before or after resolving links) is `.git`, `.github`, `.ssh`, `.npmrc` or `CLAUDE.md`, or when the resolved path is one of these, holds one of these, or lies inside one that is a folder:
 
 - a box folder of the manifest, or its stamp;
 - the manifest file;
 - a program file of the manifest;
 - the `tts` or `tts-box` program.
 
-The list also holds the places where `tts-box` finds the programs it runs, as section 1 names them:
+For every host, the list also holds the places where `tts-box` finds the programs it runs, the sensitive credential and shell files of the user's `HOME`, and any enclosing repository's metadata and agent configuration:
 
 - each folder that the host's `PATH` or `LD_LIBRARY_PATH` names. An entry that is empty or does not begin with `/` is taken from the host's working folder. The host takes an entry as it is written and replaces no `$` name in it. A folder on this list need not exist, and the host resolves the links in it as far as the folder exists;
 - the Node program at its real path, and npm's folder with its links resolved as far as it exists. npm's folder need not exist;
-- each symbolic link that stands on the way to one of those folders, on the way from the first `node` on `PATH` to the Node program, or on the way to npm's folder, and each link on the way to the target of such a link. A box that writes in the folder that holds the link can replace the link.
+- when `HOME` in the host's environment is non-empty (taken from the host's working folder if it does not begin with `/`), each of `.ssh`, `.npmrc`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.netrc`, `.git-credentials`, `.gitconfig`, `.bashrc`, `.bash_profile`, `.profile` and `.zshrc` directly inside that `HOME`, resolved as far as it exists (none need exist; because `HOME` holds them, `HOME` itself and every parent of `HOME` are refused as write paths while a dedicated data folder beside them is allowed);
+- for every ancestor folder `R` of the resolved manifest file or of the host's working folder such that `R/.git` exists (as a file or a folder), each of `R/.git`, `R/.github`, `R/.claude`, `R/.agents`, `R/CLAUDE.md`, `R/AGENTS.md`, `R/package.json` and `R/package-lock.json`, resolved as far as it exists (because `R` holds `R/.git`, the workspace root `R` itself and every parent of `R` are refused as write paths, while a dedicated data folder inside `R` is allowed);
+- each symbolic link that stands on the way to one of the paths above, on the way from the first `node` on `PATH` to the Node program, or on the way to npm's folder, and each link on the way to the target of such a link. A box that writes in the folder that holds the link can replace the link.
 
 A box that writes in a folder of `PATH` can put a program of its own there under the name `systemd-run`, `systemctl`, `sha256sum` or `node`. The host or install would run it at its next start, the first three with no lock and the fourth as every box of the manifest. Measured on 2026-11-19 on the development machine, with the host of box contract version 2: a box with a write grant on the first folder of the host's `PATH` wrote a file `systemd-run` there, and the host ran that file with no lock at its next start. A box with a write grant on the folder that holds the Node program removed the program and wrote another file under its name.
 
@@ -391,21 +459,21 @@ Both checks follow symbolic links. They cannot see a second hard link to a file.
 
 ## 6. The host
 
-`tts-box host <manifest>` stands between a caller, the engine and the boxes. The caller can send a message to a named process and can do nothing else. A strict process can answer the caller or ask a box it was handed, and can do nothing else.
+`tts-box host <manifest>` stands between a caller, the engine, the boxes and any declared `http` origins. The caller can send a message to a named process and can do nothing else. A strict process can answer the caller, ask a box it was handed, or call an `http` origin it was handed, and can do nothing else.
 
 ### 6.1 Start
 
-1. The host checks the manifest as section 5 says.
+1. The host checks the manifest and resolves every `http` secret header variable from its own environment as section 5 says.
 2. With a memory group, and at least one box, the host makes one trial. It starts a launcher as step 4 does, for the first box's folder and with the empty grant, whose program is `<node> -e 0`. If the trial does not exit with status 0, the host exits with status 2, and its line holds what the trial wrote on standard error.
 3. It starts `tts run` with the manifest's flags and each program file once, and spawns each process under its name. If `tts` refuses a program, the host passes the refusal on and exits with status 2.
 4. It starts each box, with its own three pipes, by one of two commands:
-   - With a memory group: `systemd-run --user --scope -q --collect -p MemoryMax=<memory> -p MemorySwapMax=0 -- tts-box run <host's process id> <folder> --memory=<memory> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs`.
+   - With a memory group: `systemd-run --user --scope -q --collect -p MemoryMax=<memory> -p MemorySwapMax=0 -p TasksMax=<tasks> -p CPUWeight=<cpuWeight> -- tts-box run <host's process id> <folder> --memory=<memory> --tasks=<tasks> --cpu-weight=<cpuWeight> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs`.
    - With an address-space limit: `tts-box run <host's process id> <folder> --address-space=<addressSpace> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs`.
 5. It serves the caller.
 
 No box is started unless every check passed and the engine took every program. With a memory group the engine is not started unless the trial passed, so a host that refuses has left no process behind.
 
-With the first command the user's systemd makes a scope for the box, which is a control group of its own, sets the two limits on it, and removes it when the box ends. `systemd-run` replaces itself with the launcher, so the launcher's parent is still the host. The launcher's check of `--memory` is what refuses a scope that came without its limit, as a systemd whose memory controller is off would make it.
+With the first command the user's systemd makes a scope for the box, which is a control group of its own, sets those limits on it, and removes it when the box ends. `systemd-run` replaces itself with the launcher, so the launcher's parent is still the host. The launcher's checks of `--memory`, `--tasks` and `--cpu-weight` are what refuse a scope that came without its limits, as a systemd whose controller is off would make it.
 
 The trial refuses a machine where no box can start in a memory group, and a limit under which Node cannot start. It is one launcher and one start of Node. Measured on 2026-11-18 on the hosted runner and not promised: the trial took 29 to 34 ms, and a host with three boxes had answered one ask of each after 118 ms in the middle run of 15, against 71 ms under an address-space limit.
 
@@ -437,9 +505,9 @@ Error codes, in the order a request is checked. The line limit and the JSON dept
 | `unknown_name` | `to` is not a process of the manifest. |
 | `too_large` | The line the host would send to the engine is longer than the line limit or nested deeper than the JSON depth limit. That line holds the envelope of section 6.3, which adds under 100 bytes and one level. |
 | `ended`, `mailbox_full`, `bad_reply`, `too_large` | The engine answered a line of this request with that error. The host passes it on with the caller's `id`. |
-| `bad_message` | The engine refused a line of this request, because it does not fit the process's message type: the caller's message, or an envelope that carries one of the host's own error names (section 6.4). The host passes it on with the caller's `id` and the engine's `at`. The message that the engine tests is the envelope of section 6.3, so the place of a misfit inside the caller's own message starts with `"msg"`. |
-| `bad_return` | The process returned something that is neither a reply nor an ask (section 6.3). |
-| `engine_gone` | The engine exited (section 6.5). |
+| `bad_message` | The engine refused a line of this request, because it does not fit the process's message type: the caller's message, or an envelope that carries one of the host's own error names (sections 6.4 and 6.5). The host passes it on with the caller's `id` and the engine's `at`. The message that the engine tests is the envelope of section 6.3, so the place of a misfit inside the caller's own message starts with `"msg"`. |
+| `bad_return` | The process returned something that is neither a reply, an ask nor an HTTP call (section 6.3). |
+| `engine_gone` | The engine exited (section 6.6). |
 
 A request gets at most one reply. It gets none while its process never returns, as in contract version 2.
 
@@ -452,17 +520,20 @@ Under the host, every message a process receives is an envelope, with its keys i
 | `{"from":"caller","msg":<value>}` | A caller sent `msg`. |
 | `{"from":"box","tag":<tag>,"ok":<value>}` | The ask with that tag was answered. |
 | `{"from":"box","tag":<tag>,"error":"<name>"}` | The ask with that tag failed (section 6.4). |
+| `{"from":"http","tag":<tag>,"ok":{"status":<status>,"headers":<headers>,"body":<body>}}` | The HTTP call with that tag received an HTTP response (section 6.5). |
+| `{"from":"http","tag":<tag>,"error":"<name>"}` | The HTTP call with that tag failed (section 6.5). |
 
-A caller's message always arrives inside a caller envelope, so a caller cannot pose as a box.
+A caller's message always arrives inside a caller envelope, so a caller cannot pose as a box or as `http`.
 
 Every envelope is a message of contract version 2. The engine tests it against the process's message type before `handle` runs, so a process under the host declares a message type that holds the envelopes it means to receive.
 
-The reply element of what `handle` returns must be one of two shapes:
+The reply element of what `handle` returns must be one of three shapes:
 
 | Shape | Meaning |
 |---|---|
 | `{ reply: <value> }` | An object whose one key is `reply`. The caller's request ends with that value. |
 | `{ ask: { box, fn, args, tag } }` | An object whose one key is `ask`, holding exactly those four keys. `box` and `fn` are strings and `args` is an array. `tag` is a number, or a string of at most 64 code units. |
+| `{ http: { origin, method, path, headers?, body?, json?, parse?, tag } }` | An object whose one key is `http`, holding `origin`, `method`, `path` and `tag`, and optionally `headers`, `body`, `json` and `parse`. `origin`, `method` and `path` are strings, and `method` is one of `"GET"`, `"HEAD"`, `"POST"`, `"PUT"`, `"PATCH"` and `"DELETE"`. `headers`, when present, is an array of `[name, value]` two-element string tuples (`[string, string][]`). `body` (a UTF-8 string) and `json` (any JSON value, serialized by the host with `Content-Type: application/json` unless `headers` already sets `Content-Type` ignoring ASCII case) are mutually exclusive and are both absent on `"GET"` and `"HEAD"`. `parse`, when present, is `"text"` (default) or `"json"`. `tag` is a number, or a string of at most 64 code units. |
 
 Anything else ends the caller's request with `bad_return`. A reply of `undefined` loses its key on the way out of the engine, so `{ reply: undefined }` is a `bad_return`. The new state is kept in every case, as in contract version 2.
 
@@ -500,7 +571,35 @@ A box that has ended stays ended until the host is started again. The host reads
 
 Nothing a box does delays a process that has no ask open on it. The host never waits on one box and never holds more than `waiting` asks for one.
 
-### 6.5 Order and ending
+### 6.5 A host-brokered HTTP call
+
+A caller's request stays open across `{ http: … }` calls just as across `{ ask: … }` calls. Neither the strict process nor any box ever sees the secret header values that the manifest's `http` entry injects from the host's environment.
+
+An `ok` envelope carries `{"status":<status>,"headers":<headers>,"body":<body>}`, where `<status>` is the integer HTTP status code, `<headers>` is an array of `[name, value]` string tuples (`[string, string][]`) with lower-cased header names in wire order (compatible with closed object types in contract version 2), and `<body>` is a UTF-8 `string` when `parse` is `"text"` or omitted, or the parsed JSON value when `parse` is `"json"`.
+
+For every `{ http: … }` return of section 6.3, the host checks the call in order and delivers one `http` envelope to `handle` (or ends the caller's request with `bad_message` when the process's message type refuses the host's own error envelope):
+
+| Name | When |
+|---|---|
+| `no_origin` | The process was not handed an `http` entry of that `origin` name. Nothing is sent on the network. |
+| `bad_path` | `path` does not begin with `/`, begins with `//`, holds `#`, `\r`, `\n`, `\0` or whitespace, or has a `.` or `..` path segment before `?` (preventing authority override and origin path traversal). |
+| `forbidden_header` | A caller-supplied `[name, value]` tuple of `headers` is not a valid HTTP header token/value, holds `\r`, `\n` or `\0`, names `host`, `content-length`, `transfer-encoding` or `connection` (ignoring ASCII case), or matches (ignoring ASCII case) a secret header key declared on the manifest's `http` entry. |
+| `http_busy` | That `http` entry already has `limits.waiting` calls open. |
+| `blocked_address` | DNS resolution failed, or any resolved IP address is forbidden by the post-DNS address policy below. The host checks every resolved address before opening a socket and connects directly to a checked IP address (with TLS SNI and the `Host` header set from the manifest's `origin`), preventing DNS-rebinding races. |
+| `timeout` | The HTTP exchange did not finish within `limits.deadline`. |
+| `too_large` | The response body is not valid UTF-8, or (when `parse` is `"json"`) exceeds `--json-depth`, or the engine line carrying the `ok` envelope would exceed `--line` or `--json-depth`. |
+| `network_error` | TCP connection, TLS verification, or HTTP framing failed. |
+| `bad_json` | `parse` was `"json"` and the UTF-8 response body is not valid JSON. |
+| `bad_answer` | The `ok` envelope did not fit the process's declared message type, and the engine refused it. |
+
+Post-DNS address policy:
+
+- **Always blocked (even when `allowPrivate` is `true`)**: link-local and cloud instance metadata addresses — `169.254.0.0/16` (`169.254.169.254` included), `fe80::/10`, `fd00:ec2::254`, unspecified (`0.0.0.0/8`, `::`), broadcast/multicast (`224.0.0.0/4`, `255.255.255.255`, `ff00::/8`), and their IPv4-mapped IPv6 forms (`::ffff:…`).
+- **Blocked unless `allowPrivate` is `true` on the manifest's `http` entry**: loopback (`127.0.0.0/8`, `::1`), RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), shared address space (`100.64.0.0/10`), IPv6 unique-local (`fc00::/7`), and their IPv4-mapped IPv6 forms.
+
+Redirects (`3xx` statuses) are never followed: a `3xx` response is delivered as an `ok` envelope with its `status`, lower-cased `headers` tuples and `body`, so a server cannot redirect a secret-bearing call to another origin or to a blocked address.
+
+### 6.6 Order and ending
 
 - Replies may come in any order. A caller matches each reply to its request by `id`.
 - A write to the caller may block, so a caller must keep reading.
@@ -509,7 +608,29 @@ Nothing a box does delays a process that has no ask open on it. The host never w
 - If the host is killed, the launcher's step 5 ends every box. One second after the host ends, by any cause, no box is left.
 - A box's memory group ends with the box. One second after the host ends, by any cause, no memory group of a box is left.
 
-## 7. A worked example
+## 7. The MCP server (`tts-box mcp`)
+
+`tts-box mcp <manifest>` exposes the strict processes of `<manifest>` over standard input and output as Model Context Protocol (MCP) tools using newline-delimited JSON-RPC 2.0 messages.
+
+Start:
+
+1. Performs steps 1 and 2 of section 6.1.
+2. Compiles every process's program and extracts the `caller` envelope member(s) (`{ from: "caller"; msg: <T> }`) from `handle`'s message type. If any process's message type has no `{ from: "caller"; msg: <T> }` member, `tts-box mcp` refuses with status 2 and starts nothing.
+3. Derives a closed JSON Schema (`additionalProperties: false` on every object; `anyOf` across multiple `caller` members; `$defs` and `$ref` for recursive types) from `<T>` for each process, then performs steps 3 and 4 of section 6.1 and serves JSON-RPC 2.0 lines on standard input and output.
+
+Requests and notifications:
+
+| Method | Behaviour |
+|---|---|
+| `initialize` | Replies `{ "jsonrpc": "2.0", "id": <id>, "result": { "protocolVersion": <v>, "capabilities": { "tools": {} }, "serverInfo": { "name": "tts-box", "version": "<40-char commit>" } } }`, where `<v>` echoes `params.protocolVersion` when it is `"2024-11-05"` or `"2025-03-26"` and is `"2024-11-05"` otherwise. |
+| `notifications/initialized` (or any notification with no `id`) | Writes no reply. |
+| `ping` | Replies `{ "jsonrpc": "2.0", "id": <id>, "result": {} }`. |
+| `tools/list` | Replies `{ "jsonrpc": "2.0", "id": <id>, "result": { "tools": [ { "name": "<process.name>", "inputSchema": <schema> }, … ] } }` in manifest order. |
+| `tools/call` | Requires `params.name` naming a process of `<manifest>` (unknown name gets JSON-RPC error `-32602`). Sends `params.arguments` (or `{}` when `arguments` is omitted) through the exact host pipeline of section 6 (`{"from":"caller","msg":<arguments>}`, including box `ask`s and brokered `http` calls). A `{ reply: <value> }` answers `{ "jsonrpc": "2.0", "id": <id>, "result": { "content": [{ "type": "text", "text": "<JSON of value>" }], "isError": false } }`. A request failure (`bad_message`, `ended`, `mailbox_full`, `bad_reply`, `bad_return`, `too_large`, `engine_gone`) answers `{ "jsonrpc": "2.0", "id": <id>, "result": { "content": [{ "type": "text", "text": "<JSON of error>" }], "isError": true } }`. |
+
+Malformed JSON gets JSON-RPC error `-32700`, an invalid JSON-RPC request object gets `-32600`, and an unknown method with an `id` gets `-32601`. Ending rules match section 6.6.
+
+## 8. A worked example
 
 `asker.ts` asks the box `plain` to double a number, and answers its caller with the envelope it gets back.
 
