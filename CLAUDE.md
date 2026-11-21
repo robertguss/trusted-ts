@@ -20,7 +20,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 
 ## Layout
 
-- `crates/tts-kernel/` holds the zero-cycle core shared by the compiler, engine, runtime, and box launcher: NaN-boxed `Value`, power-of-two `Buddy` allocator, process `Region` and `Image`, `Names`, `Object`/`Array` layouts, bytecode `Program`/`Op`, structural `MessageType`, `MAX_ID`, and the 64-bit `seccomp` BPF program builder, evaluator, and Kani formal proof harnesses (`#[cfg(kani)]`). It depends only on `libc`.
+- `crates/tts-kernel/` holds the zero-cycle core shared by the compiler, engine, runtime, and box launcher: NaN-boxed `Value`, power-of-two `Buddy` allocator, process `Region` and `Image`, `Names`, `Object`/`Array` layouts, bytecode `Program`/`Op`, structural `MessageType`, `MAX_ID`, and the 64-bit `seccomp` BPF program builder, evaluator, Verus unbounded allocator/memory/object proofs (`verus_kernel!`), and Kani formal proof harnesses (`#[cfg(kani)]`). It depends only on `libc`.
 - `src/compiler/` turns one TypeScript file into bytecode, or refuses it. `allow.rs` holds the language rules of section 2 of the contract and the nesting guard, and `message.rs` keeps the message type of `handle` and enforces section 2.8.
 - `src/engine/` runs bytecode inside one capped memory region per process and copies the state into a fresh region at the end of each turn. With `TTS_LOG_UNSUPPORTED` set, `interp.rs` logs each `unsupported` end's section 3.6 situation and function name to standard error.
 - `src/runtime/` serves the line protocol: it reads requests, takes turns between processes, checks each message against its type in `check.rs` before `handle` runs, and commits each turn before its reply is written.
@@ -56,6 +56,7 @@ npm test
 cargo atlas policy --policy .config/architecture.toml
 cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
 ./specs/node_modules/.bin/tsmodel check
+./scripts/verify-verus.sh
 cargo kani -p tts-kernel
 ```
 
