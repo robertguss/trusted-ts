@@ -8,6 +8,7 @@ mod protocol;
 mod sched;
 
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 
 use self::io::{Input, Line, Output};
 use self::mailbox::{Mailbox, Message};
@@ -83,8 +84,15 @@ pub struct Kind {
 }
 
 enum Slot {
-    Live(Box<Process>),
+    Free {
+        generation: u64,
+    },
+    Live {
+        generation: u64,
+        process: Box<Process>,
+    },
     Ended {
+        generation: u64,
         reason: End,
         cap: usize,
         handled: u64,
@@ -97,7 +105,8 @@ pub struct Runtime {
     kinds: Vec<Kind>,
     table: HashMap<Vec<u16>, usize>,
     slots: Vec<Slot>,
-    ready: VecDeque<usize>,
+    free: Vec<usize>,
+    ready: VecDeque<(usize, u64)>,
     releases: Releases,
     output: Output,
     live: usize,
@@ -113,6 +122,7 @@ pub fn serve(config: Config, kinds: Vec<Kind>, names: Names) -> ! {
         kinds,
         table: HashMap::new(),
         slots: Vec::new(),
+        free: Vec::new(),
         ready: VecDeque::new(),
         releases: Releases::default(),
         output: Output::default(),
@@ -130,8 +140,8 @@ pub fn serve(config: Config, kinds: Vec<Kind>, names: Names) -> ! {
             runtime.output.extend(reply);
         }
         runtime.releases.step();
-        if let Some(id) = runtime.ready.pop_front() {
-            runtime.turn(id);
+        if let Some((id, generation)) = runtime.ready.pop_front() {
+            runtime.turn(id, generation);
         }
     }
 }
@@ -151,6 +161,8 @@ impl Runtime {
             self.spawn(&request).map(|()| Some(done(id, "\"ok\":true")))
         } else if is(op, "send") {
             self.send(id, request)
+        } else if is(op, "stop") {
+            self.stop(&request).map(|()| Some(done(id, "\"ok\":true")))
         } else if is(op, "stats") {
             self.stats(&request)
                 .map(|stats| Some(done(id, &format!("\"stats\":{{{stats}}}"))))
@@ -179,7 +191,7 @@ impl Runtime {
         }
         let program = &self.kinds[kind].program;
         let start = &program.start;
-        let fits = self.slots.len() < self.config.names
+        let fits = self.table.len() < self.config.names
             && self.reserved.saturating_add(cap) <= self.config.total
             && OVERHEAD.saturating_add(start.bytes()) <= cap;
         let mut region = fits
@@ -203,8 +215,23 @@ impl Runtime {
             cap,
             queued: false,
         };
-        self.table.insert(name.clone(), self.slots.len());
-        self.slots.push(Slot::Live(Box::new(process)));
+        let (slot, generation) = match self.free.pop() {
+            Some(slot) => match self.slots[slot] {
+                Slot::Free { generation } => (slot, generation),
+                _ => unreachable!(),
+            },
+            None => (self.slots.len(), 0),
+        };
+        let entry = Slot::Live {
+            generation,
+            process: Box::new(process),
+        };
+        if slot == self.slots.len() {
+            self.slots.push(entry);
+        } else {
+            self.slots[slot] = entry;
+        }
+        self.table.insert(name.clone(), slot);
         self.live += 1;
         self.reserved += cap;
         Ok(())
@@ -217,7 +244,7 @@ impl Runtime {
         let slot = *self.table.get(to).ok_or("unknown_name")?;
         match &mut self.slots[slot] {
             Slot::Ended { reason, .. } => return Ok(Some(ended(id, *reason))),
-            Slot::Live(process) => {
+            Slot::Live { process, .. } => {
                 if !process.mailbox.put(
                     &mut process.machine.meter,
                     self.config.mailbox,
@@ -226,15 +253,63 @@ impl Runtime {
                     return Err("mailbox_full");
                 }
             }
+            Slot::Free { .. } => unreachable!(),
         }
         self.wake(slot);
         Ok(None)
     }
 
+    fn stop(&mut self, request: &Request) -> Result<(), &'static str> {
+        let Field::Is(name) = &request.name else {
+            return Err("bad_request");
+        };
+        let slot = self.table.remove(name).ok_or("unknown_name")?;
+        match mem::replace(&mut self.slots[slot], Slot::Free { generation: 0 }) {
+            Slot::Live {
+                generation,
+                process,
+            } => {
+                self.slots[slot] = Slot::Free {
+                    generation: generation.wrapping_add(1),
+                };
+                self.free.push(slot);
+                self.live -= 1;
+                self.reserved -= process.cap;
+                let Process {
+                    machine,
+                    phase,
+                    mailbox,
+                    current,
+                    ..
+                } = *process;
+                let waiting = matches!(phase, Phase::Running | Phase::Committing(_))
+                    .then_some(current)
+                    .into_iter()
+                    .chain(mailbox.ids());
+                self.output
+                    .extend(waiting.map(|req_id| ended(req_id, End::Stopped)));
+                self.releases.push(machine.region);
+                match phase {
+                    Phase::Committing(commit) => self.releases.push(commit.fresh),
+                    Phase::Releasing(release) => self.releases.push_release(release),
+                    _ => {}
+                }
+            }
+            Slot::Ended { generation, .. } => {
+                self.slots[slot] = Slot::Free {
+                    generation: generation.wrapping_add(1),
+                };
+                self.free.push(slot);
+            }
+            Slot::Free { .. } => unreachable!(),
+        }
+        Ok(())
+    }
+
     fn stats(&self, request: &Request) -> Result<String, &'static str> {
         let name = match &request.name {
             Field::Absent => {
-                let ended = self.slots.len() - self.live;
+                let ended = self.table.len() - self.live;
                 return Ok(format!(
                     "\"live\":{},\"ended\":{ended},\"reserved\":{}",
                     self.live, self.reserved
@@ -245,7 +320,7 @@ impl Runtime {
         };
         let (state, cap, used, queued, handled, reason) =
             match &self.slots[*self.table.get(name).ok_or("unknown_name")?] {
-                Slot::Live(process) => {
+                Slot::Live { process, .. } => {
                     let queued = process.mailbox.len();
                     (
                         process.status(),
@@ -260,6 +335,7 @@ impl Runtime {
                     reason,
                     cap,
                     handled,
+                    ..
                 } => (
                     "ended",
                     *cap,
@@ -268,6 +344,7 @@ impl Runtime {
                     *handled,
                     format!(",\"reason\":\"{}\"", reason.as_str()),
                 ),
+                Slot::Free { .. } => unreachable!(),
             };
         Ok(format!(
             "\"state\":\"{state}\",\"cap\":{cap},\"used\":{used},\"queued\":{queued},\"handled\":{handled}{reason}"

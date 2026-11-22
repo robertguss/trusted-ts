@@ -43,3 +43,11 @@
 {"id":43,"op":"send","to":"n","msg":{"kind":"say","text":7}}
 {"id":44,"op":"send","to":"n","msg":{"kind":"back","v":[[[[1]]],[[[2,"x"]]]]}}
 {"id":45,"op":"send","to":"n","msg":{"kind":"say","text":"hi"}}
+{"id":46,"op":"stop","name":123}
+{"id":47,"op":"stop","name":"nobody"}
+{"id":48,"op":"stop","name":"a"}
+{"id":49,"op":"stop","name":"a"}
+{"id":50,"op":"spawn","kind":"counter","name":"a"}
+{"id":51,"op":"send","to":"a","msg":{"kind":"get"}}
+{"id":52,"op":"stop","name":"n"}
+{"id":53,"op":"send","to":"n","msg":{"kind":"say","text":"gone"}}

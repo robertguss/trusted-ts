@@ -43,3 +43,11 @@
 {"id":43,"error":"bad_message","at":["text"]}
 {"id":44,"error":"bad_message","at":["v",1,0,0,1]}
 {"id":45,"reply":"heard hi (1)"}
+{"id":46,"error":"bad_request"}
+{"id":47,"error":"unknown_name"}
+{"id":48,"ok":true}
+{"id":49,"error":"unknown_name"}
+{"id":50,"ok":true}
+{"id":51,"reply":0}
+{"id":52,"ok":true}
+{"id":53,"error":"unknown_name"}

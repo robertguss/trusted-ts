@@ -13,9 +13,9 @@
     "src/bin/tts-box/host.rs#say": "187b985cb5f1",
     "src/bin/tts-box/peer.rs#Lines::pull": "5ee6a3397a65",
     "src/bin/tts-box/peer.rs#Writer::flush": "af2e1c912e6a",
-    "src/runtime/mod.rs#Runtime::send": "37d8e7064fe1",
-    "src/runtime/mod.rs#Runtime::spawn": "7d03134beb5c",
-    "src/runtime/mod.rs#serve": "2884b5425094",
+    "src/runtime/mod.rs#Runtime::send": "ffe4f069dfc6",
+    "src/runtime/mod.rs#Runtime::spawn": "ef5a46567172",
+    "src/runtime/mod.rs#serve": "9487e95b0eba",
     "src/runtime/sched.rs#Process::advance": "d89f6523d919"
   }
 }
