@@ -12,6 +12,7 @@ use super::http::{
 use super::install::programs;
 use super::json::{DEPTH, Json, Kind};
 use super::path::{beside, flag, links, real, settled};
+use super::supervise::RestartPolicy;
 use tts::runtime::Config;
 
 const FORBIDDEN_COMPONENTS: [&str; 5] = [".git", ".github", ".ssh", ".npmrc", "CLAUDE.md"];
@@ -41,17 +42,35 @@ const REPO_GUARDED: [&str; 8] = [
     "package-lock.json",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeerGrant {
+    Static(usize),
+    Pool(usize),
+}
+
 pub struct Process {
     pub name: String,
     pub program: PathBuf,
     pub boxes: Vec<usize>,
     pub http: Vec<usize>,
+    pub peers: Vec<PeerGrant>,
+}
+
+pub struct Pool {
+    pub name: String,
+    pub kind: String,
+    pub program: PathBuf,
+    pub cap: Option<u64>,
+    pub http: Vec<usize>,
+    pub peers: Vec<PeerGrant>,
 }
 
 pub struct Boxed {
     pub name: String,
     pub folder: PathBuf,
+    pub lockfile: String,
     pub flags: Vec<OsString>,
+    pub restart: Option<RestartPolicy>,
 }
 
 pub enum Bound {
@@ -67,6 +86,7 @@ pub struct Manifest {
     pub tts: PathBuf,
     pub flags: Vec<String>,
     pub processes: Vec<Process>,
+    pub pools: Vec<Pool>,
     pub boxes: Vec<Boxed>,
     pub http: Vec<HttpOrigin>,
     pub deadline: Duration,
@@ -328,6 +348,81 @@ fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>, String> {
     Ok(origins)
 }
 
+fn parse_restart(json: Option<&Json>, box_name: &str) -> Result<Option<RestartPolicy>, String> {
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    if json.text() == Some("never") {
+        return Ok(None);
+    }
+    let spec = object(
+        json,
+        &format!("box {box_name} restart"),
+        &[],
+        &["initialMs", "maxMs", "maxRestarts", "windowMs"],
+    )
+    .map_err(|_| format!("box {box_name}: restart must be \"never\" or a valid restart object"))?;
+    let initial_ms = count(spec.get("initialMs"), "restart.initialMs", 100)?;
+    let max_ms = count(spec.get("maxMs"), "restart.maxMs", 5000)?;
+    let max_restarts = count(spec.get("maxRestarts"), "restart.maxRestarts", 5)?;
+    let window_ms = count(spec.get("windowMs"), "restart.windowMs", 60_000)?;
+    if initial_ms > 60_000
+        || max_ms > 300_000
+        || max_restarts > 1000
+        || window_ms > 3_600_000
+        || initial_ms > max_ms
+    {
+        return Err(format!("box {box_name}: restart value out of range"));
+    }
+    Ok(Some(RestartPolicy {
+        initial_ms,
+        max_ms,
+        max_restarts: max_restarts as usize,
+        window: Duration::from_millis(window_ms),
+    }))
+}
+
+fn valid_actor_name(name: &str, label: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(':') {
+        return Err(format!(
+            "{label} {name:?} must be non-empty and hold no ':'"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_peer_grants(
+    raw_peers: &[String],
+    owner: &str,
+    process_names: &[String],
+    pool_names: &[String],
+) -> Result<Vec<PeerGrant>, String> {
+    let mut grants = Vec::with_capacity(raw_peers.len());
+    for entry in raw_peers {
+        let grant = if let Some(pool_name) = entry.strip_suffix(":*") {
+            let idx = pool_names
+                .iter()
+                .position(|n| n == pool_name)
+                .ok_or_else(|| format!("{owner} names no pool {pool_name}"))?;
+            PeerGrant::Pool(idx)
+        } else {
+            if entry.contains(':') {
+                return Err(format!("{owner} has invalid peer entry {entry}"));
+            }
+            let idx = process_names
+                .iter()
+                .position(|n| n == entry)
+                .ok_or_else(|| format!("{owner} names no peer process {entry}"))?;
+            PeerGrant::Static(idx)
+        };
+        if grants.contains(&grant) {
+            return Err(format!("{owner} lists peer {entry} twice"));
+        }
+        grants.push(grant);
+    }
+    Ok(grants)
+}
+
 pub fn read(file: &Path) -> Result<Manifest, String> {
     let file = real(file)?;
     let base = file.parent().unwrap();
@@ -335,7 +430,12 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
     let keys = ["processes", "boxes"];
-    let json = object(&json, "the manifest", &keys, &["flags", "http", "limits"])?;
+    let json = object(
+        &json,
+        "the manifest",
+        &keys,
+        &["flags", "pools", "http", "limits"],
+    )?;
 
     let flags = json
         .get("flags")
@@ -404,7 +504,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let mut paths = Vec::new();
     for found in listed {
         let keys = ["name", "folder", "lockfile", "grant"];
-        let found = object(found, "a box", &keys, &[])?;
+        let found = object(found, "a box", &keys, &["restart"])?;
         let name = text(found.get("name").unwrap(), "a box's name")?;
         let folder = real(&base.join(text(found.get("folder").unwrap(), "folder")?))?;
         let stamp = beside(&folder, ".stamp");
@@ -416,21 +516,31 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 "box {name}: its stamp differs from the approved lockfile"
             ));
         }
+        let restart = parse_restart(found.get("restart"), &name)?;
         let flags = granted(found.get("grant").unwrap(), base, &mut paths)?;
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
             name,
             folder,
+            lockfile: approved,
             flags,
+            restart,
         });
     }
     unique(boxes.iter().map(|held| &held.name), "boxes")?;
 
     let mut processes = Vec::new();
+    let mut process_peer_raw = Vec::new();
     let mut handed = Vec::new();
     for found in list(json.get("processes").unwrap(), "processes")? {
-        let found = object(found, "a process", &["name", "program", "boxes"], &["http"])?;
+        let found = object(
+            found,
+            "a process",
+            &["name", "program", "boxes"],
+            &["http", "peers"],
+        )?;
         let name = text(found.get("name").unwrap(), "a process's name")?;
+        valid_actor_name(&name, "process")?;
         let program = real(&base.join(text(found.get("program").unwrap(), "program")?))?;
         let mut held = Vec::new();
         for wanted in texts(found.get("boxes").unwrap(), "a process's boxes")? {
@@ -455,15 +565,94 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 granted_http.push(index);
             }
         }
+        let raw_peers = found
+            .get("peers")
+            .map_or(Ok(Vec::new()), |p| texts(p, "a process's peers"))?;
+        process_peer_raw.push(raw_peers);
         guarded.push(program.clone());
         processes.push(Process {
             name,
             program,
             boxes: held,
             http: granted_http,
+            peers: Vec::new(),
         });
     }
     unique(processes.iter().map(|process| &process.name), "processes")?;
+
+    let mut pools = Vec::new();
+    let mut pool_peer_raw = Vec::new();
+    if let Some(pools_json) = json.get("pools") {
+        for found in list(pools_json, "pools")? {
+            let found = object(
+                found,
+                "a pool",
+                &["name", "program"],
+                &["cap", "http", "peers"],
+            )?;
+            let name = text(found.get("name").unwrap(), "a pool's name")?;
+            valid_actor_name(&name, "pool")?;
+            if processes.iter().any(|p| p.name == name) {
+                return Err(format!("pool {name} shares a name with a process"));
+            }
+            let program = real(&base.join(text(found.get("program").unwrap(), "program")?))?;
+            let file_name = program.file_name().unwrap().to_string_lossy();
+            let kind = file_name
+                .strip_suffix(".ts")
+                .unwrap_or(&file_name)
+                .to_string();
+            let cap = match found.get("cap") {
+                Some(c) => Some(whole(c, "a pool's cap")?),
+                None => None,
+            };
+            let mut granted_http = Vec::new();
+            if let Some(http_list) = found.get("http") {
+                for wanted in texts(http_list, "a pool's http")? {
+                    let index = http
+                        .iter()
+                        .position(|origin| origin.name == wanted)
+                        .ok_or_else(|| format!("pool {name} names no http origin {wanted}"))?;
+                    if granted_http.contains(&index) {
+                        return Err(format!("pool {name} lists http origin {wanted} twice"));
+                    }
+                    granted_http.push(index);
+                }
+            }
+            let raw_peers = found
+                .get("peers")
+                .map_or(Ok(Vec::new()), |p| texts(p, "a pool's peers"))?;
+            pool_peer_raw.push(raw_peers);
+            guarded.push(program.clone());
+            pools.push(Pool {
+                name,
+                kind,
+                program,
+                cap,
+                http: granted_http,
+                peers: Vec::new(),
+            });
+        }
+    }
+    unique(pools.iter().map(|pool| &pool.name), "pools")?;
+
+    let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
+    let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
+    for (proc_def, raw) in processes.iter_mut().zip(process_peer_raw.iter()) {
+        proc_def.peers = parse_peer_grants(
+            raw,
+            &format!("process {}", proc_def.name),
+            &process_names,
+            &pool_names,
+        )?;
+    }
+    for (pool_def, raw) in pools.iter_mut().zip(pool_peer_raw.iter()) {
+        pool_def.peers = parse_peer_grants(
+            raw,
+            &format!("pool {}", pool_def.name),
+            &process_names,
+            &pool_names,
+        )?;
+    }
 
     let writes = paths.iter().filter(|(write, _)| *write);
     for (_, write) in writes {
@@ -492,6 +681,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         depth: config.json_depth,
         flags,
         processes,
+        pools,
         boxes,
         http,
         deadline: Duration::from_millis(deadline),
