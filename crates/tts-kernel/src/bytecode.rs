@@ -105,6 +105,8 @@ pub struct Function {
     pub params: u32,
     pub slots: u32,
     pub frame: u32,
+    pub file: u32,
+    pub spans: Vec<(u32, u32)>,
 }
 
 pub fn bound(function: &Function) -> usize {
@@ -120,6 +122,7 @@ pub struct Program {
     pub numbers: Vec<f64>,
     pub texts: Vec<Box<[u16]>>,
     pub shapes: Vec<Box<[u32]>>,
+    pub files: Vec<String>,
 }
 
 impl Program {

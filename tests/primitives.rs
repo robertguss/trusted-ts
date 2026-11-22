@@ -258,6 +258,8 @@ fn compiler_refuses_invalid_map_and_method_syntax_and_verifier_checks_new_opcode
             params: 2,
             slots: 2,
             frame: 5,
+            file: 0,
+            spans: Vec::new(),
         }],
         handle: 0,
         ..Program::default()

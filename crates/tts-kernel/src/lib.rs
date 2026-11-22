@@ -27,6 +27,7 @@ pub mod names;
 pub mod object;
 pub mod region;
 pub mod seccomp;
+pub mod seccomp_arch;
 pub mod value;
 
 pub const MAX_ID: f64 = 9_007_199_254_740_992.0;

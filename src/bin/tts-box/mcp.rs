@@ -1,10 +1,11 @@
 //! Model Context Protocol (`tts-box mcp`) schema derivation and JSON-RPC framing (`contract/boxes.md` §7).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use tts::compiler::compile;
+use tts::compiler::compile_file;
 use tts_kernel::message::{Literal, MessageType, Object, Type};
 use tts_kernel::names::Names;
 
@@ -212,6 +213,7 @@ fn render_type(
     }
 }
 
+#[cfg(test)]
 pub fn schema_for_source(source: &str, shown: &str) -> Result<String, String> {
     let mut names = Names::default();
     let program = compile(source, &mut names).map_err(|refusal| {
@@ -220,8 +222,23 @@ pub fn schema_for_source(source: &str, shown: &str) -> Result<String, String> {
             refusal.line, refusal.column, refusal.message
         )
     })?;
+    schema_for_program(&program, &names, shown)
+}
+
+pub fn schema_for_file(path: &Path) -> Result<String, String> {
+    let mut names = Names::default();
+    let shown = path.display().to_string();
+    let program = compile_file(path, &mut names)?;
+    schema_for_program(&program, &names, &shown)
+}
+
+fn schema_for_program(
+    program: &tts_kernel::bytecode::Program,
+    names: &Names,
+    shown: &str,
+) -> Result<String, String> {
     let mt = &program.message;
-    let caller_tys = extract_caller_members(mt, &names).ok_or_else(|| {
+    let caller_tys = extract_caller_members(mt, names).ok_or_else(|| {
         format!(r#"{shown}: message type has no {{ from: "caller"; msg: <T> }} member"#)
     })?;
 
@@ -240,7 +257,7 @@ pub fn schema_for_source(source: &str, shown: &str) -> Result<String, String> {
         let entries: Vec<String> = defs
             .iter()
             .map(|(&id, name)| {
-                let body = render_type(mt, &names, &defs, id, Some(id), None);
+                let body = render_type(mt, names, &defs, id, Some(id), None);
                 format!(r#""{name}":{body}"#)
             })
             .collect();
@@ -256,11 +273,11 @@ pub fn schema_for_source(source: &str, shown: &str) -> Result<String, String> {
             Some(tail) => format!(r#"{{"not":{{}},{tail}}}"#),
             None => r#"{"not":{}}"#.to_string(),
         },
-        [only] => render_type(mt, &names, &defs, *only, Some(*only), defs_tail.as_deref()),
+        [only] => render_type(mt, names, &defs, *only, Some(*only), defs_tail.as_deref()),
         many => {
             let parts: Vec<String> = many
                 .iter()
-                .map(|&id| render_type(mt, &names, &defs, id, None, None))
+                .map(|&id| render_type(mt, names, &defs, id, None, None))
                 .collect();
             match &defs_tail {
                 Some(tail) => format!(r#"{{"anyOf":[{}],{tail}}}"#, parts.join(",")),
@@ -278,10 +295,7 @@ pub fn build_tools_json(manifest: &Manifest) -> Result<String, String> {
         let schema = if let Some(existing) = cache.get(&process.program) {
             existing.clone()
         } else {
-            let shown = process.program.display().to_string();
-            let source =
-                fs::read_to_string(&process.program).map_err(|err| format!("{shown}: {err}"))?;
-            let built = schema_for_source(&source, &shown)?;
+            let built = schema_for_file(&process.program)?;
             cache.insert(process.program.clone(), built.clone());
             built
         };

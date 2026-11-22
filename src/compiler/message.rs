@@ -11,6 +11,12 @@ use super::allow::{self, Allowed, refuse};
 use tts_kernel::message::{Field, Literal, Member, MessageType, Object, TagKey, Type};
 use tts_kernel::names::Names;
 
+#[derive(Clone, Copy)]
+pub enum AliasEntry<'a> {
+    Defined { module: usize, ty: &'a TSType<'a> },
+    Duplicate,
+}
+
 struct Prop<'a> {
     name: &'a str,
     optional: bool,
@@ -24,18 +30,19 @@ enum MemberInfo<'a> {
     Object(Vec<Prop<'a>>),
 }
 
-struct Builder<'a, 'n> {
-    source: &'a str,
-    aliases: &'a HashMap<&'a str, Option<&'a TSType<'a>>>,
+struct Builder<'a, 's, 'n> {
+    sources: &'s [&'a str],
+    aliases: &'s [HashMap<&'a str, AliasEntry<'a>>],
     names: &'n mut Names,
     types: Vec<Type>,
-    ready: HashMap<usize, u32>,
+    ready: HashMap<(usize, usize), u32>,
 }
 
 pub fn build<'a>(
-    source: &'a str,
+    sources: &[&'a str],
+    entry_mod: usize,
     handle: &'a Function<'a>,
-    aliases: &'a HashMap<&'a str, Option<&'a TSType<'a>>>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
     names: &mut Names,
 ) -> Allowed<MessageType> {
     let Some(parameter) = handle.params.items.get(1) else {
@@ -55,13 +62,13 @@ pub fn build<'a>(
         );
     };
     let mut builder = Builder {
-        source,
+        sources,
         aliases,
         names,
         types: Vec::new(),
         ready: HashMap::new(),
     };
-    let root = builder.prepare(&annotation.type_annotation, 0)?;
+    let root = builder.prepare(entry_mod, &annotation.type_annotation, 0)?;
     Ok(MessageType {
         root,
         types: builder.types,
@@ -150,41 +157,46 @@ fn apart(left: &MemberInfo, right: &MemberInfo) -> bool {
     }
 }
 
-impl<'a> Builder<'a, '_> {
+impl<'a> Builder<'a, '_, '_> {
     fn reserve(&mut self) -> u32 {
         let id = self.types.len() as u32;
         self.types.push(Type::Undefined);
         id
     }
 
-    fn unwrap_key(&self, mut ty: &'a TSType<'a>) -> &'a TSType<'a> {
+    fn unwrap_key(&self, mut mod_id: usize, mut ty: &'a TSType<'a>) -> (usize, &'a TSType<'a>) {
         let mut seen = HashSet::new();
         loop {
             match ty {
                 TSType::TSParenthesizedType(inner) => ty = &inner.type_annotation,
-                TSType::TSTypeReference(reference) => {
+                TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
                     if let TSTypeName::IdentifierReference(id) = &reference.type_name {
                         let name = id.name.as_str();
-                        if seen.insert(name)
-                            && let Some(Some(target)) = self.aliases.get(name)
+                        if seen.insert((mod_id, name))
+                            && let Some(AliasEntry::Defined {
+                                module: next_mod,
+                                ty: target,
+                            }) = self.aliases[mod_id].get(name)
                         {
+                            mod_id = *next_mod;
                             ty = target;
                             continue;
                         }
                     }
-                    return ty;
+                    return (mod_id, ty);
                 }
-                _ => return ty,
+                _ => return (mod_id, ty),
             }
         }
     }
 
     fn flatten(
         &self,
+        mod_id: usize,
         ty: &'a TSType<'a>,
-        seen: &mut HashSet<&'a str>,
-        path: &mut Vec<&'a str>,
-        out: &mut Vec<&'a TSType<'a>>,
+        seen: &mut HashSet<(usize, &'a str)>,
+        path: &mut Vec<(usize, &'a str)>,
+        out: &mut Vec<(usize, &'a TSType<'a>)>,
         depth: usize,
     ) -> Allowed<()> {
         if depth > allow::MAX_NESTING {
@@ -192,46 +204,63 @@ impl<'a> Builder<'a, '_> {
         }
         match ty {
             TSType::TSParenthesizedType(inner) => {
-                self.flatten(&inner.type_annotation, seen, path, out, depth + 1)
+                self.flatten(mod_id, &inner.type_annotation, seen, path, out, depth + 1)
             }
             TSType::TSUnionType(union) => {
                 for member in &union.types {
-                    self.flatten(member, seen, path, out, depth + 1)?;
+                    self.flatten(mod_id, member, seen, path, out, depth + 1)?;
                 }
                 Ok(())
             }
             TSType::TSTypeReference(reference) => {
+                if reference.type_arguments.is_some() {
+                    return refuse(
+                        reference.span,
+                        "Map and generic types are not allowed in a message type",
+                    );
+                }
                 let TSTypeName::IdentifierReference(id) = &reference.type_name else {
                     return refuse(reference.span, "this type reference is not allowed");
                 };
                 let name = id.name.as_str();
-                if path.contains(&name) {
-                    return refuse(reference.span, format!("the type {name} stands for itself"));
-                }
-                if !seen.insert(name) {
-                    return Ok(());
-                }
-                let Some(entry) = self.aliases.get(name) else {
+                let Some(entry) = self.aliases[mod_id].get(name) else {
                     return refuse(id.span, format!("the type {name} is not a declared alias"));
                 };
-                let Some(target) = entry else {
+                let AliasEntry::Defined {
+                    module: target_mod,
+                    ty: target,
+                } = *entry
+                else {
                     return refuse(id.span, format!("the type {name} is declared twice"));
                 };
-                path.push(name);
-                let result = self.flatten(target, seen, path, out, depth + 1);
+                let key = (target_mod, name);
+                if path.contains(&key) {
+                    return refuse(reference.span, format!("the type {name} stands for itself"));
+                }
+                if !seen.insert(key) {
+                    return Ok(());
+                }
+                path.push(key);
+                let result = self.flatten(target_mod, target, seen, path, out, depth + 1);
                 path.pop();
                 result
             }
             other => {
-                out.push(other);
+                out.push((mod_id, other));
                 Ok(())
             }
         }
     }
 
-    fn literals_of(&self, ty: &'a TSType<'a>, depth: usize) -> Allowed<Option<Vec<Literal>>> {
+    fn literals_of(
+        &self,
+        mod_id: usize,
+        ty: &'a TSType<'a>,
+        depth: usize,
+    ) -> Allowed<Option<Vec<Literal>>> {
         let mut flat = Vec::new();
         self.flatten(
+            mod_id,
             ty,
             &mut HashSet::new(),
             &mut Vec::new(),
@@ -239,7 +268,7 @@ impl<'a> Builder<'a, '_> {
             depth + 1,
         )?;
         let mut values = Vec::new();
-        for member in flat {
+        for (_, member) in flat {
             match member {
                 TSType::TSLiteralType(literal) => values.push(literal_of(&literal.literal)?),
                 TSType::TSNullKeyword(_) => values.push(Literal::Null),
@@ -253,7 +282,12 @@ impl<'a> Builder<'a, '_> {
         Ok(Some(values))
     }
 
-    fn member_info(&self, ty: &'a TSType<'a>, depth: usize) -> Allowed<MemberInfo<'a>> {
+    fn member_info(
+        &self,
+        mod_id: usize,
+        ty: &'a TSType<'a>,
+        depth: usize,
+    ) -> Allowed<MemberInfo<'a>> {
         match ty {
             TSType::TSNumberKeyword(_)
             | TSType::TSStringKeyword(_)
@@ -270,7 +304,7 @@ impl<'a> Builder<'a, '_> {
                     let literals = if optional {
                         None
                     } else {
-                        self.literals_of(field_ty, depth + 1)?
+                        self.literals_of(mod_id, field_ty, depth + 1)?
                     };
                     props.push(Prop {
                         name,
@@ -284,7 +318,7 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
-    fn build_single(&mut self, ty: &'a TSType<'a>, depth: usize) -> Allowed<Type> {
+    fn build_single(&mut self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) -> Allowed<Type> {
         Ok(match ty {
             TSType::TSNumberKeyword(_) => Type::Number,
             TSType::TSStringKeyword(_) => Type::String,
@@ -293,7 +327,7 @@ impl<'a> Builder<'a, '_> {
             TSType::TSUndefinedKeyword(_) => Type::Undefined,
             TSType::TSLiteralType(literal) => Type::Literal(literal_of(&literal.literal)?),
             TSType::TSArrayType(array) => {
-                Type::Array(self.prepare(&array.element_type, depth + 1)?)
+                Type::Array(self.prepare(mod_id, &array.element_type, depth + 1)?)
             }
             TSType::TSTupleType(tuple) => {
                 let mut elements = Vec::with_capacity(tuple.element_types.len());
@@ -307,7 +341,9 @@ impl<'a> Builder<'a, '_> {
                                 "only plain elements are allowed in a tuple type",
                             );
                         }
-                        plain => elements.push(self.prepare(plain.to_ts_type(), depth + 1)?),
+                        plain => {
+                            elements.push(self.prepare(mod_id, plain.to_ts_type(), depth + 1)?)
+                        }
                     }
                 }
                 Type::Tuple(elements.into_boxed_slice())
@@ -319,7 +355,7 @@ impl<'a> Builder<'a, '_> {
                 let mut required = 0;
                 for (index, (name, optional, field_ty)) in raw.into_iter().enumerate() {
                     let key = self.names.intern_str(name);
-                    let ty = self.prepare(field_ty, depth + 1)?;
+                    let ty = self.prepare(mod_id, field_ty, depth + 1)?;
                     if !optional {
                         required += 1;
                     }
@@ -337,18 +373,26 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
-    fn prepare(&mut self, ty: &'a TSType<'a>, depth: usize) -> Allowed<u32> {
+    fn prepare(&mut self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) -> Allowed<u32> {
         if depth > allow::MAX_NESTING {
             return allow::too_deep(ty.span().start as usize);
         }
-        let key = self.unwrap_key(ty) as *const TSType<'a> as usize;
+        let (unwrapped_mod, unwrapped_ty) = self.unwrap_key(mod_id, ty);
+        let key = (unwrapped_mod, unwrapped_ty as *const TSType<'a> as usize);
         if let Some(&id) = self.ready.get(&key) {
             return Ok(id);
         }
         let mut list = Vec::new();
-        self.flatten(ty, &mut HashSet::new(), &mut Vec::new(), &mut list, depth)?;
-        if let [only] = list.as_slice() {
-            let only_key = *only as *const TSType<'a> as usize;
+        self.flatten(
+            mod_id,
+            ty,
+            &mut HashSet::new(),
+            &mut Vec::new(),
+            &mut list,
+            depth,
+        )?;
+        if let [(only_mod, only)] = list.as_slice() {
+            let only_key = (*only_mod, *only as *const TSType<'a> as usize);
             if let Some(&id) = self.ready.get(&only_key) {
                 self.ready.insert(key, id);
                 return Ok(id);
@@ -356,23 +400,25 @@ impl<'a> Builder<'a, '_> {
             let id = self.reserve();
             self.ready.insert(key, id);
             self.ready.insert(only_key, id);
-            let built = self.build_single(only, depth + 1)?;
+            let built = self.build_single(*only_mod, only, depth + 1)?;
             self.types[id as usize] = built;
             return Ok(id);
         }
         let mut infos = Vec::with_capacity(list.len());
-        for &member in &list {
-            infos.push(self.member_info(member, depth + 1)?);
+        for &(m_id, member) in &list {
+            infos.push(self.member_info(m_id, member, depth + 1)?);
         }
         for i in 0..infos.len() {
             for j in (i + 1)..infos.len() {
                 if !apart(&infos[i], &infos[j]) {
+                    let (mi, ti) = list[i];
+                    let (mj, tj) = list[j];
                     return refuse(
                         ty.span(),
                         format!(
                             "union members {} and {} cannot be told apart",
-                            describe(self.source, list[i]),
-                            describe(self.source, list[j])
+                            describe(self.sources[mi], ti),
+                            describe(self.sources[mj], tj)
                         ),
                     );
                 }
@@ -381,7 +427,7 @@ impl<'a> Builder<'a, '_> {
         let id = self.reserve();
         self.ready.insert(key, id);
         let mut members = Vec::with_capacity(list.len());
-        for (i, &member) in list.iter().enumerate() {
+        for (i, &(m_id, member)) in list.iter().enumerate() {
             let mut tags = Vec::new();
             if let MemberInfo::Object(props) = &infos[i] {
                 for (field, prop) in props.iter().enumerate() {
@@ -402,7 +448,7 @@ impl<'a> Builder<'a, '_> {
                     }
                 }
             }
-            let member_ty = self.prepare(member, depth + 1)?;
+            let member_ty = self.prepare(m_id, member, depth + 1)?;
             members.push(Member {
                 ty: member_ty,
                 tags: tags.into_boxed_slice(),

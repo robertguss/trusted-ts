@@ -88,3 +88,56 @@ pub fn stamp_matches(folder: &Path, approved: &str) -> bool {
         .ok()
         .is_some_and(|text| text.strip_suffix('\n') == Some(approved))
 }
+
+pub const STDERR_RING_CAP: usize = 4096;
+
+pub struct StderrRing {
+    buf: Box<[u8; STDERR_RING_CAP]>,
+    start: usize,
+    len: usize,
+}
+
+impl Default for StderrRing {
+    fn default() -> Self {
+        StderrRing {
+            buf: Box::new([0; STDERR_RING_CAP]),
+            start: 0,
+            len: 0,
+        }
+    }
+}
+
+impl StderrRing {
+    pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= STDERR_RING_CAP {
+            let tail = &bytes[bytes.len() - STDERR_RING_CAP..];
+            self.buf.copy_from_slice(tail);
+            self.start = 0;
+            self.len = STDERR_RING_CAP;
+            return;
+        }
+        for &b in bytes {
+            if self.len < STDERR_RING_CAP {
+                let write_at = (self.start + self.len) % STDERR_RING_CAP;
+                self.buf[write_at] = b;
+                self.len += 1;
+            } else {
+                self.buf[self.start] = b;
+                self.start = (self.start + 1) % STDERR_RING_CAP;
+            }
+        }
+    }
+
+    pub fn take_bytes(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        for i in 0..self.len {
+            out.push(self.buf[(self.start + i) % STDERR_RING_CAP]);
+        }
+        self.start = 0;
+        self.len = 0;
+        out
+    }
+}

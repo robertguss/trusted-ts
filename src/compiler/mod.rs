@@ -1,12 +1,14 @@
 mod allow;
+mod bundle;
 mod emit;
 pub mod message;
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    self, BindingPattern, Declaration, Expression, Function, Statement, TSType,
+    BindingPattern, Declaration, Expression, Function, Statement, TSTypeAliasDeclaration,
     VariableDeclarationKind,
 };
 use oxc_parser::Parser;
@@ -18,7 +20,9 @@ use tts_kernel::names::Names;
 use tts_kernel::value::Value;
 
 use self::allow::{Allowed, Refused, refuse};
+use self::bundle::{Module, format_refused, line_col, load_graph};
 use self::emit::Context;
+use self::message::AliasEntry;
 
 #[derive(Debug)]
 pub struct Refusal {
@@ -28,28 +32,50 @@ pub struct Refusal {
 }
 
 pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
-    parse(source, names).map_err(|refused| {
-        let before = &source[..refused.at as usize];
-        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    parse_in_memory(source, names).map_err(|refused| {
+        let (line, col) = line_col(source, refused.at);
         Refusal {
-            line: before.matches('\n').count() + 1,
-            column: before[line_start..].encode_utf16().count() + 1,
+            line: line as usize,
+            column: col as usize,
             message: refused.what,
         }
     })
 }
 
-fn parse(source: &str, names: &mut Names) -> Allowed<Program> {
+pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
+    let allocator = Allocator::default();
+    let modules = load_graph(path, &allocator)?;
+    translate_modules(&modules, names)
+}
+
+fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
     allow::nesting(source)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
-    match parsed.diagnostics.errors().next() {
-        Some(error) => Err(Refused {
+    if let Some(error) = parsed.diagnostics.errors().next() {
+        return Err(Refused {
             at: error.labels.first().map_or(0, |label| label.offset()),
             what: error.message.to_string(),
-        }),
-        None => translate(source, &parsed.program, names),
+        });
     }
+    for stmt in &parsed.program.body {
+        if let Statement::ImportDeclaration(imp) = stmt {
+            return refuse(
+                imp.span,
+                "a top-level statement that is not allowed: ImportDeclaration (compile_file is required for imports)",
+            );
+        }
+    }
+    let module = Module {
+        shown: "<input>".to_string(),
+        source,
+        program: parsed.program,
+        imports: Vec::new(),
+        is_entry: true,
+    };
+    let mut single_err: Option<Refused> = None;
+    translate_modules_with_err(std::slice::from_ref(&module), names, &mut single_err)
+        .map_err(|msg| single_err.unwrap_or(Refused { at: 0, what: msg }))
 }
 
 fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, bool)> {
@@ -63,117 +89,307 @@ fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, b
     }
 }
 
-fn translate<'a>(
-    source: &'a str,
-    program: &'a ast::Program<'a>,
-    names: &mut Names,
-) -> Allowed<Program> {
-    let first = program.hashbang.as_ref().map(|hashbang| hashbang.span);
-    if let Some(span) = first.or(program.directives.first().map(|directive| directive.span)) {
-        return refuse(
-            span,
-            "a top-level statement that is not allowed: directive or hashbang",
-        );
+fn top_type_alias<'a>(
+    statement: &'a Statement<'a>,
+    allow_exported: bool,
+) -> Option<(&'a TSTypeAliasDeclaration<'a>, bool)> {
+    match statement {
+        Statement::TSTypeAliasDeclaration(alias) => Some((alias, false)),
+        Statement::ExportDeclaration(export) if allow_exported => match &export.declaration {
+            Declaration::TSTypeAliasDeclaration(alias) => Some((alias, true)),
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+fn translate_modules<'a>(modules: &'a [Module<'a>], names: &mut Names) -> Result<Program, String> {
+    let mut ignored = None;
+    translate_modules_with_err(modules, names, &mut ignored)
+}
+
+fn translate_modules_with_err<'a>(
+    modules: &'a [Module<'a>],
+    names: &mut Names,
+    raw_out: &mut Option<Refused>,
+) -> Result<Program, String> {
+    let fail = |mod_idx: usize, r: Refused, raw: &mut Option<Refused>| -> String {
+        let msg = format_refused(
+            &modules[mod_idx].shown,
+            modules[mod_idx].source,
+            Refused {
+                at: r.at,
+                what: r.what.clone(),
+            },
+        );
+        *raw = Some(r);
+        msg
+    };
+
+    let n_mods = modules.len();
+    let entry_idx = n_mods - 1;
+    let sources: Vec<&'a str> = modules.iter().map(|m| m.source).collect();
+    let program = Program {
+        files: modules.iter().map(|m| m.shown.clone()).collect(),
+        ..Program::default()
+    };
+
     let mut context = Context {
         functions: HashMap::new(),
         arity: Vec::new(),
         aliases: HashSet::new(),
         names,
-        program: Program::default(),
+        program,
         numbers: HashMap::new(),
         texts: HashMap::new(),
         shapes: HashMap::new(),
+        source: "",
+        file_id: 0,
     };
-    let mut alias_defs: HashMap<&str, Option<&TSType>> = HashMap::new();
-    for statement in &program.body {
-        if let Some((function, _)) = top_function(statement) {
-            let name = function.id.as_ref().map_or("", |id| id.name.as_str());
-            let entry = (
-                context.arity.len() as u32,
-                function.params.items.len() as u32,
-            );
-            context.functions.entry(name).or_insert(entry);
-            context.arity.push(entry.1);
-        } else if let Statement::TSTypeAliasDeclaration(alias) = statement {
-            let name = alias.id.name.as_str();
-            context.aliases.insert(name);
-            alias_defs
-                .entry(name)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(&alias.type_annotation));
+
+    let mut exported_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
+    let mut exported_types: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
+    let mut local_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
+    let mut local_types: Vec<HashSet<&'a str>> = vec![HashSet::new(); n_mods];
+    let mut alias_maps: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
+
+    // Pass 1: Resolve imports, register function signatures & type aliases in topological order.
+    for (m_idx, module) in modules.iter().enumerate() {
+        let ast_prog = &module.program;
+        let first = ast_prog.hashbang.as_ref().map(|h| h.span);
+        if let Some(span) = first.or(ast_prog.directives.first().map(|d| d.span)) {
+            return Err(fail(
+                m_idx,
+                Refused {
+                    at: span.start,
+                    what: "a top-level statement that is not allowed: directive or hashbang"
+                        .to_string(),
+                },
+                raw_out,
+            ));
+        }
+
+        let mut seen_import_locals = HashSet::new();
+        for imp in &module.imports {
+            if imp.local == "undefined"
+                || imp.local == "start"
+                || (module.is_entry && imp.local == "handle")
+            {
+                return Err(fail(
+                    m_idx,
+                    Refused {
+                        at: imp.local_span.start,
+                        what: format!("may not import under the reserved name {}", imp.local),
+                    },
+                    raw_out,
+                ));
+            }
+            if !seen_import_locals.insert(imp.local) {
+                return Err(fail(
+                    m_idx,
+                    Refused {
+                        at: imp.local_span.start,
+                        what: format!("the imported name {} is declared twice", imp.local),
+                    },
+                    raw_out,
+                ));
+            }
+            let found_fn = (!imp.type_only)
+                .then(|| exported_fns[imp.target_module].get(imp.imported).copied())
+                .flatten();
+            let found_ty = exported_types[imp.target_module].get(imp.imported).copied();
+            if found_fn.is_none() && found_ty.is_none() {
+                return Err(fail(
+                    m_idx,
+                    Refused {
+                        at: imp.local_span.start,
+                        what: format!(
+                            "module {} does not export {}",
+                            modules[imp.target_module].shown, imp.imported
+                        ),
+                    },
+                    raw_out,
+                ));
+            }
+            if let Some(fn_entry) = found_fn {
+                local_fns[m_idx].insert(imp.local, fn_entry);
+            }
+            if let Some(ty_entry) = found_ty {
+                local_types[m_idx].insert(imp.local);
+                alias_maps[m_idx].insert(imp.local, ty_entry);
+            }
+        }
+
+        for statement in &ast_prog.body {
+            if let Some((function, is_exported)) = top_function(statement) {
+                let name = function.id.as_ref().map_or("", |id| id.name.as_str());
+                if seen_import_locals.contains(name) {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: function.span.start,
+                            what: format!("the function {name} is declared twice"),
+                        },
+                        raw_out,
+                    ));
+                }
+                let entry = (
+                    context.arity.len() as u32,
+                    function.params.items.len() as u32,
+                );
+                local_fns[m_idx].entry(name).or_insert(entry);
+                context.arity.push(entry.1);
+                if !module.is_entry && is_exported {
+                    exported_fns[m_idx].entry(name).or_insert(entry);
+                }
+            } else if let Some((alias, is_exported)) = top_type_alias(statement, !module.is_entry) {
+                let name = alias.id.name.as_str();
+                local_types[m_idx].insert(name);
+                let next_entry =
+                    if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
+                        AliasEntry::Duplicate
+                    } else {
+                        AliasEntry::Defined {
+                            module: m_idx,
+                            ty: &alias.type_annotation,
+                        }
+                    };
+                alias_maps[m_idx].insert(name, next_entry);
+                if !module.is_entry && is_exported {
+                    exported_types[m_idx].insert(name, next_entry);
+                }
+            }
         }
     }
+
+    // Pass 2: Check type aliases, emit functions, and compile entry `start` + `handle`.
     let mut start = false;
     let mut handle: Option<&Function> = None;
-    for statement in &program.body {
-        if let Some((function, exported)) = top_function(statement) {
-            let name = function.id.as_ref().map_or("", |id| id.name.as_str());
-            let index = context.program.functions.len() as u32;
-            if name == "undefined" || name == "start" || exported != (name == "handle") {
-                return refuse(
-                    function.span,
-                    format!("a function may not be named {name} here; only handle is exported"),
-                );
+    for (m_idx, module) in modules.iter().enumerate() {
+        context.functions = local_fns[m_idx].clone();
+        context.aliases = local_types[m_idx].clone();
+        context.source = module.source;
+        context.file_id = m_idx as u32;
+
+        for statement in &module.program.body {
+            if matches!(statement, Statement::ImportDeclaration(_)) {
+                continue;
             }
-            if context
-                .functions
-                .get(name)
-                .is_some_and(|entry| entry.0 != index)
-            {
-                return refuse(
-                    function.span,
-                    format!("the function {name} is declared twice"),
-                );
-            }
-            let compiled = emit::function(&mut context, function)?;
-            context.program.functions.push(compiled);
-            if exported {
-                context.program.handle = index;
-                handle = Some(function);
-            }
-            continue;
-        }
-        match statement {
-            Statement::TSTypeAliasDeclaration(alias)
-                if alias.type_parameters.is_none() && !alias.declare =>
-            {
-                allow::type_of(&alias.type_annotation, &context.aliases)?;
-            }
-            Statement::ExportDeclaration(export) => {
-                let initialiser = starting_state(&export.declaration, &context.aliases)?;
-                if start {
-                    return refuse(export.span, "start is exported twice");
+            if let Some((function, exported)) = top_function(statement) {
+                let name = function.id.as_ref().map_or("", |id| id.name.as_str());
+                let index = context.program.functions.len() as u32;
+                let bad_name = name == "undefined"
+                    || name == "start"
+                    || (module.is_entry && exported != (name == "handle"));
+                if bad_name {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: function.span.start,
+                            what: format!(
+                                "a function may not be named {name} here; only handle is exported"
+                            ),
+                        },
+                        raw_out,
+                    ));
                 }
-                let root = constant(
-                    initialiser,
-                    &mut context.program.start,
-                    context.names,
-                    &context.aliases,
-                )?;
-                context.program.start.seal(root);
-                start = true;
+                if context
+                    .functions
+                    .get(name)
+                    .is_some_and(|entry| entry.0 != index)
+                {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: function.span.start,
+                            what: format!("the function {name} is declared twice"),
+                        },
+                        raw_out,
+                    ));
+                }
+                let compiled =
+                    emit::function(&mut context, function).map_err(|r| fail(m_idx, r, raw_out))?;
+                context.program.functions.push(compiled);
+                if module.is_entry && exported {
+                    context.program.handle = index;
+                    handle = Some(function);
+                }
+                continue;
             }
-            other => {
-                return refuse(
-                    other.span(),
-                    format!(
-                        "a top-level statement that is not allowed: {}",
-                        allow::kind(other)
-                    ),
-                );
+            if let Some((alias, _)) = top_type_alias(statement, !module.is_entry)
+                && alias.type_parameters.is_none()
+                && !alias.declare
+            {
+                allow::type_of(&alias.type_annotation, &context.aliases)
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                continue;
+            }
+            match statement {
+                Statement::ExportDeclaration(export) if module.is_entry => {
+                    let initialiser = starting_state(&export.declaration, &context.aliases)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    if start {
+                        return Err(fail(
+                            m_idx,
+                            Refused {
+                                at: export.span.start,
+                                what: "start is exported twice".to_string(),
+                            },
+                            raw_out,
+                        ));
+                    }
+                    let root = constant(
+                        initialiser,
+                        &mut context.program.start,
+                        context.names,
+                        &context.aliases,
+                    )
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                    context.program.start.seal(root);
+                    start = true;
+                }
+                other => {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: other.span().start,
+                            what: format!(
+                                "a top-level statement that is not allowed: {}",
+                                allow::kind(other)
+                            ),
+                        },
+                        raw_out,
+                    ));
+                }
             }
         }
     }
+
     match (start, handle) {
         (true, Some(handle)) => {
-            context.program.message = message::build(source, handle, &alias_defs, context.names)?;
+            context.program.message =
+                message::build(&sources, entry_idx, handle, &alias_maps, context.names)
+                    .map_err(|r| fail(entry_idx, r, raw_out))?;
             debug_assert!(context.program.verify_stack_safety());
             debug_assert!(context.program.message.is_well_formed());
             Ok(context.program)
         }
-        (false, _) => refuse(Span::default(), "missing export: start"),
-        (_, None) => refuse(Span::default(), "missing export: handle"),
+        (false, _) => Err(fail(
+            entry_idx,
+            Refused {
+                at: Span::default().start,
+                what: "missing export: start".to_string(),
+            },
+            raw_out,
+        )),
+        (_, None) => Err(fail(
+            entry_idx,
+            Refused {
+                at: Span::default().start,
+                what: "missing export: handle".to_string(),
+            },
+            raw_out,
+        )),
     }
 }
 
