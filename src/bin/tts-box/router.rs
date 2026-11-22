@@ -13,6 +13,7 @@ pub type FrameId = u64;
 pub enum Origin {
     Caller(u64),
     Listen { conn_id: u64 },
+    Recovered,
     Peer { parent: FrameId, tag: String },
 }
 
@@ -20,6 +21,7 @@ pub struct Frame {
     pub origin: Origin,
     pub actor: ActorId,
     pub depth: u8,
+    pub workflow_id: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +122,30 @@ impl Router {
         }
     }
 
+    pub fn actor_kind_and_cap(&self, manifest: &Manifest, actor: ActorId) -> (String, Option<u64>) {
+        match self.actors[actor].kind {
+            ActorKind::Static(idx) => {
+                let file = manifest.processes[idx]
+                    .program
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy();
+                let kind = file.strip_suffix(".ts").unwrap_or(&file).to_string();
+                (kind, None)
+            }
+            ActorKind::Pool(idx) => {
+                let pool = &manifest.pools[idx];
+                (pool.kind.clone(), pool.cap)
+            }
+        }
+    }
+
+    pub fn actor_has_other_frames(&self, actor: ActorId, except: FrameId) -> bool {
+        self.frames
+            .iter()
+            .any(|(&id, f)| id != except && f.actor == actor)
+    }
+
     pub fn resolve_peer_target(
         &self,
         manifest: &Manifest,
@@ -187,7 +213,7 @@ impl Router {
         }
     }
 
-    pub fn open_caller_frame(&mut self, caller: u64, actor: ActorId) -> FrameId {
+    pub fn open_caller_frame(&mut self, caller: u64, actor: ActorId, workflow_id: u64) -> FrameId {
         let id = self.next_frame;
         self.next_frame += 1;
         self.frames.insert(
@@ -196,12 +222,13 @@ impl Router {
                 origin: Origin::Caller(caller),
                 actor,
                 depth: 0,
+                workflow_id,
             },
         );
         id
     }
 
-    pub fn open_listen_frame(&mut self, conn_id: u64, actor: ActorId) -> FrameId {
+    pub fn open_listen_frame(&mut self, conn_id: u64, actor: ActorId, workflow_id: u64) -> FrameId {
         let id = self.next_frame;
         self.next_frame += 1;
         self.frames.insert(
@@ -210,6 +237,22 @@ impl Router {
                 origin: Origin::Listen { conn_id },
                 actor,
                 depth: 0,
+                workflow_id,
+            },
+        );
+        id
+    }
+
+    pub fn open_recovered_frame(&mut self, actor: ActorId, workflow_id: u64) -> FrameId {
+        let id = self.next_frame;
+        self.next_frame += 1;
+        self.frames.insert(
+            id,
+            Frame {
+                origin: Origin::Recovered,
+                actor,
+                depth: 0,
+                workflow_id,
             },
         );
         id
@@ -221,6 +264,7 @@ impl Router {
         tag: String,
         target: ActorId,
         depth: u8,
+        workflow_id: u64,
     ) -> FrameId {
         let id = self.next_frame;
         self.next_frame += 1;
@@ -231,6 +275,7 @@ impl Router {
                 origin: Origin::Peer { parent, tag },
                 actor: target,
                 depth,
+                workflow_id,
             },
         );
         id
@@ -264,7 +309,7 @@ impl Router {
             .values()
             .filter_map(|frame| match frame.origin {
                 Origin::Caller(caller) => Some(caller),
-                Origin::Listen { .. } | Origin::Peer { .. } => None,
+                Origin::Listen { .. } | Origin::Recovered | Origin::Peer { .. } => None,
             })
             .collect()
     }
@@ -274,7 +319,7 @@ impl Router {
             .values()
             .filter_map(|frame| match frame.origin {
                 Origin::Listen { conn_id } => Some(conn_id),
-                Origin::Caller(_) | Origin::Peer { .. } => None,
+                Origin::Caller(_) | Origin::Recovered | Origin::Peer { .. } => None,
             })
             .collect()
     }

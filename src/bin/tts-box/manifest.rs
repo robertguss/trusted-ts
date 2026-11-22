@@ -101,7 +101,6 @@ pub struct Manifest {
     pub http: Vec<HttpOrigin>,
     pub deadline: Duration,
     pub waiting: usize,
-    #[allow(dead_code)]
     pub snapshot_every: u64,
     pub bound: Bound,
     pub descriptors: u64,
@@ -443,6 +442,7 @@ fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, Str
     }
 }
 
+#[allow(dead_code)]
 pub fn read(file: &Path) -> Result<Manifest, String> {
     read_with_db(file, None)
 }

@@ -3,7 +3,7 @@ members = [".", "crates/tts-kernel"]
 
 [package]
 name = "tts"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
@@ -17,6 +17,7 @@ oxc_ast = "=0.158.0"
 oxc_parser = "=0.158.0"
 oxc_span = "=0.158.0"
 oxc_syntax = "=0.158.0"
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-native-certs = "=0.8.5"
 rustls-pki-types = "=1.16.0"
