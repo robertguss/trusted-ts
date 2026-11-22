@@ -1,11 +1,10 @@
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
-use tts::compiler::compile;
+use tts::compiler::compile_file;
 use tts::runtime::{Config, Kind, serve};
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
@@ -27,14 +26,7 @@ const TSC_FLAGS: [&str; 12] = [
 ];
 
 fn load(file: &OsString, names: &mut Names) -> Result<Program, String> {
-    let shown = file.to_string_lossy();
-    let source = fs::read_to_string(file).map_err(|error| format!("{shown}: {error}"))?;
-    compile(&source, names).map_err(|refusal| {
-        format!(
-            "{shown}:{}:{}: {}",
-            refusal.line, refusal.column, refusal.message
-        )
-    })
+    compile_file(Path::new(file), names)
 }
 
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use common::Session;
-use tts::compiler::compile;
+use tts::compiler::{compile, compile_file};
 use tts_kernel::bytecode::{Builtin, Function, Op, Program, stack_effect};
 use tts_kernel::message::{Field, Literal, Member, MessageType, Object, TagKey, Type};
 use tts_kernel::names::Names;
@@ -28,8 +28,18 @@ fn corpus_and_all_opcode_families_satisfy_lean_invariants() {
     for entry in fs::read_dir(Path::new("corpus")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|ext| ext.to_str()) == Some("ts") {
-            let text = fs::read_to_string(&path).unwrap();
-            let program = compile_ok(&text);
+            let mut names = Names::default();
+            let program = compile_file(&path, &mut names).expect("corpus program should compile");
+            assert!(
+                program.verify_stack_safety(),
+                "{}: failed stack-safety verification",
+                path.display()
+            );
+            assert!(
+                program.message.is_well_formed(),
+                "{}: failed message well-formedness check",
+                path.display()
+            );
             assert!(!program.functions.is_empty());
         }
     }
@@ -153,6 +163,8 @@ fn stack_verifier_rejects_malformed_bytecode_frames_and_jumps() {
         params,
         slots,
         frame,
+        file: 0,
+        spans: Vec::new(),
     };
 
     let make_prog = |f: Function| Program {

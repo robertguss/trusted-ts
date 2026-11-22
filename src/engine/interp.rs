@@ -26,6 +26,7 @@ pub struct Machine {
     depth_limit: u32,
     function: u32,
     pc: u32,
+    last_loc: Option<(u32, u32)>,
     base: usize,
     top: usize,
     depth: u32,
@@ -42,6 +43,7 @@ impl Machine {
             depth_limit,
             function: HOST,
             pc: 0,
+            last_loc: None,
             base: 0,
             top: 0,
             depth: 0,
@@ -52,6 +54,7 @@ impl Machine {
 
     pub fn start(&mut self, program: &Program, arguments: [Value; 2]) -> Result<(), End> {
         self.literals = HashMap::new();
+        self.last_loc = Some((program.handle, 0));
         let params = program.functions[program.handle as usize].params as usize;
         self.reserve(params.max(arguments.len()), usize::MAX)?;
         for (slot, argument) in arguments.into_iter().enumerate() {
@@ -66,13 +69,27 @@ impl Machine {
 
     pub fn run(&mut self, program: &Program, fuel: &mut i64) -> Step {
         match self.execute(program, fuel) {
-            Ok(Some(value)) => Step::Returned(value),
+            Ok(Some(value)) => {
+                self.last_loc = None;
+                Step::Returned(value)
+            }
             Ok(None) => Step::Paused,
             Err(end) => {
                 self.literals = HashMap::new();
                 Step::Ended(end)
             }
         }
+    }
+
+    pub fn fault_location<'a>(&self, program: &'a Program) -> Option<(&'a str, u32, u32)> {
+        let (fn_idx, pc) = self.last_loc?;
+        let func = program.functions.get(fn_idx as usize)?;
+        let &(line, col) = func.spans.get(pc as usize)?;
+        if line == 0 {
+            return None;
+        }
+        let file = program.files.get(func.file as usize)?.as_str();
+        Some((file, line, col))
     }
 
     fn reserve(&mut self, slots: usize, bound: usize) -> Result<(), End> {
@@ -537,12 +554,12 @@ impl Machine {
                 }
                 Ok(Value::boolean(self.region.map_delete(recv, args[0], fuel)))
             }
-            Builtin::MapEntries => {
-                if recv.tag() != Tag::Map {
-                    return Err(End::Error);
-                }
-                self.region.map_entries_array(&mut self.meter, recv, fuel)
-            }
+            Builtin::MapEntries => match recv.tag() {
+                Tag::Arr => Ok(recv),
+                Tag::Map => self.region.map_entries_array(&mut self.meter, recv, fuel),
+                Tag::Undefined | Tag::Null => Err(End::Error),
+                _ => Err(self.unsupported(program, 8)),
+            },
         }
     }
 
@@ -552,6 +569,7 @@ impl Machine {
                 return Ok(None);
             }
             *fuel -= 1;
+            self.last_loc = Some((self.function, self.pc));
             let op = program.functions[self.function as usize].code[self.pc as usize];
             self.pc += 1;
             match op {

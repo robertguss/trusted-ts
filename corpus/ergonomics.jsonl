@@ -1,0 +1,8 @@
+{"id":1,"op":"spawn","kind":"ergonomics","name":"e1"}
+{"id":2,"op":"send","to":"e1","msg":{"kind":"ingest","items":[{"key":"a","weight":0},{"key":"b","weight":10,"note":"hi"},{"key":"c","weight":999},{"key":"d","weight":5}]}}
+{"id":3,"op":"send","to":"e1","msg":{"kind":"ingest","items":[{"key":"b","weight":4,"note":"hi"},{"key":"e","weight":-5,"note":"ok"}]}}
+{"id":4,"op":"send","to":"e1","msg":{"kind":"classify","code":1,"fallback":""}}
+{"id":5,"op":"send","to":"e1","msg":{"kind":"classify","code":2}}
+{"id":6,"op":"send","to":"e1","msg":{"kind":"classify","code":99}}
+{"id":7,"op":"send","to":"e1","msg":{"kind":"classify","code":3,"fallback":"hit"}}
+{"id":8,"op":"send","to":"e1","msg":{"kind":"dump"}}

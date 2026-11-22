@@ -1,4 +1,5 @@
 use std::mem;
+use std::sync::OnceLock;
 
 use super::check::{Check, Outcome};
 use super::commit::Commit;
@@ -190,6 +191,7 @@ impl Runtime {
         };
         let Process {
             machine,
+            kind,
             phase,
             mailbox,
             current,
@@ -197,6 +199,30 @@ impl Runtime {
             cap,
             ..
         } = *process;
+        static LOG_END: OnceLock<bool> = OnceLock::new();
+        if *LOG_END
+            .get_or_init(|| std::env::var_os("TTS_LOG_END").is_some_and(|value| !value.is_empty()))
+        {
+            let actor_name = self
+                .table
+                .iter()
+                .find_map(|(k, &slot)| (slot == id).then(|| String::from_utf16_lossy(k)))
+                .unwrap_or_default();
+            let loc = matches!(phase, Phase::Running)
+                .then(|| machine.fault_location(&self.kinds[kind].program))
+                .flatten();
+            match loc {
+                Some((file, line, col)) => {
+                    eprintln!(
+                        "tts end {actor_name}: {} at {file}:{line}:{col}",
+                        reason.as_str()
+                    );
+                }
+                None => {
+                    eprintln!("tts end {actor_name}: {}", reason.as_str());
+                }
+            }
+        }
         self.slots[id] = Slot::Ended {
             generation,
             reason,

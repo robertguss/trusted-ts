@@ -6,7 +6,7 @@ type Chain = { v: number; next: Chain | null };
 type Msg =
   | { kind: "work"; k: number; t: string; f: boolean; ns: number[]; pair: [number, string]; note?: string; chain: Chain | null; extra: Extra }
   | { kind: "peek"; tag: [string, boolean]; chain?: Chain };
-type State = { n: number; s: string; f: boolean; xs: number[]; p: Box; q: Box; boxes: Box[]; last: Extra | null };
+type State = { n: number; s: string; f: boolean; xs: number[]; p: Box; q: Box; boxes: Box[]; last: Extra | null; kv: Map<string, number> };
 function index(n: number): number {
   if (n !== n) { return 0; }
   if (n < 0) { return 0; }
@@ -91,8 +91,20 @@ function program(rand) {
   const leaves = (type) => {
     const found = visible(type).map((entry) => ({ code: entry.code, len: entry.len ?? 0 }));
     for (const box of visible("box")) {
-      if (type === "num") found.push({ code: `${box.code}.a`, len: 0 }, { code: `orZero(${box.code}.c)`, len: 0 });
-      if (type === "str") found.push({ code: `${box.code}.b`, len: 40 }, { code: `orEmpty(${box.code}.d)`, len: 40 });
+      if (type === "num") {
+        found.push(
+          { code: `${box.code}.a`, len: 0 },
+          { code: `orZero(${box.code}.c)`, len: 0 },
+          { code: `(${box.code}.c ?? 0)`, len: 0 },
+        );
+      }
+      if (type === "str") {
+        found.push(
+          { code: `${box.code}.b`, len: 40 },
+          { code: `orEmpty(${box.code}.d)`, len: 40 },
+          { code: `(${box.code}.d ?? "")`, len: 40 },
+        );
+      }
       if (type === "nums") found.push({ code: `${box.code}.xs`, len: 0 });
     }
     return found;
@@ -128,7 +140,7 @@ function program(rand) {
   };
   const test = (depth, type = pick(["num", "str", "bool"]), max = 300) => {
     const e = expr(type, depth, max);
-    if (!/^(\d|"|'|true$|false$)/.test(e.code)) return e;
+    if (!/^(\d|"|'|`|true$|false$)/.test(e.code)) return e;
     const found = leaves(type);
     const fit = found.filter((entry) => entry.len <= max);
     if (fit.length > 0) return pick(fit);
@@ -147,14 +159,23 @@ function program(rand) {
     if (type === "num") {
       if (roll === 4) return { code: `(-${whole(expr("num", d)).code})`, len: 0 };
       if (roll === 5) return { code: `${whole(expr(pick(["nums", "str"]), d)).code}.length`, len: 0 };
-      if (roll === 6) return { code: `item(${expr("nums", d).code}, ${expr("num", d).code})`, len: 0 };
+      if (roll === 6) return { code: `(${expr("str", d, 40).code}.indexOf(${literal("str", 4).code}))`, len: 0 };
       if (roll === 7 && spend(4000)) return { code: `sum(${expr("nums", d).code}, ${expr("num", d).code})`, len: 0 };
       if (roll === 8 && spend(1, 128, 1)) return { code: `${whole(expr("nums", d)).code}.push(${expr("num", d).code})`, len: 0 };
+      if (chance(0.25)) return { code: `(${test(d, "bool").code} ? (${expr("num", d).code} + 0) : ${expr("num", d).code})`, len: 0 };
       const op = pick(["+", "-", "*", "/", "%", "||", "&&"]);
       const left = op.length === 2 ? test(d, "num") : expr("num", d);
       return { code: `(${whole(left).code} ${op} ${expr("num", d).code})`, len: 0 };
     }
     if (type === "str") {
+      if (roll === 4 && max >= 20) {
+        const s = expr("str", d, max);
+        return { code: `${whole(s).code}.slice(0, 8)`, len: Math.min(s.len, 8) };
+      }
+      if (roll === 5 && max >= 30) {
+        const sub = expr("str", d, max - 28);
+        return { code: `\`\${${sub.code}}:\${${expr("num", d).code}}\``, len: sub.len + 28 };
+      }
       if (roll < 7) {
         const op = pick(["+", "+", "||"]);
         const left = op === "||" ? test(d, "str", max - 1) : expr("str", d, max - 1);
@@ -222,7 +243,11 @@ function program(rand) {
         const targets = scope.flat().filter((entry) => entry.set);
         if (targets.length === 0) continue;
         const target = pick(targets);
-        add(`${target.code} = ${expr(target.type, 3, target.len ?? 300).code};`);
+        if (target.type === "num" && chance(0.4)) {
+          add(`${target.code} ${pick(["+=", "-="])} ${expr("num", 2).code};`);
+        } else {
+          add(`${target.code} = ${expr(target.type, 3, target.len ?? 300).code};`);
+        }
       } else if (roll === 5 && boxes.length > 0) {
         const box = boxPlace();
         const field = pick(["a", "b", "xs", "c", "d", "next"]);
@@ -264,8 +289,14 @@ function program(rand) {
         scope.pop();
         add("}");
       } else if (roll === 10 && returns === "handle") {
-        if (chance(0.5) && spend(1, 400, 1)) add(`state.boxes.push(${expr("box", 1).code});`);
-        else add("state.last = msg.extra;");
+        if (chance(0.4) && spend(2, 200, 1)) {
+          add(`state.kv.set(${literal("str", 12).code}, ${expr("num", 2).code});`);
+          add("seen.push(state.kv.size);");
+        } else if (chance(0.5) && spend(1, 400, 1)) {
+          add(`state.boxes.push(${expr("box", 1).code});`);
+        } else {
+          add("state.last = msg.extra;");
+        }
       } else if (roll === 11) {
         const e = expr(anyType(), 3);
         add(e.code.startsWith("{") ? `(${e.code});` : `${e.code};`);
@@ -273,6 +304,13 @@ function program(rand) {
         add(result());
         out.returned = true;
         break;
+      } else if (roll === 13 && depth > 0 && spend(10, 64)) {
+        const itemVar = `el${(names += 1)}`;
+        add(`for (const ${itemVar} of ${leaf("nums").code}) {`);
+        add(`  if (${itemVar} < 0) { continue; }`);
+        add(`  if (${itemVar} > 999999) { break; }`);
+        if (returns === "handle" && spend(1, 64)) add(`  seen.push(${itemVar});`);
+        add("}");
       }
     }
     scope.pop();
@@ -330,7 +368,7 @@ function program(rand) {
   lines.push("  return [state, [msg.pair, orEmpty(msg.note), msg.extra.w, state.n]];", "}");
 
   scope = [];
-  const start = `{ n: ${pick(NUMBERS)}, s: ${literal("str", 40).code}, f: ${pick(["true", "false"])}, xs: ${literal("nums").code}, p: ${literal("box").code}, q: ${literal("box").code}, boxes: [], last: null }`;
+  const start = `{ n: ${pick(NUMBERS)}, s: ${literal("str", 40).code}, f: ${pick(["true", "false"])}, xs: ${literal("nums").code}, p: ${literal("box").code}, q: ${literal("box").code}, boxes: [], last: null, kv: new Map<string, number>([["init", 1]]) }`;
   return { text: `${PRELUDE}export const start: State = ${start};\n${lines.join("\n")}\n`, branches };
 }
 

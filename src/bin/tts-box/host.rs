@@ -63,6 +63,7 @@ struct Held {
     input: Option<Writer>,
     output: Option<Lines>,
     error: Option<OwnedFd>,
+    stderr: supervise::StderrRing,
     open: BTreeMap<u64, Ask>,
     alive: bool,
     supervisor: Supervisor,
@@ -363,9 +364,28 @@ impl Host {
         if let Some(child) = held.child.as_mut() {
             let _ = child.kill();
         }
+        if let Some(error) = held.error.take() {
+            let mut scratch = [0u8; 4096];
+            while let Some(n) = read(&error, &mut scratch) {
+                if n == 0 {
+                    break;
+                }
+                held.stderr.push(&scratch[..n]);
+            }
+        }
+        let buffered = held.stderr.take_bytes();
+        if !buffered.is_empty()
+            && env::var_os("TTS_BOX_LOG_STDERR").is_some_and(|val| !val.is_empty())
+        {
+            let text = String::from_utf8_lossy(&buffered);
+            eprintln!(
+                "box {}: {}",
+                self.manifest.boxes[index].name,
+                text.trim_end_matches('\n')
+            );
+        }
         held.input = None;
         held.output = None;
-        held.error = None;
         let open = std::mem::take(&mut held.open);
         held.supervisor.on_death(Instant::now());
         if let Some(log) = self.conform.as_mut() {
@@ -1144,9 +1164,24 @@ impl Host {
             }
             for index in 0..self.boxes.len() {
                 let held = &mut self.boxes[index];
-                if held.alive && ready(ERROR + EACH * index) {
-                    let error = held.error.take();
-                    held.error = error.filter(|error| read(error, &mut scratch).is_some());
+                if held.alive
+                    && ready(ERROR + EACH * index)
+                    && let Some(error) = held.error.take()
+                {
+                    let mut keep = true;
+                    loop {
+                        match read(&error, &mut scratch) {
+                            Some(0) => break,
+                            Some(n) => held.stderr.push(&scratch[..n]),
+                            None => {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                    if keep {
+                        held.error = Some(error);
+                    }
                 }
                 if ready(OUTPUT + EACH * index)
                     && let Some(output) = held.output.as_mut()
@@ -1318,6 +1353,7 @@ fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Resu
         input: Some(input),
         output: Some(output),
         error: Some(error),
+        stderr: supervise::StderrRing::default(),
         open: BTreeMap::new(),
         alive: true,
         supervisor: Supervisor::new(manifest.boxes[index].restart),
