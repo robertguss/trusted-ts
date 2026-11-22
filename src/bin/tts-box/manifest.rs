@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -54,6 +55,7 @@ pub struct Process {
     pub boxes: Vec<usize>,
     pub http: Vec<usize>,
     pub peers: Vec<PeerGrant>,
+    pub timer: bool,
 }
 
 pub struct Pool {
@@ -63,6 +65,13 @@ pub struct Pool {
     pub cap: Option<u64>,
     pub http: Vec<usize>,
     pub peers: Vec<PeerGrant>,
+    pub timer: bool,
+}
+
+pub struct Listener {
+    pub name: String,
+    pub bind: SocketAddr,
+    pub to: usize,
 }
 
 pub struct Boxed {
@@ -87,10 +96,13 @@ pub struct Manifest {
     pub flags: Vec<String>,
     pub processes: Vec<Process>,
     pub pools: Vec<Pool>,
+    pub listen: Vec<Listener>,
     pub boxes: Vec<Boxed>,
     pub http: Vec<HttpOrigin>,
     pub deadline: Duration,
     pub waiting: usize,
+    #[allow(dead_code)]
+    pub snapshot_every: u64,
     pub bound: Bound,
     pub descriptors: u64,
     pub line: usize,
@@ -423,7 +435,19 @@ fn parse_peer_grants(
     Ok(grants)
 }
 
+fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, String> {
+    match json.map(|v| &v.kind) {
+        None => Ok(default),
+        Some(Kind::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(format!("{place} must be true or false")),
+    }
+}
+
 pub fn read(file: &Path) -> Result<Manifest, String> {
+    read_with_db(file, None)
+}
+
+pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
     let file = real(file)?;
     let base = file.parent().unwrap();
     let content =
@@ -434,7 +458,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         &json,
         "the manifest",
         &keys,
-        &["flags", "pools", "http", "limits"],
+        &["flags", "pools", "listen", "http", "limits"],
     )?;
 
     let flags = json
@@ -449,6 +473,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
             let keys = [
                 "deadline",
                 "waiting",
+                "snapshotEvery",
                 "memory",
                 "tasks",
                 "cpuWeight",
@@ -462,6 +487,10 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let of = |key: &str| limits.and_then(|limits| limits.get(key));
     let deadline = count(of("deadline"), "limits.deadline", 5000)?;
     let waiting = count(of("waiting"), "limits.waiting", 64)?;
+    let snapshot_every = count(of("snapshotEvery"), "limits.snapshotEvery", 500)?;
+    if snapshot_every > 1_000_000 {
+        return Err("limits.snapshotEvery must be at most 1000000".to_string());
+    }
     let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
     let bound = match of("addressSpace") {
         Some(space) => {
@@ -492,6 +521,19 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
     let own = env::current_exe().map_err(|error| error.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
+    if let Some(db) = db_file {
+        let cwd = env::current_dir().map_err(|error| error.to_string())?;
+        let joined = cwd.join(db);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let candidate = if suffix.is_empty() {
+                joined.clone()
+            } else {
+                beside(&joined, suffix)
+            };
+            links(&candidate, &mut guarded);
+            guarded.push(settled(&candidate));
+        }
+    }
     let listed = list(json.get("boxes").unwrap(), "boxes")?;
     if !listed.is_empty() {
         guarded.extend(programs()?);
@@ -536,21 +578,23 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         let found = object(
             found,
             "a process",
-            &["name", "program", "boxes"],
-            &["http", "peers"],
+            &["name", "program"],
+            &["boxes", "http", "peers", "timer"],
         )?;
         let name = text(found.get("name").unwrap(), "a process's name")?;
         valid_actor_name(&name, "process")?;
         let program = real(&base.join(text(found.get("program").unwrap(), "program")?))?;
         let mut held = Vec::new();
-        for wanted in texts(found.get("boxes").unwrap(), "a process's boxes")? {
-            let index = boxes.iter().position(|held| held.name == wanted);
-            let index = index.ok_or_else(|| format!("process {name} names no box {wanted}"))?;
-            if handed.contains(&index) {
-                return Err(format!("box {wanted} is handed out more than once"));
+        if let Some(boxes_list) = found.get("boxes") {
+            for wanted in texts(boxes_list, "a process's boxes")? {
+                let index = boxes.iter().position(|held| held.name == wanted);
+                let index = index.ok_or_else(|| format!("process {name} names no box {wanted}"))?;
+                if handed.contains(&index) {
+                    return Err(format!("box {wanted} is handed out more than once"));
+                }
+                handed.push(index);
+                held.push(index);
             }
-            handed.push(index);
-            held.push(index);
         }
         let mut granted_http = Vec::new();
         if let Some(http_list) = found.get("http") {
@@ -568,6 +612,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         let raw_peers = found
             .get("peers")
             .map_or(Ok(Vec::new()), |p| texts(p, "a process's peers"))?;
+        let timer = bool_opt(found.get("timer"), &format!("process {name} timer"), false)?;
         process_peer_raw.push(raw_peers);
         guarded.push(program.clone());
         processes.push(Process {
@@ -576,6 +621,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
             boxes: held,
             http: granted_http,
             peers: Vec::new(),
+            timer,
         });
     }
     unique(processes.iter().map(|process| &process.name), "processes")?;
@@ -588,7 +634,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 found,
                 "a pool",
                 &["name", "program"],
-                &["cap", "http", "peers"],
+                &["cap", "http", "peers", "timer"],
             )?;
             let name = text(found.get("name").unwrap(), "a pool's name")?;
             valid_actor_name(&name, "pool")?;
@@ -621,6 +667,7 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
             let raw_peers = found
                 .get("peers")
                 .map_or(Ok(Vec::new()), |p| texts(p, "a pool's peers"))?;
+            let timer = bool_opt(found.get("timer"), &format!("pool {name} timer"), false)?;
             pool_peer_raw.push(raw_peers);
             guarded.push(program.clone());
             pools.push(Pool {
@@ -630,10 +677,33 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
                 cap,
                 http: granted_http,
                 peers: Vec::new(),
+                timer,
             });
         }
     }
     unique(pools.iter().map(|pool| &pool.name), "pools")?;
+
+    let mut listen = Vec::new();
+    if let Some(listen_json) = json.get("listen") {
+        for found in list(listen_json, "listen")? {
+            let found = object(found, "a listen entry", &["name", "bind", "to"], &[])?;
+            let name = text(found.get("name").unwrap(), "a listen entry's name")?;
+            if name.is_empty() {
+                return Err("a listen entry's name must not be empty".to_string());
+            }
+            let bind_raw = text(found.get("bind").unwrap(), "a listen entry's bind")?;
+            let bind: SocketAddr = bind_raw
+                .parse()
+                .map_err(|_| format!("listen {name}: invalid bind address {bind_raw:?}"))?;
+            let to_name = text(found.get("to").unwrap(), "a listen entry's to")?;
+            let to = processes
+                .iter()
+                .position(|p| p.name == to_name)
+                .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
+            listen.push(Listener { name, bind, to });
+        }
+    }
+    unique(listen.iter().map(|l| &l.name), "listen entries")?;
 
     let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
     let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
@@ -682,10 +752,12 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
         flags,
         processes,
         pools,
+        listen,
         boxes,
         http,
         deadline: Duration::from_millis(deadline),
         waiting: waiting as usize,
+        snapshot_every,
         bound,
         descriptors,
     })

@@ -1,6 +1,6 @@
 # The slice 1 contract
 
-Contract version: 4
+Contract version: 5
 
 This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line. The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -294,15 +294,17 @@ Every request line gets exactly one reply line, with one exception: a `send` to 
 
 | Request | Meaning |
 |---|---|
-| `{"id":1,"op":"spawn","kind":"counter","name":"c1","cap":65536}` | Start a process of a kind under a new name. `cap` is optional and sets the process's memory cap in bytes. |
+| `{"id":1,"op":"spawn","kind":"counter","name":"c1","cap":65536,"state":{"n":0}}` | Start a process of a kind under a new name. `cap` is optional and sets the process's memory cap in bytes. `state` is optional; when present, it gives the process's starting state in place of `kind`'s `start`. |
 | `{"id":2,"op":"send","to":"c1","msg":{"kind":"add","n":2}}` | Queue a message for a process. |
 | `{"id":5,"op":"stop","name":"c1"}` | Stop and remove a live or ended process, freeing its name, its slot against `--names`, and (if live) its memory and reservation. |
 | `{"id":3,"op":"stats"}` | Report totals for the program. |
 | `{"id":4,"op":"stats","name":"c1"}` | Report one process's counters. |
+| `{"id":6,"op":"snapshot","name":"c1"}` | Read an idle live process's current state as JSON without changing its state or counters. |
 
 - `id` is a whole number from 0 to 9007199254740992. The reply carries it, written as `JSON.stringify` writes that number.
 - `kind`, `name` and `to` are strings. Any string is a valid name.
 - `cap` is a whole number of at least 1. Any other `cap` is of the wrong kind.
+- `state`, when present on `spawn`, is any JSON value.
 - `msg` is any JSON value and must be present.
 - A JSON number is read as JavaScript's `JSON.parse` reads it: the nearest 64-bit float, an infinity when the number is out of range, and negative zero for `-0`.
 - Keys this table does not name are ignored. When a key repeats inside any JSON object, the last value wins and the key keeps its first position.
@@ -315,6 +317,7 @@ Replies are written with no spaces, with their keys in the order shown.
 |---|---|
 | `{"id":1,"ok":true}` | A `spawn` or `stop` worked. |
 | `{"id":2,"reply":<value>}` | A message was handled. The line is exactly what JavaScript's `JSON.stringify({id, reply})` gives. A reply of `undefined` leaves the key out, so the line is `{"id":2}`. `NaN` and the infinities are written `null`. |
+| `{"id":6,"state":<value>}` | The answer to `snapshot`. The line is exactly what JavaScript's `JSON.stringify({id, state})` gives (`{"id":6}` when `state` is `undefined`; `NaN` and the infinities are written `null`). |
 | `{"id":3,"stats":{…}}` | The answer to `stats` (section 4.4). |
 | `{"id":2,"error":"<code>"}` | The request failed. |
 | `{"id":2,"error":"ended","reason":"<reason>"}` | The process has ended. `reason` is one of the four in section 3.5, or `stopped` when `stop` removed a live process while this request was being handled or waiting in its mailbox. |
@@ -326,15 +329,16 @@ Error codes, and the order in which a request is checked:
 |---|---|
 | `too_large` | The request line is longer than the line limit: the reply's `id` is `null`, and the rest of that line is thrown away unread, however many reads that takes. Or a reply line would be longer than the line limit (section 4.3): the reply carries the request's `id`. |
 | `bad_request` | The line is not valid UTF-8 or not valid JSON (a line that starts with a byte order mark is not valid JSON), is nested deeper than the JSON depth limit, is not an object, or has no valid `id`: the reply's `id` is `null`. Or the `id` is valid and `op` is not a string, or a key the operation needs is missing or of the wrong kind: the reply carries the `id`. |
-| `unknown_op` | `op` is a string other than `spawn`, `send`, `stop` and `stats`. |
+| `unknown_op` | `op` is a string other than `spawn`, `send`, `stop`, `stats` and `snapshot`. |
 | `unknown_kind` | `spawn` names a kind that was not compiled. |
 | `name_taken` | `spawn` names a live process, or an ended process that has not been removed by `stop`. |
-| `no_memory` | `spawn` would pass the limit on names currently held (`--names`), or reserving its cap would make the sum of the caps of the live processes pass the total-memory limit, or the cap cannot hold the kind's starting state. Nothing is created and the name stays free. |
-| `unknown_name` | `send`, `stop` or `stats` names a process that does not exist (never spawned, or already removed by `stop`). |
-| `ended` | `send` names an ended process that has not been removed by `stop`. |
+| `no_memory` | `spawn` would pass the limit on names currently held (`--names`), or reserving its cap would make the sum of the caps of the live processes pass the total-memory limit, or the cap (or `--alloc`) cannot hold the starting state (`state` when given, or `kind`'s `start`). Nothing is created and the name stays free. |
+| `unknown_name` | `send`, `stop`, `stats` or `snapshot` names a process that does not exist (never spawned, or already removed by `stop`). |
+| `ended` | `send` or `snapshot` names an ended process that has not been removed by `stop`. |
+| `busy` | `snapshot` names a live process whose state is not `idle` (a message is queued or a turn is in progress). |
 | `mailbox_full` | The process already has as many queued messages as the mailbox limit allows, or the message does not fit in what is left of the process's cap. The process is not affected. |
 | `bad_message` | The message does not fit the process's message type (section 3.7). The test is made when the process reaches the message, so until then the message waits in the mailbox and counts there like any other. The process is not affected. |
-| `bad_reply` | The reply value holds a cycle, holds a `Map`, or the reply line would be nested deeper than the JSON depth limit. |
+| `bad_reply` | The reply value (or `snapshot` state value) holds a cycle, holds a `Map`, or the reply line would be nested deeper than the JSON depth limit. |
 
 The JSON depth of a line counts the outer object as 1 and adds 1 for each object or array inside another.
 

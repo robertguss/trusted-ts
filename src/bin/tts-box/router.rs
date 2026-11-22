@@ -12,6 +12,7 @@ pub type FrameId = u64;
 #[derive(Clone)]
 pub enum Origin {
     Caller(u64),
+    Listen { conn_id: u64 },
     Peer { parent: FrameId, tag: String },
 }
 
@@ -112,6 +113,13 @@ impl Router {
         }
     }
 
+    pub fn actor_timer(&self, manifest: &Manifest, actor: ActorId) -> bool {
+        match self.actors[actor].kind {
+            ActorKind::Static(idx) => manifest.processes[idx].timer,
+            ActorKind::Pool(idx) => manifest.pools[idx].timer,
+        }
+    }
+
     pub fn resolve_peer_target(
         &self,
         manifest: &Manifest,
@@ -193,6 +201,20 @@ impl Router {
         id
     }
 
+    pub fn open_listen_frame(&mut self, conn_id: u64, actor: ActorId) -> FrameId {
+        let id = self.next_frame;
+        self.next_frame += 1;
+        self.frames.insert(
+            id,
+            Frame {
+                origin: Origin::Listen { conn_id },
+                actor,
+                depth: 0,
+            },
+        );
+        id
+    }
+
     pub fn open_peer_frame(
         &mut self,
         parent: FrameId,
@@ -242,7 +264,17 @@ impl Router {
             .values()
             .filter_map(|frame| match frame.origin {
                 Origin::Caller(caller) => Some(caller),
-                Origin::Peer { .. } => None,
+                Origin::Listen { .. } | Origin::Peer { .. } => None,
+            })
+            .collect()
+    }
+
+    pub fn listen_conn_ids(&self) -> Vec<u64> {
+        self.frames
+            .values()
+            .filter_map(|frame| match frame.origin {
+                Origin::Listen { conn_id } => Some(conn_id),
+                Origin::Caller(_) | Origin::Peer { .. } => None,
             })
             .collect()
     }

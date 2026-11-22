@@ -22,6 +22,7 @@ pub struct Request {
     pub name: Field<Vec<u16>>,
     pub to: Field<Vec<u16>>,
     pub cap: Field<f64>,
+    pub state: Option<Image>,
     pub msg: Option<Image>,
 }
 
@@ -62,6 +63,18 @@ pub fn read(line: &[u8], depth: usize, names: &Names) -> Result<Request, Bad> {
             "kind" => request.kind = text(&mut reader)?,
             "name" => request.name = text(&mut reader)?,
             "to" => request.to = text(&mut reader)?,
+            "state" => {
+                let mut image = Image::default();
+                let root = reader.value(
+                    2,
+                    &mut Some(Sink {
+                        image: &mut image,
+                        names,
+                    }),
+                )?;
+                image.seal(root);
+                request.state = Some(image);
+            }
             "msg" => {
                 let mut image = Image::default();
                 let root = reader.value(

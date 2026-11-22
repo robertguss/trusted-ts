@@ -51,3 +51,9 @@
 {"id":51,"op":"send","to":"a","msg":{"kind":"get"}}
 {"id":52,"op":"stop","name":"n"}
 {"id":53,"op":"send","to":"n","msg":{"kind":"say","text":"gone"}}
+{"id":54,"op":"snapshot","name":"b"}
+{"id":55,"op":"spawn","kind":"counter","name":"restored","state":{"count":42,"history":[40,2]}}
+{"id":56,"op":"send","to":"restored","msg":{"kind":"get"}}
+{"id":57,"op":"snapshot","name":"nobody"}
+{"id":58,"op":"snapshot","name":"e"}
+{"id":59,"op":"snapshot","name":123}

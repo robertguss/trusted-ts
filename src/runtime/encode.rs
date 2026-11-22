@@ -123,8 +123,22 @@ impl Encoder {
         meter: &mut Meter,
         fuel: &mut i64,
     ) -> Result<Progress, End> {
+        self.step_field("reply", regions, limits, reply, meter, fuel)
+    }
+
+    pub fn step_field(
+        &mut self,
+        field: &str,
+        regions: [&Region; 2],
+        limits: &Limits,
+        reply: Value,
+        meter: &mut Meter,
+        fuel: &mut i64,
+    ) -> Result<Progress, End> {
         if !self.started && reply != Value::UNDEFINED {
-            self.line.push_str(",\"reply\":");
+            self.line.push_str(",\"");
+            self.line.push_str(field);
+            self.line.push_str("\":");
             if !self.value(regions, limits, reply, false, fuel) {
                 return Ok(Progress::BadReply);
             }
@@ -192,6 +206,32 @@ impl Encoder {
             if !self.value(regions, limits, value, new, fuel) {
                 return Ok(Progress::BadReply);
             }
+        }
+    }
+}
+
+pub fn snapshot(
+    id: f64,
+    region: &Region,
+    limits: &Limits,
+    state: Value,
+) -> Result<Vec<u8>, &'static str> {
+    let mut encoder = Encoder::new(id);
+    let mut meter = Meter::new(usize::MAX, usize::MAX);
+    let mut fuel = i64::MAX / 2;
+    loop {
+        match encoder.step_field(
+            "state",
+            [region, region],
+            limits,
+            state,
+            &mut meter,
+            &mut fuel,
+        ) {
+            Ok(Progress::Pending) => fuel = i64::MAX / 2,
+            Ok(Progress::Done) => return Ok(encoder.line.into_bytes()),
+            Ok(Progress::TooLarge) | Err(_) => return Err("too_large"),
+            Ok(Progress::BadReply) => return Err("bad_reply"),
         }
     }
 }

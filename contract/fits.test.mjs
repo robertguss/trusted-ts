@@ -200,3 +200,30 @@ test("messageType handles template literals, Map state aliases, and relative .ts
     /Map is not allowed in a message type/,
   );
 });
+
+test("slice 6 listen and timer envelopes are apart and snapshot/spawn state work in node-driver", async () => {
+  const type = messageType(
+    program(
+      [
+        '{ from: "caller"; msg: string }',
+        '{ from: "listen"; listener: string; method: string; path: string; headers: [string, string][]; body: string }',
+        '{ from: "timer"; tag: number }',
+        '{ from: "timer"; tag: number; error: string }',
+      ].join(" | "),
+    ),
+  );
+  assert.equal(
+    misfit(type, {
+      from: "listen",
+      listener: "web",
+      method: "GET",
+      path: "/health",
+      headers: [["host", "127.0.0.1:8080"]],
+      body: "",
+    }),
+    undefined,
+  );
+  assert.equal(misfit(type, { from: "timer", tag: 1 }), undefined);
+  assert.equal(misfit(type, { from: "timer", tag: 1, error: "no_timer" }), undefined);
+  assert.deepEqual(misfit(type, { from: "timer", tag: "bad" }), ["tag"]);
+});

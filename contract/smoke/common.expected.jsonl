@@ -51,3 +51,9 @@
 {"id":51,"reply":0}
 {"id":52,"ok":true}
 {"id":53,"error":"unknown_name"}
+{"id":54,"state":{"count":1,"history":[1]}}
+{"id":55,"ok":true}
+{"id":56,"reply":42}
+{"id":57,"error":"unknown_name"}
+{"id":58,"error":"ended","reason":"stack"}
+{"id":59,"error":"bad_request"}

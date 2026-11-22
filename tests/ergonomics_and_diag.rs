@@ -200,7 +200,7 @@ fn box_stderr_ring_buffer_caps_flood_to_4096_bytes_and_mcp_supports_imported_typ
         r#","type":"module","exports":"./index.js""#,
         &[(
             "index.js",
-            "export const loud = () => {\n  const pad = 'X'.repeat(8192);\n  for (let i = 0; i < 16; i++) process.stderr.write(pad);\n  process.stderr.write('TAIL_MARKER_4096\\n');\n  process.exit(1);\n};\n",
+            "import { writeSync } from 'node:fs';\nexport const loud = () => {\n  const pad = 'X'.repeat(8192);\n  for (let i = 0; i < 16; i++) writeSync(2, pad);\n  writeSync(2, 'TAIL_MARKER_4096\\n');\n  process.exit(1);\n};\n",
         )],
     ));
     let stamp = fs::read_to_string(beside(&noisy_box, ".stamp")).unwrap();
