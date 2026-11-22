@@ -59,7 +59,7 @@ function spawn(request) {
   processes.set(name, {
     handle: module.handle,
     type,
-    state: structuredClone(module.start),
+    state: "state" in request ? structuredClone(request.state) : structuredClone(module.start),
     reason: null,
     handled: 0,
   });
@@ -126,6 +126,20 @@ function stats(request) {
   return JSON.stringify({ id, stats: report });
 }
 
+function snapshot(request) {
+  const { id, name } = request;
+  if (typeof name !== "string") return fail(id, "bad_request");
+  const target = processes.get(name);
+  if (target === undefined) return fail(id, "unknown_name");
+  if (target.reason !== null) return ended(id, target.reason);
+  if (hasMap(target.state)) return fail(id, "bad_reply");
+  try {
+    return JSON.stringify({ id, state: target.state });
+  } catch {
+    return fail(id, "bad_reply");
+  }
+}
+
 function answer(bytes) {
   let request;
   try {
@@ -143,6 +157,7 @@ function answer(bytes) {
   if (op === "send") return send(request);
   if (op === "stop") return stop(request);
   if (op === "stats") return stats(request);
+  if (op === "snapshot") return snapshot(request);
   return fail(id, "unknown_op");
 }
 

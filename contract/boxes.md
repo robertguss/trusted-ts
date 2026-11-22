@@ -1,10 +1,10 @@
 # The box contract
 
-Box contract version: 7
+Box contract version: 8
 
-This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/`, the guard pass line in `slices/2/guard/`, the slice 4 pass line in `slices/4/pass-line.md`, the slice 5a pass line in `slices/5a/pass-line.md` and the slice 5b pass line in `slices/5b/pass-line.md`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
+This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/`, the guard pass line in `slices/2/guard/`, the slice 4 pass line in `slices/4/pass-line.md`, the slice 5a pass line in `slices/5a/pass-line.md`, the slice 5b pass line in `slices/5b/pass-line.md` and the slice 6 pass line in `slices/6/pass-line.md`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
 
-`contract.md` in this folder governs `tts`, at contract version 4. A strict program under the host is an ordinary program of that contract, and the host talks to `tts run` by its line protocol.
+`contract.md` in this folder governs `tts`, at contract version 5. A strict program under the host is an ordinary program of that contract, and the host talks to `tts run` by its line protocol.
 
 A box is one process that runs Node under a lock. It holds one package the owner added and every package that one needs. All of them share the box's grant.
 
@@ -19,15 +19,16 @@ The program is named `tts-box`.
 | `tts-box run <parent> <folder> [flags] -- <program> [argument]…` | Locks itself as section 2 says, then replaces itself with the program. |
 | `tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>]` | Resolves one package under the install lock, writes `package.json` and `package-lock.json` (and optional `adapter.mjs`) in `<source>`, prints the stamp of section 3.4, and exits 0, as section 3.5 says. |
 | `tts-box install <source> <folder>` | Makes a box folder from a lockfile, as section 3 says. |
-| `tts-box host <manifest>` | Starts `tts run` and the boxes that a manifest names, then serves the line protocol of section 6 on standard input and output. |
-| `tts-box mcp <manifest>` | Starts `tts run` and the boxes that a manifest names, then serves the Model Context Protocol of section 7 on standard input and output. |
+| `tts-box host [--db=<file>] <manifest>` | Starts `tts run`, any `listen` sockets and the boxes that a manifest names (recovering durable state from `<file>` when `--db=<file>` is given), then serves the line protocol of section 6 on standard input and output. |
+| `tts-box mcp [--db=<file>] <manifest>` | Starts `tts run`, any `listen` sockets and the boxes that a manifest names (recovering durable state from `<file>` when `--db=<file>` is given), then serves the Model Context Protocol of section 7 on standard input and output. |
+| `tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>]` | Deterministically reconstructs process state from `<db>` under `<manifest>` in `tts run` alone (starting no box and opening no network socket), prints JSON state lines on standard output, and exits 0, as section 8 says. |
 | `tts-box status` | Prints `landlock <n>`, where `n` is the kernel's Landlock version, then one line `read <path>` for each of the six system paths of section 2.4 that exists. Exits 0. |
 | `tts-box --version` | Prints the 40-character commit hash the binary was built from, then a newline. |
 
 Rules for every command:
 
 - A command that refuses prints one line `tts-box: <reason>` on standard error, writes nothing on standard output and exits with status 2. Each section lists its refusals. A command that refuses has started no box.
-- `tts-box` is built by the same `cargo build --release --locked` as `tts`, and sits beside it at `target/release/tts-box`. The host and `mcp` start the `tts` that is in their own folder.
+- `tts-box` is built by the same `cargo build --release --locked` as `tts`, and sits beside it at `target/release/tts-box`. The host, `mcp` and `replay` start the `tts` that is in their own folder.
 - `add`, `install`, `host` and `mcp` use the first `node` on their `PATH`, at its real path. npm is the one that ships with that Node, in `lib/node_modules/npm` beside Node's `bin` folder.
 - A `host` or `mcp` whose boxes run in memory groups uses the first `systemd-run` and the first `systemctl` on its `PATH`.
 - `add` and `install` use the first `sha256sum` on their `PATH` to make the stamp of section 3.4.
@@ -345,16 +346,19 @@ Everything in this section runs inside the box. The host trusts none of it, and 
 
 ## 5. The manifest
 
-The manifest is one JSON file. It names the strict processes, any on-demand actor pools, the boxes, each box's grant and optional restart policy, the approved stamp of each box, and any host-brokered HTTP origins.
+The manifest is one JSON file. It names the strict processes, any on-demand actor pools, any inbound HTTP listeners, the boxes, each box's grant and optional restart policy, the approved stamp of each box, and any host-brokered HTTP origins.
 
 ```json
 {
   "flags": ["--cap=1048576"],
   "processes": [
-    { "name": "asker", "program": "asker.ts", "boxes": ["plain"], "http": ["api"], "peers": ["tenant:*"] }
+    { "name": "asker", "program": "asker.ts", "boxes": ["plain"], "http": ["api"], "peers": ["tenant:*"], "timer": true }
   ],
   "pools": [
-    { "name": "tenant", "program": "tenant.ts", "cap": 65536, "http": [], "peers": ["asker"] }
+    { "name": "tenant", "program": "tenant.ts", "cap": 65536, "http": [], "peers": ["asker"], "timer": false }
+  ],
+  "listen": [
+    { "name": "web", "bind": "127.0.0.1:8080", "to": "asker" }
   ],
   "boxes": [
     {
@@ -386,6 +390,7 @@ The manifest is one JSON file. It names the strict processes, any on-demand acto
   "limits": {
     "deadline": 5000,
     "waiting": 64,
+    "snapshotEvery": 500,
     "memory": 1073741824,
     "tasks": 64,
     "cpuWeight": 100,
@@ -396,12 +401,13 @@ The manifest is one JSON file. It names the strict processes, any on-demand acto
 
 | Key | Meaning |
 |---|---|
-| `flags` | Flags for `tts run`, each written `--name=value` as section 6 of contract version 3 lists them. Optional. |
-| `processes` | The static strict processes. `name` is the process's name (non-empty, containing no `:`). `program` is its file, and the kind is that file's name as contract version 3 says. `boxes` names the boxes handed to this process. `http` is optional (default `[]`) and names the `http` origins handed to this process. `peers` is optional (default `[]`) and names the strict peer targets handed to this process: either `<process_name>` (naming an entry of `processes`) or `<pool_name>:*` (granting peer asks to any instance `<pool_name>:<key>` of that pool). Two processes may share one `http` origin or peer target. |
-| `pools` | On-demand strict actor pools, optional (default `[]`). Each entry has `name` (unique non-empty string containing no `:` and distinct from every entry of `processes`), `program` (its strict `.ts` file), optional `cap` (whole number of at least 1, overriding `--cap` when spawning instances of this pool), optional `http` (default `[]`), and optional `peers` (default `[]`, using the same `<process_name>` or `<pool_name>:*` entries as `processes`). Pool entries hold no `boxes` directly (boxes are single-owner and are shared through a static process in `peers`). |
+| `flags` | Flags for `tts run`, each written `--name=value` as section 6 of contract version 5 lists them. Optional. |
+| `processes` | The static strict processes. `name` is the process's name (non-empty, containing no `:`). `program` is its file, and the kind is that file's name as contract version 5 says. `boxes` names the boxes handed to this process (optional when empty, default `[]`). `http` is optional (default `[]`) and names the `http` origins handed to this process. `peers` is optional (default `[]`) and names the strict peer targets handed to this process: either `<process_name>` (naming an entry of `processes`) or `<pool_name>:*` (granting peer asks to any instance `<pool_name>:<key>` of that pool). `timer` is optional (boolean, default `false`) and grants the deterministic host timer capability (section 6.8). Two processes may share one `http` origin or peer target. |
+| `pools` | On-demand strict actor pools, optional (default `[]`). Each entry has `name` (unique non-empty string containing no `:` and distinct from every entry of `processes`), `program` (its strict `.ts` file), optional `cap` (whole number of at least 1, overriding `--cap` when spawning instances of this pool), optional `http` (default `[]`), optional `peers` (default `[]`, using the same `<process_name>` or `<pool_name>:*` entries as `processes`), and optional `timer` (boolean, default `false`). Pool entries hold no `boxes` directly (boxes are single-owner and are shared through a static process in `peers`). |
+| `listen` | Inbound HTTP/1.1 listeners served directly by the host, optional (default `[]`). Each entry has `name` (unique non-empty string), `bind` (`<ipv4>:<port>` or `[<ipv6>]:<port>` socket address, with `port` from 0 to 65,535), and `to` (naming an entry of `processes`). Multiple listeners may route to the same process (section 6.7). |
 | `boxes` | The boxes. `folder` is the box folder an install made. `lockfile` is the approved stamp, in the form of section 3.4. `restart` is optional (default `"never"`): either `"never"` or an object `{"initialMs"?:<1..=60000>,"maxMs"?:<1..=300000>,"maxRestarts"?:<1..=1000>,"windowMs"?:<1..=3600000>}` with defaults `initialMs = 100`, `maxMs = 5000`, `maxRestarts = 5`, `windowMs = 60000` and `initialMs <= maxMs` (section 6.4). `grant` holds the parts of section 2.3. The keys `read`, `write`, `env` and `net` are required. `listen` (default `false`), `connectTcp` (default `[]`) and `bindTcp` (default `[]`) are optional. Each element of `connectTcp` and `bindTcp` is a unique whole number from 1 to 65,535. A grant is refused when `net` is `true` and `connectTcp` or `bindTcp` is non-empty, or when `listen` is `true` and both `net` is `false` and `bindTcp` is empty. |
 | `http` | Host-brokered HTTP origins, optional (default `[]`). Each entry has `name` (unique string), `origin` (`https://<host>[:<port>]`, or `http://<host>[:<port>]` only when `allowPrivate` is `true`, with no userinfo, non-root path, query or fragment), optional `headers` (default `{}`), and optional `allowPrivate` (boolean, default `false`). Each entry of `headers` maps a valid HTTP header token (never `host`, `content-length`, `transfer-encoding` or `connection` in any case, and with no two keys equal ignoring ASCII case) to `{"env":"<NAME>","prefix":"<optional string>"}`. |
-| `limits` | `deadline` is the time one ask or HTTP call may take, in milliseconds. `waiting` is the number of asks one box or one `http` origin may have open. `memory` is the limit of each box's memory group, in bytes, `tasks` is the `pids.max` limit of each box's group, `cpuWeight` is the `cpu.weight` (1 to 10,000) of each box's group, and `descriptors` is the number of descriptors each box may have open, as section 2.8 says. Each is a whole number above 0 (`cpuWeight` at most 10,000), and each is optional, with the default shown above. `addressSpace` is a seventh key with no default: the address space each box may hold, in bytes. One value serves every box. |
+| `limits` | `deadline` is the time one ask, HTTP call or inbound `listen` request may take, in milliseconds. `waiting` is the number of asks, HTTP calls, peer asks, timers or inbound `listen` requests one target may have open. `snapshotEvery` is the number of committed turns between durable state snapshots of an actor under `--db` (`1` to `1,000,000`, default `500`). `memory` is the limit of each box's memory group, in bytes, `tasks` is the `pids.max` limit of each box's group, `cpuWeight` is the `cpu.weight` (1 to 10,000) of each box's group, and `descriptors` is the number of descriptors each box may have open, as section 2.8 says. Each is a whole number above 0 (`cpuWeight` at most 10,000; `snapshotEvery` at most 1,000,000), and each is optional, with the default shown above. `addressSpace` is an eighth key with no default: the address space each box may hold, in bytes. One value serves every box. |
 
 The keys of `limits` choose how a box's memory is bounded:
 
@@ -420,8 +426,8 @@ The host starts nothing and exits with status 2 when one of these holds:
 
 - The file is not valid JSON, a required key is missing, a value is of the wrong kind, or a key is not one this section names.
 - A value of `limits` or `restart` is out of range (`initialMs > maxMs` included), or `limits` names `addressSpace` together with `memory`, `tasks` or `cpuWeight`.
-- Two processes share a name, two pools do, a process and a pool share a name, a process or pool name is empty or holds `:`, two boxes share a name, or two `http` entries do.
-- A process or pool names a box, `http` origin or `peers` target the manifest does not hold, a box is handed out more than once, or a process or pool lists the same `http` origin or `peers` entry twice.
+- Two processes share a name, two pools do, a process and a pool share a name, a process or pool name is empty or holds `:`, two `listen` entries share a name or an empty name, two boxes share a name, or two `http` entries do.
+- A process or pool names a box, `http` origin or `peers` target the manifest does not hold, a `listen` entry has an invalid `bind` socket address or names a `to` process not in `processes`, a box is handed out more than once, or a process or pool lists the same `http` origin or `peers` entry twice.
 - An `http` entry's `origin` is invalid or uses `http://` without `allowPrivate: true`, a header name or `prefix` is invalid or holds `\r`, `\n` or `\0`, or a secret header's `env` variable is unset, empty, or holds `\r`, `\n` or `\0` in the host's environment (the refusal names the variable and never prints its value).
 - A box folder does not exist, its stamp does not exist, or its stamp differs from `lockfile`.
 - A path in a grant does not exist.
@@ -430,7 +436,7 @@ The host starts nothing and exits with status 2 when one of these holds:
 The host resolves every link in each write path. It refuses the manifest when any component of the write path (before or after resolving links) is `.git`, `.github`, `.ssh`, `.npmrc` or `CLAUDE.md`, or when the resolved path is one of these, holds one of these, or lies inside one that is a folder:
 
 - a box folder of the manifest, or its stamp;
-- the manifest file;
+- the manifest file, or (when `--db=<file>` is given) `<file>`, `<file>-wal`, `<file>-shm` or `<file>-journal`;
 - a program file of the manifest (`processes` and `pools` alike);
 - the `tts` or `tts-box` program.
 
@@ -468,13 +474,14 @@ Both checks follow symbolic links. They cannot see a second hard link to a file.
 
 ### 6.1 Start
 
-1. The host checks the manifest and resolves every `http` secret header variable from its own environment as section 5 says.
-2. With a memory group, and at least one box, the host makes one trial. It starts a launcher as step 4 does, for the first box's folder and with the empty grant, whose program is `<node> -e 0`. If the trial does not exit with status 0, the host exits with status 2, and its line holds what the trial wrote on standard error.
-3. It starts `tts run` with the manifest's flags and each program file of `processes` and `pools` once, and spawns each static process of `processes` under its name. Pool instances are spawned on demand (section 6.6). If `tts` refuses a program, the host passes the refusal on and exits with status 2.
-4. It starts each box, with its own three pipes, by one of two commands:
+1. The host checks the manifest and resolves every `http` secret header variable from its own environment as section 5 says. When `--db=<file>` is given, it opens or creates `<file>` in SQLite WAL mode (`journal_mode = WAL`, `synchronous = FULL`); if opening or checking the database fails, it exits with status 2.
+2. It binds every TCP listener of `listen` in non-blocking mode (`SO_REUSEADDR`). If any bind fails, the host exits with status 2. When `TTS_BOX_LISTEN_FILE` is set and non-empty in the host's environment, the host writes one JSON object `{"<name>":"<ip>:<port>",…}` mapping each listener's name to its bound local socket address to that file.
+3. With a memory group, and at least one box, the host makes one trial. It starts a launcher as step 5 does, for the first box's folder and with the empty grant, whose program is `<node> -e 0`. If the trial does not exit with status 0, the host exits with status 2, and its line holds what the trial wrote on standard error.
+4. It starts `tts run` with the manifest's flags and each program file of `processes` and `pools` once, and spawns each static process of `processes` under its name (or restores durable actors from `<file>` when `--db=<file>` is given, as section 6.9 says). Pool instances are spawned on demand (section 6.6). If `tts` refuses a program, the host passes the refusal on and exits with status 2.
+5. It starts each box, with its own three pipes, by one of two commands:
    - With a memory group: `systemd-run --user --scope -q --collect -p MemoryMax=<memory> -p MemorySwapMax=0 -p TasksMax=<tasks> -p CPUWeight=<cpuWeight> -- tts-box run <host's process id> <folder> --memory=<memory> --tasks=<tasks> --cpu-weight=<cpuWeight> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs`.
    - With an address-space limit: `tts-box run <host's process id> <folder> --address-space=<addressSpace> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs`.
-5. It serves the caller.
+6. When `--db=<file>` recovered any uncommitted in-flight side effect at the tail of the WAL (section 6.9), it re-drives that tail effect, then serves the caller and any `listen` sockets.
 
 No box is started unless every check passed and the engine took every program. With a memory group the engine is not started unless the trial passed, so a host that refuses has left no process behind.
 
@@ -523,6 +530,7 @@ Under the host, every message a process receives is an envelope, with its keys i
 | Envelope | When |
 |---|---|
 | `{"from":"caller","msg":<value>}` | A caller sent `msg`. |
+| `{"from":"listen","listener":"<name>","method":"<METHOD>","path":"<path>","headers":<headers>,"body":"<body>"}` | Listener `<name>` received an inbound HTTP/1.1 request (section 6.7). |
 | `{"from":"peer","peer":"<sender>","msg":<value>}` | A granted peer process `<sender>` asked this process (section 6.6). |
 | `{"from":"peer","tag":<tag>,"ok":<value>}` | The peer ask with that tag was answered (section 6.6). |
 | `{"from":"peer","tag":<tag>,"error":"<name>"}` | The peer ask with that tag failed (section 6.6). |
@@ -530,20 +538,23 @@ Under the host, every message a process receives is an envelope, with its keys i
 | `{"from":"box","tag":<tag>,"error":"<name>"}` | The ask with that tag failed (section 6.4). |
 | `{"from":"http","tag":<tag>,"ok":{"status":<status>,"headers":<headers>,"body":<body>}}` | The HTTP call with that tag received an HTTP response (section 6.5). |
 | `{"from":"http","tag":<tag>,"error":"<name>"}` | The HTTP call with that tag failed (section 6.5). |
+| `{"from":"timer","tag":<tag>}` | The timer with that tag fired (section 6.8). |
+| `{"from":"timer","tag":<tag>,"error":"<name>"}` | The timer request with that tag was refused (section 6.8). |
 
-A caller's message always arrives inside a caller envelope, so a caller cannot pose as a peer, a box or `http`.
+A caller's message always arrives inside a caller envelope, and an inbound HTTP request inside a `listen` envelope, so neither can pose as a peer, a box, `http` or `timer`.
 
-Every envelope is a message of contract version 3. The engine tests it against the process's message type before `handle` runs, so a process under the host declares a message type that holds the envelopes it means to receive.
+Every envelope is a message of contract version 5. The engine tests it against the process's message type before `handle` runs, so a process under the host declares a message type that holds the envelopes it means to receive.
 
-The reply element of what `handle` returns must be one of five shapes:
+The reply element of what `handle` returns must be one of six shapes:
 
 | Shape | Meaning |
 |---|---|
-| `{ reply: <value> }` | An object whose one key is `reply`. Ends the current caller or peer request with `<value>`. |
-| `{ stop: <value> }` | An object whose one key is `stop`. Ends the current caller or peer request with `<value>`, then immediately sends `{"op":"stop","name":"<self>"}` to the engine so this process's name, slot and memory reservation are reclaimed. Any other open turns waiting on this process fail (`ended` with `"reason":"stopped"` for callers; `peer_ended` for peers). A stopped pool instance `<pool>:<key>` may be spawned anew from `start` by a later peer ask; a stopped static process of `processes` stays stopped (`ended` with `"reason":"stopped"`). |
+| `{ reply: <value> }` | An object whose one key is `reply`. Ends the current caller, `listen` or peer request with `<value>`. |
+| `{ stop: <value> }` | An object whose one key is `stop`. Ends the current caller, `listen` or peer request with `<value>`, then immediately sends `{"op":"stop","name":"<self>"}` to the engine so this process's name, slot and memory reservation are reclaimed. Any other open turns waiting on this process fail (`ended` with `"reason":"stopped"` for callers; `502` for `listen`; `peer_ended` for peers). A stopped pool instance `<pool>:<key>` may be spawned anew from `start` by a later peer ask; a stopped static process of `processes` stays stopped (`ended` with `"reason":"stopped"`). |
 | `{ ask: { box, fn, args, tag } }` | An object whose one key is `ask`, holding exactly those four keys. `box` and `fn` are strings and `args` is an array. `tag` is a number, or a string of at most 64 code units. |
 | `{ peer: { to, msg, tag } }` | An object whose one key is `peer`, holding `to`, `msg` and `tag`. `to` is a string, `msg` is any JSON value, and `tag` is a number, or a string of at most 64 code units. |
 | `{ http: { origin, method, path, headers?, body?, json?, parse?, tag } }` | An object whose one key is `http`, holding `origin`, `method`, `path` and `tag`, and optionally `headers`, `body`, `json` and `parse`. `origin`, `method` and `path` are strings, and `method` is one of `"GET"`, `"HEAD"`, `"POST"`, `"PUT"`, `"PATCH"` and `"DELETE"`. `headers`, when present, is an array of `[name, value]` two-element string tuples (`[string, string][]`). `body` (a UTF-8 string) and `json` (any JSON value, serialized by the host with `Content-Type: application/json` unless `headers` already sets `Content-Type` ignoring ASCII case) are mutually exclusive and are both absent on `"GET"` and `"HEAD"`. `parse`, when present, is `"text"` (default) or `"json"`. `tag` is a number, or a string of at most 64 code units. |
+| `{ timer: { afterMs, tag } }` | An object whose one key is `timer`, holding `afterMs` and `tag`. `afterMs` is a whole number from `0` to `86,400,000` (`24` hours), and `tag` is a number, or a string of at most 64 code units (section 6.8). |
 
 Anything else ends the current caller request with `bad_return` (or the awaiting peer ask with `peer_ended`). A reply or stop value of `undefined` loses its key on the way out of the engine, so `{ reply: undefined }` and `{ stop: undefined }` are `bad_return`. The new state is kept before `stop` removes the process, as in contract version 3.
 
@@ -640,12 +651,49 @@ For every `{ peer: … }` return of section 6.3, the host checks the call in ord
 | `peer_ended` | The target process has ended or stopped, or ended (`error`, `stack`, `memory`, `unsupported`, `stopped`) or failed (`mailbox_full`, `bad_reply`, `bad_return`, `bad_message` on a host error envelope) while handling this peer ask. |
 | `bad_answer` | The `{"from":"peer","tag":<tag>,"ok":<value>}` envelope did not fit the sender's declared message type. |
 
-### 6.7 Order and ending
+### 6.7 Inbound HTTP (`listen`)
+
+Each `listen` entry of the manifest binds a non-blocking TCP listener in the host and routes HTTP/1.1 requests to its named target process `to`. Neither `tts` nor any box receives a raw inbound socket.
+
+When an HTTP/1.1 request arrives on listener `<name>`:
+
+- If listener `<name>` already has `limits.waiting` open connections or requests in flight, the host writes `HTTP/1.1 503 Service Unavailable` (`Connection: close`) and closes the socket without calling the engine.
+- If the request header + body bytes exceed `--line`, or the `listen` envelope line for `tts` would exceed `--line` or `--json-depth`, the host writes `HTTP/1.1 413 Payload Too Large` (`Connection: close`) and closes the socket.
+- If the request line or headers are malformed, `Transfer-Encoding` is used, `method` is not one of `"GET"`, `"HEAD"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"` and `"OPTIONS"`, `path` does not start with `/`, or the path, headers or body are not valid UTF-8, the host writes `HTTP/1.1 400 Bad Request` (`Connection: close`) and closes the socket.
+- If a complete request does not arrive within `limits.deadline` of accept, or the actor call chain does not finish within `limits.deadline` of accept, the host writes `HTTP/1.1 504 Gateway Timeout` (`Connection: close`) and closes the socket (discarding any late reply for that request).
+- Otherwise the host sends `{"from":"listen","listener":"<name>","method":"<METHOD>","path":"<path_and_query>","headers":[["<lower-name>","<value>"],…],"body":"<utf8>"}` to `to`.
+
+While handling a `listen` request, `to` may perform box `ask`s, outbound `http` calls, `peer` asks and `timer` waits just as for a caller request. Its terminal `{ reply: <resp> }` (or `{ stop: <resp> }`) must hold an object `{ status, headers?, body?, json? }`, where `status` is an integer from `100` to `599`, optional `headers` is `[string, string][]` with valid HTTP header names/values (none holding `\r`, `\n` or `\0`, and none naming `content-length`, `transfer-encoding` or `connection` ignoring ASCII case), and optional `body` (a UTF-8 string) and `json` (any JSON value, serialized with `content-type: application/json` unless `headers` sets `content-type` ignoring ASCII case) are mutually exclusive. If the target process refuses the `listen` envelope (`bad_message`), ends, fails, or returns any other `<resp>` shape, the host writes `HTTP/1.1 502 Bad Gateway` (`Connection: close`). Every HTTP response carries `Content-Length` and `Connection: close` (omitting body bytes on `"HEAD"`).
+
+### 6.8 Deterministic host timers (`timer`)
+
+`tts` holds no wall clock or sleep syscall. A strict process granted `"timer": true` pauses an open turn for a bounded monotonic delay by returning `{ timer: { afterMs, tag } }`, where `afterMs` is a whole number from `0` to `86,400,000`.
+
+For every `{ timer: … }` return of section 6.3, the host checks the request in order:
+
+| Envelope | When |
+|---|---|
+| `{"from":"timer","tag":<tag>,"error":"no_timer"}` | The process's manifest entry (`processes` or `pools`) does not grant `"timer": true`. |
+| `{"from":"timer","tag":<tag>,"error":"timer_busy"}` | The process already has `limits.waiting` timers open. |
+| `{"from":"timer","tag":<tag>}` | `afterMs` monotonic milliseconds have elapsed since the host scheduled the timer (`afterMs = 0` fires on the next poll turn). |
+
+If the process's message type refuses the `timer` envelope (`tts` answers `bad_message`), the host ends the open request (`bad_message` for a caller; `502` for `listen`; `peer_ended` for a peer). Timers belonging to a process that ends or stops before they fire are cancelled immediately.
+
+### 6.9 SQLite WAL durability (`--db`)
+
+When `tts-box host` or `tts-box mcp` is started with `--db=<file>`, the host persists actor turn history and snapshots in `<file>` using SQLite in write-ahead logging mode (`journal_mode = WAL`, `synchronous = FULL`):
+
+1. **Write-before-effect ordering.** Every committed turn of a process (static or pool instance) is assigned a strictly increasing global sequence number `seq = 1, 2, …` and is durably committed to `<file>` **before** the host emits the turn's outbound external action (sending a box `ask`, opening an outbound `http` request, arming a `timer`, or writing a final caller / MCP / `listen` reply). Each WAL record stores `seq`, the process's name and kind (and pool `cap` when applicable), the exact input envelope JSON delivered to `handle`, and whether the turn left a non-terminal outbound effect (`ask`, `http`, `timer`) open or ended the workflow (`reply` or `stop`).
+2. **Outcome persistence.** When an outbound `box`, `http` or `timer` step produces its answer envelope, that envelope is delivered to the process and committed as the next WAL turn before any subsequent effect or reply leaves the host.
+3. **Periodic state snapshots.** Every `limits.snapshotEvery` committed turns on a process (default `500`), once that process has no open frames (`idle`), the host requests `{"op":"snapshot","name":"<process>"}` from `tts` and stores `(process, seq, state)` in `<file>` (skipping snapshot creation if `snapshot` answers `bad_reply`, such as when `state` holds a `Map`, in which case earlier WAL records for that process remain required for replay).
+4. **Crash recovery.** On restart with `--db=<file>`, the host reconstructs each live process from its latest stored snapshot `(snap_seq, state)` (spawning with `"state"` via contract version 5) followed by replaying only its committed WAL envelopes with `seq > snap_seq` directly into `tts run`. Already-answered outbound `box`, `http` and `timer` turns are **never** re-sent to boxes or remote servers during recovery; their recorded outcome envelopes in the WAL advance the process deterministically. If a workflow's final committed record in `<file>` left an unanswered tail effect (`ask`, `http` or `timer`) because the host crashed before recording its outcome, step 6 of section 6.1 re-drives that single uncommitted tail effect to completion.
+
+### 6.10 Order and ending
 
 - Replies may come in any order. A caller matches each reply to its request by `id`.
 - A write to the caller may block, so a caller must keep reading.
-- At the end of its input the host ends the engine and every box and exits with status 0. Work in flight is dropped.
-- If the engine exits first, every open request gets `engine_gone`, and the host ends every box and exits with status 1.
+- When standard input is open, at the end of standard input (`EOF`) — or on `SIGINT` / `SIGTERM` when serving `listen` entries — the host ends the engine and every box and exits with status 0. Work in flight is dropped (leaving committed turns in `<file>` intact when `--db=<file>` is set).
+- If the engine exits first, every open request gets `engine_gone` (or `502` on `listen`), and the host ends every box and exits with status 1.
 - If the host is killed, the launcher's step 5 ends every box. One second after the host ends, by any cause, no box is left.
 - A box's memory group ends with the box. One second after the host ends, by any cause, no memory group of a box is left.
 
@@ -669,9 +717,21 @@ Requests and notifications:
 | `tools/list` | Replies `{ "jsonrpc": "2.0", "id": <id>, "result": { "tools": [ { "name": "<process.name>", "inputSchema": <schema> }, … ] } }` in manifest order. |
 | `tools/call` | Requires `params.name` naming a process of `<manifest>` (unknown name gets JSON-RPC error `-32602`). Sends `params.arguments` (or `{}` when `arguments` is omitted) through the exact host pipeline of section 6 (`{"from":"caller","msg":<arguments>}`, including box `ask`s and brokered `http` calls). A `{ reply: <value> }` answers `{ "jsonrpc": "2.0", "id": <id>, "result": { "content": [{ "type": "text", "text": "<JSON of value>" }], "isError": false } }`. A request failure (`bad_message`, `ended`, `mailbox_full`, `bad_reply`, `bad_return`, `too_large`, `engine_gone`) answers `{ "jsonrpc": "2.0", "id": <id>, "result": { "content": [{ "type": "text", "text": "<JSON of error>" }], "isError": true } }`. |
 
-Malformed JSON gets JSON-RPC error `-32700`, an invalid JSON-RPC request object gets `-32600`, and an unknown method with an `id` gets `-32601`. Ending rules match section 6.7.
+Malformed JSON gets JSON-RPC error `-32700`, an invalid JSON-RPC request object gets `-32600`, and an unknown method with an `id` gets `-32601`. Ending rules match section 6.10.
 
-## 8. A worked example
+## 8. Deterministic replay (`tts-box replay`)
+
+`tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>]` reconstructs historical process state from a SQLite WAL database `<db>` created under `--db`.
+
+1. Checks `<manifest>`'s programs and limits and opens `<db>` read-only (refusing with status 2 if `<manifest>` or `<db>` is invalid, if `--to-seq=<n>` is not a whole number, or if `--process=<name>` names a process with no committed state at or before the target sequence).
+2. Starts `tts run` alone — starting **no** npm box and opening **no** outbound or `listen` network socket.
+3. Selects target sequence `T` (`n` when `--to-seq=<n>` is given, or the highest committed `seq` in `<db>` otherwise). For each process to reconstruct (`<name>` when `--process=<name>` is given, or all processes with committed records at `seq <= T` in lexicographic name order), loads the latest snapshot of that process with `snap_seq <= T` (if any), spawns the process in `tts run`, and replays its committed WAL input envelopes with `snap_seq < seq <= T` in `seq` order (applying `stop` when a turn committed `{ stop: … }`).
+4. Queries `snapshot` on each selected live process and writes one JSON line per selected process on standard output:
+   - Live JSON state: `{"process":"<name>","seq":<last_seq>,"state":<value>}`
+   - Ended or stopped by `T`: `{"process":"<name>","seq":<last_seq>,"ended":"<reason>"}`
+5. Ends `tts run` and exits with status 0.
+
+## 9. A worked example
 
 `asker.ts` asks the box `plain` to double a number, and answers its caller with the envelope it gets back.
 

@@ -166,6 +166,8 @@ impl Runtime {
         } else if is(op, "stats") {
             self.stats(&request)
                 .map(|stats| Some(done(id, &format!("\"stats\":{{{stats}}}"))))
+        } else if is(op, "snapshot") {
+            self.snapshot(id, &request)
         } else {
             Err("unknown_op")
         };
@@ -190,7 +192,7 @@ impl Runtime {
             return Err("name_taken");
         }
         let program = &self.kinds[kind].program;
-        let start = &program.start;
+        let start = request.state.as_ref().unwrap_or(&program.start);
         let fits = self.table.len() < self.config.names
             && self.reserved.saturating_add(cap) <= self.config.total
             && OVERHEAD.saturating_add(start.bytes()) <= cap;
@@ -349,5 +351,27 @@ impl Runtime {
         Ok(format!(
             "\"state\":\"{state}\",\"cap\":{cap},\"used\":{used},\"queued\":{queued},\"handled\":{handled}{reason}"
         ))
+    }
+
+    fn snapshot(&self, id: f64, request: &Request) -> Result<Option<Vec<u8>>, &'static str> {
+        let Field::Is(name) = &request.name else {
+            return Err("bad_request");
+        };
+        let slot = *self.table.get(name).ok_or("unknown_name")?;
+        match &self.slots[slot] {
+            Slot::Ended { reason, .. } => Ok(Some(ended(id, *reason))),
+            Slot::Live { process, .. } => {
+                if process.status() != "idle" {
+                    return Err("busy");
+                }
+                let limits = encode::Limits {
+                    line: self.config.line,
+                    depth: self.config.json_depth,
+                    names: &self.names,
+                };
+                encode::snapshot(id, &process.machine.region, &limits, process.state).map(Some)
+            }
+            Slot::Free { .. } => unreachable!(),
+        }
     }
 }

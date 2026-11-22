@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio, exit, id};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::group;
 use super::http::{
@@ -16,6 +16,7 @@ use super::http::{
 };
 use super::install::node;
 use super::json::{Json, Kind, clipped, fits, quoted};
+use super::listen::{self, InboundRequest, ListenHub};
 use super::manifest::{self, Bound, Manifest};
 use super::mcp;
 use super::peer::{Lines, Writer, read, unblock};
@@ -23,6 +24,7 @@ use super::router::{
     ActorId, ActorKind, ActorState, Frame, FrameId, MAX_PEER_DEPTH, Origin, Router, TargetSpec,
 };
 use super::supervise::{self, Supervisor};
+use super::timer::{MAX_TIMER_MS, TimerWheel};
 
 const CALLER: usize = 0;
 const ENGINE: usize = 1;
@@ -113,6 +115,8 @@ struct Host {
     node: PathBuf,
     mode: Mode,
     router: Router,
+    listen: ListenHub,
+    timers: TimerWheel,
     engine: Child,
     input: Writer,
     output: Lines,
@@ -219,6 +223,10 @@ impl Host {
     fn propagate_frame_failure(&mut self, frame: Frame, caller_detail: &str, peer_code: &str) {
         match frame.origin {
             Origin::Caller(caller) => self.emit_error_detail(caller, caller_detail),
+            Origin::Listen { conn_id } => {
+                let status = if peer_code == "too_large" { 413 } else { 502 };
+                self.listen.respond_status(conn_id, status);
+            }
             Origin::Peer { parent, tag } => {
                 let err = format!(r#""error":"{peer_code}""#);
                 self.crossing_answer("peer", parent, &tag, &err, false);
@@ -242,6 +250,10 @@ impl Host {
         };
         match frame.origin {
             Origin::Caller(caller) => self.emit_reply(caller, value_raw),
+            Origin::Listen { conn_id } => {
+                self.listen
+                    .respond_actor(conn_id, value_raw, self.manifest.depth);
+            }
             Origin::Peer { parent, tag } => {
                 let ok_body = format!(r#""ok":{value_raw}"#);
                 self.crossing_answer("peer", parent, &tag, &ok_body, true);
@@ -250,6 +262,7 @@ impl Host {
     }
 
     fn stop_actor(&mut self, actor_id: ActorId) {
+        self.timers.cancel_actor(actor_id);
         let actor_name = self.router.actors[actor_id].name.clone();
         let line = format!(
             r#"{{"id":{},"op":"stop","name":{}}}"#,
@@ -290,6 +303,9 @@ impl Host {
     fn gone(&mut self) -> ! {
         for caller in self.router.caller_ids() {
             self.fail(caller, "engine_gone");
+        }
+        for conn_id in self.router.listen_conn_ids() {
+            self.listen.respond_status(conn_id, 502);
         }
         self.finish(1);
     }
@@ -459,6 +475,37 @@ impl Host {
             self.http_counts[pending.origin] -= 1;
             self.http_answer(pending.frame, &pending.tag, r#""error":"timeout""#, false);
         }
+        for timer in self.timers.pop_expired(now) {
+            let envelope = format!(r#"{{"from":"timer","tag":{}}}"#, timer.tag);
+            self.deliver(timer.frame, &envelope);
+        }
+    }
+
+    fn timer_call(&mut self, frame: FrameId, call: &Json) {
+        let Some(actor_id) = self.router.frame(frame).map(|f| f.actor) else {
+            return;
+        };
+        if !matches!(call.kind, Kind::Object(_)) || call.entries().len() != 2 {
+            return self.fail_frame(frame, "bad_return");
+        }
+        let (Some(after_val), Some(tag)) = (call.get("afterMs"), call.get("tag")) else {
+            return self.fail_frame(frame, "bad_return");
+        };
+        let (Some(after_ms), true) = (
+            after_val.whole().filter(|&ms| ms <= MAX_TIMER_MS),
+            valid_tag(tag),
+        ) else {
+            return self.fail_frame(frame, "bad_return");
+        };
+        if !self.router.actor_timer(&self.manifest, actor_id) {
+            return self.crossing_answer("timer", frame, tag.raw, r#""error":"no_timer""#, false);
+        }
+        if self.timers.open_for(actor_id) >= self.manifest.waiting {
+            return self.crossing_answer("timer", frame, tag.raw, r#""error":"timer_busy""#, false);
+        }
+        let due = Instant::now() + Duration::from_millis(after_ms);
+        self.timers
+            .schedule(frame, actor_id, tag.raw.to_string(), due);
     }
 
     fn ask(&mut self, frame: FrameId, ask: &Json) {
@@ -850,7 +897,7 @@ impl Host {
                     .frame(child_frame)
                     .and_then(|f| match &f.origin {
                         Origin::Peer { tag, .. } => Some(tag.clone()),
-                        Origin::Caller(_) => None,
+                        Origin::Caller(_) | Origin::Listen { .. } => None,
                     })
                 else {
                     continue;
@@ -916,6 +963,7 @@ impl Host {
             }
             if err_text == Some("ended") {
                 self.router.actors[actor_id].state = ActorState::Ended;
+                self.timers.cancel_actor(actor_id);
             }
             let reason = json.get("reason");
             let reason = reason.map_or(String::new(), |reason| {
@@ -936,6 +984,7 @@ impl Host {
             [(key, value)] if key == "ask" => self.ask(frame_id, value),
             [(key, value)] if key == "peer" => self.peer_call(frame_id, value),
             [(key, value)] if key == "http" => self.http_call(frame_id, value),
+            [(key, value)] if key == "timer" => self.timer_call(frame_id, value),
             _ => self.fail_frame(frame_id, "bad_return"),
         }
     }
@@ -965,6 +1014,18 @@ impl Host {
                 self.kill(index);
             }
         }
+    }
+
+    fn dispatch_listen(&mut self, req: InboundRequest) {
+        let actor_id = req.to_process;
+        if matches!(
+            self.router.actors[actor_id].state,
+            ActorState::Stopped | ActorState::Ended
+        ) {
+            return self.listen.respond_status(req.conn_id, 502);
+        }
+        let frame = self.router.open_listen_frame(req.conn_id, actor_id);
+        self.deliver(frame, &req.envelope);
     }
 
     fn dispatch_caller(&mut self, caller: u64, to: &str, msg_raw: &str) {
@@ -1085,8 +1146,12 @@ impl Host {
     }
 
     fn serve(&mut self, mut caller: Lines) -> ! {
+        listen::install_signal_handlers();
         let mut scratch = vec![0; 4096];
         loop {
+            if listen::stop_requested() {
+                self.finish(0);
+            }
             if !self.input.flush() {
                 self.gone();
             }
@@ -1122,6 +1187,10 @@ impl Host {
                     .map(|input| &input.fd);
                 fds.push(watch(input, libc::POLLOUT));
             }
+            let listen_base = fds.len();
+            self.listen.push_pollfds(&mut fds);
+
+            let now = Instant::now();
             let box_deadlines = self
                 .boxes
                 .iter()
@@ -1131,13 +1200,21 @@ impl Host {
                 .iter()
                 .filter_map(|held| held.supervisor.next_due());
             let http_deadlines = self.http_open.values().map(|pending| pending.deadline);
+            let timer_deadline = self.timers.next_due();
+            let listen_deadline = self.listen.next_deadline();
             let wait = box_deadlines
                 .chain(restart_deadlines)
                 .chain(http_deadlines)
+                .chain(timer_deadline)
+                .chain(listen_deadline)
                 .min()
                 .map_or(-1, |first| {
-                    let left = first.saturating_duration_since(Instant::now());
-                    i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
+                    if first <= now {
+                        0
+                    } else {
+                        let left = first.saturating_duration_since(now);
+                        i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
+                    }
                 });
             let ended = self.boxes.iter_mut().filter(|held| !held.alive);
             let dying = ended.fold(false, |dying, held| {
@@ -1153,6 +1230,9 @@ impl Host {
                 wait
             };
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+            if listen::stop_requested() {
+                self.finish(0);
+            }
             let ready = |index: usize| fds[index].revents != 0;
             if ready(HTTP_WAKE) {
                 while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}
@@ -1199,6 +1279,10 @@ impl Host {
             }
             self.expire();
             self.restart_boxes();
+            let inbound = self.listen.drive(&fds[listen_base..], Instant::now());
+            for req in inbound {
+                self.dispatch_listen(req);
+            }
             if ready(ENGINE) {
                 let (lines, open) = self.output.pull();
                 for line in lines {
@@ -1381,6 +1465,7 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
     };
     let node = node()?;
     let own = env::current_exe().map_err(failed)?;
+    let listen = ListenHub::bind(&manifest)?;
     if matches!(manifest.bound, Bound::Group { .. }) && !manifest.boxes.is_empty() {
         trial(&own, &node, &manifest)?;
     }
@@ -1409,6 +1494,8 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
         node,
         mode,
         router,
+        listen,
+        timers: TimerWheel::default(),
         engine,
         input,
         output,
