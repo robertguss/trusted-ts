@@ -11,7 +11,7 @@ import { runScript } from "./session.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const driver = join(here, "node-driver.mjs");
 const tsc = join(here, "..", "node_modules", "typescript", "bin", "tsc");
-const flags = ["--noEmit", "--strict", "--noUncheckedIndexedAccess", "--exactOptionalPropertyTypes", "--erasableSyntaxOnly", "--types", "", "--target", "esnext", "--module", "nodenext", "--pretty", "false"];
+const flags = ["--noEmit", "--strict", "--noUncheckedIndexedAccess", "--exactOptionalPropertyTypes", "--erasableSyntaxOnly", "--allowImportingTsExtensions", "--types", "", "--target", "esnext", "--module", "nodenext", "--pretty", "false"];
 const program = (type, aliases = "") => `${aliases}export const start = 0;\n\nexport function handle(state: number, msg: ${type}) {\n  return [state + 1, msg];\n}\n`;
 const place = (type, message) => misfit(messageType(program(type)), JSON.parse(message));
 let work;
@@ -161,4 +161,42 @@ test("the reference driver refuses a file whose handle has no message type", () 
   assert.equal(run.status, 2);
   assert.match(run.stderr, /bare\.ts: the message parameter of handle has no type/);
   assert.equal(run.stdout, "");
+});
+
+test("messageType handles template literals, Map state aliases, and relative .ts type imports", () => {
+  const shared = join(work, "shared.ts");
+  const entry = join(work, "entry.ts");
+  writeFileSync(shared, 'export type Cmd = { op: "put"; key: string; val: number } | { op: "get"; key: string };\n');
+  writeFileSync(
+    entry,
+    [
+      'import { type Cmd } from "./shared.ts";',
+      "type State = { store: Map<string, number> };",
+      "export const start: State = { store: new Map<string, number>() };",
+      "export function handle(state: State, msg: Cmd) {",
+      '  const label = `k="${msg.key}"`;',
+      "  return [state, label];",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const type = messageType(
+    [
+      'import { type Cmd } from "./shared.ts";',
+      "type State = { store: Map<string, number> };",
+      "export const start: State = { store: new Map<string, number>() };",
+      "export function handle(state: State, msg: Cmd) {",
+      '  const label = `k="${msg.key}"`;',
+      "  return [state, label];",
+      "}",
+      "",
+    ].join("\n"),
+    entry,
+  );
+  assert.equal(misfit(type, { op: "put", key: "a", val: 1 }), undefined);
+  assert.deepEqual(misfit(type, { op: "put", key: "a", val: "x" }), ["val"]);
+  assert.throws(
+    () => messageType("export const start = 0;\nexport function handle(s: number, m: Map<string, number>) { return [s, 0]; }\n"),
+    /Map is not allowed in a message type/,
+  );
 });

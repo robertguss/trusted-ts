@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use super::number::units_of;
-use tts_kernel::bytecode::{Op, Program, bound};
-use tts_kernel::names::{LENGTH, as_index};
+use tts_kernel::bytecode::{Builtin, Op, Program, bound};
+use tts_kernel::names::{LENGTH, SIZE, as_index};
 use tts_kernel::object::{Part, high, low, pair};
 use tts_kernel::region::{Region, SPARE};
 use tts_kernel::value::{Tag, Value};
@@ -153,7 +153,7 @@ impl Machine {
             Tag::Number => value.as_number().is_some_and(|n| n != 0.0 && !n.is_nan()),
             Tag::Undefined | Tag::Null | Tag::False => false,
             Tag::Str => !self.region.units(value).is_empty(),
-            Tag::True | Tag::Arr | Tag::Obj => true,
+            Tag::True | Tag::Arr | Tag::Obj | Tag::Map => true,
         }
     }
 
@@ -260,6 +260,292 @@ impl Machine {
         }
     }
 
+    fn relative_index(
+        &self,
+        program: &Program,
+        arg: Option<Value>,
+        default: usize,
+        len: usize,
+    ) -> Result<usize, End> {
+        let Some(val) = arg.filter(|&v| v != Value::UNDEFINED) else {
+            return Ok(default);
+        };
+        let Some(n) = val.as_number() else {
+            return Err(self.unsupported(program, 8));
+        };
+        if n.is_nan() || n == 0.0 || n == f64::NEG_INFINITY {
+            return Ok(0);
+        }
+        if n == f64::INFINITY {
+            return Ok(len);
+        }
+        let t = n.trunc();
+        if t <= -(len as f64) {
+            Ok(0)
+        } else if t < 0.0 {
+            Ok((len as i64 + (t as i64)) as usize)
+        } else if t >= len as f64 {
+            Ok(len)
+        } else {
+            Ok(t as usize)
+        }
+    }
+
+    fn clamped_pos(
+        &self,
+        program: &Program,
+        arg: Option<Value>,
+        default: usize,
+        len: usize,
+    ) -> Result<usize, End> {
+        let Some(val) = arg.filter(|&v| v != Value::UNDEFINED) else {
+            return Ok(default);
+        };
+        let Some(n) = val.as_number() else {
+            return Err(self.unsupported(program, 8));
+        };
+        if n.is_nan() || n <= 0.0 {
+            Ok(0)
+        } else if n >= len as f64 {
+            Ok(len)
+        } else {
+            Ok(n.trunc() as usize)
+        }
+    }
+
+    fn new_map(&mut self, program: &Program, argc: u8, fuel: &mut i64) -> Result<Value, End> {
+        let init = (argc == 1).then(|| self.pop());
+        let map = self.region.new_map(&mut self.meter)?;
+        let Some(arg) = init else {
+            return Ok(map);
+        };
+        if arg.is_nullish() {
+            return Ok(map);
+        }
+        if arg.tag() != Tag::Arr {
+            return Err(self.unsupported(program, 8));
+        }
+        let len = self.region.array_len(arg);
+        for i in 0..len {
+            *fuel -= 1;
+            let entry = self.region.item(arg, i);
+            if entry.tag() != Tag::Arr || self.region.array_len(entry) != 2 {
+                return Err(self.unsupported(program, 8));
+            }
+            let k = self.region.item(entry, 0);
+            if k.tag() != Tag::Str {
+                return Err(self.unsupported(program, 8));
+            }
+            let v = self.region.item(entry, 1);
+            self.region.map_set(&mut self.meter, map, k, v, fuel)?;
+        }
+        Ok(map)
+    }
+
+    fn builtin(
+        &mut self,
+        program: &Program,
+        builtin: Builtin,
+        argc: u8,
+        fuel: &mut i64,
+    ) -> Result<Value, End> {
+        let mut args = [Value::UNDEFINED; 2];
+        for i in (0..argc as usize).rev() {
+            args[i] = self.pop();
+        }
+        let recv = self.pop();
+        let arg = |idx: usize| (idx < argc as usize).then_some(args[idx]);
+
+        match builtin {
+            Builtin::Pop => {
+                if recv.tag() != Tag::Arr {
+                    return Err(End::Error);
+                }
+                Ok(self.region.pop_array(recv))
+            }
+            Builtin::Slice => match recv.tag() {
+                Tag::Str => {
+                    let len = self.region.units(recv).len();
+                    let from = self.relative_index(program, arg(0), 0, len)?;
+                    let to = self.relative_index(program, arg(1), len, len)?;
+                    let count = to.saturating_sub(from);
+                    *fuel -= count as i64 / 8;
+                    self.region.slice_string(&mut self.meter, recv, from, count)
+                }
+                Tag::Arr => {
+                    let len = self.region.array_len(recv);
+                    let from = self.relative_index(program, arg(0), 0, len)?;
+                    let to = self.relative_index(program, arg(1), len, len)?;
+                    let count = to.saturating_sub(from);
+                    *fuel -= count as i64;
+                    let out = self.region.new_array(&mut self.meter, count)?;
+                    for i in 0..count {
+                        let item = self.region.item(recv, from + i);
+                        self.region.set_item(out, i, item);
+                    }
+                    Ok(out)
+                }
+                _ => Err(End::Error),
+            },
+            Builtin::IndexOf => match recv.tag() {
+                Tag::Str => {
+                    let needle_val = args[0];
+                    if needle_val.tag() != Tag::Str {
+                        return Err(self.unsupported(program, 8));
+                    }
+                    let hay = self.region.units(recv);
+                    let start = self.clamped_pos(program, arg(1), 0, hay.len())?;
+                    let hay = self.region.units(recv);
+                    let needle = self.region.units(needle_val);
+                    if needle.is_empty() {
+                        return Ok(Value::number(start as f64));
+                    }
+                    if start + needle.len() > hay.len() {
+                        return Ok(Value::number(-1.0));
+                    }
+                    let last = hay.len() - needle.len();
+                    for pos in start..=last {
+                        *fuel -= 1 + (needle.len() as i64 / 32);
+                        if &hay[pos..pos + needle.len()] == needle {
+                            return Ok(Value::number(pos as f64));
+                        }
+                    }
+                    Ok(Value::number(-1.0))
+                }
+                Tag::Arr => {
+                    let len = self.region.array_len(recv);
+                    let start = match arg(1).filter(|&v| v != Value::UNDEFINED) {
+                        None => 0usize,
+                        Some(v) => {
+                            let Some(n) = v.as_number() else {
+                                return Err(self.unsupported(program, 8));
+                            };
+                            if n == f64::INFINITY {
+                                return Ok(Value::number(-1.0));
+                            } else if n.is_nan() || n == 0.0 || n == f64::NEG_INFINITY {
+                                0
+                            } else {
+                                let t = n.trunc();
+                                if t >= len as f64 {
+                                    return Ok(Value::number(-1.0));
+                                } else if t >= 0.0 {
+                                    t as usize
+                                } else if t <= -(len as f64) {
+                                    0
+                                } else {
+                                    (len as i64 + (t as i64)) as usize
+                                }
+                            }
+                        }
+                    };
+                    let search = args[0];
+                    for idx in start..len {
+                        *fuel -= 1;
+                        let item = self.region.item(recv, idx);
+                        if self.equal(item, search, fuel) {
+                            return Ok(Value::number(idx as f64));
+                        }
+                    }
+                    Ok(Value::number(-1.0))
+                }
+                _ => Err(End::Error),
+            },
+            Builtin::StartsWith => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                if args[0].tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                let hay_len = self.region.units(recv).len();
+                let pos = self.clamped_pos(program, arg(1), 0, hay_len)?;
+                let hay = self.region.units(recv);
+                let needle = self.region.units(args[0]);
+                *fuel -= needle.len() as i64 / 16;
+                Ok(Value::boolean(hay[pos..].starts_with(needle)))
+            }
+            Builtin::EndsWith => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                if args[0].tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                let hay_len = self.region.units(recv).len();
+                let end_pos = self.clamped_pos(program, arg(1), hay_len, hay_len)?;
+                let hay = self.region.units(recv);
+                let needle = self.region.units(args[0]);
+                *fuel -= needle.len() as i64 / 16;
+                Ok(Value::boolean(hay[..end_pos].ends_with(needle)))
+            }
+            Builtin::CharCodeAt => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                let Some(n) = args[0].as_number() else {
+                    return Err(self.unsupported(program, 8));
+                };
+                let units = self.region.units(recv);
+                let code = if n.is_nan() || n == 0.0 {
+                    units.first().map_or(f64::NAN, |&u| f64::from(u))
+                } else if !n.is_finite() {
+                    f64::NAN
+                } else {
+                    let t = n.trunc();
+                    if t < 0.0 || t >= units.len() as f64 {
+                        f64::NAN
+                    } else {
+                        f64::from(units[t as usize])
+                    }
+                };
+                Ok(Value::number(code))
+            }
+            Builtin::MapGet => {
+                if recv.tag() != Tag::Map {
+                    return Err(End::Error);
+                }
+                if args[0].tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                Ok(self.region.map_get(recv, args[0], fuel))
+            }
+            Builtin::MapSet => {
+                if recv.tag() != Tag::Map {
+                    return Err(End::Error);
+                }
+                if args[0].tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                self.region
+                    .map_set(&mut self.meter, recv, args[0], args[1], fuel)
+            }
+            Builtin::MapHas => {
+                if recv.tag() != Tag::Map {
+                    return Err(End::Error);
+                }
+                if args[0].tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                Ok(Value::boolean(self.region.map_has(recv, args[0], fuel)))
+            }
+            Builtin::MapDelete => {
+                if recv.tag() != Tag::Map {
+                    return Err(End::Error);
+                }
+                if args[0].tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                Ok(Value::boolean(self.region.map_delete(recv, args[0], fuel)))
+            }
+            Builtin::MapEntries => {
+                if recv.tag() != Tag::Map {
+                    return Err(End::Error);
+                }
+                self.region.map_entries_array(&mut self.meter, recv, fuel)
+            }
+        }
+    }
+
     fn execute(&mut self, program: &Program, fuel: &mut i64) -> Result<Option<Value>, End> {
         loop {
             if *fuel <= 0 {
@@ -315,6 +601,10 @@ impl Machine {
                     }
                     self.push(array);
                 }
+                Op::NewMap(argc) => {
+                    let map = self.new_map(program, argc, fuel)?;
+                    self.push(map);
+                }
                 Op::Get(key) => {
                     let target = self.pop();
                     self.push(match target.tag() {
@@ -333,12 +623,21 @@ impl Machine {
                         _ => Value::UNDEFINED,
                     });
                 }
+                Op::Size => {
+                    let target = self.pop();
+                    self.push(match target.tag() {
+                        Tag::Undefined | Tag::Null => return Err(End::Error),
+                        Tag::Obj => self.region.field(target, SIZE, fuel),
+                        Tag::Map => Value::number(self.region.map_size(target) as f64),
+                        _ => Value::UNDEFINED,
+                    });
+                }
                 Op::Set(key) => {
                     let value = self.pop();
                     let target = self.pop();
                     match target.tag() {
                         Tag::Obj => self.region.put(&mut self.meter, target, key, value, fuel)?,
-                        Tag::Arr => return Err(self.unsupported(program, 7)),
+                        Tag::Arr | Tag::Map => return Err(self.unsupported(program, 7)),
                         _ => return Err(End::Error),
                     }
                 }
@@ -382,6 +681,10 @@ impl Machine {
                     }
                     let len = self.region.push(&mut self.meter, array, item, fuel)?;
                     self.push(Value::number(len as f64));
+                }
+                Op::Builtin(builtin, argc) => {
+                    let out = self.builtin(program, builtin, argc, fuel)?;
+                    self.push(out);
                 }
                 Op::Call(callee) => self.enter(program, callee)?,
                 Op::Return => {

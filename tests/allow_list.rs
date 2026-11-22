@@ -155,7 +155,7 @@ fn refused_constructs_are_named_with_their_position() {
         ("const x: any = 1;", "TSAnyKeyword"),
         (
             "msg.kind();",
-            "only a declared function or push may be called",
+            "only a declared function or built-in method may be called",
         ),
     ];
     for (statements, expected) in table {

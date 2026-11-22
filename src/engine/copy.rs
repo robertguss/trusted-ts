@@ -55,6 +55,7 @@ pub fn forward(
             }
             (made, array_words(len))
         }
+        Tag::Map => new.copy_map_from(meter, old, at)?,
         _ => {
             let keys = chunks(old, at).map(|(_, used)| used).sum();
             let to = new.alloc(meter, object_words(keys))?;

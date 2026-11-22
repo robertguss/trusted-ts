@@ -1,5 +1,7 @@
+use super::map::{MAP, MAP_WORDS, hash_units, write_empty_map};
 use super::object::{
-    ARR, array_words, high, kind, object_words, str_words, write_array, write_object, write_str,
+    ARR, BUF, STR, array_words, header, high, kind, low, object_words, pair, str_words,
+    write_array, write_object, write_str,
 };
 use super::region::Region;
 use super::value::{Tag, Value};
@@ -61,6 +63,45 @@ impl Image {
         Value::reference(Tag::Obj, at)
     }
 
+    pub fn map(&mut self, entries: &[(Value, Value)]) -> Value {
+        if entries.is_empty() {
+            let (at, to) = self.grow(MAP_WORDS, 0);
+            write_empty_map(to);
+            return Value::reference(Tag::Map, at);
+        }
+        let hashes: Vec<u32> = entries
+            .iter()
+            .map(|&(k, _)| hash_units(self.units(k)))
+            .collect();
+        let size = entries.len();
+        let room = size.max(4);
+        let cap = (room * 2).next_power_of_two().max(8);
+        let storage_words = (1 + 2 * room) + (1 + cap);
+        let (at, to) = self.grow(MAP_WORDS + storage_words, storage_words);
+        let entries_buf = at + MAP_WORDS;
+        let buckets_raw = entries_buf + 1 + 2 * room;
+        to[0] = header(MAP, size);
+        to[1] = pair(entries_buf, room);
+        to[2] = pair(buckets_raw, size);
+        to[MAP_WORDS] = header(BUF, 2 * room);
+        for i in 0..2 * room {
+            to[MAP_WORDS + 1 + i] = Value::UNDEFINED.bits();
+        }
+        let b_off = MAP_WORDS + 1 + 2 * room;
+        to[b_off] = header(STR, 4 * cap);
+        let mask = cap - 1;
+        for (idx, (&(k, v), &h)) in entries.iter().zip(&hashes).enumerate() {
+            to[MAP_WORDS + 1 + 2 * idx] = k.bits();
+            to[MAP_WORDS + 2 + 2 * idx] = v.bits();
+            let mut slot = (h as usize) & mask;
+            while low(to[b_off + 1 + slot]) != 0 {
+                slot = (slot + 1) & mask;
+            }
+            to[b_off + 1 + slot] = pair(idx + 1, h as usize);
+        }
+        Value::reference(Tag::Map, at)
+    }
+
     pub fn seal(&mut self, root: Value) {
         self.root = root;
         self.words.shrink_to_fit();
@@ -109,6 +150,9 @@ impl Region {
             let head = self.get(at);
             if kind(head) == ARR && high(head) > 0 {
                 self.set(at + 1, self.get(at + 1) + base as u64);
+            } else if kind(head) == MAP && low(self.get(at + 1)) != 0 {
+                self.set(at + 1, self.get(at + 1) + base as u64);
+                self.set(at + 2, self.get(at + 2) + base as u64);
             }
             for entry in 0..layout.count {
                 let slot = at + layout.first + layout.step * entry;

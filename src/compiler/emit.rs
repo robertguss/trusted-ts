@@ -9,7 +9,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 
 use super::allow::{self, Allowed, refuse, refuse_kind, refuse_operator};
-use tts_kernel::bytecode::{self, Op, Program};
+use tts_kernel::bytecode::{self, Builtin, Op, Program};
 use tts_kernel::names::Names;
 
 pub struct Context<'a, 'n> {
@@ -372,6 +372,42 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.argument(argument)?;
                 self.emit(Op::Push);
             }
+            Expression::StaticMemberExpression(member) if !member.optional => {
+                let (builtin, min_args, max_args) = match member.property.name.as_str() {
+                    "pop" => (Builtin::Pop, 0, 0),
+                    "slice" => (Builtin::Slice, 0, 2),
+                    "indexOf" => (Builtin::IndexOf, 1, 2),
+                    "startsWith" => (Builtin::StartsWith, 1, 2),
+                    "endsWith" => (Builtin::EndsWith, 1, 2),
+                    "charCodeAt" => (Builtin::CharCodeAt, 1, 1),
+                    "get" => (Builtin::MapGet, 1, 1),
+                    "set" => (Builtin::MapSet, 2, 2),
+                    "has" => (Builtin::MapHas, 1, 1),
+                    "delete" => (Builtin::MapDelete, 1, 1),
+                    _ => {
+                        return refuse(
+                            call.callee.span(),
+                            "only a declared function or built-in method may be called",
+                        );
+                    }
+                };
+                let argc = call.arguments.len();
+                if argc < min_args || argc > max_args {
+                    return refuse(
+                        call.span,
+                        format!(
+                            "{} takes between {min_args} and {max_args} arguments",
+                            member.property.name
+                        ),
+                    );
+                }
+                self.expression(&member.object)?;
+                self.emit(Op::Receiver);
+                for argument in &call.arguments {
+                    self.argument(argument)?;
+                }
+                self.emit(Op::Builtin(builtin, argc as u8));
+            }
             other => {
                 return refuse(
                     other.span(),
@@ -464,16 +500,56 @@ impl<'a> Emitter<'a, '_, '_> {
                 }
                 self.emit(Op::Array(array.elements.len() as u32));
             }
+            Expression::NewExpression(made) => {
+                let Expression::Identifier(name) = &made.callee else {
+                    return refuse_kind(expression);
+                };
+                if name.name != "Map" || self.resolve("Map", name.span)?.is_some() {
+                    return refuse_kind(expression);
+                }
+                if let Some(targs) = &made.type_arguments {
+                    if targs.params.len() != 2 {
+                        return refuse(targs.span, "Map requires exactly two type arguments");
+                    }
+                    allow::type_of(&targs.params[0], &self.context.aliases)?;
+                    allow::type_of(&targs.params[1], &self.context.aliases)?;
+                }
+                match made.arguments.as_slice() {
+                    [] => self.emit(Op::NewMap(0)),
+                    [arg] => {
+                        self.argument(arg)?;
+                        self.emit(Op::NewMap(1));
+                    }
+                    _ => return refuse(made.span, "new Map takes at most one argument"),
+                }
+            }
             Expression::StaticMemberExpression(member)
                 if member.property.name == "length" && !member.optional =>
             {
                 self.expression(&member.object)?;
                 self.emit(Op::Length);
             }
+            Expression::StaticMemberExpression(member)
+                if member.property.name == "size" && !member.optional =>
+            {
+                self.expression(&member.object)?;
+                self.emit(Op::Size);
+            }
             Expression::StaticMemberExpression(member) if member.property.name == "push" => {
                 return refuse(
                     member.property.span,
                     "push may appear only as a call a.push(v)",
+                );
+            }
+            Expression::StaticMemberExpression(member)
+                if matches!(
+                    member.property.name.as_str(),
+                    "pop" | "slice" | "indexOf" | "startsWith" | "endsWith" | "charCodeAt"
+                ) =>
+            {
+                return refuse(
+                    member.property.span,
+                    format!("{} may appear only as a method call", member.property.name),
                 );
             }
             Expression::StaticMemberExpression(member) => {

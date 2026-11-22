@@ -3,7 +3,7 @@ namespace TtsProofs.StackSafety
 /-!
 # Operand-Stack Height Safety (`emit.rs` Frame Calculator & `interp.rs` Machine)
 
-Formalizes all 38 bytecode instructions (`crates/tts-kernel/src/bytecode.rs`), the compiler's
+Formalizes all 41 bytecode instructions (`crates/tts-kernel/src/bytecode.rs`), the compiler's
 `Emitter` frame-height calculator (`src/compiler/emit.rs:49-149`), the static bytecode verifier
 (`Program::verify_function_stack`), and multi-frame call-stack execution (`src/engine/interp.rs`),
 proving:
@@ -11,10 +11,24 @@ proving:
    `depth ≤ mostDepth` across all emitted instructions and expressions/statements, producing
    `frame = mostSlots + 2 + mostDepth`.
 2. **Operand-Stack Height Safety (`stepMach_preserves_inv` & `runSteps_stack_bounds`)**:
-   Across all 38 `Op` variants—including asymmetric `And`/`Or` short-circuit vs fallthrough
+   Across all 41 `Op` variants—including asymmetric `And`/`Or` short-circuit vs fallthrough
    heights and nested `Call`/`Return` frames with 2-word return records—every reachable state
    satisfies **`base + func.slots + 2 ≤ top ≤ base + func.frame ≤ reserved`** at every PC!
 -/
+
+inductive Builtin where
+  | pop
+  | slice
+  | indexOf
+  | startsWith
+  | endsWith
+  | charCodeAt
+  | mapGet
+  | mapSet
+  | mapHas
+  | mapDelete
+  | mapEntries
+  deriving Repr, DecidableEq, Inhabited
 
 inductive Op where
   | number (atIdx : Nat)
@@ -28,13 +42,16 @@ inductive Op where
   | pop
   | object (shape : Nat)
   | array (len : Nat)
+  | newMap (argc : Nat)
   | get (key : Nat)
   | length
+  | size
   | set (key : Nat)
   | index
   | setIndex
   | receiver
   | push
+  | builtin (b : Builtin) (argc : Nat)
   | call (callee : Nat)
   | return_
   | jump (to : Nat)
@@ -62,10 +79,12 @@ def stackEffect (shapes arity : Array Nat) : Op → Nat × Nat
   | .store _ | .pop | .jumpIfNot _ | .and_ _ | .or_ _ | .return_ => (1, 0)
   | .object shape => (shapes.getD shape 0, 1)
   | .array len => (len, 1)
-  | .get _ | .length | .not_ | .neg => (1, 1)
+  | .newMap argc => (argc, 1)
+  | .get _ | .length | .size | .not_ | .neg => (1, 1)
   | .receiver | .jump _ => (0, 0)
   | .set _ => (2, 0)
   | .setIndex => (3, 0)
+  | .builtin _ argc => (1 + argc, 1)
   | .call callee => (arity.getD callee 0, 1)
   | .index | .push | .add | .sub | .mul | .div | .rem
   | .lt | .le | .gt | .ge | .eq | .ne => (2, 1)
@@ -157,6 +176,8 @@ def indexOk (p : ProgramSpec) (f : FunctionSpec) : Op → Bool
   | .text i => decide (i < p.numTexts)
   | .load s | .store s => decide (s < f.slots)
   | .object sh => decide (sh < p.shapes.size)
+  | .newMap argc => decide (argc ≤ 1)
+  | .builtin _ argc => decide (argc ≤ 2)
   | .call c => decide (c < p.functions.size)
   | _ => true
 

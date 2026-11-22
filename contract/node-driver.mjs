@@ -26,10 +26,19 @@ for (const file of files) {
   if (!("start" in module)) refuse(`${file}: missing export: start`);
   if (typeof module.handle !== "function") refuse(`${file}: missing export: handle`);
   try {
-    kinds.set(kind, { module, type: messageType(readFileSync(file, "utf8")) });
+    kinds.set(kind, { module, type: messageType(readFileSync(file, "utf8"), file) });
   } catch (error) {
     refuse(`${file}: ${error.message}`);
   }
+}
+
+function hasMap(value, seen = new Set()) {
+  if (value instanceof Map) return true;
+  if (value === null || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) return value.some((item) => hasMap(item, seen));
+  return Object.values(value).some((item) => hasMap(item, seen));
 }
 
 function fail(id, error) {
@@ -77,6 +86,7 @@ function send(request) {
     return ended(id, target.reason);
   }
   target.state = result[0];
+  if (hasMap(result[1])) return fail(id, "bad_reply");
   let line;
   try {
     line = JSON.stringify({ id, reply: result[1] });

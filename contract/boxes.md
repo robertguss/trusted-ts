@@ -1,14 +1,14 @@
 # The box contract
 
-Box contract version: 6
+Box contract version: 7
 
-This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/`, the guard pass line in `slices/2/guard/`, the slice 4 pass line in `slices/4/pass-line.md` and the slice 5a pass line in `slices/5a/pass-line.md`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
+This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/`, the guard pass line in `slices/2/guard/`, the slice 4 pass line in `slices/4/pass-line.md`, the slice 5a pass line in `slices/5a/pass-line.md` and the slice 5b pass line in `slices/5b/pass-line.md`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
 
-`contract.md` in this folder governs `tts`, at contract version 3. A strict program under the host is an ordinary program of that contract, and the host talks to `tts run` by its line protocol.
+`contract.md` in this folder governs `tts`, at contract version 4. A strict program under the host is an ordinary program of that contract, and the host talks to `tts run` by its line protocol.
 
 A box is one process that runs Node under a lock. It holds one package the owner added and every package that one needs. All of them share the box's grant.
 
-This contract holds on Linux on x86-64, on a kernel whose Landlock version is 6 or later, with the official Node 24 distribution. A memory group (section 2.8) also needs control groups of version 2 and a systemd of the user that the host can reach and that controls memory. Section 6.1 says how an operator gives the host that.
+This contract holds on Linux on x86-64 and aarch64, on a kernel whose Landlock version is 6 or later, with the official Node 24 distribution. A memory group (section 2.8) also needs control groups of version 2 and a systemd of the user that the host can reach and that controls memory. Section 6.1 says how an operator gives the host that.
 
 ## 1. The tool
 
@@ -121,7 +121,7 @@ The two paths of a memory group are there so that the box can read its own limit
 
 The filter answers a call in one of three ways.
 
-- A call made by any convention other than the 64-bit x86-64 one gets the error `ENOSYS`. That covers the 32-bit entry and the x32 entry.
+- A call made by any convention other than the launcher's native 64-bit architecture (`AUDIT_ARCH_X86_64` on x86-64, `AUDIT_ARCH_AARCH64` on aarch64) gets the error `ENOSYS`. That covers 32-bit x86, x32 and 32-bit ARM entries.
 - A call that is not on the lists below gets `ENOSYS`.
 - A call on the checked list whose arguments fail the check gets `EPERM`.
 
@@ -586,7 +586,7 @@ With a `"restart"` object (`{"initialMs","maxMs","maxRestarts","windowMs"}`), th
 3. Otherwise, let `attempt` (`0, 1, …`) be the number of restarts remaining in `windowMs` before this failure. The host records the failure timestamp and schedules a restart after `min(maxMs, initialMs * 2^attempt)` milliseconds. While the backoff delay is pending, asks for the box immediately get `box_dead`.
 4. When the backoff delay elapses, the host re-reads `<folder>.stamp` and compares it to `lockfile` in the manifest. If `<folder>.stamp` is missing or differs from `lockfile`, or starting the box fails, the box stays permanently dead. Otherwise the host starts a fresh locked box as step 4 of section 6.1 does (in a fresh memory group when bounded by memory groups) and serves new asks on it.
 
-The host reads a box's standard error and throws it away.
+The host reads each box's standard error into a bounded ring buffer of at most 4,096 bytes per box (overwriting oldest bytes first). Standard output of the host never carries box standard error. When `TTS_BOX_LOG_STDERR` is set and non-empty in the host's environment and a box ends or is killed, the host writes that box's buffered standard error to its own standard error prefixed with `box <name>: ` and clears the buffer.
 
 Nothing a box does delays a process that has no ask open on it. The host never waits on one box and never holds more than `waiting` asks for one.
 

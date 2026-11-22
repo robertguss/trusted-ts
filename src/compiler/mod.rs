@@ -145,7 +145,12 @@ fn translate<'a>(
                 if start {
                     return refuse(export.span, "start is exported twice");
                 }
-                let root = constant(initialiser, &mut context.program.start, context.names)?;
+                let root = constant(
+                    initialiser,
+                    &mut context.program.start,
+                    context.names,
+                    &context.aliases,
+                )?;
                 context.program.start.seal(root);
                 start = true;
             }
@@ -193,14 +198,20 @@ fn starting_state<'a>(
     )
 }
 
-fn constant(expression: &Expression, image: &mut Image, names: &mut Names) -> Allowed<Value> {
-    constant_at(expression, image, names, 0)
+fn constant(
+    expression: &Expression,
+    image: &mut Image,
+    names: &mut Names,
+    aliases: &HashSet<&str>,
+) -> Allowed<Value> {
+    constant_at(expression, image, names, aliases, 0)
 }
 
 fn constant_at(
     expression: &Expression,
     image: &mut Image,
     names: &mut Names,
+    aliases: &HashSet<&str>,
     depth: usize,
 ) -> Allowed<Value> {
     if depth > allow::MAX_NESTING {
@@ -228,7 +239,7 @@ fn constant_at(
                 if entries.iter().any(|entry| entry.0 == key) {
                     return refuse(span, format!("the key {name} is repeated"));
                 }
-                entries.push((key, constant_at(value, image, names, depth + 1)?));
+                entries.push((key, constant_at(value, image, names, aliases, depth + 1)?));
             }
             image.object(entries.into_iter())
         }
@@ -236,13 +247,67 @@ fn constant_at(
             let mut items = Vec::new();
             for element in &array.elements {
                 match element.as_expression() {
-                    Some(item) => items.push(constant_at(item, image, names, depth + 1)?),
+                    Some(item) => items.push(constant_at(item, image, names, aliases, depth + 1)?),
                     None => {
                         return refuse(element.span(), "the starting state must be constant data");
                     }
                 }
             }
             image.array(&items)
+        }
+        Expression::NewExpression(made) if matches!(&made.callee, Expression::Identifier(id) if id.name == "Map") =>
+        {
+            if let Some(targs) = &made.type_arguments {
+                if targs.params.len() != 2 {
+                    return refuse(targs.span, "Map requires exactly two type arguments");
+                }
+                allow::type_of(&targs.params[0], aliases)?;
+                allow::type_of(&targs.params[1], aliases)?;
+            }
+            match made.arguments.as_slice() {
+                [] => image.map(&[]),
+                [arg] => {
+                    let Some(Expression::ArrayExpression(arr)) = arg.as_expression() else {
+                        return refuse(arg.span(), "the starting state must be constant data");
+                    };
+                    let mut keys_seen: Vec<Vec<u16>> = Vec::new();
+                    let mut entries: Vec<(Value, Value)> = Vec::new();
+                    for element in &arr.elements {
+                        let Some(Expression::ArrayExpression(pair_arr)) = element.as_expression()
+                        else {
+                            return refuse(
+                                element.span(),
+                                "the starting state must be constant data",
+                            );
+                        };
+                        let [k_el, v_el] = pair_arr.elements.as_slice() else {
+                            return refuse(
+                                pair_arr.span,
+                                "the starting state must be constant data",
+                            );
+                        };
+                        let (Some(Expression::StringLiteral(k_lit)), Some(v_expr)) =
+                            (k_el.as_expression(), v_el.as_expression())
+                        else {
+                            return refuse(
+                                pair_arr.span,
+                                "the starting state must be constant data",
+                            );
+                        };
+                        let units: Vec<u16> = k_lit.value.encode_utf16().collect();
+                        let val = constant_at(v_expr, image, names, aliases, depth + 1)?;
+                        if let Some(pos) = keys_seen.iter().position(|seen| seen == &units) {
+                            entries[pos].1 = val;
+                        } else {
+                            let k_val = image.string(&units);
+                            keys_seen.push(units);
+                            entries.push((k_val, val));
+                        }
+                    }
+                    image.map(&entries)
+                }
+                _ => return refuse(made.span, "the starting state must be constant data"),
+            }
         }
         other => return refuse(other.span(), "the starting state must be constant data"),
     })

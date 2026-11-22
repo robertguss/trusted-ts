@@ -15,6 +15,7 @@ pub enum Tag {
     Str,
     Arr,
     Obj,
+    Map,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -33,6 +34,7 @@ pub enum Tag {
     Str,
     Arr,
     Obj,
+    Map,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,54 +61,59 @@ verus_kernel! {
 pub const TAGGED: u64 = 0xFFF8_0000_0000_0000;
 pub const NAN: u64 = 0x7FF8_0000_0000_0000;
 pub const FIRST_REF: u64 = 0xFFFD_0000_0000_0000;
+pub const MAP_BIT: u64 = 0x0000_8000_0000_0000;
 
 pub open spec fn is_ref_tag(tag: Tag) -> bool {
-    matches!(tag, Tag::Str | Tag::Arr | Tag::Obj)
+    matches!(tag, Tag::Str | Tag::Arr | Tag::Obj | Tag::Map)
 }
 
-pub open spec fn tag_code_spec(tag: Tag) -> u64 {
+pub open spec fn ref_prefix_spec(tag: Tag) -> u64 {
     match tag {
-        Tag::Number => 0,
-        Tag::Undefined => 1,
-        Tag::Null => 2,
-        Tag::False => 3,
-        Tag::True => 4,
-        Tag::Str => 5,
-        Tag::Arr => 6,
-        Tag::Obj => 7,
+        Tag::Str => 0xFFFD_0000_0000_0000u64,
+        Tag::Arr => 0xFFFE_0000_0000_0000u64,
+        Tag::Obj => 0xFFFF_0000_0000_0000u64,
+        Tag::Map => 0xFFFF_8000_0000_0000u64,
+        _ => 0u64,
     }
 }
 
-fn tag_code(tag: Tag) -> (c: u64)
-    ensures c == tag_code_spec(tag),
+fn ref_prefix(tag: Tag) -> (p: u64)
+    requires is_ref_tag(tag),
+    ensures p == ref_prefix_spec(tag),
 {
     match tag {
-        Tag::Number => 0,
-        Tag::Undefined => 1,
-        Tag::Null => 2,
-        Tag::False => 3,
-        Tag::True => 4,
-        Tag::Str => 5,
-        Tag::Arr => 6,
-        Tag::Obj => 7,
+        Tag::Str => 0xFFFD_0000_0000_0000,
+        Tag::Arr => 0xFFFE_0000_0000_0000,
+        Tag::Obj => 0xFFFF_0000_0000_0000,
+        Tag::Map => 0xFFFF_8000_0000_0000,
+        _ => 0,
     }
 }
 
 #[verifier::bit_vector]
-proof fn lemma_ref_bits(code: u64, idx: u64)
+proof fn lemma_ref_bits(prefix: u64, idx: u64)
     requires
-        5 <= code && code <= 7,
+        prefix == 0xFFFD_0000_0000_0000u64
+            || prefix == 0xFFFE_0000_0000_0000u64
+            || prefix == 0xFFFF_0000_0000_0000u64
+            || prefix == 0xFFFF_8000_0000_0000u64,
         idx <= 0xFFFF_FFFFu64,
     ensures
-        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) >= 0xFFFD_0000_0000_0000u64,
-        ((0xFFF8_0000_0000_0000u64 | (code << 48) | idx) & 0xFFF8_0000_0000_0000u64)
-            == 0xFFF8_0000_0000_0000u64,
-        (((0xFFF8_0000_0000_0000u64 | (code << 48) | idx) >> 48) & 7u64) == code,
-        ((0xFFF8_0000_0000_0000u64 | (code << 48) | idx) as u32 as u64) == idx,
-        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFF9_0000_0000_0000u64,
-        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFFA_0000_0000_0000u64,
-        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFFB_0000_0000_0000u64,
-        (0xFFF8_0000_0000_0000u64 | (code << 48) | idx) != 0xFFFC_0000_0000_0000u64,
+        (prefix | idx) >= 0xFFFD_0000_0000_0000u64,
+        ((prefix | idx) & 0xFFF8_0000_0000_0000u64) == 0xFFF8_0000_0000_0000u64,
+        prefix == 0xFFFD_0000_0000_0000u64 ==> (((prefix | idx) >> 48) & 7u64) == 5u64,
+        prefix == 0xFFFE_0000_0000_0000u64 ==> (((prefix | idx) >> 48) & 7u64) == 6u64,
+        prefix == 0xFFFF_0000_0000_0000u64
+            ==> (((prefix | idx) >> 48) & 7u64) == 7u64
+                && ((prefix | idx) & 0x0000_8000_0000_0000u64) == 0u64,
+        prefix == 0xFFFF_8000_0000_0000u64
+            ==> (((prefix | idx) >> 48) & 7u64) == 7u64
+                && ((prefix | idx) & 0x0000_8000_0000_0000u64) != 0u64,
+        ((prefix | idx) as u32 as u64) == idx,
+        (prefix | idx) != 0xFFF9_0000_0000_0000u64,
+        (prefix | idx) != 0xFFFA_0000_0000_0000u64,
+        (prefix | idx) != 0xFFFB_0000_0000_0000u64,
+        (prefix | idx) != 0xFFFC_0000_0000_0000u64,
 {
 }
 
@@ -120,6 +127,8 @@ proof fn lemma_with_index_bits(bits: u64, next: u64)
         (((bits & !0xFFFF_FFFFu64) | next) & 0xFFF8_0000_0000_0000u64)
             == (bits & 0xFFF8_0000_0000_0000u64),
         ((((bits & !0xFFFF_FFFFu64) | next) >> 48) & 7u64) == ((bits >> 48) & 7u64),
+        (((bits & !0xFFFF_FFFFu64) | next) & 0x0000_8000_0000_0000u64)
+            == (bits & 0x0000_8000_0000_0000u64),
         (((bits & !0xFFFF_FFFFu64) | next) as u32 as u64) == next,
 {
 }
@@ -168,7 +177,11 @@ impl Value {
             } else if k == 6 {
                 Tag::Arr
             } else if k == 7 {
-                Tag::Obj
+                if (self.bits_spec() & MAP_BIT) != 0 {
+                    Tag::Map
+                } else {
+                    Tag::Obj
+                }
             } else {
                 Tag::Number
             }
@@ -201,12 +214,12 @@ impl Value {
             v != Value::FALSE,
             v != Value::TRUE,
     {
-        let code = tag_code(tag);
+        let prefix = ref_prefix(tag);
         let idx = index as u64;
         proof {
-            lemma_ref_bits(code, idx);
+            lemma_ref_bits(prefix, idx);
         }
-        Value(TAGGED | (code << 48) | idx)
+        Value(prefix | idx)
     }
 
     pub fn from_bits(bits: u64) -> (v: Value)
@@ -234,7 +247,13 @@ impl Value {
             4 => Tag::True,
             5 => Tag::Str,
             6 => Tag::Arr,
-            7 => Tag::Obj,
+            7 => {
+                if (self.0 & MAP_BIT) != 0 {
+                    Tag::Map
+                } else {
+                    Tag::Obj
+                }
+            }
             _ => Tag::Number,
         }
     }
@@ -319,10 +338,11 @@ mod proofs {
 
     #[kani::proof]
     fn reference_and_singleton_disjointness() {
-        let tag = match kani::any::<u8>() % 3 {
+        let tag = match kani::any::<u8>() % 4 {
             0 => Tag::Str,
             1 => Tag::Arr,
-            _ => Tag::Obj,
+            2 => Tag::Obj,
+            _ => Tag::Map,
         };
         let index: u32 = kani::any();
         let next: u32 = kani::any();
