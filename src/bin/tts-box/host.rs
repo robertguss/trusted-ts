@@ -20,11 +20,13 @@ use super::listen::{self, InboundRequest, ListenHub};
 use super::manifest::{self, Bound, Manifest};
 use super::mcp;
 use super::peer::{Lines, Writer, read, unblock};
+use super::replay::sync_call;
 use super::router::{
     ActorId, ActorKind, ActorState, Frame, FrameId, MAX_PEER_DEPTH, Origin, Router, TargetSpec,
 };
 use super::supervise::{self, Supervisor};
 use super::timer::{MAX_TIMER_MS, TimerWheel};
+use super::wal::{PendingWorkflow, WalStore};
 
 const CALLER: usize = 0;
 const ENGINE: usize = 1;
@@ -37,10 +39,17 @@ const REAP: i32 = 5;
 enum EngineOp {
     Send {
         frame: FrameId,
+        envelope: String,
         crossing: Option<(&'static str, String)>,
     },
     SpawnPool {
         actor: ActorId,
+    },
+    Snapshot {
+        process: String,
+        kind: String,
+        cap: Option<u64>,
+        seq: u64,
     },
     StopActor,
 }
@@ -109,6 +118,35 @@ impl ConformLog {
     }
 }
 
+struct DurabilityConformLog {
+    file: fs::File,
+    epoch: usize,
+}
+
+impl DurabilityConformLog {
+    fn from_env() -> Option<Self> {
+        let path = env::var_os("TTS_CONFORM_DURABILITY_LOG")?;
+        let epoch = fs::read_to_string(&path)
+            .map(|text| {
+                text.lines()
+                    .filter(|l| l.contains(r#""key":"sigkill""#))
+                    .count()
+            })
+            .unwrap_or(0);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        Some(DurabilityConformLog { file, epoch })
+    }
+
+    fn write(&mut self, line: &str) {
+        let _ = writeln!(self.file, "{line}");
+        let _ = self.file.flush();
+    }
+}
+
 struct Host {
     manifest: Manifest,
     own: PathBuf,
@@ -117,6 +155,7 @@ struct Host {
     router: Router,
     listen: ListenHub,
     timers: TimerWheel,
+    wal: Option<WalStore>,
     engine: Child,
     input: Writer,
     output: Lines,
@@ -129,6 +168,7 @@ struct Host {
     tls: Option<Arc<rustls::ClientConfig>>,
     chains: HashMap<u64, EngineOp>,
     conform: Option<ConformLog>,
+    durability_conform: Option<DurabilityConformLog>,
     next: u64,
 }
 
@@ -227,6 +267,7 @@ impl Host {
                 let status = if peer_code == "too_large" { 413 } else { 502 };
                 self.listen.respond_status(conn_id, status);
             }
+            Origin::Recovered => {}
             Origin::Peer { parent, tag } => {
                 let err = format!(r#""error":"{peer_code}""#);
                 self.crossing_answer("peer", parent, &tag, &err, false);
@@ -254,6 +295,7 @@ impl Host {
                 self.listen
                     .respond_actor(conn_id, value_raw, self.manifest.depth);
             }
+            Origin::Recovered => {}
             Origin::Peer { parent, tag } => {
                 let ok_body = format!(r#""ok":{value_raw}"#);
                 self.crossing_answer("peer", parent, &tag, &ok_body, true);
@@ -328,8 +370,14 @@ impl Host {
         if line.len() > self.manifest.line || !fits(&line, self.manifest.depth) {
             return Err(frame);
         }
-        self.chains
-            .insert(self.next, EngineOp::Send { frame, crossing });
+        self.chains.insert(
+            self.next,
+            EngineOp::Send {
+                frame,
+                envelope: envelope.to_string(),
+                crossing,
+            },
+        );
         self.next += 1;
         self.input.push(&line);
         Ok(())
@@ -567,8 +615,10 @@ impl Host {
     }
 
     fn peer_call(&mut self, parent_frame: FrameId, call: &Json) {
-        let Some((sender_actor, cur_depth)) =
-            self.router.frame(parent_frame).map(|f| (f.actor, f.depth))
+        let Some((sender_actor, cur_depth, wf_id)) = self
+            .router
+            .frame(parent_frame)
+            .map(|f| (f.actor, f.depth, f.workflow_id))
         else {
             return;
         };
@@ -624,6 +674,7 @@ impl Host {
                         tag.raw.to_string(),
                         actor_id,
                         next_depth,
+                        wf_id,
                     );
                     if let ActorState::Spawning { queued } = &mut self.router.actors[actor_id].state
                     {
@@ -661,6 +712,7 @@ impl Host {
                     tag.raw.to_string(),
                     target_actor,
                     next_depth,
+                    wf_id,
                 );
                 if let ActorState::Spawning { queued } = &mut self.router.actors[target_actor].state
                 {
@@ -676,6 +728,7 @@ impl Host {
             tag.raw.to_string(),
             target_actor,
             next_depth,
+            wf_id,
         );
         let crossing = Some(("peer_call", tag.raw.to_string()));
         if let Err(child_frame) = self.send(child_frame, &envelope, crossing) {
@@ -897,7 +950,7 @@ impl Host {
                     .frame(child_frame)
                     .and_then(|f| match &f.origin {
                         Origin::Peer { tag, .. } => Some(tag.clone()),
-                        Origin::Caller(_) | Origin::Listen { .. } => None,
+                        Origin::Caller(_) | Origin::Listen { .. } | Origin::Recovered => None,
                     })
                 else {
                     continue;
@@ -926,16 +979,134 @@ impl Host {
         }
     }
 
+    fn log_durability_conform(&mut self, envelope_str: &str) {
+        let Some(dlog) = self.durability_conform.as_mut() else {
+            return;
+        };
+        let Some(env_json) = Json::parse(envelope_str, self.manifest.depth) else {
+            return;
+        };
+        match env_json.get("from").and_then(Json::text) {
+            Some("caller") => {
+                if let Some(wf) = env_json
+                    .get("msg")
+                    .and_then(|m| m.get("wf"))
+                    .and_then(Json::text)
+                {
+                    dlog.write(&format!(
+                        r#"{{"instance":"Host","key":"startWorkflow","from":"Caller","payload":{{"wf":{}}}}}"#,
+                        quoted(wf)
+                    ));
+                }
+            }
+            Some("http") => {
+                if let Some(wf) = env_json.get("tag").and_then(Json::text) {
+                    let epoch = dlog.epoch;
+                    dlog.write(&format!(
+                        r#"{{"instance":"Host","key":"stepOutcome","from":"External","payload":{{"wf":{},"step":"http","epoch":{epoch}}}}}"#,
+                        quoted(wf)
+                    ));
+                }
+            }
+            Some("box") => {
+                if let Some(wf) = env_json.get("tag").and_then(Json::text) {
+                    let epoch = dlog.epoch;
+                    dlog.write(&format!(
+                        r#"{{"instance":"Host","key":"stepOutcome","from":"External","payload":{{"wf":{},"step":"box","epoch":{epoch}}}}}"#,
+                        quoted(wf)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_wal_turn(
+        &mut self,
+        frame_id: FrameId,
+        actor_id: ActorId,
+        envelope: &str,
+        effect_kind: &str,
+        effect_json: &str,
+    ) {
+        let Some(wf_id) = self.router.frame(frame_id).map(|f| f.workflow_id) else {
+            return;
+        };
+        if self.wal.is_none() {
+            return;
+        }
+        let actor_name = self.router.actors[actor_id].name.clone();
+        let (kind_name, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
+        let seq = match self.wal.as_mut().unwrap().record_turn(
+            wf_id,
+            &actor_name,
+            &kind_name,
+            cap,
+            envelope,
+            effect_kind,
+            effect_json,
+        ) {
+            Ok(seq) => seq,
+            Err(err) => {
+                eprintln!("tts-box: {err}");
+                self.finish(1);
+            }
+        };
+        let should_snap = matches!(effect_kind, "reply")
+            && !self.router.actor_has_other_frames(actor_id, frame_id)
+            && self
+                .wal
+                .as_ref()
+                .unwrap()
+                .should_snapshot(&actor_name, self.manifest.snapshot_every);
+        if should_snap {
+            let snap_line = format!(
+                r#"{{"id":{},"op":"snapshot","name":{}}}"#,
+                self.next,
+                quoted(&actor_name)
+            );
+            self.chains.insert(
+                self.next,
+                EngineOp::Snapshot {
+                    process: actor_name,
+                    kind: kind_name,
+                    cap,
+                    seq,
+                },
+            );
+            self.next += 1;
+            self.input.push(&snap_line);
+        }
+    }
+
     fn replied(&mut self, line: Option<Vec<u8>>) {
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
         let (Some(json), Some(op)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
             self.gone();
         };
-        let (frame_id, crossing) = match op {
+        let (frame_id, envelope, crossing) = match op {
             EngineOp::StopActor => return,
             EngineOp::SpawnPool { actor } => return self.spawned_pool(actor, &json),
-            EngineOp::Send { frame, crossing } => (frame, crossing),
+            EngineOp::Snapshot {
+                process,
+                kind,
+                cap,
+                seq,
+            } => {
+                if let (Some(wal), Some(state_val)) = (self.wal.as_mut(), json.get("state"))
+                    && let Err(err) = wal.save_snapshot(&process, seq, &kind, cap, state_val.raw)
+                {
+                    eprintln!("tts-box: {err}");
+                    self.finish(1);
+                }
+                return;
+            }
+            EngineOp::Send {
+                frame,
+                envelope,
+                crossing,
+            } => (frame, envelope, crossing),
         };
         let Some(actor_id) = self.router.frame(frame_id).map(|f| f.actor) else {
             return;
@@ -962,6 +1133,8 @@ impl Host {
                 );
             }
             if err_text == Some("ended") {
+                let ended_reason = json.get("reason").and_then(Json::text).unwrap_or("error");
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "ended", ended_reason);
                 self.router.actors[actor_id].state = ActorState::Ended;
                 self.timers.cancel_actor(actor_id);
             }
@@ -976,15 +1149,37 @@ impl Host {
             return self.fail_frame_detail(frame_id, &detail, "peer_ended");
         }
         match json.get("reply").map_or(&[][..], Json::entries) {
-            [(key, value)] if key == "reply" => self.complete_frame(frame_id, value.raw),
+            [(key, value)] if key == "reply" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "reply", value.raw);
+                self.log_durability_conform(&envelope);
+                self.complete_frame(frame_id, value.raw);
+            }
             [(key, value)] if key == "stop" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "stop", value.raw);
+                self.log_durability_conform(&envelope);
                 self.complete_frame(frame_id, value.raw);
                 self.stop_actor(actor_id);
             }
-            [(key, value)] if key == "ask" => self.ask(frame_id, value),
-            [(key, value)] if key == "peer" => self.peer_call(frame_id, value),
-            [(key, value)] if key == "http" => self.http_call(frame_id, value),
-            [(key, value)] if key == "timer" => self.timer_call(frame_id, value),
+            [(key, value)] if key == "ask" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "ask", value.raw);
+                self.log_durability_conform(&envelope);
+                self.ask(frame_id, value);
+            }
+            [(key, value)] if key == "peer" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "peer", value.raw);
+                self.log_durability_conform(&envelope);
+                self.peer_call(frame_id, value);
+            }
+            [(key, value)] if key == "http" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "http", value.raw);
+                self.log_durability_conform(&envelope);
+                self.http_call(frame_id, value);
+            }
+            [(key, value)] if key == "timer" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "timer", value.raw);
+                self.log_durability_conform(&envelope);
+                self.timer_call(frame_id, value);
+            }
             _ => self.fail_frame(frame_id, "bad_return"),
         }
     }
@@ -1016,6 +1211,16 @@ impl Host {
         }
     }
 
+    fn alloc_workflow(&mut self) -> u64 {
+        if let Some(wal) = self.wal.as_mut() {
+            wal.alloc_workflow()
+        } else {
+            let id = self.next;
+            self.next += 1;
+            id
+        }
+    }
+
     fn dispatch_listen(&mut self, req: InboundRequest) {
         let actor_id = req.to_process;
         if matches!(
@@ -1024,7 +1229,8 @@ impl Host {
         ) {
             return self.listen.respond_status(req.conn_id, 502);
         }
-        let frame = self.router.open_listen_frame(req.conn_id, actor_id);
+        let wf_id = self.alloc_workflow();
+        let frame = self.router.open_listen_frame(req.conn_id, actor_id, wf_id);
         self.deliver(frame, &req.envelope);
     }
 
@@ -1035,9 +1241,57 @@ impl Host {
         if matches!(self.router.actors[actor_id].state, ActorState::Stopped) {
             return self.emit_error_detail(caller, r#""error":"ended","reason":"stopped""#);
         }
-        let frame = self.router.open_caller_frame(caller, actor_id);
+        let wf_id = self.alloc_workflow();
+        let frame = self.router.open_caller_frame(caller, actor_id, wf_id);
         let envelope = format!(r#"{{"from":"caller","msg":{msg_raw}}}"#);
         self.deliver(frame, &envelope);
+    }
+
+    fn redrive_pending(&mut self, pending: Vec<PendingWorkflow>) {
+        for wf in pending {
+            let mut cur_frame: Option<FrameId> = None;
+            for (depth, step) in wf.stack.iter().enumerate() {
+                let Some(actor_id) = self.router.lookup_any(&step.process) else {
+                    cur_frame = None;
+                    break;
+                };
+                if !matches!(self.router.actors[actor_id].state, ActorState::Live) {
+                    cur_frame = None;
+                    break;
+                }
+                let frame_id = match cur_frame {
+                    None => self.router.open_recovered_frame(actor_id, wf.workflow_id),
+                    Some(parent) => {
+                        let tag = step
+                            .peer_tag_in_parent
+                            .clone()
+                            .unwrap_or_else(|| "0".to_string());
+                        self.router.open_peer_frame(
+                            parent,
+                            tag,
+                            actor_id,
+                            depth as u8,
+                            wf.workflow_id,
+                        )
+                    }
+                };
+                cur_frame = Some(frame_id);
+            }
+            let (Some(top_frame), Some(top_step)) = (cur_frame, wf.stack.last()) else {
+                continue;
+            };
+            let Some(effect_json) = Json::parse(&top_step.effect_json, self.manifest.depth) else {
+                self.fail_frame(top_frame, "bad_return");
+                continue;
+            };
+            match top_step.effect_kind.as_str() {
+                "ask" => self.ask(top_frame, &effect_json),
+                "http" => self.http_call(top_frame, &effect_json),
+                "timer" => self.timer_call(top_frame, &effect_json),
+                "peer" => self.peer_call(top_frame, &effect_json),
+                _ => {}
+            }
+        }
     }
 
     fn asked(&mut self, line: Option<Vec<u8>>) {
@@ -1305,7 +1559,11 @@ impl Host {
     }
 }
 
-fn engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
+fn engine_with_recovery(
+    manifest: &Manifest,
+    router: &mut Router,
+    wal: Option<&mut WalStore>,
+) -> Result<(Child, Writer, Lines, Vec<PendingWorkflow>, bool), String> {
     let failed = |error: io::Error| error.to_string();
     let mut programs: Vec<&Path> = Vec::new();
     for process in &manifest.processes {
@@ -1329,37 +1587,167 @@ fn engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
     let mut engine = engine.spawn().map_err(failed)?;
     let mut input = Writer::new(engine.stdin.take().unwrap().into());
     let mut output = Lines::new(engine.stdout.take().unwrap().into(), manifest.line);
+
+    let plan = match wal {
+        Some(store) => Some(store.load_recovery_plan()?),
+        None => None,
+    };
+    let had_prior_history = plan
+        .as_ref()
+        .is_some_and(|p| !p.snapshots.is_empty() || !p.replay_turns.is_empty());
+
+    // 1. Spawn static processes (from snapshot if present, else from `start`).
     for process in &manifest.processes {
         let file = process.program.file_name().unwrap().to_string_lossy();
         let kind = quoted(file.strip_suffix(".ts").unwrap_or(&file));
         let name = quoted(&process.name);
-        input.push(&format!(
-            r#"{{"id":0,"op":"spawn","kind":{kind},"name":{name}}}"#
-        ));
-        let mut open = input.flush();
-        let mut spawned = false;
-        while !spawned {
-            if !open {
-                let _ = engine.wait();
-                return Err("the engine did not start".to_string());
-            }
-            let (lines, more) = output.pull();
-            open = more;
-            for line in lines {
-                let json = parsed(&line, manifest.depth);
-                let ok = json.as_ref().and_then(|json| json.get("ok"));
-                if !matches!(ok.map(|ok| &ok.kind), Some(Kind::Bool(true))) {
-                    let _ = engine.kill();
-                    let line = String::from_utf8_lossy(line.as_deref().unwrap_or_default());
-                    return Err(format!("the engine did not start a process: {line}"));
-                }
-                spawned = true;
-            }
+        let state_part = plan
+            .as_ref()
+            .and_then(|p| p.snapshots.get(&process.name))
+            .map_or(String::new(), |s| format!(r#","state":{}"#, s.state_json));
+        let spawn_line =
+            format!(r#"{{"id":0,"op":"spawn","kind":{kind},"name":{name}{state_part}}}"#);
+        let resp = sync_call(
+            &mut engine,
+            &mut input,
+            &mut output,
+            &spawn_line,
+            manifest.depth,
+        )?;
+        let ok = Json::parse(&resp, manifest.depth)
+            .and_then(|j| matches!(j.get("ok")?.kind, Kind::Bool(true)).then_some(()));
+        if ok.is_none() {
+            let _ = engine.kill();
+            return Err(format!("the engine did not start a process: {resp}"));
         }
     }
+
+    // 2. Restore snapshotted pool actors and replay post-snapshot WAL turns without external calls!
+    let mut pending = Vec::new();
+    if let Some(plan) = plan {
+        for (proc_name, snap) in &plan.snapshots {
+            if let Some((pool_name, _)) = proc_name.split_once(':')
+                && let Some(pool_idx) = manifest.pools.iter().position(|p| p.name == pool_name)
+            {
+                let actor_id = router.allocate_pool_actor(pool_idx, proc_name.clone());
+                router.actors[actor_id].state = ActorState::Live;
+                let cap_field = snap.cap.map_or(String::new(), |c| format!(r#","cap":{c}"#));
+                let spawn_line = format!(
+                    r#"{{"id":0,"op":"spawn","kind":{},"name":{}{cap_field},"state":{}}}"#,
+                    quoted(&snap.kind),
+                    quoted(proc_name),
+                    snap.state_json
+                );
+                let resp = sync_call(
+                    &mut engine,
+                    &mut input,
+                    &mut output,
+                    &spawn_line,
+                    manifest.depth,
+                )?;
+                let ok = Json::parse(&resp, manifest.depth)
+                    .and_then(|j| matches!(j.get("ok")?.kind, Kind::Bool(true)).then_some(()));
+                if ok.is_none() {
+                    let _ = engine.kill();
+                    return Err(format!(
+                        "the engine failed to restore pool actor {proc_name}: {resp}"
+                    ));
+                }
+            }
+        }
+
+        for turn in &plan.replay_turns {
+            let actor_id = match router.lookup_any(&turn.process) {
+                Some(id) => id,
+                None => {
+                    let Some((pool_name, _)) = turn.process.split_once(':') else {
+                        let _ = engine.kill();
+                        return Err(format!("WAL references unknown process {}", turn.process));
+                    };
+                    let Some(pool_idx) = manifest.pools.iter().position(|p| p.name == pool_name)
+                    else {
+                        let _ = engine.kill();
+                        return Err(format!("WAL references unknown pool {pool_name}"));
+                    };
+                    let id = router.allocate_pool_actor(pool_idx, turn.process.clone());
+                    router.actors[id].state = ActorState::Live;
+                    let cap_field = turn.cap.map_or(String::new(), |c| format!(r#","cap":{c}"#));
+                    let spawn_line = format!(
+                        r#"{{"id":0,"op":"spawn","kind":{},"name":{}{cap_field}}}"#,
+                        quoted(&turn.kind),
+                        quoted(&turn.process)
+                    );
+                    let resp = sync_call(
+                        &mut engine,
+                        &mut input,
+                        &mut output,
+                        &spawn_line,
+                        manifest.depth,
+                    )?;
+                    let ok = Json::parse(&resp, manifest.depth)
+                        .and_then(|j| matches!(j.get("ok")?.kind, Kind::Bool(true)).then_some(()));
+                    if ok.is_none() {
+                        let _ = engine.kill();
+                        return Err(format!(
+                            "the engine failed to spawn pool actor {}: {resp}",
+                            turn.process
+                        ));
+                    }
+                    id
+                }
+            };
+
+            let send_line = format!(
+                r#"{{"id":0,"op":"send","to":{},"msg":{}}}"#,
+                quoted(&turn.process),
+                turn.envelope_json
+            );
+            let resp = sync_call(
+                &mut engine,
+                &mut input,
+                &mut output,
+                &send_line,
+                manifest.depth,
+            )?;
+            let parsed_resp = Json::parse(&resp, manifest.depth).unwrap();
+            if parsed_resp.get("error").and_then(Json::text) == Some("ended") {
+                router.actors[actor_id].state = ActorState::Ended;
+                if matches!(router.actors[actor_id].kind, ActorKind::Pool(_)) {
+                    let stop_line =
+                        format!(r#"{{"id":0,"op":"stop","name":{}}}"#, quoted(&turn.process));
+                    let _ = sync_call(
+                        &mut engine,
+                        &mut input,
+                        &mut output,
+                        &stop_line,
+                        manifest.depth,
+                    )?;
+                    router.reclaim_pool_actor(actor_id);
+                }
+                continue;
+            }
+            if turn.effect_kind == "stop" {
+                let stop_line =
+                    format!(r#"{{"id":0,"op":"stop","name":{}}}"#, quoted(&turn.process));
+                let _ = sync_call(
+                    &mut engine,
+                    &mut input,
+                    &mut output,
+                    &stop_line,
+                    manifest.depth,
+                )?;
+                match router.actors[actor_id].kind {
+                    ActorKind::Static(_) => router.actors[actor_id].state = ActorState::Stopped,
+                    ActorKind::Pool(_) => router.reclaim_pool_actor(actor_id),
+                }
+            }
+        }
+        pending = plan.pending_workflows;
+    }
+
     unblock(&input.fd);
     unblock(&output.fd);
-    Ok((engine, input, output))
+    Ok((engine, input, output, pending, had_prior_history))
 }
 
 fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
@@ -1455,9 +1843,17 @@ fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
     Ok((rx, Arc::new(tx)))
 }
 
-fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
+fn start_with_mode(
+    file: &Path,
+    db_file: Option<&Path>,
+    mcp_mode: bool,
+) -> Result<Infallible, String> {
     let failed = |error: io::Error| error.to_string();
-    let manifest = manifest::read(file)?;
+    let manifest = manifest::read_with_db(file, db_file)?;
+    let mut wal = match db_file {
+        Some(db) => Some(WalStore::open(db)?),
+        None => None,
+    };
     let tls = if manifest.http.iter().any(|origin| origin.https) {
         Some(http::tls_config()?)
     } else {
@@ -1478,8 +1874,9 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
     } else {
         Mode::Line
     };
-    let router = Router::new(&manifest);
-    let (engine, input, output) = engine(&manifest)?;
+    let mut router = Router::new(&manifest);
+    let (engine, input, output, pending, had_prior_history) =
+        engine_with_recovery(&manifest, &mut router, wal.as_mut())?;
     let mut boxes = Vec::new();
     for index in 0..manifest.boxes.len() {
         boxes.push(boxed(&own, &node, &manifest, index).map_err(failed)?);
@@ -1488,6 +1885,10 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
     let http_counts = vec![0; manifest.http.len()];
     let caller = stdin().as_fd().try_clone_to_owned().map_err(failed)?;
     let caller = Lines::new(caller, manifest.line);
+    let mut durability_conform = DurabilityConformLog::from_env();
+    if had_prior_history && let Some(dlog) = durability_conform.as_mut() {
+        dlog.write(r#"{"instance":"Host","key":"recover"}"#);
+    }
     let mut host = Host {
         manifest,
         own,
@@ -1496,6 +1897,7 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
         router,
         listen,
         timers: TimerWheel::default(),
+        wal,
         engine,
         input,
         output,
@@ -1508,15 +1910,17 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
         tls,
         chains: HashMap::new(),
         conform: ConformLog::from_env(),
+        durability_conform,
         next: 1,
     };
+    host.redrive_pending(pending);
     host.serve(caller)
 }
 
-pub fn run(file: &Path) -> Result<Infallible, String> {
-    start_with_mode(file, false)
+pub fn run(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
+    start_with_mode(file, db_file, false)
 }
 
-pub fn run_mcp(file: &Path) -> Result<Infallible, String> {
-    start_with_mode(file, true)
+pub fn run_mcp(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
+    start_with_mode(file, db_file, true)
 }
