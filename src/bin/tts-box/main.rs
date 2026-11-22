@@ -11,6 +11,8 @@ mod manifest;
 mod mcp;
 mod path;
 mod peer;
+mod router;
+mod supervise;
 
 use std::convert::Infallible;
 use std::env;

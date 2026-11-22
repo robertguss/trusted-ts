@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::env;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write, stdin, stdout};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio, exit, id};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,6 +19,10 @@ use super::json::{Json, Kind, clipped, fits, quoted};
 use super::manifest::{self, Bound, Manifest};
 use super::mcp;
 use super::peer::{Lines, Writer, read, unblock};
+use super::router::{
+    ActorId, ActorKind, ActorState, Frame, FrameId, MAX_PEER_DEPTH, Origin, Router, TargetSpec,
+};
+use super::supervise::{self, Supervisor};
 
 const CALLER: usize = 0;
 const ENGINE: usize = 1;
@@ -27,25 +32,26 @@ const ERROR: usize = 5;
 const EACH: usize = 3;
 const REAP: i32 = 5;
 
-#[derive(Clone, Copy)]
-struct Chain {
-    caller: u64,
-    process: usize,
-}
-
-struct Sent {
-    chain: Chain,
-    crossing: Option<(&'static str, String)>,
+enum EngineOp {
+    Send {
+        frame: FrameId,
+        crossing: Option<(&'static str, String)>,
+    },
+    SpawnPool {
+        actor: ActorId,
+    },
+    StopActor,
 }
 
 struct Ask {
-    chain: Chain,
+    frame: FrameId,
     tag: String,
+    conform_tag: Option<String>,
     deadline: Instant,
 }
 
 struct PendingHttp {
-    chain: Chain,
+    frame: FrameId,
     origin: usize,
     tag: String,
     deadline: Instant,
@@ -53,12 +59,13 @@ struct PendingHttp {
 }
 
 struct Held {
-    child: Child,
+    child: Option<Child>,
     input: Option<Writer>,
     output: Option<Lines>,
     error: Option<OwnedFd>,
     open: BTreeMap<u64, Ask>,
     alive: bool,
+    supervisor: Supervisor,
 }
 
 enum Mode {
@@ -70,9 +77,41 @@ enum Mode {
     },
 }
 
+struct ConformLog {
+    file: fs::File,
+    next_ask: u64,
+}
+
+impl ConformLog {
+    fn from_env() -> Option<Self> {
+        let path = env::var_os("TTS_CONFORM_SUPERVISION_LOG")?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()?;
+        Some(ConformLog { file, next_ask: 1 })
+    }
+
+    fn fresh_tag(&mut self) -> String {
+        let tag = format!("tag-{}", self.next_ask);
+        self.next_ask += 1;
+        tag
+    }
+
+    fn write(&mut self, line: &str) {
+        let _ = writeln!(self.file, "{line}");
+        let _ = self.file.flush();
+    }
+}
+
 struct Host {
     manifest: Manifest,
+    own: PathBuf,
+    node: PathBuf,
     mode: Mode,
+    router: Router,
     engine: Child,
     input: Writer,
     output: Lines,
@@ -83,7 +122,8 @@ struct Host {
     http_open: BTreeMap<u64, PendingHttp>,
     http_counts: Vec<usize>,
     tls: Option<Arc<rustls::ClientConfig>>,
-    chains: HashMap<u64, Sent>,
+    chains: HashMap<u64, EngineOp>,
+    conform: Option<ConformLog>,
     next: u64,
 }
 
@@ -168,8 +208,77 @@ impl Host {
         self.emit_error_detail(caller, &format!(r#""error":"{code}""#));
     }
 
+    fn fail_frame_detail(&mut self, frame_id: FrameId, caller_detail: &str, peer_code: &str) {
+        let Some(frame) = self.router.take_frame(frame_id) else {
+            return;
+        };
+        self.propagate_frame_failure(frame, caller_detail, peer_code);
+    }
+
+    fn propagate_frame_failure(&mut self, frame: Frame, caller_detail: &str, peer_code: &str) {
+        match frame.origin {
+            Origin::Caller(caller) => self.emit_error_detail(caller, caller_detail),
+            Origin::Peer { parent, tag } => {
+                let err = format!(r#""error":"{peer_code}""#);
+                self.crossing_answer("peer", parent, &tag, &err, false);
+            }
+        }
+    }
+
+    fn fail_frame(&mut self, frame_id: FrameId, code: &str) {
+        let detail = format!(r#""error":"{code}""#);
+        let peer_code = if code == "too_large" {
+            "too_large"
+        } else {
+            "peer_ended"
+        };
+        self.fail_frame_detail(frame_id, &detail, peer_code);
+    }
+
+    fn complete_frame(&mut self, frame_id: FrameId, value_raw: &str) {
+        let Some(frame) = self.router.take_frame(frame_id) else {
+            return;
+        };
+        match frame.origin {
+            Origin::Caller(caller) => self.emit_reply(caller, value_raw),
+            Origin::Peer { parent, tag } => {
+                let ok_body = format!(r#""ok":{value_raw}"#);
+                self.crossing_answer("peer", parent, &tag, &ok_body, true);
+            }
+        }
+    }
+
+    fn stop_actor(&mut self, actor_id: ActorId) {
+        let actor_name = self.router.actors[actor_id].name.clone();
+        let line = format!(
+            r#"{{"id":{},"op":"stop","name":{}}}"#,
+            self.next,
+            quoted(&actor_name)
+        );
+        self.chains.insert(self.next, EngineOp::StopActor);
+        self.next += 1;
+        self.input.push(&line);
+
+        match self.router.actors[actor_id].kind {
+            ActorKind::Static(_) => {
+                self.router.actors[actor_id].state = ActorState::Stopped;
+            }
+            ActorKind::Pool(_) => {
+                self.router.reclaim_pool_actor(actor_id);
+            }
+        }
+        let stranded = self.router.take_frames_of_actor(actor_id);
+        for frame in stranded {
+            self.propagate_frame_failure(
+                frame,
+                r#""error":"ended","reason":"stopped""#,
+                "peer_ended",
+            );
+        }
+    }
+
     fn finish(&mut self, status: i32) -> ! {
-        let boxes = self.boxes.iter_mut().map(|held| &mut held.child);
+        let boxes = self.boxes.iter_mut().filter_map(|held| held.child.as_mut());
         for child in boxes.chain([&mut self.engine]) {
             let _ = child.kill();
             let _ = child.wait();
@@ -178,16 +287,7 @@ impl Host {
     }
 
     fn gone(&mut self) -> ! {
-        let asks = self.boxes.iter().flat_map(|held| held.open.values());
-        let https = self.http_open.values().map(|pending| pending.chain.caller);
-        let callers: Vec<u64> = self
-            .chains
-            .values()
-            .map(|sent| sent.chain.caller)
-            .chain(asks.map(|ask| ask.chain.caller))
-            .chain(https)
-            .collect();
-        for caller in callers {
+        for caller in self.router.caller_ids() {
             self.fail(caller, "engine_gone");
         }
         self.finish(1);
@@ -195,62 +295,119 @@ impl Host {
 
     fn send(
         &mut self,
-        chain: Chain,
+        frame: FrameId,
         envelope: &str,
         crossing: Option<(&'static str, String)>,
-    ) -> Result<(), Chain> {
+    ) -> Result<(), FrameId> {
+        let Some(info) = self.router.frame(frame) else {
+            return Ok(());
+        };
+        let to_name = &self.router.actors[info.actor].name;
         let line = format!(
             r#"{{"id":{},"op":"send","to":{},"msg":{envelope}}}"#,
             self.next,
-            quoted(&self.manifest.processes[chain.process].name)
+            quoted(to_name)
         );
         if line.len() > self.manifest.line || !fits(&line, self.manifest.depth) {
-            return Err(chain);
+            return Err(frame);
         }
-        self.chains.insert(self.next, Sent { chain, crossing });
+        self.chains
+            .insert(self.next, EngineOp::Send { frame, crossing });
         self.next += 1;
         self.input.push(&line);
         Ok(())
     }
 
-    fn deliver(&mut self, chain: Chain, envelope: &str) {
-        if let Err(chain) = self.send(chain, envelope, None) {
-            self.fail(chain.caller, "too_large");
+    fn deliver(&mut self, frame: FrameId, envelope: &str) {
+        if let Err(frame) = self.send(frame, envelope, None) {
+            self.fail_frame(frame, "too_large");
         }
     }
 
     fn crossing_answer(
         &mut self,
         source: &'static str,
-        chain: Chain,
+        frame: FrameId,
         tag: &str,
         body: &str,
         checked: bool,
     ) {
+        if self.router.frame(frame).is_none() {
+            return;
+        }
         let envelope = |part: &str| format!(r#"{{"from":"{source}","tag":{tag},{part}}}"#);
         let crossing = checked.then(|| (source, tag.to_string()));
-        if let Err(chain) = self.send(chain, &envelope(body), crossing) {
-            self.deliver(chain, &envelope(r#""error":"too_large""#));
+        if let Err(frame) = self.send(frame, &envelope(body), crossing) {
+            self.deliver(frame, &envelope(r#""error":"too_large""#));
         }
     }
 
-    fn answer(&mut self, chain: Chain, tag: &str, body: &str, from_box: bool) {
-        self.crossing_answer("box", chain, tag, body, from_box);
+    fn answer(&mut self, frame: FrameId, tag: &str, body: &str, from_box: bool) {
+        self.crossing_answer("box", frame, tag, body, from_box);
     }
 
-    fn http_answer(&mut self, chain: Chain, tag: &str, body: &str, from_http: bool) {
-        self.crossing_answer("http", chain, tag, body, from_http);
+    fn http_answer(&mut self, frame: FrameId, tag: &str, body: &str, from_http: bool) {
+        self.crossing_answer("http", frame, tag, body, from_http);
+    }
+
+    fn peer_answer(&mut self, frame: FrameId, tag: &str, body: &str) {
+        self.crossing_answer("peer", frame, tag, body, false);
     }
 
     fn kill(&mut self, index: usize) {
+        if !self.boxes[index].alive {
+            return;
+        }
         let held = &mut self.boxes[index];
         held.alive = false;
-        let _ = held.child.kill();
+        if let Some(child) = held.child.as_mut() {
+            let _ = child.kill();
+        }
         held.input = None;
         held.output = None;
         held.error = None;
-        for ask in std::mem::take(&mut held.open).into_values() {
-            self.answer(ask.chain, &ask.tag, r#""error":"box_dead""#, false);
+        let open = std::mem::take(&mut held.open);
+        held.supervisor.on_death(Instant::now());
+        if let Some(log) = self.conform.as_mut() {
+            log.write(r#"{"instance":"Host","key":"crashed","from":"Box","payload":{}}"#);
+        }
+        for ask in open.into_values() {
+            self.answer(ask.frame, &ask.tag, r#""error":"box_dead""#, false);
+        }
+    }
+
+    fn restart_boxes(&mut self) {
+        let now = Instant::now();
+        for index in 0..self.boxes.len() {
+            if self.boxes[index].alive || !self.boxes[index].supervisor.take_ready(now) {
+                continue;
+            }
+            if let Some(mut old) = self.boxes[index].child.take() {
+                let _ = old.wait();
+            }
+            let spec = &self.manifest.boxes[index];
+            if !supervise::stamp_matches(&spec.folder, &spec.lockfile) {
+                if let Some(log) = self.conform.as_mut() {
+                    log.write(r#"{"instance":"Host","key":"corruptStamp"}"#);
+                    log.write(r#"{"instance":"Host","key":"restart"}"#);
+                }
+                self.boxes[index].supervisor.trip_permanent();
+                continue;
+            }
+            match spawn_box(&self.own, &self.node, &self.manifest, index) {
+                Ok((child, input, output, error)) => {
+                    let held = &mut self.boxes[index];
+                    held.child = Some(child);
+                    held.input = Some(input);
+                    held.output = Some(output);
+                    held.error = Some(error);
+                    held.alive = true;
+                    if let Some(log) = self.conform.as_mut() {
+                        log.write(r#"{"instance":"Host","key":"restart"}"#);
+                    }
+                }
+                Err(_) => self.boxes[index].supervisor.trip_permanent(),
+            }
         }
     }
 
@@ -265,7 +422,7 @@ impl Host {
                 .collect();
             for id in &late {
                 let ask = self.boxes[index].open.remove(id).unwrap();
-                self.answer(ask.chain, &ask.tag, r#""error":"timeout""#, false);
+                self.answer(ask.frame, &ask.tag, r#""error":"timeout""#, false);
             }
             if !late.is_empty() {
                 self.kill(index);
@@ -280,16 +437,19 @@ impl Host {
         for id in late_http {
             let pending = self.http_open.remove(&id).unwrap();
             self.http_counts[pending.origin] -= 1;
-            self.http_answer(pending.chain, &pending.tag, r#""error":"timeout""#, false);
+            self.http_answer(pending.frame, &pending.tag, r#""error":"timeout""#, false);
         }
     }
 
-    fn ask(&mut self, chain: Chain, ask: &Json) {
+    fn ask(&mut self, frame: FrameId, ask: &Json) {
+        let Some(actor_id) = self.router.frame(frame).map(|f| f.actor) else {
+            return;
+        };
         let part = |key: &str| ask.get(key);
         let (Some(name), Some(function), Some(arguments), Some(tag)) =
             (part("box"), part("fn"), part("args"), part("tag"))
         else {
-            return self.fail(chain.caller, "bad_return");
+            return self.fail_frame(frame, "bad_return");
         };
         let (Some(name), Some(_), Some(_), true, 4) = (
             name.text(),
@@ -298,24 +458,31 @@ impl Host {
             valid_tag(tag),
             ask.entries().len(),
         ) else {
-            return self.fail(chain.caller, "bad_return");
+            return self.fail_frame(frame, "bad_return");
         };
-        let handed = &self.manifest.processes[chain.process].boxes;
+        let handed = self.router.actor_boxes(&self.manifest, actor_id);
         let found = handed
             .iter()
             .find(|index| self.manifest.boxes[**index].name == name);
         let Some(&index) = found else {
-            return self.answer(chain, tag.raw, r#""error":"no_box""#, false);
+            return self.answer(frame, tag.raw, r#""error":"no_box""#, false);
         };
+        let conform_tag = self.conform.as_mut().map(|log| {
+            let ct = log.fresh_tag();
+            log.write(&format!(
+                r#"{{"instance":"Host","key":"ask","from":"Engine","payload":{{"tag":"{ct}"}}}}"#
+            ));
+            ct
+        });
         let held = &mut self.boxes[index];
         if !held.alive {
-            return self.answer(chain, tag.raw, r#""error":"box_dead""#, false);
+            return self.answer(frame, tag.raw, r#""error":"box_dead""#, false);
         }
         if held.open.len() >= self.manifest.waiting {
-            return self.answer(chain, tag.raw, r#""error":"box_busy""#, false);
+            return self.answer(frame, tag.raw, r#""error":"box_busy""#, false);
         }
         let Some(input) = held.input.as_mut() else {
-            return self.answer(chain, tag.raw, r#""error":"box_dead""#, false);
+            return self.answer(frame, tag.raw, r#""error":"box_dead""#, false);
         };
         let call = format!(
             r#"{{"id":{},"fn":{},"args":{}}}"#,
@@ -323,17 +490,139 @@ impl Host {
         );
         input.push(&call);
         let asked = Ask {
-            chain,
+            frame,
             tag: tag.raw.to_string(),
+            conform_tag,
             deadline: Instant::now() + self.manifest.deadline,
         };
         held.open.insert(self.next, asked);
         self.next += 1;
     }
 
-    fn http_call(&mut self, chain: Chain, call: &Json) {
+    fn peer_call(&mut self, parent_frame: FrameId, call: &Json) {
+        let Some((sender_actor, cur_depth)) =
+            self.router.frame(parent_frame).map(|f| (f.actor, f.depth))
+        else {
+            return;
+        };
+        if !matches!(call.kind, Kind::Object(_)) || call.entries().len() != 3 {
+            return self.fail_frame(parent_frame, "bad_return");
+        }
+        let (Some(to_val), Some(msg_val), Some(tag)) =
+            (call.get("to"), call.get("msg"), call.get("tag"))
+        else {
+            return self.fail_frame(parent_frame, "bad_return");
+        };
+        let (Some(to), true) = (to_val.text(), valid_tag(tag)) else {
+            return self.fail_frame(parent_frame, "bad_return");
+        };
+        let Some(target_spec) = self
+            .router
+            .resolve_peer_target(&self.manifest, sender_actor, to)
+        else {
+            return self.peer_answer(parent_frame, tag.raw, r#""error":"no_peer""#);
+        };
+        let next_depth = cur_depth + 1;
+        if next_depth > MAX_PEER_DEPTH {
+            return self.peer_answer(parent_frame, tag.raw, r#""error":"depth_exceeded""#);
+        }
+        let sender_name = self.router.actors[sender_actor].name.clone();
+        let envelope = format!(
+            r#"{{"from":"peer","peer":{},"msg":{}}}"#,
+            quoted(&sender_name),
+            msg_val.raw
+        );
+        let target_name_ref = match &target_spec {
+            TargetSpec::Static(idx) => self.manifest.processes[*idx].name.as_str(),
+            TargetSpec::Pool { full_name, .. } => full_name.as_str(),
+        };
+        let probe_line = format!(
+            r#"{{"id":{},"op":"send","to":{},"msg":{envelope}}}"#,
+            self.next,
+            quoted(target_name_ref)
+        );
+        if probe_line.len() > self.manifest.line || !fits(&probe_line, self.manifest.depth) {
+            return self.peer_answer(parent_frame, tag.raw, r#""error":"too_large""#);
+        }
+
+        let target_actor = match target_spec {
+            TargetSpec::Static(proc_idx) => proc_idx,
+            TargetSpec::Pool { pool, full_name } => {
+                if let Some(existing) = self.router.lookup_any(&full_name) {
+                    existing
+                } else {
+                    let actor_id = self.router.allocate_pool_actor(pool, full_name.clone());
+                    let child_frame = self.router.open_peer_frame(
+                        parent_frame,
+                        tag.raw.to_string(),
+                        actor_id,
+                        next_depth,
+                    );
+                    if let ActorState::Spawning { queued } = &mut self.router.actors[actor_id].state
+                    {
+                        queued.push((child_frame, envelope));
+                    }
+                    let pool_def = &self.manifest.pools[pool];
+                    let cap_field = pool_def
+                        .cap
+                        .map_or(String::new(), |c| format!(r#","cap":{c}"#));
+                    let spawn_line = format!(
+                        r#"{{"id":{},"op":"spawn","kind":{},"name":{}{cap_field}}}"#,
+                        self.next,
+                        quoted(&pool_def.kind),
+                        quoted(&full_name)
+                    );
+                    self.chains
+                        .insert(self.next, EngineOp::SpawnPool { actor: actor_id });
+                    self.next += 1;
+                    self.input.push(&spawn_line);
+                    return;
+                }
+            }
+        };
+
+        if self.router.actors[target_actor].open_peers >= self.manifest.waiting {
+            return self.peer_answer(parent_frame, tag.raw, r#""error":"peer_busy""#);
+        }
+        match &self.router.actors[target_actor].state {
+            ActorState::Stopped | ActorState::Ended => {
+                return self.peer_answer(parent_frame, tag.raw, r#""error":"peer_ended""#);
+            }
+            ActorState::Spawning { .. } => {
+                let child_frame = self.router.open_peer_frame(
+                    parent_frame,
+                    tag.raw.to_string(),
+                    target_actor,
+                    next_depth,
+                );
+                if let ActorState::Spawning { queued } = &mut self.router.actors[target_actor].state
+                {
+                    queued.push((child_frame, envelope));
+                }
+                return;
+            }
+            ActorState::Live => {}
+        }
+
+        let child_frame = self.router.open_peer_frame(
+            parent_frame,
+            tag.raw.to_string(),
+            target_actor,
+            next_depth,
+        );
+        let crossing = Some(("peer_call", tag.raw.to_string()));
+        if let Err(child_frame) = self.send(child_frame, &envelope, crossing) {
+            let _ = self.router.take_frame(child_frame);
+            self.peer_answer(parent_frame, tag.raw, r#""error":"too_large""#);
+        }
+    }
+
+    fn http_call(&mut self, frame: FrameId, call: &Json) {
+        let Some(actor_id) = self.router.frame(frame).map(|f| f.actor) else {
+            return;
+        };
         if !matches!(call.kind, Kind::Object(_)) {
-            return self.fail(chain.caller, "bad_return");
+            return self.fail_frame(frame, "bad_return");
         }
         let allowed_keys = [
             "origin", "method", "path", "headers", "body", "json", "parse", "tag",
@@ -343,7 +632,7 @@ impl Host {
             .iter()
             .any(|(key, _)| !allowed_keys.contains(&key.as_str()))
         {
-            return self.fail(chain.caller, "bad_return");
+            return self.fail_frame(frame, "bad_return");
         }
         let (Some(origin_val), Some(method_val), Some(path_val), Some(tag)) = (
             call.get("origin"),
@@ -351,7 +640,7 @@ impl Host {
             call.get("path"),
             call.get("tag"),
         ) else {
-            return self.fail(chain.caller, "bad_return");
+            return self.fail_frame(frame, "bad_return");
         };
         let (Some(origin_name), Some(method), Some(path), true) = (
             origin_val.text(),
@@ -359,63 +648,63 @@ impl Host {
             path_val.text(),
             valid_tag(tag),
         ) else {
-            return self.fail(chain.caller, "bad_return");
+            return self.fail_frame(frame, "bad_return");
         };
         if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
-            return self.fail(chain.caller, "bad_return");
+            return self.fail_frame(frame, "bad_return");
         }
         let parse_json = match call.get("parse") {
             None => false,
             Some(v) => match v.text() {
                 Some("text") => false,
                 Some("json") => true,
-                _ => return self.fail(chain.caller, "bad_return"),
+                _ => return self.fail_frame(frame, "bad_return"),
             },
         };
         let mut req_headers = Vec::new();
         if let Some(hdrs) = call.get("headers") {
             let Some(items) = hdrs.items() else {
-                return self.fail(chain.caller, "bad_return");
+                return self.fail_frame(frame, "bad_return");
             };
             for tuple in items {
                 let Some([k, v]) = tuple.items() else {
-                    return self.fail(chain.caller, "bad_return");
+                    return self.fail_frame(frame, "bad_return");
                 };
                 let (Some(k_str), Some(v_str)) = (k.text(), v.text()) else {
-                    return self.fail(chain.caller, "bad_return");
+                    return self.fail_frame(frame, "bad_return");
                 };
                 req_headers.push((k_str.to_string(), v_str.to_string()));
             }
         }
         let (payload, default_json_ct) = match (call.get("body"), call.get("json")) {
-            (Some(_), Some(_)) => return self.fail(chain.caller, "bad_return"),
+            (Some(_), Some(_)) => return self.fail_frame(frame, "bad_return"),
             (Some(b), None) => {
                 let Some(text) = b.text() else {
-                    return self.fail(chain.caller, "bad_return");
+                    return self.fail_frame(frame, "bad_return");
                 };
                 if matches!(method, "GET" | "HEAD") {
-                    return self.fail(chain.caller, "bad_return");
+                    return self.fail_frame(frame, "bad_return");
                 }
                 (Some(text.as_bytes().to_vec()), false)
             }
             (None, Some(j)) => {
                 if matches!(method, "GET" | "HEAD") {
-                    return self.fail(chain.caller, "bad_return");
+                    return self.fail_frame(frame, "bad_return");
                 }
                 (Some(j.raw.as_bytes().to_vec()), true)
             }
             (None, None) => (None, false),
         };
 
-        let granted = &self.manifest.processes[chain.process].http;
+        let granted = self.router.actor_http(&self.manifest, actor_id);
         let found = granted
             .iter()
             .find(|&&idx| self.manifest.http[idx].name == origin_name);
         let Some(&origin_idx) = found else {
-            return self.http_answer(chain, tag.raw, r#""error":"no_origin""#, false);
+            return self.http_answer(frame, tag.raw, r#""error":"no_origin""#, false);
         };
         if !valid_path(path) {
-            return self.http_answer(chain, tag.raw, r#""error":"bad_path""#, false);
+            return self.http_answer(frame, tag.raw, r#""error":"bad_path""#, false);
         }
         let origin = &self.manifest.http[origin_idx];
         let bad_hdr = req_headers.iter().any(|(k, v)| {
@@ -428,10 +717,10 @@ impl Host {
                     .any(|(sec_k, _)| sec_k.eq_ignore_ascii_case(k))
         });
         if bad_hdr {
-            return self.http_answer(chain, tag.raw, r#""error":"forbidden_header""#, false);
+            return self.http_answer(frame, tag.raw, r#""error":"forbidden_header""#, false);
         }
         if self.http_counts[origin_idx] >= self.manifest.waiting {
-            return self.http_answer(chain, tag.raw, r#""error":"http_busy""#, false);
+            return self.http_answer(frame, tag.raw, r#""error":"http_busy""#, false);
         }
 
         let call_id = self.next;
@@ -441,7 +730,7 @@ impl Host {
         self.http_open.insert(
             call_id,
             PendingHttp {
-                chain,
+                frame,
                 origin: origin_idx,
                 tag: tag.raw.to_string(),
                 deadline,
@@ -477,7 +766,7 @@ impl Host {
         if spawned.is_err() {
             self.http_open.remove(&call_id);
             self.http_counts[origin_idx] -= 1;
-            self.http_answer(chain, tag.raw, r#""error":"network_error""#, false);
+            self.http_answer(frame, tag.raw, r#""error":"network_error""#, false);
         }
     }
 
@@ -489,7 +778,7 @@ impl Host {
         match result {
             HttpResult::Err(code) => {
                 let err = format!(r#""error":"{code}""#);
-                self.http_answer(pending.chain, &pending.tag, &err, false);
+                self.http_answer(pending.frame, &pending.tag, &err, false);
             }
             HttpResult::Ok {
                 status,
@@ -509,7 +798,7 @@ impl Host {
                             } else {
                                 r#""error":"bad_json""#
                             };
-                            return self.http_answer(pending.chain, &pending.tag, err, false);
+                            return self.http_answer(pending.frame, &pending.tag, err, false);
                         }
                     }
                 } else {
@@ -519,7 +808,53 @@ impl Host {
                     r#""ok":{{"status":{status},"headers":[{}],"body":{body_json}}}"#,
                     hdrs.join(",")
                 );
-                self.http_answer(pending.chain, &pending.tag, &ok_part, true);
+                self.http_answer(pending.frame, &pending.tag, &ok_part, true);
+            }
+        }
+    }
+
+    fn spawned_pool(&mut self, actor: ActorId, json: &Json) {
+        if !self.router.actors[actor].occupied {
+            return;
+        }
+        let ok = matches!(json.get("ok").map(|v| &v.kind), Some(Kind::Bool(true)));
+        if ok {
+            let queued =
+                match std::mem::replace(&mut self.router.actors[actor].state, ActorState::Live) {
+                    ActorState::Spawning { queued } => queued,
+                    _ => Vec::new(),
+                };
+            for (child_frame, envelope) in queued {
+                let Some(tag) = self
+                    .router
+                    .frame(child_frame)
+                    .and_then(|f| match &f.origin {
+                        Origin::Peer { tag, .. } => Some(tag.clone()),
+                        Origin::Caller(_) => None,
+                    })
+                else {
+                    continue;
+                };
+                if let Err(child_frame) =
+                    self.send(child_frame, &envelope, Some(("peer_call", tag)))
+                {
+                    self.fail_frame_detail(child_frame, r#""error":"too_large""#, "too_large");
+                }
+            }
+        } else {
+            let err_code = json
+                .get("error")
+                .and_then(Json::text)
+                .unwrap_or("peer_ended");
+            let peer_err = if err_code == "no_memory" {
+                "no_memory"
+            } else {
+                "peer_ended"
+            };
+            let frames = self.router.take_frames_of_actor(actor);
+            self.router.reclaim_pool_actor(actor);
+            for frame in frames {
+                self.propagate_frame_failure(frame, r#""error":"no_memory""#, peer_err);
             }
         }
     }
@@ -527,15 +862,40 @@ impl Host {
     fn replied(&mut self, line: Option<Vec<u8>>) {
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
-        let (Some(json), Some(sent)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
+        let (Some(json), Some(op)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
             self.gone();
         };
-        let chain = sent.chain;
+        let (frame_id, crossing) = match op {
+            EngineOp::StopActor => return,
+            EngineOp::SpawnPool { actor } => return self.spawned_pool(actor, &json),
+            EngineOp::Send { frame, crossing } => (frame, crossing),
+        };
+        let Some(actor_id) = self.router.frame(frame_id).map(|f| f.actor) else {
+            return;
+        };
         if let Some(error) = json.get("error") {
-            if error.text() == Some("bad_message")
-                && let Some((source, tag)) = sent.crossing
+            let err_text = error.text();
+            if err_text == Some("bad_message")
+                && let Some((source, tag)) = crossing
             {
-                return self.crossing_answer(source, chain, &tag, r#""error":"bad_answer""#, false);
+                if source == "peer_call" {
+                    if let Some(child) = self.router.take_frame(frame_id)
+                        && let Origin::Peer { parent, tag: ptag } = child.origin
+                    {
+                        self.peer_answer(parent, &ptag, r#""error":"bad_call""#);
+                    }
+                    return;
+                }
+                return self.crossing_answer(
+                    source,
+                    frame_id,
+                    &tag,
+                    r#""error":"bad_answer""#,
+                    false,
+                );
+            }
+            if err_text == Some("ended") {
+                self.router.actors[actor_id].state = ActorState::Ended;
             }
             let reason = json.get("reason");
             let reason = reason.map_or(String::new(), |reason| {
@@ -545,13 +905,18 @@ impl Host {
                 .get("at")
                 .map_or(String::new(), |at| format!(r#","at":{}"#, at.raw));
             let detail = format!(r#""error":{}{reason}{at}"#, error.raw);
-            return self.emit_error_detail(chain.caller, &detail);
+            return self.fail_frame_detail(frame_id, &detail, "peer_ended");
         }
         match json.get("reply").map_or(&[][..], Json::entries) {
-            [(key, value)] if key == "reply" => self.emit_reply(chain.caller, value.raw),
-            [(key, value)] if key == "ask" => self.ask(chain, value),
-            [(key, value)] if key == "http" => self.http_call(chain, value),
-            _ => self.fail(chain.caller, "bad_return"),
+            [(key, value)] if key == "reply" => self.complete_frame(frame_id, value.raw),
+            [(key, value)] if key == "stop" => {
+                self.complete_frame(frame_id, value.raw);
+                self.stop_actor(actor_id);
+            }
+            [(key, value)] if key == "ask" => self.ask(frame_id, value),
+            [(key, value)] if key == "peer" => self.peer_call(frame_id, value),
+            [(key, value)] if key == "http" => self.http_call(frame_id, value),
+            _ => self.fail_frame(frame_id, "bad_return"),
         }
     }
 
@@ -567,12 +932,31 @@ impl Host {
         let asked = json.as_ref().and_then(|json| json.get("id")?.whole());
         let open = &mut self.boxes[index].open;
         match (body, asked.and_then(|id| open.remove(&id))) {
-            (Some(body), Some(ask)) => self.answer(ask.chain, &ask.tag, &body, !deep),
+            (Some(body), Some(ask)) => {
+                if let (Some(log), Some(ct)) = (self.conform.as_mut(), ask.conform_tag.as_deref()) {
+                    log.write(&format!(
+                        r#"{{"instance":"Host","key":"boxOk","from":"Box","payload":{{"tag":"{ct}"}}}}"#
+                    ));
+                }
+                self.answer(ask.frame, &ask.tag, &body, !deep);
+            }
             (_, ask) => {
                 open.extend(asked.zip(ask));
                 self.kill(index);
             }
         }
+    }
+
+    fn dispatch_caller(&mut self, caller: u64, to: &str, msg_raw: &str) {
+        let Some(actor_id) = self.router.lookup_static(to) else {
+            return self.fail(caller, "unknown_name");
+        };
+        if matches!(self.router.actors[actor_id].state, ActorState::Stopped) {
+            return self.emit_error_detail(caller, r#""error":"ended","reason":"stopped""#);
+        }
+        let frame = self.router.open_caller_frame(caller, actor_id);
+        let envelope = format!(r#"{{"from":"caller","msg":{msg_raw}}}"#);
+        self.deliver(frame, &envelope);
     }
 
     fn asked(&mut self, line: Option<Vec<u8>>) {
@@ -597,12 +981,7 @@ impl Host {
         else {
             return self.fail(caller, "bad_request");
         };
-        let processes = &self.manifest.processes;
-        let Some(process) = processes.iter().position(|process| process.name == to) else {
-            return self.fail(caller, "unknown_name");
-        };
-        let envelope = format!(r#"{{"from":"caller","msg":{}}}"#, message.raw);
-        self.deliver(Chain { caller, process }, &envelope);
+        self.dispatch_caller(caller, to, message.raw);
     }
 
     fn mcp_asked(&mut self, line: Option<Vec<u8>>) {
@@ -625,7 +1004,6 @@ impl Host {
             return mcp_error(rpc_id.unwrap_or("null"), -32600, "Invalid Request");
         };
         let Some(rpc_id) = rpc_id else {
-            // JSON-RPC 2.0 notification (e.g. `notifications/initialized`) produces no reply.
             return;
         };
         match method {
@@ -665,14 +1043,9 @@ impl Host {
                 let Some(name) = params.get("name").and_then(Json::text) else {
                     return mcp_error(rpc_id, -32602, "Invalid params");
                 };
-                let Some(process) = self
-                    .manifest
-                    .processes
-                    .iter()
-                    .position(|proc| proc.name == name)
-                else {
+                if self.router.lookup_static(name).is_none() {
                     return mcp_error(rpc_id, -32602, "Unknown tool");
-                };
+                }
                 let args_raw = params.get("arguments").map_or("{}", |args| args.raw);
                 let caller = match &mut self.mode {
                     Mode::Mcp {
@@ -685,8 +1058,7 @@ impl Host {
                     }
                     Mode::Line => unreachable!(),
                 };
-                let envelope = format!(r#"{{"from":"caller","msg":{args_raw}}}"#);
-                self.deliver(Chain { caller, process }, &envelope);
+                self.dispatch_caller(caller, name, args_raw);
             }
             _ => mcp_error(rpc_id, -32601, "Method not found"),
         }
@@ -734,8 +1106,13 @@ impl Host {
                 .boxes
                 .iter()
                 .flat_map(|held| held.open.values().map(|ask| ask.deadline));
+            let restart_deadlines = self
+                .boxes
+                .iter()
+                .filter_map(|held| held.supervisor.next_due());
             let http_deadlines = self.http_open.values().map(|pending| pending.deadline);
             let wait = box_deadlines
+                .chain(restart_deadlines)
                 .chain(http_deadlines)
                 .min()
                 .map_or(-1, |first| {
@@ -744,7 +1121,11 @@ impl Host {
                 });
             let ended = self.boxes.iter_mut().filter(|held| !held.alive);
             let dying = ended.fold(false, |dying, held| {
-                dying | matches!(held.child.try_wait(), Ok(None))
+                dying
+                    | held
+                        .child
+                        .as_mut()
+                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
             });
             let wait = if dying && !(0..REAP).contains(&wait) {
                 REAP
@@ -782,6 +1163,7 @@ impl Host {
                 }
             }
             self.expire();
+            self.restart_boxes();
             if ready(ENGINE) {
                 let (lines, open) = self.output.pull();
                 for line in lines {
@@ -810,6 +1192,11 @@ fn engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
     for process in &manifest.processes {
         if !programs.contains(&process.program.as_path()) {
             programs.push(&process.program);
+        }
+    }
+    for pool in &manifest.pools {
+        if !programs.contains(&pool.program.as_path()) {
+            programs.push(&pool.program);
         }
     }
     let mut engine = Command::new(&manifest.tts);
@@ -897,7 +1284,12 @@ fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
     Err(format!("no box starts in a memory group: {said}"))
 }
 
-fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Result<Held> {
+fn spawn_box(
+    own: &Path,
+    node: &Path,
+    manifest: &Manifest,
+    index: usize,
+) -> io::Result<(Child, Writer, Lines, OwnedFd)> {
     let held = &manifest.boxes[index];
     let mut command = launcher(own, manifest, index);
     command.args(&held.flags).arg("--").arg(node);
@@ -911,13 +1303,24 @@ fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Resu
     for fd in [&input, &output, &error] {
         unblock(fd);
     }
-    Ok(Held {
+    Ok((
         child,
-        input: Some(Writer::new(input)),
-        output: Some(Lines::new(output, manifest.line)),
+        Writer::new(input),
+        Lines::new(output, manifest.line),
+        error,
+    ))
+}
+
+fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Result<Held> {
+    let (child, input, output, error) = spawn_box(own, node, manifest, index)?;
+    Ok(Held {
+        child: Some(child),
+        input: Some(input),
+        output: Some(output),
         error: Some(error),
         open: BTreeMap::new(),
         alive: true,
+        supervisor: Supervisor::new(manifest.boxes[index].restart),
     })
 }
 
@@ -954,6 +1357,7 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
     } else {
         Mode::Line
     };
+    let router = Router::new(&manifest);
     let (engine, input, output) = engine(&manifest)?;
     let mut boxes = Vec::new();
     for index in 0..manifest.boxes.len() {
@@ -965,7 +1369,10 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
     let caller = Lines::new(caller, manifest.line);
     let mut host = Host {
         manifest,
+        own,
+        node,
         mode,
+        router,
         engine,
         input,
         output,
@@ -977,6 +1384,7 @@ fn start_with_mode(file: &Path, mcp_mode: bool) -> Result<Infallible, String> {
         http_counts,
         tls,
         chains: HashMap::new(),
+        conform: ConformLog::from_env(),
         next: 1,
     };
     host.serve(caller)
