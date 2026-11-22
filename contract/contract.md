@@ -1,6 +1,6 @@
 # The slice 1 contract
 
-Contract version: 3
+Contract version: 4
 
 This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line. The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -28,54 +28,66 @@ The engine is built with `cargo build --release --locked`, which leaves the prog
 
 ## 2. The language
 
-A program is one TypeScript file. Anything this section does not allow is refused at compile time. The rule is "refused unless listed", so a syntax form that a newer parser adds is refused too.
+A program is an entry TypeScript file, together with any local `.ts` module files it imports (section 2.1). Anything this section does not allow is refused at compile time. The rule is "refused unless listed", so a syntax form that a newer parser adds is refused too.
 
 ### 2.1 Top level
 
-A file holds, in any order:
+An entry file holds, in any order:
 
-- `type` aliases without type parameters.
-- `function` declarations: named, not `async`, not generators, without type parameters. Each parameter is a plain name with an optional `?` and an optional type. A return type is optional.
-- Exactly one `export const start: T = <constant data>;`. The type is optional.
-- Exactly one `export function handle(state, msg)`, which follows the rules for function declarations. Its second parameter must have a type, which is the message type (section 2.8).
+- Named relative imports `import { f, g as h, type T } from "./path.ts";` and `import type { T } from "./path.ts";`, where the specifier starts with `"./"` or `"../"` and ends with `".ts"`. Cyclic imports, default imports, namespace imports (`* as …`), bare/URL specifiers and missing files are refused.
+- `type` aliases without type parameters (`export type` is allowed in imported module files).
+- `function` declarations: named, not `async`, not generators, without type parameters (`export function` is allowed in imported module files). Each parameter is a plain name with an optional `?` and an optional type. A return type is optional.
+- Exactly one `export const start: T = <constant data>;` in the entry file. The type is optional.
+- Exactly one `export function handle(state, msg)` in the entry file, which follows the rules for function declarations. Its second parameter must have a type, which is the message type (section 2.8).
 
-Nothing else may be exported, and nothing may be imported. Functions exist only at the top level.
+Imported `.ts` module files hold only relative `import` declarations, `type` / `export type` aliases, and `function` / `export function` declarations. Functions exist only at the top level.
 
-Constant data is: a number, string, boolean or `null` literal; `undefined`; a minus sign on a number literal; or an object or array literal made of constant data.
+Constant data is: a number, string, boolean or `null` literal; `undefined`; a minus sign on a number literal; `new Map()` (with optional `<string, V>` type arguments and either no argument or an array literal of `[<string literal>, <constant data>]` two-element pairs); or an object or array literal made of constant data.
 
 ### 2.2 Statements
 
 Inside a function:
 
-- `const` and `let`, declaring one name with an optional type and a required initialiser.
+- `const` and `let`, declaring one binding with an optional type and a required initialiser. The binding is a plain name, an object destructuring pattern `{ a, b: target }` made of un-refused plain keys, or an array destructuring pattern `[x, y]` with no holes, rest elements or default values (patterns may nest).
 - An expression statement.
-- An assignment statement `target = expression;`. The target is a local, a parameter, `a.b` or `a[i]`. Assignment is a statement and never part of a larger expression.
+- An assignment statement `target = expression;`, `target += expression;`, or `target -= expression;`. The target is a local, a parameter, `a.b` or `a[i]` (`a` and `i` are evaluated once). Assignment is a statement and never part of a larger expression.
 - `if` with an optional `else`.
 - `while`.
+- `for (const <binding> of <expression>)` and `for (let <binding> of <expression>)`, iterating an array (yielding elements) or a `Map` (yielding `[key, value]` two-element arrays in insertion order).
+- `switch (<expression>) { case <expression>: … default: … }` with at most one `default`, testing cases in written order by `===`.
+- `break` (without a label, inside `while`, `for … of` or `switch`) and `continue` (without a label, inside `while` or `for … of`).
 - `return` with or without a value.
 - A block.
 
 ### 2.3 Expressions
 
-- Number literals in decimal form (`1`, `1.5`, `1e3`), string literals in single or double quotes, `true`, `false`, `null`.
+- Number literals in decimal form (`1`, `1.5`, `1e3`), string literals in single or double quotes, untagged template literals `` `…${expr}…` ``, `true`, `false`, `null`.
 - `undefined`.
-- A parameter or a local.
+- A parameter or a local (or an imported function called by its local name).
 - An object literal. Each key is a plain name, written `{ a: 1 }` or in the short form `{ a }`. A key may not repeat.
 - An array literal with no gaps.
+- `new Map()` (with optional `<string, V>` type arguments, and 0 arguments or 1 array argument of `[string, value]` pairs).
 - `a.b`, read. The name may not be on the refused list of section 2.6.
-- `a.length`, read.
+- `a.length` and `a.size`, read.
 - `a[i]`, read.
-- A call `f(x, y)` of a declared function by its name. Functions may be called before the line that declares them, and may call themselves.
-- `a.push(v)` with exactly one argument. `push` may appear only as such a call.
+- A call `f(x, y)` of a declared or imported function by its name. Functions in the same module may be called before the line that declares them, and may call themselves.
+- Built-in method calls (each method name on the refused list of section 2.6 may appear only as a direct call `recv.<method>(…)`):
+  - `a.push(v)` (1 argument) and `a.pop()` (0 arguments).
+  - `x.slice(start?, end?)` (0, 1 or 2 arguments, on a string or an array).
+  - `x.indexOf(search, fromIndex?)` (1 or 2 arguments, on a string or an array).
+  - `s.startsWith(search, pos?)` and `s.endsWith(search, endPos?)` (1 or 2 arguments, on a string).
+  - `s.charCodeAt(index)` (1 argument, on a string).
+  - `m.get(key)` (1 argument), `m.set(key, value)` (2 arguments), `m.has(key)` (1 argument) and `m.delete(key)` (1 argument), on a `Map`.
 - Unary `-` and `!`.
 - `+ - * / %`.
 - `=== !== < <= > >=`.
-- `&&` and `||`.
+- `&&`, `||` and `??`.
+- `test ? consequent : alternate`.
 - Parentheses.
 
 ### 2.4 Types
 
-Type syntax is erased, with one exception: the message type is kept, and every message is tested against it (sections 2.8 and 3.7). No other type changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, literal types, the name of a declared alias, unions, object types made of plain properties (a property may be optional), array types `T[]`, tuple types and parentheses.
+Type syntax is erased, with one exception: the message type is kept, and every message is tested against it (sections 2.8 and 3.7). No other type changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, literal types, the name of a declared or imported alias, `Map<K, V>` (outside the message type), unions, object types made of plain properties (a property may be optional), array types `T[]`, tuple types and parentheses.
 
 ### 2.5 Names
 
@@ -91,11 +103,11 @@ These names may not be written after a dot or as a key in an object literal. The
 
 `__defineGetter__` `__defineSetter__` `__lookupGetter__` `__lookupSetter__` `__proto__` `anchor` `at` `big` `blink` `bold` `charAt` `charCodeAt` `codePointAt` `concat` `constructor` `copyWithin` `endsWith` `entries` `every` `fill` `filter` `find` `findIndex` `findLast` `findLastIndex` `fixed` `flat` `flatMap` `fontcolor` `fontsize` `forEach` `hasOwnProperty` `includes` `indexOf` `isPrototypeOf` `isWellFormed` `italics` `join` `keys` `lastIndexOf` `link` `localeCompare` `map` `match` `matchAll` `normalize` `padEnd` `padStart` `pop` `propertyIsEnumerable` `push` `reduce` `reduceRight` `repeat` `replace` `replaceAll` `reverse` `search` `shift` `slice` `small` `some` `sort` `splice` `split` `startsWith` `strike` `sub` `substr` `substring` `sup` `toExponential` `toFixed` `toLocaleLowerCase` `toLocaleString` `toLocaleUpperCase` `toLowerCase` `toPrecision` `toReversed` `toSorted` `toSpliced` `toString` `toUpperCase` `toWellFormed` `trim` `trimEnd` `trimLeft` `trimRight` `trimStart` `unshift` `valueOf` `values` `with`
 
-`push` is on the list and is allowed only in the call form of section 2.3. A message type may declare a key with one of these names, and a message may then carry it. The program cannot read that key, and it still travels inside the state and into a reply.
+`push`, `pop`, `slice`, `indexOf`, `startsWith`, `endsWith` and `charCodeAt` are on the list and are allowed only in the call forms of section 2.3. A message type may declare a key with one of these names, and a message may then carry it. The program cannot read that key, and it still travels inside the state and into a reply.
 
 ### 2.7 Some things that are therefore refused
 
-`for`, `break`, `continue`, `switch`, `? :`, `+=`, `-=`, `++`, `--`, `==`, `!=`, `typeof`, `in`, `instanceof`, `as`, `satisfies`, a `!` after an expression, optional chaining, template literals, regular expressions, spread, destructuring, closures, arrow functions, function expressions, a function used as a value, classes, `throw`, `try`, `interface`, `enum`, generics, hexadecimal and other non-decimal numbers, `let` without an initialiser, two names in one declaration, an empty statement, any global such as `Math` or `JSON`, and any method other than `push`.
+C-style `for (init; test; step)`, `for … in`, labelled `break`/`continue`, `++`, `--`, `*=`/`/=`, `==`, `!=`, `typeof`, `in`, `instanceof`, `as`, `satisfies`, a `!` after an expression, optional chaining, tagged templates, regular expressions, spread, rest/default destructuring, closures, arrow functions, function expressions, a function used as a value, user-defined classes, `throw`, `try`, `interface`, `enum`, generics, hexadecimal and other non-decimal numbers, `let` without an initialiser, two declarations in one statement, an empty statement, any global other than `Map` in `new Map(…)`, and any method not listed in section 2.3.
 
 ### 2.8 The message type
 
@@ -132,13 +144,14 @@ The engine behaves as JavaScript does, or it stops the process and says so. It n
 
 ### 3.1 Values
 
-A value is a number, a string, a boolean, `null`, `undefined`, an object or an array.
+A value is a number, a string, a boolean, `null`, `undefined`, an object, an array or a `Map`.
 
 - A number is a 64-bit float, with `NaN`, both infinities and negative zero.
 - A string is a sequence of UTF-16 code units and may hold a lone surrogate.
 - An object is a set of keys with values. Its keys keep JavaScript's order: keys that are whole numbers from 0 to 4294967294 written in their plain decimal form come first, in rising order, and every other key follows in the order it was first added.
 - An array is a row of values with no gaps.
-- Objects and arrays are compared and shared by identity. Two names can hold the same object, and a change through one is seen through the other.
+- A `Map` is an insertion-ordered, prototype-free table mapping `string` keys (including names on the refused list of section 2.6 such as `"__proto__"` and `"constructor"`) to arbitrary values. Updating an existing key keeps its position; deleting and re-inserting appends at the end. A `Map` may be held in `state` across messages (preserving identity and order), and may not appear in a JSON `reply` (`bad_reply`) or in a message type.
+- Objects, arrays and `Map`s are compared and shared by identity. Two names can hold the same object, array or `Map`, and a change through one is seen through the other.
 
 ### 3.2 Operators
 
@@ -146,27 +159,34 @@ Operands are evaluated left to right.
 
 | Operation | Result |
 |---|---|
-| `a + b`, both numbers | Float addition. |
-| `a + b`, both strings | The joined string. |
-| `a + b`, a string and a number in either order | The joined string, with the number written as JavaScript writes it (`Number::toString`, the shortest form that reads back as the same float). |
-| `- * / %` and unary `-`, on numbers | Float arithmetic. `%` takes the sign of its left operand, as in JavaScript. Division by zero gives an infinity or `NaN`. |
+| `a + b` (and `a += b`), both numbers | Float addition. |
+| `a + b` (and `a += b`), both strings | The joined string. |
+| `a + b` (and `a += b`), a string and a number in either order | The joined string, with the number written as JavaScript writes it (`Number::toString`, the shortest form that reads back as the same float). |
+| `` `…${x}…` `` | Concatenates each span and interpolated `string` or `number` `x` from left to right just as `+` with `""` does. Any interpolated value that is neither a `string` nor a `number` ends with `unsupported`. |
+| `- * / %` (and `a -= b`) and unary `-`, on numbers | Float arithmetic. `%` takes the sign of its left operand, as in JavaScript. Division by zero gives an infinity or `NaN`. |
 | `< <= > >=`, both numbers | Float comparison. A comparison with `NaN` is false. |
 | `< <= > >=`, both strings | Comparison by UTF-16 code units. |
-| `===` and `!==`, any values | JavaScript's strict equality: `NaN` equals nothing, zero equals negative zero, strings are equal by content, and objects and arrays are equal only to themselves. |
-| `!a`, `a && b`, `a \|\| b`, and the test of `if` and `while` | JavaScript's truthiness: `false`, zero, negative zero, `NaN`, the empty string, `null` and `undefined` are false, and everything else is true. `&&` and `\|\|` give back one of their operands and skip the right one when the left one decides. |
+| `===` and `!==`, any values | JavaScript's strict equality: `NaN` equals nothing, zero equals negative zero, strings are equal by content, and objects, arrays and `Map`s are equal only to themselves. |
+| `!a`, `a && b`, `a \|\| b`, `test ? a : b`, and the test of `if` and `while` | JavaScript's truthiness: `false`, zero, negative zero, `NaN`, the empty string, `null` and `undefined` are false, and everything else is true. `&&`, `\|\|` and `? :` skip the unchosen operand. |
+| `a ?? b` | Evaluates `a` once; if `a` is `null` or `undefined`, evaluates and gives `b`, and otherwise gives `a` without evaluating `b`. |
 
 Any other mix of operand kinds for `+ - * / %`, unary `-` or `< <= > >=` ends the process with `unsupported` (section 3.6).
 
 ### 3.3 Properties, indexes and calls
 
-| Operation | On `null` or `undefined` | On an object | On an array | On a string | On a number or boolean |
-|---|---|---|---|---|---|
-| `a.b` read | ends with `error` | the key's value, or `undefined` | `undefined` | `undefined` | `undefined` |
-| `a.length` read | ends with `error` | the value of the key `length`, or `undefined` | the number of elements | the number of code units | `undefined` |
-| `a.b = v` | ends with `error` | sets the key | ends with `unsupported` | ends with `error` | ends with `error` |
-| `a[i]` read | ends with `error` | ends with `unsupported` | see below | ends with `unsupported` | ends with `unsupported` |
-| `a[i] = v` | ends with `error` | ends with `unsupported` | see below | ends with `error` | ends with `error` |
-| `a.push(v)` | ends with `error` | ends with `error` | appends `v` and gives the new length | ends with `error` | ends with `error` |
+| Operation | On `null` or `undefined` | On an object | On an array | On a `Map` | On a string | On a number or boolean |
+|---|---|---|---|---|---|---|
+| `a.b` read | ends with `error` | the key's value, or `undefined` | `undefined` | `undefined` | `undefined` | `undefined` |
+| `a.length` read | ends with `error` | the value of `length`, or `undefined` | element count | `undefined` | code-unit count | `undefined` |
+| `a.size` read | ends with `error` | the value of `size`, or `undefined` | `undefined` | entry count | `undefined` | `undefined` |
+| `a.b = v` | ends with `error` | sets the key | ends with `unsupported` | ends with `unsupported` | ends with `error` | ends with `error` |
+| `a[i]` read | ends with `error` | ends with `unsupported` | see below | ends with `unsupported` | ends with `unsupported` | ends with `unsupported` |
+| `a[i] = v` | ends with `error` | ends with `unsupported` | see below | ends with `unsupported` | ends with `error` | ends with `error` |
+| `a.push(v)` / `a.pop()` | ends with `error` | ends with `error` | JS `Array` `push` / `pop` | ends with `error` | ends with `error` | ends with `error` |
+| `x.slice(s?, e?)` | ends with `error` | ends with `error` | JS `Array.prototype.slice` | ends with `error` | JS `String.prototype.slice` | ends with `error` |
+| `x.indexOf(v, f?)` | ends with `error` | ends with `error` | JS `Array.prototype.indexOf` | ends with `error` | JS `String.prototype.indexOf` | ends with `error` |
+| `s.startsWith` / `endsWith` / `charCodeAt` | ends with `error` | ends with `error` | ends with `error` | ends with `error` | JS `String.prototype.*` | ends with `error` |
+| `m.get` / `set` / `has` / `delete` | ends with `error` | ends with `error` | ends with `error` | JS `Map.prototype.*` (`string` keys) | ends with `error` | ends with `error` |
 
 An index on an array must be a number that is a whole number from 0 to 4294967294. Any other index ends the process with `unsupported`. With a valid index:
 
@@ -190,24 +210,27 @@ A process that ends on its own handles no more messages, and its name stays take
 
 | Reason | When |
 |---|---|
-| `error` | One of these, where JavaScript throws: a property read or write, an index or a `push` on `null` or `undefined`; a property write or an index write on a string, number or boolean; a `push` on a value that is not an array; a result of `handle` that is not an array. |
+| `error` | One of these, where JavaScript throws: a property read or write, an index or a built-in method call (section 2.3) on `null` or `undefined`; a property write or an index write on a string, number or boolean; a built-in method call on a receiver kind marked `error` in section 3.3; a result of `handle` that is not an array. |
 | `stack` | A call would make more calls active at once than the call-depth limit allows. The call of `handle` counts as one. |
 | `memory` | The process would hold more bytes than its cap, or one allocation would pass the single-allocation limit (section 6). |
 | `unsupported` | One of the situations of section 3.6. |
 
 A program cannot catch or see any of these. A fifth reason, `stopped`, appears only in the `ended` replies for the in-flight and queued `send` requests of a live process that a `stop` request removes (section 4.1).
 
+When `TTS_LOG_END` is set and non-empty in `tts run`'s environment and a process ends on its own (`error`, `stack`, `memory` or `unsupported`), `tts` writes one diagnostic line `tts end <name>: <reason> at <file>:<line>:<col>` (or `tts end <name>: <reason>` when outside bytecode execution, such as during state commit) to standard error. Standard output never carries diagnostic lines.
+
 ### 3.6 The `unsupported` situations
 
 The engine does not run these as JavaScript would, so it stops the process. This list is complete. An `unsupported` end anywhere else is a fault in the engine.
 
-1. `+` on operands other than two numbers, two strings, or a string and a number.
+1. `+` (or template interpolation) on operands other than two numbers, two strings, or a string and a number.
 2. `- * / %` or unary `-` on an operand that is not a number.
 3. `< <= > >=` on operands other than two numbers or two strings.
-4. `a[i]` read where `a` is an object, a string, a number or a boolean, and `a[i] = v` where `a` is an object.
+4. `a[i]` read where `a` is an object, a `Map`, a string, a number or a boolean, and `a[i] = v` where `a` is an object or a `Map`.
 5. An index on an array that is not a whole number from 0 to 4294967294.
 6. An index write past the length of an array.
-7. `a.b = v` where `a` is an array.
+7. `a.b = v` where `a` is an array or a `Map`.
+8. Non-string key passed to `new Map(…)`, `m.get`, `m.set`, `m.has` or `m.delete`; non-array or malformed pair passed to `new Map(…)`; `for … of` on a value that is neither an array nor a `Map`; non-string search argument to string `startsWith`, `endsWith` or `indexOf`; or non-number (when not `undefined` where optional) index/position argument to `slice`, `startsWith`, `endsWith`, `indexOf` or `charCodeAt`.
 
 The `error` cases of section 3.5 come first: `null[1.5]` and `"abc"[1.5] = 0` end with `error`.
 
@@ -311,7 +334,7 @@ Error codes, and the order in which a request is checked:
 | `ended` | `send` names an ended process that has not been removed by `stop`. |
 | `mailbox_full` | The process already has as many queued messages as the mailbox limit allows, or the message does not fit in what is left of the process's cap. The process is not affected. |
 | `bad_message` | The message does not fit the process's message type (section 3.7). The test is made when the process reaches the message, so until then the message waits in the mailbox and counts there like any other. The process is not affected. |
-| `bad_reply` | The reply value holds a cycle, or the reply line would be nested deeper than the JSON depth limit. |
+| `bad_reply` | The reply value holds a cycle, holds a `Map`, or the reply line would be nested deeper than the JSON depth limit. |
 
 The JSON depth of a line counts the outer object as 1 and adds 1 for each object or array inside another.
 
@@ -419,6 +442,6 @@ It exits 0 when every reply matches and 1 when one does not, and prints each dif
 
 Programs are type-checked by the standard `tsc` from the npm package `typescript` at version 7.0.2, with the settings of `tsconfig.strict.json` in this folder:
 
-`--noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --erasableSyntaxOnly --types '' --target esnext --module nodenext`
+`--noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --erasableSyntaxOnly --allowImportingTsExtensions --types '' --target esnext --module nodenext`
 
 `tsc` refuses a project file together with file arguments, so `tts check` passes these settings as flags. Type-checking never changes what `tts run` does. The test of section 3.7 reads the message type from the program's text and needs no type checker.

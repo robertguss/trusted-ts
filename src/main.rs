@@ -11,12 +11,13 @@ use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 use tts_kernel::region::{self, RESERVE};
 
-const TSC_FLAGS: [&str; 11] = [
+const TSC_FLAGS: [&str; 12] = [
     "--noEmit",
     "--strict",
     "--noUncheckedIndexedAccess",
     "--exactOptionalPropertyTypes",
     "--erasableSyntaxOnly",
+    "--allowImportingTsExtensions",
     "--types",
     "",
     "--target",

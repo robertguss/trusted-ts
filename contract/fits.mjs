@@ -1,7 +1,50 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+
 const WORD = /[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*/uy;
 const NUMBER = /(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
 const SPACE = /(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/y;
 const SIMPLE = new Set(["number", "string", "boolean", "null", "undefined"]);
+
+function scanTemplate(source, start) {
+  let i = start + 1;
+  while (i < source.length) {
+    if (source[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (source[i] === "`") return i + 1;
+    if (source[i] === "$" && source[i + 1] === "{") {
+      i += 2;
+      let braces = 1;
+      while (i < source.length && braces > 0) {
+        const ch = source[i];
+        if (ch === "'" || ch === '"') {
+          let end = i + 1;
+          while (end < source.length && source[end] !== ch && source[end] !== "\n") {
+            end += source[end] === "\\" ? 2 : 1;
+          }
+          i = end + 1;
+        } else if (ch === "`") {
+          i = scanTemplate(source, i);
+        } else if (ch === "/" && source[i + 1] === "/") {
+          while (i < source.length && source[i] !== "\n") i += 1;
+        } else if (ch === "/" && source[i + 1] === "*") {
+          i += 2;
+          while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+          i += 2;
+        } else {
+          if (ch === "{") braces += 1;
+          else if (ch === "}") braces -= 1;
+          i += 1;
+        }
+      }
+      continue;
+    }
+    i += 1;
+  }
+  throw new Error("a template literal does not end");
+}
 
 function tokens(source) {
   const list = [];
@@ -25,6 +68,10 @@ function tokens(source) {
       if (source[end] !== char) throw new Error("a string literal does not end");
       list.push({ kind: "string", text: source.slice(at, end + 1) });
       at = end + 1;
+    } else if (char === "`") {
+      const end = scanTemplate(source, at);
+      list.push({ kind: "template", text: source.slice(at, end) });
+      at = end;
     } else {
       const number = take(NUMBER);
       if (number === undefined) {
@@ -37,7 +84,7 @@ function tokens(source) {
   }
 }
 
-function parser(list) {
+function parseModule(list, requireHandle) {
   let at = 0;
   const peek = () => list[at]?.text;
   const eat = (text) => peek() === text && (at += 1, true);
@@ -60,6 +107,14 @@ function parser(list) {
     if (token.text === "-" && list[at]?.kind === "number") return { kind: "literal", value: -Number(list[at++].text) };
     if (token.text === "true" || token.text === "false") return { kind: "literal", value: token.text === "true" };
     if (SIMPLE.has(token.text)) return { kind: token.text };
+    if (token.text === "Map" && peek() === "<") {
+      need("<");
+      const keyType = type();
+      need(",");
+      const valueType = type();
+      need(">");
+      return { kind: "map", keyType, valueType };
+    }
     if (token.kind === "word") return { kind: "alias", name: token.text };
     if (token.text === "(") {
       const inner = type();
@@ -105,6 +160,8 @@ function parser(list) {
   }
 
   const aliases = new Map();
+  const exportedAliases = new Set();
+  const imports = [];
   const twice = new Set();
   let message;
   let depth = 0;
@@ -114,11 +171,29 @@ function parser(list) {
     if ("({[".includes(token.text)) depth += 1;
     if (")}]".includes(token.text)) depth -= 1;
     if (depth !== 0) continue;
-    if (token.text === "type" && list[at]?.kind === "word" && list[at + 1]?.text === "=") {
+    if (token.text === "import") {
+      eat("type");
+      if (eat("{")) {
+        const bindings = [];
+        while (!eat("}")) {
+          eat("type");
+          const imported = word();
+          const local = eat("as") ? word() : imported;
+          bindings.push({ imported, local });
+          eat(",");
+        }
+        if (eat("from") && list[at]?.kind === "string") {
+          const spec = new Function(`"use strict"; return ${list[at++].text};`)();
+          imports.push({ spec, bindings });
+        }
+      }
+    } else if (token.text === "type" && list[at]?.kind === "word" && list[at + 1]?.text === "=") {
+      const isExported = list[at - 2]?.text === "export";
       const name = word();
       need("=");
       if (aliases.has(name)) twice.add(name);
       aliases.set(name, type());
+      if (isExported) exportedAliases.add(name);
     } else if (token.text === "function" && peek() === "handle" && list[at - 2]?.text === "export") {
       const parameter = () => (word(), eat("?"), eat(":") ? type() : undefined);
       at += 1;
@@ -130,12 +205,57 @@ function parser(list) {
       if (message === undefined) throw new Error("the message parameter of handle has no type");
     }
   }
-  if (message === undefined) throw new Error("no exported function handle was found");
-  return { aliases, twice, message };
+  if (requireHandle && message === undefined) throw new Error("no exported function handle was found");
+  return { aliases, exportedAliases, imports, twice, message };
 }
 
-export function messageType(source) {
-  const { aliases, twice, message } = parser(tokens(source));
+function loadModuleGraph(source, filePath, stack = []) {
+  const parsed = parseModule(tokens(source), stack.length === 0);
+  if (!filePath) return parsed;
+  const abs = resolve(filePath);
+  if (stack.includes(abs)) throw new Error(`cyclic import involving ${filePath}`);
+  const dir = dirname(abs);
+  for (const imp of parsed.imports) {
+    const target = resolve(dir, imp.spec);
+    const child = loadModuleGraph(readFileSync(target, "utf8"), target, [...stack, abs]);
+    for (const { imported, local } of imp.bindings) {
+      if (child.exportedAliases.has(imported) && child.aliases.has(imported)) {
+        if (parsed.aliases.has(local)) parsed.twice.add(local);
+        parsed.aliases.set(local, renameAliases(child.aliases.get(imported), child.aliases, parsed.aliases, target));
+      }
+    }
+  }
+  return parsed;
+}
+
+function renameAliases(node, fromAliases, intoAliases, prefix) {
+  const copy = (n) => {
+    if (n.kind === "alias") {
+      if (!fromAliases.has(n.name)) return n;
+      const mangled = `${prefix}::${n.name}`;
+      if (!intoAliases.has(mangled)) {
+        intoAliases.set(mangled, { kind: "null" });
+        intoAliases.set(mangled, copy(fromAliases.get(n.name)));
+      }
+      return { kind: "alias", name: mangled };
+    }
+    if (n.kind === "array") return { kind: "array", element: copy(n.element) };
+    if (n.kind === "tuple") return { kind: "tuple", elements: n.elements.map(copy) };
+    if (n.kind === "union") return { kind: "union", members: n.members.map(copy) };
+    if (n.kind === "object") {
+      return {
+        kind: "object",
+        fault: n.fault,
+        keys: n.keys.map((k) => ({ name: k.name, optional: k.optional, type: copy(k.type) })),
+      };
+    }
+    return n;
+  };
+  return copy(node);
+}
+
+export function messageType(source, filePath) {
+  const { aliases, twice, message } = loadModuleGraph(source, filePath);
   const ready = new Map();
 
   function members(node, seen, path) {
@@ -178,6 +298,7 @@ export function messageType(source) {
       return union;
     }
     const [only] = list;
+    if (only.kind === "map") throw new Error("Map is not allowed in a message type");
     if (only.fault !== undefined) throw new Error(only.fault);
     if (ready.has(only)) return ready.get(only);
     ready.set(node, only);

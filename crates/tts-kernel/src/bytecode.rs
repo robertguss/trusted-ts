@@ -5,6 +5,21 @@ use super::message::MessageType;
 use super::region::SPARE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    Pop,
+    Slice,
+    IndexOf,
+    StartsWith,
+    EndsWith,
+    CharCodeAt,
+    MapGet,
+    MapSet,
+    MapHas,
+    MapDelete,
+    MapEntries,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Number(u32),
     Text(u32),
@@ -17,13 +32,16 @@ pub enum Op {
     Pop,
     Object(u32),
     Array(u32),
+    NewMap(u8),
     Get(u32),
     Length,
+    Size,
     Set(u32),
     Index,
     SetIndex,
     Receiver,
     Push,
+    Builtin(Builtin, u8),
     Call(u32),
     Return,
     Jump(u32),
@@ -58,10 +76,12 @@ pub fn stack_effect(op: Op, shapes: &[Box<[u32]>], arity: &[u32]) -> (u32, u32) 
         Op::Store(_) | Op::Pop | Op::JumpIfNot(_) | Op::And(_) | Op::Or(_) | Op::Return => (1, 0),
         Op::Object(shape) => (shapes[shape as usize].len() as u32, 1),
         Op::Array(len) => (len, 1),
-        Op::Get(_) | Op::Length | Op::Not | Op::Neg => (1, 1),
+        Op::NewMap(argc) => (u32::from(argc), 1),
+        Op::Get(_) | Op::Length | Op::Size | Op::Not | Op::Neg => (1, 1),
         Op::Receiver | Op::Jump(_) => (0, 0),
         Op::Set(_) => (2, 0),
         Op::SetIndex => (3, 0),
+        Op::Builtin(_, argc) => (1 + u32::from(argc), 1),
         Op::Call(callee) => (arity[callee as usize], 1),
         Op::Index
         | Op::Push
@@ -149,6 +169,8 @@ impl Program {
                 Op::Text(at) if (at as usize) >= self.texts.len() => return false,
                 Op::Load(slot) | Op::Store(slot) if slot >= function.slots => return false,
                 Op::Object(shape) if (shape as usize) >= self.shapes.len() => return false,
+                Op::NewMap(argc) if argc > 1 => return false,
+                Op::Builtin(_, argc) if argc > 2 => return false,
                 Op::Call(callee) if (callee as usize) >= self.functions.len() => return false,
                 _ => {}
             }

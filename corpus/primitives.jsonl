@@ -1,0 +1,12 @@
+{"id":1,"op":"spawn","kind":"primitives","name":"p1"}
+{"id":2,"op":"send","to":"p1","msg":{"op":"map_ops","key":"__proto__","val":99}}
+{"id":3,"op":"send","to":"p1","msg":{"op":"map_ops","key":"alpha","val":5}}
+{"id":4,"op":"send","to":"p1","msg":{"op":"map_del","key":"constructor"}}
+{"id":5,"op":"send","to":"p1","msg":{"op":"map_batch","prefix":"item_","n":40}}
+{"id":6,"op":"send","to":"p1","msg":{"op":"share_check"}}
+{"id":7,"op":"send","to":"p1","msg":{"op":"str_ops","text":"hello_world","needle":"lo","a":2,"b":5}}
+{"id":8,"op":"send","to":"p1","msg":{"op":"str_ops","text":"","needle":""}}
+{"id":9,"op":"send","to":"p1","msg":{"op":"str_ops","text":"a\ud800b","needle":"\ud800","a":1,"b":2}}
+{"id":10,"op":"send","to":"p1","msg":{"op":"arr_ops","nums":[10,20,30,20,40],"want":20,"from":-3}}
+{"id":11,"op":"send","to":"p1","msg":{"op":"arr_ops","nums":[],"want":1}}
+{"id":12,"op":"send","to":"p1","msg":{"op":"plain_check"}}

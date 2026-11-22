@@ -21,6 +21,7 @@ pub(crate) use vstd::prelude::verus as verus_kernel;
 pub mod arena;
 pub mod bytecode;
 pub mod image;
+pub mod map;
 pub mod message;
 pub mod names;
 pub mod object;

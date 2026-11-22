@@ -5,7 +5,7 @@ use std::path::Path;
 
 use common::Session;
 use tts::compiler::compile;
-use tts_kernel::bytecode::{Function, Op, Program, stack_effect};
+use tts_kernel::bytecode::{Builtin, Function, Op, Program, stack_effect};
 use tts_kernel::message::{Field, Literal, Member, MessageType, Object, TagKey, Type};
 use tts_kernel::names::Names;
 
@@ -85,7 +85,7 @@ export function handle(state: { total: number; last: null | string }, msg: Msg) 
 }
 
 #[test]
-fn stack_effect_table_matches_lean_specification_across_all_38_ops() {
+fn stack_effect_table_matches_lean_specification_across_all_41_ops() {
     let shapes: Vec<Box<[u32]>> = vec![Box::from([10u32, 20, 30]), Box::from([] as [u32; 0])];
     let arity = [2u32, 0u32, 4u32];
 
@@ -102,13 +102,18 @@ fn stack_effect_table_matches_lean_specification_across_all_38_ops() {
         (Op::Object(0), (3, 1)),
         (Op::Object(1), (0, 1)),
         (Op::Array(5), (5, 1)),
+        (Op::NewMap(0), (0, 1)),
+        (Op::NewMap(1), (1, 1)),
         (Op::Get(0), (1, 1)),
         (Op::Length, (1, 1)),
+        (Op::Size, (1, 1)),
         (Op::Set(0), (2, 0)),
         (Op::Index, (2, 1)),
         (Op::SetIndex, (3, 0)),
         (Op::Receiver, (0, 0)),
         (Op::Push, (2, 1)),
+        (Op::Builtin(Builtin::Pop, 0), (1, 1)),
+        (Op::Builtin(Builtin::MapSet, 2), (3, 1)),
         (Op::Call(0), (2, 1)),
         (Op::Call(2), (4, 1)),
         (Op::Return, (1, 0)),

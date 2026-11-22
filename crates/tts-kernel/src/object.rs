@@ -5,6 +5,7 @@ use std::slice;
 #[allow(unused_imports)]
 use vstd::prelude::*;
 
+use super::map::{MAP, MAP_WORDS};
 use super::region::Region;
 #[cfg(verus_keep_ghost)]
 use super::value::lemma_u32_word_is_never_ref;
@@ -330,6 +331,28 @@ impl Region {
     pub fn new_string(&mut self, meter: &mut Meter, units: &[u16]) -> Result<Value, End> {
         self.join(meter, [Part::Units(units), Part::Units(&[])])
     }
+
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    pub fn slice_string(
+        &mut self,
+        meter: &mut Meter,
+        text: Value,
+        from: usize,
+        count: usize,
+    ) -> Result<Value, End> {
+        let words = str_words(count);
+        let at = self.alloc(meter, words)?;
+        self.set(at, header(STR, count));
+        if words > 1 {
+            self.set(at + words - 1, 0);
+        }
+        let src = unsafe { self.pointer(text.index() + 1).cast::<u16>().add(from) };
+        let dst = self.pointer(at + 1).cast::<u16>();
+        unsafe {
+            ptr::copy_nonoverlapping(src, dst, count);
+        }
+        Ok(Value::reference(Tag::Str, at))
+    }
 }
 
 verus_kernel! {
@@ -643,6 +666,7 @@ impl Region {
             kind_spec(self.word_at(at)) != STR
                 && kind_spec(self.word_at(at)) != ARR
                 && kind_spec(self.word_at(at)) != BUF
+                && kind_spec(self.word_at(at)) != MAP
                 ==> at + 1 < self.heap_spec(),
         ensures
             ({
@@ -653,6 +677,8 @@ impl Region {
                     lay.words == str_words_spec(len) && lay.first == 0 && lay.step == 0 && lay.count == 0
                 } else if k == ARR {
                     lay.words == 2 && lay.first == 0 && lay.step == 0 && lay.count == 0
+                } else if k == MAP {
+                    lay.words == MAP_WORDS && lay.first == 0 && lay.step == 0 && lay.count == 0
                 } else if k == BUF {
                     lay.words == 1 + len && lay.first == 1 && lay.step == 1 && lay.count == len
                 } else {
@@ -674,6 +700,12 @@ impl Region {
             },
             ARR => Layout {
                 words: 2,
+                first: 0,
+                step: 0,
+                count: 0,
+            },
+            MAP => Layout {
+                words: MAP_WORDS,
                 first: 0,
                 step: 0,
                 count: 0,
@@ -767,6 +799,38 @@ impl Region {
     {
         let buf = self.buffer(array);
         self.set(buf + 1 + at, item.bits());
+    }
+
+    pub fn pop_array(&mut self, array: Value) -> (v: Value)
+        requires
+            old(self).valid_array(array),
+        ensures
+            final(self).valid_array(array),
+            final(self).heap_spec() == old(self).heap_spec(),
+            old(self).array_items(array).len() == 0 ==> v == Value::UNDEFINED,
+            old(self).array_items(array).len() > 0 ==> {
+                let last = (old(self).array_items(array).len() - 1) as int;
+                v.bits_spec() == old(self).array_items(array)[last]
+                    && final(self).array_items(array) =~= old(self).array_items(array).subrange(0, last)
+            },
+    {
+        let ghost pre = *self;
+        let at = array.index();
+        let len = self.array_len(array);
+        if len == 0 {
+            return Value::UNDEFINED;
+        }
+        let last = self.item(array, len - 1);
+        let buf = self.buffer(array);
+        self.set(buf + len, Value::UNDEFINED.bits());
+        self.set(at, header(ARR, len - 1));
+        proof {
+            assert forall|i: int| 0 <= i < (len - 1) as int
+                implies self.array_items(array)[i] == pre.array_items(array)[i] by {
+                assert(self.word_at((buf + 1 + i) as usize) == pre.word_at((buf + 1 + i) as usize));
+            };
+        }
+        last
     }
 
     pub fn push(

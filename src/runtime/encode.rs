@@ -88,6 +88,7 @@ impl Encoder {
                 *fuel -= region.units(value).len() as i64 / 8;
                 quote(region.units(value), &mut self.line, limits.line);
             }
+            Tag::Map => return false,
             Tag::Arr | Tag::Obj => {
                 let head = value.index();
                 *fuel -= self.stack.len() as i64 / 8;
