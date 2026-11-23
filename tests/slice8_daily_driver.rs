@@ -328,6 +328,7 @@ fn raw_http(addr: &str, request: &[u8]) -> (u16, String) {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     stream.write_all(request).unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut resp = Vec::new();
     stream.read_to_end(&mut resp).unwrap();
     let text = String::from_utf8(resp).unwrap();

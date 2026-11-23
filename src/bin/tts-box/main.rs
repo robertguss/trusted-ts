@@ -55,7 +55,7 @@ use grant::Grant;
 use install::Failed;
 
 #[cfg(target_os = "linux")]
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box host [--db=<file>] <manifest> | tts-box serve [--db=<file>] <manifest> | tts-box mcp [--db=<file>] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box status | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box host [--db=<file>] <manifest> | tts-box serve [--db=<file>] <manifest> | tts-box mcp [--db=<file>] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box status | tts-box --version";
 
 #[cfg(target_os = "linux")]
 fn parse_host_args(args: &[OsString]) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
@@ -137,6 +137,13 @@ fn main() {
             }
         },
         Some("replay") => match replay::run_cli(&arguments[1..], USAGE) {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("tts-box: {message}");
+                2
+            }
+        },
+        Some("wal") => match replay::run_wal_cli(&arguments[1..], USAGE) {
             Ok(()) => 0,
             Err(message) => {
                 eprintln!("tts-box: {message}");

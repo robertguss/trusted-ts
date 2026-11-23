@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use super::super::http::HttpResult;
 use super::super::json::{Json, Kind, clipped, quoted};
-use super::super::listen::{self, InboundRequest};
+use super::super::listen::{
+    self, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json, mcp_tool_result_json,
+};
 use super::super::peer::{Lines, read};
 use super::super::router::{ActorId, ActorState, FrameId, Origin};
 use super::{EngineOp, Host, Mode};
@@ -110,6 +112,11 @@ impl Host {
         }
         for conn_id in self.router.listen_conn_ids() {
             self.listen.respond_status(conn_id, 502);
+        }
+        for (conn_id, rpc_id, session_id) in self.router.mcp_http_frames() {
+            let body = mcp_tool_result_json(&rpc_id, r#"{"error":"engine_gone"}"#, true);
+            self.listen
+                .respond_mcp_json(conn_id, session_id.as_deref(), &body);
         }
         self.finish(1);
     }
@@ -384,6 +391,35 @@ impl Host {
         self.deliver(frame, &req.envelope);
     }
 
+    fn dispatch_mcp_http(&mut self, call: InboundMcpCall) {
+        let Some(actor_id) = self.router.lookup_static(&call.tool_name) else {
+            let body = mcp_error_json(&call.rpc_id, -32602, "Unknown tool");
+            return self
+                .listen
+                .respond_mcp_json(call.conn_id, call.session_id.as_deref(), &body);
+        };
+        if matches!(self.router.actors[actor_id].state, ActorState::Stopped) {
+            let body = mcp_tool_result_json(
+                &call.rpc_id,
+                r#"{"error":"ended","reason":"stopped"}"#,
+                true,
+            );
+            return self
+                .listen
+                .respond_mcp_json(call.conn_id, call.session_id.as_deref(), &body);
+        }
+        let wf_id = self.alloc_workflow();
+        let frame = self.router.open_mcp_http_frame(
+            call.conn_id,
+            call.rpc_id,
+            call.session_id,
+            actor_id,
+            wf_id,
+        );
+        let envelope = format!(r#"{{"from":"caller","msg":{}}}"#, call.arguments_raw);
+        self.deliver(frame, &envelope);
+    }
+
     fn dispatch_caller(&mut self, caller: u64, to: &str, msg_raw: &str) {
         let Some(actor_id) = self.router.lookup_static(to) else {
             return self.fail(caller, "unknown_name");
@@ -654,8 +690,11 @@ impl Host {
             self.expire();
             self.restart_boxes();
             let inbound = self.listen.drive(&fds[listen_base..], Instant::now());
-            for req in inbound {
-                self.dispatch_listen(req);
+            for ev in inbound {
+                match ev {
+                    InboundEvent::Http(req) => self.dispatch_listen(req),
+                    InboundEvent::McpCall(call) => self.dispatch_mcp_http(call),
+                }
             }
             if ready(ENGINE) {
                 let (lines, open) = self.output.pull();

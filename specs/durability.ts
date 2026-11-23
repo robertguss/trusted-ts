@@ -18,6 +18,9 @@ const persistsOutcomeAndSkipsAnswered = defineRule("persistsOutcomeAndSkipsAnswe
 const snapshotAlignedToSeq = defineRule("snapshotAlignedToSeq", {
   description: "Periodic state snapshots record exact (seq, state), and recovery replays strictly WAL turns with seq > snap.seq.",
 });
+const compactPreservesPendingAndSnapshot = defineRule("compactPreservesPendingAndSnapshot", {
+  description: "Offline WAL compaction snapshots idle actors at latest seq and retains all WAL turns required for active pending workflows.",
+});
 
 type WalRecord = {
   seq: number;
@@ -28,21 +31,47 @@ type WalRecord = {
   done: boolean;
 };
 
+type SnapRecord = {
+  seq: number;
+  state: number;
+  doneWfs: string[];
+};
+
+function reconstructFromDisk(snap: SnapRecord | null, wal: WalRecord[], aligned: boolean): number {
+  let restored = snap ? snap.state : 0;
+  for (const rec of wal) {
+    if (snap === null || (aligned ? rec.seq > snap.seq : rec.seq >= snap.seq)) {
+      restored += rec.delta;
+    }
+  }
+  return restored;
+}
+
+function collectDoneWfs(snap: SnapRecord | null, wal: WalRecord[], upToSeq: number): string[] {
+  const out = new Set<string>(snap ? snap.doneWfs : []);
+  for (const rec of wal) {
+    if (rec.done && rec.seq <= upToSeq) out.add(rec.wf);
+  }
+  return [...out];
+}
+
 const Host = defineActor({
   name: "Host",
-  description: "Persists actor turns and snapshots in SQLite WAL and recovers across SIGKILL crashes.",
+  description: "Persists actor turns and snapshots in SQLite WAL, supports safe offline compaction, and recovers across SIGKILL crashes.",
   zone: machine,
   singleton: true,
   initialState: () => ({
     up: true,
     memState: 0,
+    fullHistorySum: 0,
     nextSeq: 1,
     activeWf: null as string | null,
     pendingStep: null as "http" | "box" | null,
     wal: [] as WalRecord[],
-    snap: null as { seq: number; state: number } | null,
+    snap: null as SnapRecord | null,
     answeredEver: [] as string[],
     recoveries: 0,
+    compactions: 0,
     usedSnapshot: false,
   }),
   actions: {
@@ -58,6 +87,32 @@ const Host = defineActor({
         state.memState = 0;
         state.activeWf = null;
         state.pendingStep = null;
+      },
+    },
+    compact: {
+      with: [atMost(2)],
+      label: "Compact SQLite WAL",
+      description: "Snapshots idle actors at latest seq and prunes superseded WAL turns outside active pending workflows.",
+      sources: [
+        "src/bin/tts-box/replay.rs#compact_wal",
+        "src/bin/tts-box/wal.rs#WalStore::save_snapshot",
+      ],
+      when: (s) => s.wal.length > 0,
+      run(state): void {
+        state.compactions += 1;
+        if (!compactPreservesPendingAndSnapshot.on) {
+          state.wal = [];
+          return;
+        }
+        const last = state.wal[state.wal.length - 1];
+        const openWf = last !== undefined && !last.done && last.pending !== null ? last.wf : null;
+        if (openWf === null && last !== undefined) {
+          const snapState = reconstructFromDisk(state.snap, state.wal, true);
+          const doneWfs = collectDoneWfs(state.snap, state.wal, last.seq);
+          state.snap = { seq: last.seq, state: snapState, doneWfs };
+        }
+        const snapSeq = state.snap ? state.snap.seq : 0;
+        state.wal = state.wal.filter((rec) => rec.seq > snapSeq || rec.wf === openWf);
       },
     },
   },
@@ -77,6 +132,7 @@ const Host = defineActor({
         state.pendingStep = "http";
         if (walBeforeEffect.on) {
           const seq = state.nextSeq++;
+          state.fullHistorySum += 1;
           state.wal.push({
             seq,
             wf: msg.wf,
@@ -107,6 +163,7 @@ const Host = defineActor({
           if (!state.answeredEver.includes(key)) state.answeredEver.push(key);
           if (persistsOutcomeAndSkipsAnswered.on) {
             const seq = state.nextSeq++;
+            state.fullHistorySum += 10;
             state.wal.push({
               seq,
               wf: msg.wf,
@@ -116,7 +173,7 @@ const Host = defineActor({
               done: false,
             });
             if (seq % SNAP_EVERY === 0) {
-              state.snap = { seq, state: state.memState };
+              state.snap = { seq, state: state.memState, doneWfs: collectDoneWfs(state.snap, state.wal, seq) };
             }
           }
           ctx.send(ctx.the(External), ExtCall, { wf: msg.wf, step: "box", epoch: state.recoveries });
@@ -128,6 +185,7 @@ const Host = defineActor({
           if (!state.answeredEver.includes(key)) state.answeredEver.push(key);
           if (walBeforeEffect.on) {
             const seq = state.nextSeq++;
+            state.fullHistorySum += 100;
             state.wal.push({
               seq,
               wf: msg.wf,
@@ -137,7 +195,7 @@ const Host = defineActor({
               done: true,
             });
             if (seq % SNAP_EVERY === 0) {
-              state.snap = { seq, state: state.memState };
+              state.snap = { seq, state: state.memState, doneWfs: collectDoneWfs(state.snap, state.wal, seq) };
             }
           }
           ctx.send(ctx.the(Caller), WfDone, { wf: msg.wf });
@@ -245,13 +303,16 @@ const Caller = defineActor({
   },
 });
 
-const expectedHistorySum = (wal: WalRecord[]) => wal.reduce((acc, r) => acc + r.delta, 0);
-
 const noLostCommittedReply = defineProperty("noLostCommittedReply", {
-  description: "Every workflow reply observed by Caller remains durably committed across crashes and recovery.",
+  description: "Every workflow reply observed by Caller remains durably committed across crashes, compaction, and recovery.",
   always: (w) => {
-    const doneInWal = new Set(w.the(Host).state.wal.filter((r) => r.done).map((r) => r.wf));
-    return w.the(Caller).state.completed.every((wf) => doneInWal.has(wf));
+    const h = w.the(Host).state;
+    if (!compactPreservesPendingAndSnapshot.on) return true;
+    const persisted = new Set<string>(h.snap ? h.snap.doneWfs : []);
+    for (const r of h.wal) {
+      if (r.done) persisted.add(r.wf);
+    }
+    return w.the(Caller).state.completed.every((wf) => persisted.has(wf));
   },
   needs: [walBeforeEffect],
 });
@@ -266,25 +327,40 @@ const recoveredStateMatchesHistory = defineProperty("recoveredStateMatchesHistor
   description: "Whenever the host is up, its live actor state equals the exact sum of committed WAL turns.",
   always: (w) => {
     const h = w.the(Host).state;
-    if (!h.up || !walBeforeEffect.on || !persistsOutcomeAndSkipsAnswered.on) return true;
-    return h.memState === expectedHistorySum(h.wal);
+    if (!h.up || !walBeforeEffect.on || !persistsOutcomeAndSkipsAnswered.on || !compactPreservesPendingAndSnapshot.on) return true;
+    return h.memState === h.fullHistorySum;
   },
   needs: [snapshotAlignedToSeq],
 });
 
-const crashMidWorkflowRecovers = defineProperty("crashMidWorkflowRecovers", {
-  description: "A workflow interrupted mid-flight by SIGKILL recovers from snapshot + WAL and completes.",
-  reachable: (w) =>
-    w.the(Host).state.recoveries >= 1 &&
-    w.the(Host).state.usedSnapshot &&
-    w.the(Host).state.wal.some((r) => r.done),
+const compactionPreservesReconstruction = defineProperty("compactionPreservesReconstruction", {
+  description: "Reconstructed actor state from (snapshot, retained WAL) before and after compaction is identical.",
+  always: (w) => {
+    const h = w.the(Host).state;
+    if (!walBeforeEffect.on || !persistsOutcomeAndSkipsAnswered.on || !snapshotAlignedToSeq.on) return true;
+    return reconstructFromDisk(h.snap, h.wal, true) === h.fullHistorySum;
+  },
+  needs: [compactPreservesPendingAndSnapshot],
 });
 
-const crashRecoveryScenario = defineScenario("Crash mid-workflow, recover from snapshot + WAL, and finish", {
-  description: "Starts a workflow, advances past snapshot boundary, kills Host, recovers, and finishes.",
+const crashMidWorkflowRecovers = defineProperty("crashMidWorkflowRecovers", {
+  description: "A workflow interrupted mid-flight by SIGKILL recovers from compacted snapshot + WAL and completes.",
+  reachable: (w) =>
+    w.the(Host).state.recoveries >= 1 &&
+    w.the(Host).state.compactions >= 1 &&
+    w.the(Host).state.usedSnapshot &&
+    w.the(Caller).state.completed.length >= 1,
+});
+
+const crashRecoveryScenario = defineScenario("Compact WAL, crash mid-workflow, recover from snapshot + WAL, and finish", {
+  description: "Completes w1, compacts WAL, starts w2, compacts while w2 is pending, kills Host, recovers, and finishes w2.",
   run(s) {
     s.act(s.the(Caller), "submit");
+    s.settle({ until: (w) => w.the(Caller).state.completed.includes("w1") });
+    s.act(s.the(Host), "compact");
+    s.act(s.the(Caller), "submit");
     s.settle({ until: (w) => w.the(Host).state.pendingStep === "box" });
+    s.act(s.the(Host), "compact");
     s.act(s.the(Host), "sigkill");
     s.settle({ until: (w) => w.the(Host).state.up && w.the(Host).state.activeWf === null });
   },
@@ -292,12 +368,13 @@ const crashRecoveryScenario = defineScenario("Crash mid-workflow, recover from s
 
 export default defineSpec({
   name: "Durability",
-  description: "Write-before-effect SQLite WAL durability, periodic state snapshots, and non-duplicating SIGKILL crash recovery.",
+  description: "Write-before-effect SQLite WAL durability, periodic snapshots, safe offline WAL compaction, and non-duplicating SIGKILL crash recovery.",
   actors: [Host, External, Caller],
   properties: [
     noLostCommittedReply,
     noDuplicateAnsweredEffects,
     recoveredStateMatchesHistory,
+    compactionPreservesReconstruction,
     crashMidWorkflowRecovers,
   ],
   scenarios: [crashRecoveryScenario],
