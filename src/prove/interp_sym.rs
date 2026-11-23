@@ -6,10 +6,10 @@ use tts_kernel::End;
 use tts_kernel::bytecode::{Op, Program};
 use tts_kernel::names::{LENGTH, SIZE};
 
-use super::builtins_sym::step_builtin;
+use super::builtins_sym::{step_builtin, step_new_map};
 use super::domain::{
-    SymArr, SymCtx, SymHeap, SymMap, SymVal, flatten_choices, num_to_smt_str, push_conds, smt_not,
-    sym_equal, sym_rem, sym_truthy,
+    SymArr, SymCtx, SymField, SymHeap, SymMap, SymVal, flatten_choices, num_to_smt_str, push_conds,
+    smt_not, sym_equal, sym_rem, sym_truthy,
 };
 use super::smt::{smt_real_literal, smt_string_literal};
 
@@ -179,7 +179,7 @@ pub(super) fn explore_fn(
                 }
                 popped.reverse();
                 for (&k, v) in keys.iter().zip(popped) {
-                    fields.insert(k, v);
+                    fields.insert(k, SymField::definite(v));
                 }
                 let oid = state.heap.alloc_obj(fields);
                 state.frames[f_idx].stack.push(SymVal::Obj(oid));
@@ -225,8 +225,7 @@ pub(super) fn explore_fn(
                         SymVal::Obj(oid) => {
                             let val = st.heap.objs[oid]
                                 .get(&key)
-                                .cloned()
-                                .unwrap_or(SymVal::Undefined);
+                                .map_or(SymVal::Undefined, SymField::get_val);
                             st.frames[f_idx].stack.push(val);
                             worklist.push(st);
                         }
@@ -269,7 +268,7 @@ pub(super) fn explore_fn(
                     }
                     match leaf {
                         SymVal::Obj(oid) => {
-                            st.heap.objs[oid].insert(key, val.clone());
+                            st.heap.objs[oid].insert(key, SymField::definite(val.clone()));
                             worklist.push(st);
                         }
                         SymVal::Arr(_) | SymVal::Map(_) => faults.push(FaultPath {
@@ -521,103 +520,6 @@ pub(super) fn explore_fn(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn step_new_map(
-    ctx: &SymCtx<'_>,
-    mut state: PathState,
-    f_idx: usize,
-    cur_fn: u32,
-    cur_pc: u32,
-    argc: u8,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
-    unwinds: &mut Vec<UnwindPath>,
-) {
-    let Some(arg) = (argc == 1).then(|| state.frames[f_idx].stack.pop().unwrap()) else {
-        let mid = state.heap.alloc_map(SymMap {
-            entries: Vec::new(),
-            deleted: Vec::new(),
-            val_schema: None,
-        });
-        state.frames[f_idx].stack.push(SymVal::Map(mid));
-        worklist.push(state);
-        return;
-    };
-    for (cs, leaf) in flatten_choices(&arg) {
-        let mut st = state.clone();
-        if !push_conds(&mut st.conds, &cs) {
-            continue;
-        }
-        match leaf {
-            SymVal::Null | SymVal::Undefined => {
-                let mid = st.heap.alloc_map(SymMap {
-                    entries: Vec::new(),
-                    deleted: Vec::new(),
-                    val_schema: None,
-                });
-                st.frames[f_idx].stack.push(SymVal::Map(mid));
-                worklist.push(st);
-            }
-            SymVal::Arr(aid) => match st.heap.arrays[aid].clone() {
-                SymArr::Exact(items) => {
-                    let mut entries = Vec::new();
-                    let mut ok = true;
-                    for item in items {
-                        if let SymVal::Arr(pid) = item
-                            && let SymArr::Exact(pair) = &st.heap.arrays[pid]
-                            && pair.len() == 2
-                            && let SymVal::Str(ks) = &pair[0]
-                        {
-                            entries.push((ks.clone(), pair[1].clone()));
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        let mid = st.heap.alloc_map(SymMap {
-                            entries,
-                            deleted: Vec::new(),
-                            val_schema: None,
-                        });
-                        st.frames[f_idx].stack.push(SymVal::Map(mid));
-                        worklist.push(st);
-                    } else {
-                        faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Unsupported,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        });
-                    }
-                }
-                SymArr::Symbolic { len_var, .. } => {
-                    let mut empty_st = st.clone();
-                    if push_conds(&mut empty_st.conds, &[format!("(= {len_var} 0)")]) {
-                        let mid = empty_st.heap.alloc_map(SymMap {
-                            entries: Vec::new(),
-                            deleted: Vec::new(),
-                            val_schema: None,
-                        });
-                        empty_st.frames[f_idx].stack.push(SymVal::Map(mid));
-                        worklist.push(empty_st);
-                    }
-                    if push_conds(&mut st.conds, &[format!("(> {len_var} 0)")]) {
-                        unwinds.push(UnwindPath {
-                            conds: st.conds,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        });
-                    }
-                }
-            },
-            _ => faults.push(FaultPath {
-                conds: st.conds,
-                reason: End::Unsupported,
-                location: format_loc(ctx.program, cur_fn, cur_pc),
-            }),
-        }
-    }
-}
-
 fn step_length(
     program: &Program,
     mut state: PathState,
@@ -642,8 +544,7 @@ fn step_length(
             SymVal::Obj(oid) => {
                 let v = st.heap.objs[oid]
                     .get(&LENGTH)
-                    .cloned()
-                    .unwrap_or(SymVal::Undefined);
+                    .map_or(SymVal::Undefined, SymField::get_val);
                 st.frames[f_idx].stack.push(v);
                 worklist.push(st);
             }
@@ -701,8 +602,7 @@ fn step_size(
             SymVal::Obj(oid) => {
                 let v = st.heap.objs[oid]
                     .get(&SIZE)
-                    .cloned()
-                    .unwrap_or(SymVal::Undefined);
+                    .map_or(SymVal::Undefined, SymField::get_val);
                 st.frames[f_idx].stack.push(v);
                 worklist.push(st);
             }

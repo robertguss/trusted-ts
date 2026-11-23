@@ -1,8 +1,10 @@
 mod allow;
-mod bundle;
+pub(crate) mod bundle;
 mod emit;
+mod emit_ops;
 pub mod message;
 pub mod meta;
+mod meta_taint;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -12,8 +14,8 @@ use std::process::Command;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Declaration, Expression, Function, Statement, TSTypeAliasDeclaration,
-    VariableDeclarationKind,
+    BindingPattern, Declaration, Expression, Function, Statement, TSInterfaceDeclaration,
+    TSTypeAliasDeclaration, VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
@@ -26,7 +28,7 @@ use tts_kernel::value::Value;
 use self::allow::{Allowed, Refused, refuse};
 use self::bundle::{Module, format_refused, line_col, load_graph};
 use self::emit::Context;
-use self::message::AliasEntry;
+use self::message::{AliasEntry, AliasTarget};
 
 #[derive(Debug)]
 pub struct Refusal {
@@ -160,6 +162,20 @@ fn top_type_alias<'a>(
     }
 }
 
+fn top_interface<'a>(
+    statement: &'a Statement<'a>,
+    allow_exported: bool,
+) -> Option<(&'a TSInterfaceDeclaration<'a>, bool)> {
+    match statement {
+        Statement::TSInterfaceDeclaration(iface) => Some((iface, false)),
+        Statement::ExportDeclaration(export) if allow_exported => match &export.declaration {
+            Declaration::TSInterfaceDeclaration(iface) => Some((iface, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn translate_modules<'a>(modules: &'a [Module<'a>], names: &mut Names) -> Result<Program, String> {
     let mut ignored = None;
     translate_modules_full(modules, names, &mut ignored, false).map(|(p, _)| p)
@@ -286,6 +302,7 @@ fn translate_modules_full<'a>(
             }
         }
 
+        let mut seen_interfaces = HashSet::new();
         for statement in &ast_prog.body {
             if let Some((function, is_exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
@@ -310,6 +327,16 @@ fn translate_modules_full<'a>(
                 }
             } else if let Some((alias, is_exported)) = top_type_alias(statement, !module.is_entry) {
                 let name = alias.id.name.as_str();
+                if seen_interfaces.contains(name) {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: alias.id.span.start,
+                            what: format!("the type {name} is declared twice"),
+                        },
+                        raw_out,
+                    ));
+                }
                 local_types[m_idx].insert(name);
                 let next_entry =
                     if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
@@ -317,9 +344,31 @@ fn translate_modules_full<'a>(
                     } else {
                         AliasEntry::Defined {
                             module: m_idx,
-                            ty: &alias.type_annotation,
+                            target: AliasTarget::Type(&alias.type_annotation),
                         }
                     };
+                alias_maps[m_idx].insert(name, next_entry);
+                if !module.is_entry && is_exported {
+                    exported_types[m_idx].insert(name, next_entry);
+                }
+            } else if let Some((iface, is_exported)) = top_interface(statement, !module.is_entry) {
+                let name = iface.id.name.as_str();
+                if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: iface.id.span.start,
+                            what: format!("the type {name} is declared twice"),
+                        },
+                        raw_out,
+                    ));
+                }
+                seen_interfaces.insert(name);
+                local_types[m_idx].insert(name);
+                let next_entry = AliasEntry::Defined {
+                    module: m_idx,
+                    target: AliasTarget::Interface(&iface.body),
+                };
                 alias_maps[m_idx].insert(name, next_entry);
                 if !module.is_entry && is_exported {
                     exported_types[m_idx].insert(name, next_entry);
@@ -434,6 +483,13 @@ fn translate_modules_full<'a>(
                 allow::alias_type(&alias.type_annotation, &context.aliases)
                     .map_err(|r| fail(m_idx, r, raw_out))?;
                 message::check_type_brands(m_idx, &alias.type_annotation, &alias_maps, true, 0)
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                continue;
+            }
+            if let Some((iface, _)) = top_interface(statement, !module.is_entry) {
+                allow::interface_declaration(iface, &context.aliases)
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                message::check_interface_brands(m_idx, &iface.body, &alias_maps)
                     .map_err(|r| fail(m_idx, r, raw_out))?;
                 continue;
             }

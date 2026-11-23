@@ -287,7 +287,7 @@ impl Runtime {
                 Err(end) => Step::Ended(end),
                 Ok(()) => loop {
                     let mut slice = i64::MAX / 4;
-                    match check_machine.run(program, &mut slice) {
+                    match check_machine.run_with_names(program, &self.names, &mut slice) {
                         Step::Paused => continue,
                         done => break done,
                     }

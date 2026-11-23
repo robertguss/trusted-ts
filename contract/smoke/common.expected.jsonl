@@ -64,3 +64,9 @@
 {"id":64,"state":{"balance":10,"log":[10]}}
 {"id":65,"reply":15}
 {"id":66,"reply":[10,15]}
+{"id":67,"ok":true}
+{"id":68,"reply":"err:timeout"}
+{"id":69,"reply":"8:1:2:-2"}
+{"id":70,"reply":"BAR-1|4|00a!#true#0#true#3#haha#4"}
+{"id":71,"reply":"{\"bagKeys\":[\"b\"],\"hasA\":false,\"count\":10}"}
+{"id":72,"error":"bad_message","at":["bag","a"]}

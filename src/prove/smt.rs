@@ -77,6 +77,39 @@ pub const SMT_PRELUDE: &str = r#"(set-logic ALL)
        (is_int (nval a))))
 (define-fun num-is-int ((a SymNum)) Bool
   (and (= (nkind a) 0) (is_int (nval a))))
+(define-fun num-is-finite ((a SymNum)) Bool
+  (= (nkind a) 0))
+(define-fun num-is-nan ((a SymNum)) Bool
+  (= (nkind a) 2))
+(define-fun num-is-safe-int ((a SymNum)) Bool
+  (and (= (nkind a) 0)
+       (is_int (nval a))
+       (<= (- 9007199254740991.0) (nval a))
+       (<= (nval a) 9007199254740991.0)))
+(define-fun num-abs ((a SymNum)) SymNum
+  (ite (= (nkind a) 2) num-nan
+  (ite (not (= (nkind a) 0)) num-pinf
+       (mk-num 0 (ite (>= (nval a) 0.0) (nval a) (- (nval a)))))))
+(define-fun num-floor ((a SymNum)) SymNum
+  (ite (not (= (nkind a) 0)) a
+       (mk-num 0 (to_real (to_int (nval a))))))
+(define-fun num-ceil ((a SymNum)) SymNum
+  (ite (not (= (nkind a) 0)) a
+       (mk-num 0 (- (to_real (to_int (- (nval a))))))))
+(define-fun num-trunc ((a SymNum)) SymNum
+  (ite (not (= (nkind a) 0)) a
+  (ite (>= (nval a) 0.0)
+       (mk-num 0 (to_real (to_int (nval a))))
+       (mk-num 0 (- (to_real (to_int (- (nval a)))))))))
+(define-fun num-round ((a SymNum)) SymNum
+  (ite (not (= (nkind a) 0)) a
+       (mk-num 0 (to_real (to_int (+ (nval a) 0.5))))))
+(define-fun num-min ((a SymNum) (b SymNum)) SymNum
+  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
+  (ite (num-lt a b) a b)))
+(define-fun num-max ((a SymNum) (b SymNum)) SymNum
+  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
+  (ite (num-gt a b) a b)))
 (define-fun num-rem1 ((a SymNum)) SymNum
   (ite (not (= (nkind a) 0)) num-nan
   (ite (is_int (nval a)) (num-finite 0.0)

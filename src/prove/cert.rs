@@ -5,6 +5,7 @@ use std::path::Path;
 
 use super::symexec::ActorProofReport;
 use super::taint::ActorTaintAudit;
+use crate::compiler::bundle::display_path_from;
 use crate::sim::SimSummary;
 use crate::sim::manifest_spec::ManifestSpec;
 
@@ -102,10 +103,17 @@ pub fn render_certificate(
     sim_summary: Option<&SimSummary>,
 ) -> String {
     let mut md = String::with_capacity(4096);
+    let anchor_dir = manifest
+        .and_then(|m| m.path.parent())
+        .or_else(|| target.parent());
     let verdict = if all_passed { "VERIFIED" } else { "FAILED" };
     let _ = writeln!(md, "# Trusted-TS Proof & Capability Certificate");
     let _ = writeln!(md);
-    let _ = writeln!(md, "- **Target**: `{}`", target.display());
+    let _ = writeln!(
+        md,
+        "- **Target**: `{}`",
+        display_path_from(target, anchor_dir)
+    );
     let _ = writeln!(md, "- **Verdict**: **{verdict}**");
     let _ = writeln!(md, "- **Engine Commit**: `{}`", env!("TTS_COMMIT"));
     let _ = writeln!(md, "- **SMT Solver**: `{z3_version}` (`--unwind={unwind}`)");
@@ -119,12 +127,16 @@ pub fn render_certificate(
         let _ = writeln!(
             md,
             "| `{}` (manifest) | `{}` |",
-            m.path.display(),
+            display_path_from(&m.path, anchor_dir),
             sha256_hex(&m.raw_bytes)
         );
     }
     for (file, digest) in module_digests {
-        let _ = writeln!(md, "| `{file}` | `{digest}` |");
+        let _ = writeln!(
+            md,
+            "| `{}` | `{digest}` |",
+            display_path_from(Path::new(file), anchor_dir)
+        );
     }
     if let Some(m) = manifest {
         for bx in m.boxes.values() {

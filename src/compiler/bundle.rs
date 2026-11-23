@@ -73,14 +73,71 @@ fn export_name<'a>(name: &ModuleExportName<'a>, allocator: &'a Allocator) -> Opt
     }
 }
 
+pub fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+pub fn display_path_from(path: &Path, anchor_dir: Option<&Path>) -> String {
+    let cwd = std::env::current_dir().ok().map(|c| lexical_normalize(&c));
+    let abs = if path.is_absolute() {
+        lexical_normalize(path)
+    } else if let Some(ref c) = cwd {
+        lexical_normalize(&c.join(path))
+    } else {
+        lexical_normalize(path)
+    };
+    if let Some(ref c) = cwd
+        && let Ok(rel) = abs.strip_prefix(c)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.to_string_lossy().into_owned();
+    }
+    if let Some(anchor) = anchor_dir {
+        let abs_anchor = if anchor.is_absolute() {
+            lexical_normalize(anchor)
+        } else if let Some(ref c) = cwd {
+            lexical_normalize(&c.join(anchor))
+        } else {
+            lexical_normalize(anchor)
+        };
+        if let Ok(rel) = abs.strip_prefix(&abs_anchor)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.to_string_lossy().into_owned();
+        }
+    }
+    abs.to_string_lossy().into_owned()
+}
+
 pub fn load_graph<'a>(entry: &Path, allocator: &'a Allocator) -> Result<Vec<Module<'a>>, String> {
-    let entry_shown = entry.to_string_lossy().into_owned();
+    let entry_logical = lexical_normalize(entry);
+    let entry_shown = entry_logical.to_string_lossy().into_owned();
     let entry_canon = fs::canonicalize(entry).map_err(|e| format!("{entry_shown}: {e}"))?;
     let mut done: HashMap<PathBuf, usize> = HashMap::new();
     let mut visiting: Vec<PathBuf> = Vec::new();
     let mut modules: Vec<Module<'a>> = Vec::new();
     load_rec(
         &entry_canon,
+        &entry_logical,
         entry_shown,
         true,
         allocator,
@@ -91,8 +148,10 @@ pub fn load_graph<'a>(entry: &Path, allocator: &'a Allocator) -> Result<Vec<Modu
     Ok(modules)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_rec<'a>(
     canon: &Path,
+    logical: &Path,
     shown: String,
     is_entry: bool,
     allocator: &'a Allocator,
@@ -109,6 +168,7 @@ fn load_rec<'a>(
 
     visiting.push(canon.to_path_buf());
     let parent_dir = canon.parent().unwrap_or_else(|| Path::new("."));
+    let logical_dir = logical.parent().unwrap_or_else(|| Path::new("."));
     let mut imports = Vec::new();
 
     for statement in &program.body {
@@ -179,9 +239,11 @@ fn load_rec<'a>(
                 },
             ));
         }
-        let child_shown = joined.to_string_lossy().into_owned();
+        let child_logical = lexical_normalize(&logical_dir.join(spec));
+        let child_shown = child_logical.to_string_lossy().into_owned();
         let target_module = load_rec(
             &child_canon,
+            &child_logical,
             child_shown,
             false,
             allocator,
@@ -260,10 +322,29 @@ fn validate_imported_module(
             Statement::ImportDeclaration(_) | Statement::FunctionDeclaration(_) => {}
             Statement::TSTypeAliasDeclaration(alias)
                 if alias.type_parameters.is_none() && !alias.declare => {}
+            Statement::TSInterfaceDeclaration(iface)
+                if !iface.declare
+                    && iface.type_parameters.is_none()
+                    && iface.extends.is_empty() => {}
             Statement::ExportDeclaration(export) => match &export.declaration {
                 Declaration::FunctionDeclaration(_) => {}
                 Declaration::TSTypeAliasDeclaration(alias)
                     if alias.type_parameters.is_none() && !alias.declare => {}
+                Declaration::TSInterfaceDeclaration(iface)
+                    if !iface.declare
+                        && iface.type_parameters.is_none()
+                        && iface.extends.is_empty() => {}
+                Declaration::TSInterfaceDeclaration(iface) => {
+                    return Err(format_refused(
+                        shown,
+                        source,
+                        Refused {
+                            at: iface.span.start,
+                            what: "interface type parameters and extends are not allowed"
+                                .to_string(),
+                        },
+                    ));
+                }
                 _ => {
                     return Err(format_refused(
                         shown,
@@ -276,6 +357,16 @@ fn validate_imported_module(
                     ));
                 }
             },
+            Statement::TSInterfaceDeclaration(iface) => {
+                return Err(format_refused(
+                    shown,
+                    source,
+                    Refused {
+                        at: iface.span.start,
+                        what: "interface type parameters and extends are not allowed".to_string(),
+                    },
+                ));
+            }
             other => {
                 return Err(format_refused(
                     shown,

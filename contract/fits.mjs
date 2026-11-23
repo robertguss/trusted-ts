@@ -98,6 +98,24 @@ function parseModule(list, requireHandle) {
     return token.text;
   };
 
+  function objectFields() {
+    const keys = [];
+    let fault;
+    while (!eat("}")) {
+      const isReadonly = peek() === "readonly" && list[at + 1]?.kind === "word" && (at += 1, true);
+      const name = word();
+      if (isReadonly && name === "__label") {
+        throw new Error("a __label brand must hold one non-empty string literal");
+      }
+      if (keys.some((key) => key.name === name)) fault ??= `the key ${name} is declared twice`;
+      const optional = eat("?");
+      if (eat(":")) keys.push({ name, optional, type: type() });
+      else fault ??= `the key ${name} has no type`;
+      if (!eat(";")) eat(",");
+    }
+    return { kind: "object", keys, fault };
+  }
+
   function primary() {
     const token = list[at];
     if (token === undefined) throw new Error("a type does not end");
@@ -140,18 +158,7 @@ function parseModule(list, requireHandle) {
         }
         return { kind: "brand", label: tagType.value };
       }
-      const keys = [];
-      let fault;
-      while (!eat("}")) {
-        if (peek() === "readonly") throw new Error("only plain properties are allowed in an object type");
-        const name = word();
-        if (keys.some((key) => key.name === name)) fault ??= `the key ${name} is declared twice`;
-        const optional = eat("?");
-        if (eat(":")) keys.push({ name, optional, type: type() });
-        else fault ??= `the key ${name} has no type`;
-        if (!eat(";")) eat(",");
-      }
-      return { kind: "object", keys, fault };
+      return objectFields();
     }
     throw new Error(`${token.text} is not allowed in a type`);
   }
@@ -216,6 +223,14 @@ function parseModule(list, requireHandle) {
       need("=");
       if (aliases.has(name)) twice.add(name);
       aliases.set(name, type());
+      if (isExported) exportedAliases.add(name);
+    } else if (token.text === "interface" && list[at]?.kind === "word") {
+      const isExported = list[at - 2]?.text === "export";
+      const name = word();
+      if (peek() !== "{") throw new Error("interface type parameters and extends are not allowed");
+      at += 1;
+      if (aliases.has(name)) twice.add(name);
+      aliases.set(name, objectFields());
       if (isExported) exportedAliases.add(name);
     } else if (token.text === "function" && peek() === "handle" && list[at - 2]?.text === "export") {
       const parameter = () => (word(), eat("?"), eat(":") ? type() : undefined);

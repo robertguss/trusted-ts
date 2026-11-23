@@ -3,8 +3,8 @@ use std::fmt::{self, Debug, Write};
 
 use oxc_ast::ast::{
     BindingPattern, Expression, FormalParameter, Function, NumericLiteral, ObjectPropertyKind,
-    PropertyKey, PropertyKind, TSLiteral, TSSignature, TSTupleElement, TSType, TSTypeAnnotation,
-    TSTypeLiteral, TSTypeName,
+    PropertyKey, PropertyKind, TSInterfaceDeclaration, TSLiteral, TSSignature, TSTupleElement,
+    TSType, TSTypeAnnotation, TSTypeLiteral, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
@@ -449,19 +449,7 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
             if label_brand(literal)?.is_some() {
                 return refuse(literal.span, "a __label brand must intersect a base type");
             }
-            literal.members.iter().try_for_each(|member| match member {
-                TSSignature::TSPropertySignature(property)
-                    if !property.computed
-                        && !property.readonly
-                        && matches!(property.key, PropertyKey::StaticIdentifier(_)) =>
-                {
-                    annotation_at(&property.type_annotation, aliases, depth + 1)
-                }
-                other => refuse(
-                    other.span(),
-                    "only plain properties are allowed in an object type",
-                ),
-            })
+            object_members(&literal.members, aliases, depth)
         }
         TSType::TSArrayType(array) => type_at(&array.element_type, aliases, depth + 1),
         TSType::TSTupleType(tuple) => {
@@ -481,6 +469,42 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
         TSType::TSParenthesizedType(inner) => type_at(&inner.type_annotation, aliases, depth + 1),
         other => refuse_kind(other),
     }
+}
+
+fn object_members(members: &[TSSignature], aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
+    members.iter().try_for_each(|member| match member {
+        TSSignature::TSPropertySignature(property)
+            if !property.computed && matches!(&property.key, PropertyKey::StaticIdentifier(_)) =>
+        {
+            if let PropertyKey::StaticIdentifier(id) = &property.key
+                && property.readonly
+                && id.name == "__label"
+            {
+                return refuse(
+                    property.span,
+                    "a __label brand must hold one non-empty string literal",
+                );
+            }
+            annotation_at(&property.type_annotation, aliases, depth + 1)
+        }
+        other => refuse(
+            other.span(),
+            "only plain properties are allowed in an object type",
+        ),
+    })
+}
+
+pub fn interface_declaration(
+    iface: &TSInterfaceDeclaration,
+    aliases: &HashSet<&str>,
+) -> Allowed<()> {
+    if iface.declare || iface.type_parameters.is_some() || !iface.extends.is_empty() {
+        return refuse(
+            iface.span,
+            "interface type parameters and extends are not allowed",
+        );
+    }
+    object_members(&iface.body.body, aliases, 0)
 }
 
 pub fn signature<'a>(

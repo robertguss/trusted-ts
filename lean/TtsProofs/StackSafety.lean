@@ -28,6 +28,39 @@ inductive Builtin where
   | mapHas
   | mapDelete
   | mapEntries
+  | hasKey
+  | trim
+  | trimStart
+  | trimEnd
+  | toLowerCase
+  | toUpperCase
+  | includes
+  | lastIndexOf
+  | split
+  | replace
+  | replaceAll
+  | padStart
+  | padEnd
+  | repeat
+  | arrJoin
+  | arrConcat
+  | arrSpread
+  | objKeys
+  | objAssign
+  | mathFloor
+  | mathCeil
+  | mathRound
+  | mathTrunc
+  | mathAbs
+  | mathMin
+  | mathMax
+  | numIsFinite
+  | numIsNaN
+  | numIsInteger
+  | numIsSafeInteger
+  | parseInt
+  | parseFloat
+  | jsonStringify
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

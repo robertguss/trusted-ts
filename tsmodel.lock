@@ -30,9 +30,9 @@
     "src/bin/tts-box/wal.rs#WalStore::record_turn": "74a0d8e53f9b",
     "src/bin/tts-box/wal.rs#WalStore::save_snapshot": "694f3caba16b",
     "src/runtime/mod.rs#Runtime::send": "ffe4f069dfc6",
-    "src/runtime/mod.rs#Runtime::spawn": "67f271a34537",
+    "src/runtime/mod.rs#Runtime::spawn": "83421937b9c6",
     "src/runtime/mod.rs#Runtime::stop": "7038b24df723",
     "src/runtime/mod.rs#serve": "9487e95b0eba",
-    "src/runtime/sched.rs#Process::advance": "f89209676495"
+    "src/runtime/sched.rs#Process::advance": "4f1781f2429e"
   }
 }
