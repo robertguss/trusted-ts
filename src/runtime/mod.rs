@@ -23,6 +23,7 @@ use tts_kernel::{End, Meter};
 
 const OVERHEAD: usize = 512;
 
+#[derive(Clone, Debug)]
 pub struct Config {
     pub cap: usize,
     pub total: usize,
@@ -147,7 +148,65 @@ pub fn serve(config: Config, kinds: Vec<Kind>, names: Names) -> ! {
     }
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            if let Slot::Live { process, .. } = mem::replace(slot, Slot::Free { generation: 0 }) {
+                process.release_all(&mut self.releases);
+            }
+        }
+        while !self.releases.is_empty() {
+            self.releases.step();
+        }
+    }
+}
+
 impl Runtime {
+    pub fn headless(config: Config, kinds: Vec<Kind>, names: Names) -> Runtime {
+        Runtime {
+            config,
+            names,
+            kinds,
+            table: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            ready: VecDeque::new(),
+            releases: Releases::default(),
+            output: Output::buffered(),
+            live: 0,
+            reserved: 0,
+        }
+    }
+
+    pub fn execute_line(
+        &mut self,
+        line: &[u8],
+        max_slices: usize,
+    ) -> Result<Vec<String>, &'static str> {
+        let reply = if line.len() > self.config.line {
+            Some(failure(None, "too_large"))
+        } else {
+            self.request(line)
+        };
+        self.output.extend(reply);
+        let mut slices = 0usize;
+        while let Some((id, generation)) = self.ready.pop_front() {
+            if slices >= max_slices {
+                return Err("non_terminating_turn");
+            }
+            slices += 1;
+            self.releases.step();
+            self.turn(id, generation);
+        }
+        self.releases.step();
+        Ok(self
+            .output
+            .take_buffered()
+            .into_iter()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect())
+    }
+
     fn request(&mut self, line: &[u8]) -> Option<Vec<u8>> {
         let Ok(request) = protocol::read(line, self.config.json_depth, &self.names) else {
             return Some(failure(None, "bad_request"));

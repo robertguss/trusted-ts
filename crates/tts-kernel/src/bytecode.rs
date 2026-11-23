@@ -99,6 +99,7 @@ pub fn stack_effect(op: Op, shapes: &[Box<[u32]>], arity: &[u32]) -> (u32, u32) 
     }
 }
 
+#[derive(Clone)]
 pub struct Function {
     pub name: String,
     pub code: Vec<Op>,
@@ -113,7 +114,7 @@ pub fn bound(function: &Function) -> usize {
     256 + 16 * function.slots as usize
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Program {
     pub functions: Vec<Function>,
     pub handle: u32,

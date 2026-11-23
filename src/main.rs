@@ -1,29 +1,15 @@
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::{Command, exit};
+use std::path::Path;
+use std::process::exit;
 
-use tts::compiler::compile_file;
+use tts::compiler::{compile_file, typecheck_files};
 use tts::runtime::{Config, Kind, serve};
+use tts::sim;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 use tts_kernel::region::{self, RESERVE};
-
-const TSC_FLAGS: [&str; 12] = [
-    "--noEmit",
-    "--strict",
-    "--noUncheckedIndexedAccess",
-    "--exactOptionalPropertyTypes",
-    "--erasableSyntaxOnly",
-    "--allowImportingTsExtensions",
-    "--types",
-    "",
-    "--target",
-    "esnext",
-    "--module",
-    "nodenext",
-];
 
 fn load(file: &OsString, names: &mut Names) -> Result<Program, String> {
     compile_file(Path::new(file), names)
@@ -72,28 +58,8 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     serve(config, kinds, names)
 }
 
-fn tsc() -> PathBuf {
-    let beside = env::current_exe().ok();
-    let starts = [env::current_dir().ok(), beside];
-    let found = starts
-        .iter()
-        .flatten()
-        .flat_map(|start| start.ancestors())
-        .map(|folder| folder.join("node_modules/.bin/tsc"));
-    found
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from("tsc"))
-}
-
 fn check(files: &[OsString]) -> bool {
-    let typed = match Command::new(tsc()).args(TSC_FLAGS).args(files).status() {
-        Ok(status) => status.success(),
-        Err(error) => {
-            eprintln!("tsc could not be run: {error}");
-            false
-        }
-    };
+    let typed = typecheck_files(files);
     let refused = files
         .iter()
         .filter_map(|file| load(file, &mut Names::default()).err())
@@ -115,9 +81,10 @@ fn main() {
             2
         }
         Some("check") if arguments.len() > 1 => i32::from(!check(&arguments[1..])),
+        Some("sim") => sim::cli(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts --version"
+                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts sim [flags] <file.ts | manifest.json> | tts --version"
             );
             2
         }

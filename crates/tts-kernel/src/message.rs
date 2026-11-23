@@ -65,6 +65,7 @@ pub enum Type {
     Union(Box<[Member]>),
 }
 
+#[derive(Clone)]
 pub struct MessageType {
     pub root: u32,
     pub types: Vec<Type>,

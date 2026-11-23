@@ -8,23 +8,42 @@ fn standard(fd: i32) -> ManuallyDrop<File> {
     ManuallyDrop::new(unsafe { File::from_raw_fd(fd) })
 }
 
-pub struct Output {
-    file: ManuallyDrop<File>,
+pub enum Output {
+    Stdout(ManuallyDrop<File>),
+    Buffered(Vec<Vec<u8>>),
 }
 
 impl Default for Output {
     fn default() -> Output {
-        Output { file: standard(1) }
+        Output::Stdout(standard(1))
     }
 }
 
 impl Output {
+    pub fn buffered() -> Output {
+        Output::Buffered(Vec::new())
+    }
+
     pub fn extend(&mut self, lines: impl IntoIterator<Item = Vec<u8>>) {
-        for mut line in lines {
-            line.push(b'\n');
-            if self.file.write_all(&line).is_err() {
-                exit(1);
+        match self {
+            Output::Stdout(file) => {
+                for mut line in lines {
+                    line.push(b'\n');
+                    if file.write_all(&line).is_err() {
+                        exit(1);
+                    }
+                }
             }
+            Output::Buffered(buf) => {
+                buf.extend(lines);
+            }
+        }
+    }
+
+    pub fn take_buffered(&mut self) -> Vec<Vec<u8>> {
+        match self {
+            Output::Stdout(_) => Vec::new(),
+            Output::Buffered(buf) => std::mem::take(buf),
         }
     }
 }
