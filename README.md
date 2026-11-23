@@ -10,8 +10,8 @@ Modern TypeScript software increasingly combines machine-generated application l
 
 `trusted-ts` splits execution across a strict capability boundary:
 
-1. **`tts` (Strict TypeScript Engine & Verifier)**: Compiles a deterministic, prototype-free subset of standard TypeScript (including local `.ts` module bundling, `Map<string, V>`, UTF-16 string/array builtins, `switch`, `for … of`, destructuring, templates, `??`, and `?:`) to a tiny 41-opcode bytecode VM with zero runtime I/O or syscalls. Thousands of isolated processes share one OS thread (~50 KB RSS per idle process), each inside its own buddy-allocated virtual-memory region with instruction-fuel preemption, runtime message-type validation, transactional `export function invariant(state)` rollback, first-class adversarial fuzzing (`tts sim`), and push-button Z3 formal verification + crossing taint checking (`tts prove`).
-2. **`tts-box` (Locked npm Boxes, Durable Host & MCP Server)**: Resolves (`tts-box add` with a 7-day release-age cooldown and optional `adapter.mjs`) and installs (`tts-box install`) unmodified npm packages inside locked Linux sandboxes enforced by Landlock v6+ filesystem/TCP-port/IPC scopes, a 64-bit `x86_64`/`aarch64` seccomp-BPF allow-list, descriptor limits, `OOMScoreAdj=1000`, and per-box `systemd` cgroup v2 groups (`MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `CPUWeight`). `tts-box host` and `tts-box mcp` mediate strict actor topologies: on-demand actor `pools` (`<pool>:<key>`), bounded multi-hop `peer` calls, bounded-backoff box supervision, inbound HTTP/1.1 `listen`, host-brokered outbound HTTPS with edge-injected secret headers and post-DNS SSRF/IMDS blocking, deterministic host `timer` wakeups, SQLite WAL durability (`--db`), and offline deterministic time-travel state reconstruction (`tts-box replay`).
+1. **`tts` (Strict TypeScript Engine & Verifier)**: Compiles a deterministic, prototype-free subset of standard TypeScript (Contract v7: local `.ts` module bundling, `interface` and `type` aliases, `Map<string, V>`, C-style `for` and `for … of`, `switch`, optional chaining `?.`, array/object spread `...`, `in`, `JSON.stringify`, destructuring, templates, `??`, `?:`, and 26 pure stdlib built-ins) to the same tiny 41-opcode bytecode VM with zero runtime I/O or syscalls. Thousands of isolated processes share one OS thread (~50 KB RSS per idle process), each inside its own buddy-allocated virtual-memory region with instruction-fuel preemption, runtime message-type validation, transactional `export function invariant(state)` rollback, first-class adversarial fuzzing (`tts sim`), and push-button Z3 formal verification with stdlib modeling, interprocedural crossing taint checking, and portable `--cert` proof certificates (`tts prove`).
+2. **`tts-box` (Locked npm Boxes, Durable Host, HTTP Daemon & MCP Server)**: Resolves (`tts-box add` with a 7-day release-age cooldown and optional `adapter.mjs`) and installs (`tts-box install`) unmodified npm packages inside locked Linux sandboxes enforced by Landlock v6+ filesystem/TCP-port/IPC scopes, a 64-bit `x86_64`/`aarch64` seccomp-BPF allow-list, descriptor limits, `OOMScoreAdj=1000`, and per-box `systemd` cgroup v2 groups (`MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `CPUWeight`). `tts-box serve`, `tts-box host`, and `tts-box mcp` (Box Contract v10) mediate strict actor topologies: on-demand actor `pools` (`<pool>:<key>`), bounded multi-hop `peer` calls, bounded-backoff box supervision, inbound HTTP/1.1 `listen` (with `Transfer-Encoding: chunked`, `listen[].parse: "json"`, and `TTS_BOX_LOG_HTTP` structured stderr logging), host-brokered outbound HTTPS with edge-injected secret headers and post-DNS SSRF/IMDS blocking, deterministic host `timer` wakeups, MCP `2025-03-26` tool `description` metadata (manifest `description` with leading `handle` JSDoc fallback) and root `"type": "object"` schemas, SQLite WAL durability (`--db`), and offline deterministic time-travel state reconstruction (`tts-box replay`).
 
 ## Guarantees
 
@@ -24,7 +24,9 @@ Modern TypeScript software increasingly combines machine-generated application l
 
 ## Quickstart
 
-Requirements: Linux `x86_64` or `aarch64` with Landlock v6+, user `systemd` with memory cgroup v2 delegation (`systemd-run --user`), Node `24.20.0`, the pinned Rust toolchain (`rust-toolchain.toml`), and Z3 (`z3` on `PATH` or `TTS_Z3`) for `tts prove`.
+Platform support & requirements:
+- **`tts`** (`run`, `check`, `sim`, `prove`) builds and runs on **Linux and macOS** (`x86_64` and `aarch64`), with Node `24.20.0`, the pinned Rust toolchain (`rust-toolchain.toml`), and Z3 (`z3` on `PATH` or `TTS_Z3`) for `tts prove`.
+- **`tts-box`** (`serve`, `mcp`, `host`, `replay`, `add`, `install`, `run`, `status`) requires **Linux** (`x86_64` or `aarch64`) with Landlock v6+ and user `systemd` with memory cgroup v2 delegation (`systemd-run --user`).
 
 ```sh
 npm ci
@@ -53,7 +55,10 @@ target/release/tts check examples/ops-desk/desk.ts examples/ops-desk/board.ts
 target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
 target/release/tts prove --cert=/tmp/ops-desk-cert.md examples/ops-desk/manifest.json
 
-# Serve as a durable stdio MCP server (for Claude / T3 Code) + HTTP/1.1 listener
+# Serve as a standalone durable HTTP/1.1 daemon (`127.0.0.1:8787`, drains cleanly on SIGTERM)
+target/release/tts-box serve --db=/tmp/ops-desk.db examples/ops-desk/manifest.json
+
+# Or serve as a durable stdio MCP server (for Claude / T3 Code) + HTTP/1.1 listener
 target/release/tts-box mcp --db=/tmp/ops-desk.db examples/ops-desk/manifest.json
 
 # Or serve the line protocol + HTTP/1.1 listener (`127.0.0.1:8787`)
@@ -109,8 +114,8 @@ cargo kani -p tts-kernel
 
 ## Specifications & Roadmap
 
-- [contract/contract.md](contract/contract.md) — Engine contract v6 (`tts` language subset, semantics, memory bounds, message checking, `invariant()`, `tts sim`, `tts prove`, and line protocol)
-- [contract/boxes.md](contract/boxes.md) — Box contract v9 (`tts-box` Landlock/seccomp lock, cgroup v2 bounds, manifests, `pools`/`peers`, `listen`, `http`, `timer`, `--db` SQLite WAL, `mcp`, and `replay`)
+- [contract/contract.md](contract/contract.md) — Engine contract v7 (`tts` language subset, stdlib built-ins, memory bounds, message checking, `invariant()`, `tts sim`, `tts prove`, portable `--cert` certificates, and line protocol)
+- [contract/boxes.md](contract/boxes.md) — Box contract v10 (`tts-box` Landlock/seccomp lock, cgroup v2 bounds, manifests, `pools`/`peers`, `serve`, `listen` JSON/`chunked` + `TTS_BOX_LOG_HTTP`, `http`, `timer`, `--db` SQLite WAL, `mcp` `2025-03-26`, and `replay`)
 - [slices/1/pass-line.md](slices/1/pass-line.md) — Slice 1 latency, memory, and isolation pass line
-- [examples/ops-desk/README.md](examples/ops-desk/README.md) — End-to-end dogfood app & v0.7.0 daily-use friction notes
-- [docs/plans/2026-11-20-roadmap-and-formal-verification.md](docs/plans/2026-11-20-roadmap-and-formal-verification.md) — Completed v0.4.0–v0.7.0 implementation & formal verification roadmap
+- [examples/ops-desk/README.md](examples/ops-desk/README.md) — End-to-end `v0.8.0` dogfood app over `tts-box serve` (JSON/`chunked` HTTP/1.1), durable `--db`/`replay`, and `tts-box mcp` (`2025-03-26`)
+- [docs/plans/2026-11-20-roadmap-and-formal-verification.md](docs/plans/2026-11-20-roadmap-and-formal-verification.md) — Implementation & formal verification roadmap through `v0.8.0`

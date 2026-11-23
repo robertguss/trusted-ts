@@ -52,7 +52,7 @@ const Host = defineActor({
     ask: {
       on: Ask,
       description: "Forwards an ask to a live box, or answers box_dead / box_busy immediately.",
-      sources: ["src/bin/tts-box/host.rs#Host::ask"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::ask"],
       sends: [Answer, Call],
       run(state, msg, ctx): void {
         if (!state.alive) return ctx.reply(Answer, { tag: msg.tag, body: "box_dead" });
@@ -64,7 +64,7 @@ const Host = defineActor({
     boxOk: {
       on: BoxOk,
       description: "Delivers the box's ok result to the strict process.",
-      sources: ["src/bin/tts-box/host.rs#Host::answered"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered"],
       sends: [Answer],
       run(state, msg, ctx): void {
         if (!state.alive) return;
@@ -77,7 +77,7 @@ const Host = defineActor({
     crashed: {
       on: Crashed,
       description: "Marks the box dead, fails open asks, and schedules a backoff restart within maxRestarts.",
-      sources: ["src/bin/tts-box/host.rs#Host::kill", "src/bin/tts-box/supervise.rs#Supervisor::on_death"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::kill", "src/bin/tts-box/supervise.rs#Supervisor::on_death"],
       sends: [Answer],
       run(state, _msg, ctx): void {
         if (!state.alive) return;
@@ -98,7 +98,7 @@ const Host = defineActor({
     },
     expire: {
       description: "An open ask passed its deadline: answers timeout, kills the box, and schedules backoff.",
-      sources: ["src/bin/tts-box/host.rs#Host::expire", "src/bin/tts-box/host.rs#Host::kill"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::expire", "src/bin/tts-box/host/calls.rs#Host::kill"],
       when: (s) => s.alive && s.open.length > 0,
       sends: [Answer],
       run(state, _, ctx): void {
@@ -122,7 +122,7 @@ const Host = defineActor({
     restart: {
       description: "Backoff elapsed: verifies .stamp == lockfile and spawns a fresh box in a new scope.",
       sources: [
-        "src/bin/tts-box/host.rs#Host::restart_boxes",
+        "src/bin/tts-box/host/calls.rs#Host::restart_boxes",
         "src/bin/tts-box/supervise.rs#Supervisor::take_ready",
         "src/bin/tts-box/supervise.rs#stamp_matches",
       ],
@@ -198,7 +198,7 @@ const Engine = defineActor({
       with: [atMost(3)],
       label: "Ask the supervised box",
       description: "Strict process sends an ask.",
-      sources: ["src/bin/tts-box/host.rs#Host::replied"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::replied"],
       sends: [Ask],
       run(state, _inputs, ctx): void {
         const tag = ctx.fresh("tag");
@@ -211,7 +211,7 @@ const Engine = defineActor({
     answer: {
       on: Answer,
       description: "Receives the ask answer.",
-      sources: ["src/bin/tts-box/host.rs#Host::answer"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::answer"],
       run(state, msg): void {
         (state.answers[msg.tag] ??= []).push(msg.body);
       },

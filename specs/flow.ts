@@ -68,7 +68,7 @@ const Machine = defineActor({
     },
     hostReadsCaller: {
       description: "The host reads every request in the pipe and keeps a line for the engine for each.",
-      sources: ["src/bin/tts-box/host.rs#Host::serve", "src/bin/tts-box/host.rs#Host::asked"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::serve", "src/bin/tts-box/host/mcp_rpc.rs#Host::asked"],
       when: (s) => free(s) && s.requests > 0 && (!room.on || s.pending.length < ROOM),
       run(state): void {
         for (; state.requests > 0; state.requests -= 1) state.pending.push("message");
@@ -76,7 +76,7 @@ const Machine = defineActor({
     },
     hostFlushes: {
       description: "The host writes a line it kept into the engine's pipe.",
-      sources: ["src/bin/tts-box/host.rs#Host::serve", "src/bin/tts-box/peer.rs#Writer::flush"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::serve", "src/bin/tts-box/peer.rs#Writer::flush"],
       when: (s) => !s.saying && s.pending.length > 0 && s.input.length < PIPE,
       run(state): void {
         state.input.push(state.pending.shift()!);
@@ -84,7 +84,7 @@ const Machine = defineActor({
     },
     hostReadsEngine: {
       description: "The host reads a line of the engine. A reply goes to the caller, and that write waits while the pipe is full. An ask goes to the box, or is answered at once when the box is busy.",
-      sources: ["src/bin/tts-box/host.rs#Host::replied", "src/bin/tts-box/host.rs#Host::ask"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::replied", "src/bin/tts-box/host/calls.rs#Host::ask"],
       when: (s) => free(s) && s.output.length > 0,
       run(state): void {
         if (state.output.shift() === "reply") {
@@ -96,7 +96,7 @@ const Machine = defineActor({
     },
     hostSays: {
       description: "The caller's pipe has room again, and the host's write of a reply returns.",
-      sources: ["src/bin/tts-box/host.rs#say"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#say"],
       when: (s) => s.saying && s.replies < PIPE,
       run(state): void {
         state.saying = false;
@@ -105,7 +105,7 @@ const Machine = defineActor({
     },
     boxAnswers: {
       description: "An open ask ends: the box answered, or its deadline passed, or the box ended.",
-      sources: ["src/bin/tts-box/host.rs#Host::answered", "src/bin/tts-box/host.rs#Host::expire"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::expire"],
       when: (s) => free(s) && s.open > 0,
       run(state): void {
         state.open -= 1;

@@ -41,7 +41,7 @@ const Host = defineActor({
     callerSend: {
       on: SendCaller,
       description: "Opens a root caller frame on the router process.",
-      sources: ["src/bin/tts-box/host.rs#Host::asked", "src/bin/tts-box/router.rs#Router::open_caller_frame"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::asked", "src/bin/tts-box/router.rs#Router::open_caller_frame"],
       sends: [RunTurn],
       run(state, msg, ctx): void {
         const id = state.nextFrame++;
@@ -57,7 +57,7 @@ const Host = defineActor({
     turnPeer: {
       on: TurnPeer,
       description: "Handles `{ peer: { to, msg, tag } }`, enforcing MAX_PEER_DEPTH and spawning tenant pool instances on demand.",
-      sources: ["src/bin/tts-box/host.rs#Host::peer_call", "src/bin/tts-box/router.rs#Router::open_peer_frame"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::peer_call", "src/bin/tts-box/router.rs#Router::open_peer_frame"],
       sends: [RunTurn, TurnReply],
       run(state, msg, ctx): void {
         const cur = state.frames[String(msg.frameId)];
@@ -82,7 +82,7 @@ const Host = defineActor({
     turnReply: {
       on: TurnReply,
       description: "Completes a frame and propagates its outcome up the call tree to the parent peer or root caller.",
-      sources: ["src/bin/tts-box/host.rs#Host::complete_frame", "src/bin/tts-box/router.rs#Router::take_frame"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::complete_frame", "src/bin/tts-box/router.rs#Router::take_frame"],
       sends: [CallerReply, TurnReply],
       run(state, msg, ctx): void {
         const cur = state.frames[String(msg.frameId)];
@@ -98,7 +98,7 @@ const Host = defineActor({
     turnStop: {
       on: TurnStop,
       description: "Handles `{ stop: <value> }` on a tenant pool actor, answering its frame, sending op stop, and failing concurrent tenant frames.",
-      sources: ["src/bin/tts-box/host.rs#Host::stop_actor", "src/bin/tts-box/router.rs#Router::reclaim_pool_actor"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::stop_actor", "src/bin/tts-box/router.rs#Router::reclaim_pool_actor"],
       sends: [CallerReply, TurnReply, KillTenant],
       run(state, msg, ctx): void {
         const cur = state.frames[String(msg.frameId)];

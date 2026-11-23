@@ -26,7 +26,9 @@ pub mod message;
 pub mod names;
 pub mod object;
 pub mod region;
+#[cfg(target_os = "linux")]
 pub mod seccomp;
+#[cfg(target_os = "linux")]
 pub mod seccomp_arch;
 pub mod value;
 

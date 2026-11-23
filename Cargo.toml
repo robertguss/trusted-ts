@@ -3,14 +3,13 @@ members = [".", "crates/tts-kernel"]
 
 [package]
 name = "tts"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
 
 [dependencies]
 tts-kernel = { path = "crates/tts-kernel" }
-landlock = "=0.4.7"
 libc = "=0.2.191"
 oxc_allocator = "=0.158.0"
 oxc_ast = "=0.158.0"
@@ -22,6 +21,9 @@ rustls = { version = "=0.23.46", default-features = false, features = ["logging"
 rustls-native-certs = "=0.8.5"
 rustls-pki-types = "=1.16.0"
 ryu-js = "=1.0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.7"
 
 [profile.release]
 opt-level = 3

@@ -116,7 +116,10 @@ pub struct Runtime {
 }
 
 pub fn serve(config: Config, kinds: Vec<Kind>, names: Names) -> ! {
-    unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
     let mut input = Input::new(config.line, config.poll_bytes);
     let mut runtime = Runtime {
         config,
