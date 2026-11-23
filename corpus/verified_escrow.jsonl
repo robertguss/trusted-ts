@@ -1,0 +1,13 @@
+{"id":1,"op":"spawn","kind":"verified_escrow","name":"e"}
+{"id":2,"op":"send","to":"e","msg":{"op":"inspect"}}
+{"id":3,"op":"send","to":"e","msg":{"op":"deposit","amount":50,"memo":"top-secret-wire-ref"}}
+{"id":4,"op":"send","to":"e","msg":{"op":"deposit","amount":25,"memo":""}}
+{"id":5,"op":"send","to":"e","msg":{"op":"deposit","amount":-10}}
+{"id":6,"op":"send","to":"e","msg":{"op":"lock","amount":120}}
+{"id":7,"op":"send","to":"e","msg":{"op":"lock","amount":999}}
+{"id":8,"op":"send","to":"e","msg":{"op":"release","amount":70}}
+{"id":9,"op":"send","to":"e","msg":{"op":"refund","amount":30}}
+{"id":10,"op":"send","to":"e","msg":{"op":"release","amount":50}}
+{"id":11,"op":"send","to":"e","msg":{"op":"unknown"}}
+{"id":12,"op":"snapshot","name":"e"}
+{"id":13,"op":"stop","name":"e"}

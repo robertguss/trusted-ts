@@ -15,12 +15,12 @@ authority = [
 core = ["tts-kernel", "tts"]
 
 [size]
-core_token_lines = 26000
-crate = { "tts-kernel" = 6500, tts = 19500 }
+core_token_lines = 38000
+crate = { "tts-kernel" = 6500, tts = 31500 }
 
 [surface]
-"tts-kernel" = 200
-tts = 350
+"tts-kernel" = 210
+tts = 450
 
 [crate_graph]
 rule = [
@@ -30,12 +30,13 @@ rule = [
 
 [[stage_order]]
 crate = "tts"
-stages = ["compiler", "engine", "runtime", "sim", "bin"]
+stages = ["compiler", "engine", "runtime", "sim", "prove", "bin"]
 
 [stage_reads.tts]
 runtime = { reads = ["engine"] }
 sim = { reads = ["compiler", "engine", "runtime"] }
-bin = { reads = ["compiler", "runtime", "sim"] }
+prove = { reads = ["compiler", "engine", "runtime", "sim"] }
+bin = { reads = ["compiler", "runtime", "sim", "prove"] }
 
 [concentration]
 population = ["tts-kernel", "tts"]
