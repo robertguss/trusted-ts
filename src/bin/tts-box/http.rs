@@ -16,6 +16,8 @@ pub struct HttpOrigin {
     pub allow_private: bool,
     pub secret_headers: Vec<(String, String)>,
     pub secret_envs: Vec<String>,
+    #[allow(dead_code)]
+    pub allow_labels: Vec<String>,
 }
 
 pub struct HttpSpec {

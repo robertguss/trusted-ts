@@ -1,0 +1,10 @@
+{"id":1,"op":"spawn","kind":"guarded_ledger","name":"bad","state":{"balance":-10,"history":[]}}
+{"id":2,"op":"spawn","kind":"guarded_ledger","name":"a"}
+{"id":3,"op":"send","to":"a","msg":{"op":"tx","delta":25,"memo":"tok-1"}}
+{"id":4,"op":"send","to":"a","msg":{"op":"tx","delta":-100}}
+{"id":5,"op":"snapshot","name":"a"}
+{"id":6,"op":"send","to":"a","msg":{"op":"tx","delta":10}}
+{"id":7,"op":"send","to":"a","msg":{"op":"tx","delta":5}}
+{"id":8,"op":"send","to":"a","msg":{"op":"tx","delta":1}}
+{"id":9,"op":"send","to":"a","msg":{"op":"history"}}
+{"id":10,"op":"send","to":"a","msg":{"op":"balance"}}

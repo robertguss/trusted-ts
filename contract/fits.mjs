@@ -130,9 +130,20 @@ function parseModule(list, requireHandle) {
       return { kind: "tuple", elements };
     }
     if (token.text === "{") {
+      if (peek() === "readonly" && list[at + 1]?.text === "__label") {
+        at += 2;
+        if (!eat("?") || !eat(":")) throw new Error('a __label brand must write readonly __label?: "<tag>"');
+        const tagType = type();
+        if (!eat(";")) eat(",");
+        if (!eat("}") || tagType.kind !== "literal" || typeof tagType.value !== "string" || tagType.value.length === 0) {
+          throw new Error("a __label brand must hold one non-empty string literal");
+        }
+        return { kind: "brand", label: tagType.value };
+      }
       const keys = [];
       let fault;
       while (!eat("}")) {
+        if (peek() === "readonly") throw new Error("only plain properties are allowed in an object type");
         const name = word();
         if (keys.some((key) => key.name === name)) fault ??= `the key ${name} is declared twice`;
         const optional = eat("?");
@@ -145,16 +156,28 @@ function parseModule(list, requireHandle) {
     throw new Error(`${token.text} is not allowed in a type`);
   }
 
+  function postfix() {
+    let member = primary();
+    while (peek() === "[" && list[at + 1]?.text === "]") {
+      at += 2;
+      member = { kind: "array", element: member };
+    }
+    return member;
+  }
+
+  function intersection() {
+    let left = postfix();
+    while (eat("&")) {
+      left = { kind: "intersection", left, right: postfix() };
+    }
+    return left;
+  }
+
   function type() {
     eat("|");
     const members = [];
     do {
-      let member = primary();
-      while (peek() === "[" && list[at + 1]?.text === "]") {
-        at += 2;
-        member = { kind: "array", element: member };
-      }
-      members.push(member);
+      members.push(intersection());
     } while (eat("|"));
     return members.length === 1 ? members[0] : { kind: "union", members };
   }
@@ -242,6 +265,7 @@ function renameAliases(node, fromAliases, intoAliases, prefix) {
     if (n.kind === "array") return { kind: "array", element: copy(n.element) };
     if (n.kind === "tuple") return { kind: "tuple", elements: n.elements.map(copy) };
     if (n.kind === "union") return { kind: "union", members: n.members.map(copy) };
+    if (n.kind === "intersection") return { kind: "intersection", left: copy(n.left), right: copy(n.right) };
     if (n.kind === "object") {
       return {
         kind: "object",
@@ -258,8 +282,24 @@ export function messageType(source, filePath) {
   const { aliases, twice, message } = loadModuleGraph(source, filePath);
   const ready = new Map();
 
+  function checkBrand(node, path) {
+    if (node.kind === "brand") return;
+    if (node.kind === "alias") {
+      if (path.includes(node.name)) throw new Error(`the type ${node.name} stands for itself`);
+      if (twice.has(node.name)) throw new Error(`the type ${node.name} is declared twice`);
+      if (!aliases.has(node.name)) throw new Error(`the type ${node.name} is not a declared alias`);
+      checkBrand(aliases.get(node.name), [...path, node.name]);
+      return;
+    }
+    throw new Error("only __label brand intersections are allowed");
+  }
+
   function members(node, seen, path) {
     if (node.kind === "union") return node.members.flatMap((member) => members(member, seen, path));
+    if (node.kind === "intersection") {
+      checkBrand(node.right, path);
+      return members(node.left, seen, path);
+    }
     if (node.kind !== "alias") return [node];
     if (path.includes(node.name)) throw new Error(`the type ${node.name} stands for itself`);
     if (seen.has(node.name)) return [];
@@ -299,6 +339,7 @@ export function messageType(source, filePath) {
     }
     const [only] = list;
     if (only.kind === "map") throw new Error("Map is not allowed in a message type");
+    if (only.kind === "brand") throw new Error("a __label brand must intersect a base type");
     if (only.fault !== undefined) throw new Error(only.fault);
     if (ready.has(only)) return ready.get(only);
     ready.set(node, only);

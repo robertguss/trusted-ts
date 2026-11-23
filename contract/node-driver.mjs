@@ -25,6 +25,9 @@ for (const file of files) {
   }
   if (!("start" in module)) refuse(`${file}: missing export: start`);
   if (typeof module.handle !== "function") refuse(`${file}: missing export: handle`);
+  if ("invariant" in module && typeof module.invariant !== "function") {
+    refuse(`${file}: invariant must be a function`);
+  }
   try {
     kinds.set(kind, { module, type: messageType(readFileSync(file, "utf8"), file) });
   } catch (error) {
@@ -56,10 +59,21 @@ function spawn(request) {
   if (!kinds.has(kind)) return fail(id, "unknown_kind");
   if (processes.has(name)) return fail(id, "name_taken");
   const { module, type } = kinds.get(kind);
+  const initial = "state" in request ? structuredClone(request.state) : structuredClone(module.start);
+  if (module.invariant !== undefined) {
+    let ok = false;
+    try {
+      ok = module.invariant(structuredClone(initial)) === true;
+    } catch {
+      ok = false;
+    }
+    if (!ok) return fail(id, "invariant_violated");
+  }
   processes.set(name, {
     handle: module.handle,
+    invariant: module.invariant,
     type,
-    state: "state" in request ? structuredClone(request.state) : structuredClone(module.start),
+    state: initial,
     reason: null,
     handled: 0,
   });
@@ -74,9 +88,10 @@ function send(request) {
   if (target.reason !== null) return ended(id, target.reason);
   const at = misfit(target.type, request.msg);
   if (at !== undefined) return JSON.stringify({ id, error: "bad_message", at });
+  const working = target.invariant !== undefined ? structuredClone(target.state) : target.state;
   let result;
   try {
-    result = target.handle(target.state, request.msg);
+    result = target.handle(working, request.msg);
   } catch (error) {
     target.reason = error instanceof RangeError ? "stack" : "error";
     return ended(id, target.reason);
@@ -84,6 +99,16 @@ function send(request) {
   if (!Array.isArray(result)) {
     target.reason = "error";
     return ended(id, target.reason);
+  }
+  if (target.invariant !== undefined) {
+    let ok;
+    try {
+      ok = target.invariant(structuredClone(result[0]));
+    } catch (error) {
+      target.reason = error instanceof RangeError ? "stack" : "error";
+      return ended(id, target.reason);
+    }
+    if (ok !== true) return fail(id, "invariant_violated");
   }
   target.state = result[0];
   if (hasMap(result[1])) return fail(id, "bad_reply");

@@ -17,3 +17,4 @@ import TtsProofs
 #print axioms TtsProofs.Preemption.schedule_observational_equiv
 #print axioms TtsProofs.Preemption.copier_scan_preemption_equiv
 #print axioms TtsProofs.Preemption.full_turn_preemption_equiv
+#print axioms TtsProofs.Preemption.guarded_turn_preemption_equiv

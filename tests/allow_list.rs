@@ -190,7 +190,7 @@ fn top_level_rules_are_enforced() {
         ),
         (
             format!("export const start = 0;\nexport function other() {{}}\n{handle}"),
-            "only handle is exported",
+            "only handle and invariant may be exported",
         ),
         (
             format!("export const start = 0;\nexport const more = 1;\n{handle}"),

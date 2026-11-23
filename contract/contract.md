@@ -1,6 +1,6 @@
 # The slice 1 contract
 
-Contract version: 5
+Contract version: 6
 
 This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line. The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -14,6 +14,8 @@ The engine is one program named `tts`.
 |---|---|
 | `tts run [flags] <file.ts>…` | Compiles every file, then serves the line protocol of section 4 on standard input and output. |
 | `tts check <file.ts>…` | Type-checks the files with the settings of section 9, then applies the language rules of section 2. Exits 0 when both pass and 1 when either fails. |
+| `tts sim [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, then runs deterministic type-directed message, fuel-preemption and (for a manifest) capability-fault schedules checking crash freedom, preemption equivalence and `invariant` (section 10). Exits 0 when all seeds pass, 1 when a seed fails, and 2 on bad usage or a refused file. |
+| `tts prove [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, checks `__label` crossing taint flows, and discharges `invariant` and crash-freedom obligations in Z3, writing an optional Markdown proof and capability certificate with `--cert=<file>` (section 10). Exits 0 when proved, 1 when falsified, unproved or taint-refused, and 2 on bad usage, missing Z3 or a refused file. |
 | `tts --version` | Prints the 40-character commit hash the binary was built from, then a newline. |
 
 Rules for `tts run`:
@@ -39,6 +41,7 @@ An entry file holds, in any order:
 - `function` declarations: named, not `async`, not generators, without type parameters (`export function` is allowed in imported module files). Each parameter is a plain name with an optional `?` and an optional type. A return type is optional.
 - Exactly one `export const start: T = <constant data>;` in the entry file. The type is optional.
 - Exactly one `export function handle(state, msg)` in the entry file, which follows the rules for function declarations. Its second parameter must have a type, which is the message type (section 2.8).
+- At most one `export function invariant(state)` in the entry file, which follows the rules for function declarations, takes exactly one parameter, and (when a return type is written) has the return type `boolean`.
 
 Imported `.ts` module files hold only relative `import` declarations, `type` / `export type` aliases, and `function` / `export function` declarations. Functions exist only at the top level.
 
@@ -87,7 +90,7 @@ Inside a function:
 
 ### 2.4 Types
 
-Type syntax is erased, with one exception: the message type is kept, and every message is tested against it (sections 2.8 and 3.7). No other type changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, literal types, the name of a declared or imported alias, `Map<K, V>` (outside the message type), unions, object types made of plain properties (a property may be optional), array types `T[]`, tuple types and parentheses.
+Type syntax is erased at runtime, with one exception: the message type (with phantom `__label` brands erased) is kept, and every message is tested against it (sections 2.8 and 3.7). Static crossing taint analysis in `tts prove` also reads phantom `__label` brands (section 10). No other type changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, literal types, the name of a declared or imported alias, `Map<K, V>` (outside the message type), unions, object types made of plain properties (a property may be optional), phantom label brand object types `{ readonly __label?: "<tag>" }` (where `<tag>` is a non-empty string literal) on the right-hand side of a phantom brand intersection `<T> & <Brand>` (where `<Brand>` is `{ readonly __label?: "<tag>" }` or an alias standing for one), array types `T[]`, tuple types and parentheses.
 
 ### 2.5 Names
 
@@ -125,7 +128,7 @@ A file is refused when:
 
 `tsc` refuses the second, third and fourth of these too.
 
-**The members of a union.** Parentheses are dropped, and each alias is replaced by the type it stands for. A member that is itself a union is replaced by its own members, in their place. An alias that the same union has already taken in adds nothing. What is left is a list of members, none of them a union. A type that is left with one member is that member, and is not a union.
+**The members of a union.** Parentheses and phantom `__label` brand intersections (`<T> & { readonly __label?: "<tag>" }`) are dropped (leaving `<T>`; a standalone `{ readonly __label?: "<tag>" }` outside the right-hand side of `&` is refused), and each alias is replaced by the type it stands for. A member that is itself a union is replaced by its own members, in their place. An alias that the same union has already taken in adds nothing. What is left is a list of members, none of them a union. A type that is left with one member is that member, and is not a union.
 
 **Apart.** A member that is `number`, `string`, `boolean`, `null`, `undefined` or a literal type is apart from every other member. For two members of the other kinds:
 
@@ -197,8 +200,9 @@ A call passes its arguments in order. A missing argument arrives as `undefined`,
 
 ### 3.4 A process
 
-- A process is made from a kind. Its first state is its own copy of the kind's `start`.
-- For each message that fits the message type (section 3.7) the engine calls `handle(state, msg)`. If the result is not an array, the process ends with `error`. Otherwise element 0 is the new state and element 1 is the reply, and a missing element is `undefined`.
+- A process is made from a kind. Its first state is its own copy of the kind's `start` (or of `state` when `spawn` supplies one). When the kind exports `invariant`, `spawn` first evaluates `invariant` on an isolated copy of that starting state; unless `invariant` returns `true`, `spawn` fails with `invariant_violated` (or `no_memory` if the cap or single-allocation limit is exceeded) and creates no process.
+- For each message that fits the message type (section 3.7) the engine calls `handle(state, msg)` (on an isolated working copy of `state` when the kind exports `invariant`). If the result is not an array, the process ends with `error`. Otherwise element 0 is the candidate new state and element 1 is the reply, and a missing element is `undefined`.
+- When the kind exports `invariant`, before keeping element 0 or encoding element 1, the engine calls `invariant` on an isolated copy of element 0. If `invariant` ends on its own (`error`, `stack`, `memory` or `unsupported`), the process ends for that reason (section 3.5). If `invariant` returns `true`, element 0 becomes the new state. If `invariant` returns any value other than `true`, the turn rolls back: the process keeps its pre-turn state (including all object, array and `Map` identities and cycles, unaffected by any in-place mutations made during `handle` or `invariant`), `handled` is not incremented, the process stays alive, and the `send` request gets `{"id":…,"error":"invariant_violated"}`.
 - A message is the JSON value sent to the process. JSON `null` arrives as `null`.
 - A process handles one message at a time, in the order they arrived.
 - Identity inside the state survives from one message to the next: two keys that held the same object still hold the same object, and a cycle stays a cycle.
@@ -332,7 +336,8 @@ Error codes, and the order in which a request is checked:
 | `unknown_op` | `op` is a string other than `spawn`, `send`, `stop`, `stats` and `snapshot`. |
 | `unknown_kind` | `spawn` names a kind that was not compiled. |
 | `name_taken` | `spawn` names a live process, or an ended process that has not been removed by `stop`. |
-| `no_memory` | `spawn` would pass the limit on names currently held (`--names`), or reserving its cap would make the sum of the caps of the live processes pass the total-memory limit, or the cap (or `--alloc`) cannot hold the starting state (`state` when given, or `kind`'s `start`). Nothing is created and the name stays free. |
+| `no_memory` | `spawn` would pass the limit on names currently held (`--names`), or reserving its cap would make the sum of the caps of the live processes pass the total-memory limit, or the cap (or `--alloc`) cannot hold the starting state (`state` when given, or `kind`'s `start`) or evaluate `invariant` on it. Nothing is created and the name stays free. |
+| `invariant_violated` | On `spawn`: the kind exports `invariant` and evaluating `invariant` on the starting state ended (`error`, `stack` or `unsupported`) or returned a value other than `true`; nothing is created and the name stays free. On `send`: the kind exports `invariant` and evaluating `invariant` on element 0 of `handle`'s result returned a value other than `true`; the process stays alive with its pre-turn state and `handled` unchanged. |
 | `unknown_name` | `send`, `stop`, `stats` or `snapshot` names a process that does not exist (never spawned, or already removed by `stop`). |
 | `ended` | `send` or `snapshot` names an ended process that has not been removed by `stop`. |
 | `busy` | `snapshot` names a live process whose state is not `idle` (a message is queued or a turn is in progress). |
@@ -347,7 +352,7 @@ The JSON depth of a line counts the outer object as 1 and adds 1 for each object
 - Replies may come in any order. A reader matches each reply to its request by `id`.
 - When a process ends on its own, the request it was handling gets `ended`, and then each request queued for it gets `ended`, in the order they arrived. When `stop` removes a live process, any request it was handling (whether checking, running or committing) and then each request queued in its mailbox get `ended` with `"reason":"stopped"`, in arrival order, and `stop` itself gets `{"id":…,"ok":true}`.
 - A message is tested when its process reaches it. A message that does not fit gets `bad_message`, and the process goes on to the next message with its state as it was.
-- After `handle` returns, the engine keeps the new state before it answers. A `bad_reply` or `too_large` reply therefore leaves the new state in place, and the next message sees it.
+- After `handle` returns (and `invariant`, when exported, returns `true`), the engine keeps the new state before it answers. A `bad_reply` or `too_large` reply therefore leaves the new state in place, and the next message sees it. When `invariant` returns a value other than `true`, the engine keeps the pre-turn state instead and answers `invariant_violated` without encoding the reply.
 - Each reply is written whole and flushed at once. A write may block, so a reader must keep reading.
 - At the end of input `tts` exits with status 0 at once and writes no partial line. Work still in flight is dropped. A reader that wants a reply keeps the input open until it has it.
 
@@ -361,7 +366,7 @@ With `name` the value is `{"state":"<state>","cap":<bytes>,"used":<bytes>,"queue
 
 - `state` is `idle` (nothing to do), `ready` (a message waits or a handler is paused), `running`, `committing` or `ended`.
 - `used` is the number of bytes of the cap in use now. For an idle process that is its state plus the process's own overhead.
-- `queued` is the number of messages waiting. `handled` is the number of messages answered with a reply. A message that got `bad_message` is not counted.
+- `queued` is the number of messages waiting. `handled` is the number of messages answered with a reply. A message that got `bad_message` or `invariant_violated` is not counted.
 
 The reference driver has no memory accounting and reports `cap`, `used` and `reserved` as `null`.
 
@@ -449,3 +454,25 @@ Programs are type-checked by the standard `tsc` from the npm package `typescript
 `--noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --erasableSyntaxOnly --allowImportingTsExtensions --types '' --target esnext --module nodenext`
 
 `tsc` refuses a project file together with file arguments, so `tts check` passes these settings as flags. Type-checking never changes what `tts run` does. The test of section 3.7 reads the message type from the program's text and needs no type checker.
+
+## 10. Simulation (`tts sim`) and formal verification (`tts prove`)
+
+### 10.1 `tts sim`
+
+`tts sim [--seeds=<start>..<end> | --seed=<n>] [--steps=<n>] <file.ts | manifest.json>` type-checks and compiles a standalone entry file or every process and pool program of a box manifest, then runs deterministic adversarial simulation schedules:
+
+- Defaults: `--seeds=1..100` (inclusive; `--seed=<n>` runs `<n>..<n>`), `--steps=25` turns per seed.
+- From each compiled `MessageType`, `tts sim` synthesizes valid messages covering union branches, boundary numbers, strings, optional keys, arrays and tuples, interleaved with ~15% malformed messages testing `bad_message` isolation, and (when given a manifest) host envelopes and faulted capability outcomes (`box`, `http`, `listen`, `timer`, `peer`).
+- Every seed runs under preemptive `--fuel` slices and compares its final `snapshot` state (when JSON-serializable) and replies against unpreempted execution.
+- If any turn ends the process (`error`, `stack`, `memory`, `unsupported`), diverges across fuel slices, or answers `invariant_violated`, `tts sim` prints the failing seed (`--seed=<n>`), step index, offending input JSON and fault/violation details on standard error and exits with status 1. When all seeds pass, it prints one summary line on standard output and exits with status 0.
+
+### 10.2 `tts prove`
+
+`tts prove [--unwind=<k>] [--timeout=<ms>] [--cert=<file.md>] <file.ts | manifest.json>` performs static crossing taint verification and SMT-based formal verification using Z3 (`TTS_Z3` when set, otherwise `z3` on `PATH` or `~/.verus/verus-x86-linux/z3`):
+
+1. **Crossing taint and tenant label flow.** Values typed with `& { readonly __label?: "<tag>" }` carry static label `<tag>` across locals, object properties, arrays, `Map` entries, string concatenations, template literals and function calls. A function whose parameter type carries `<tag>` and whose declared return type omits `<tag>` acts as an explicit sanitizer/declassifier recorded in the certificate. Outbound crossings (`reply` in standalone mode, or `reply`/`stop`, `ask`, `http` and `peer` under a manifest) refuse any value carrying a label `<tag>` not listed in the target's `allowLabels` (or `replyLabels` for `reply`/`stop` on the process/pool).
+2. **Verification conditions.** With loop unrolling bound `--unwind=<k>` (default `16`, solver timeout `--timeout=<ms>` default `10000`), `tts prove` encodes the compiled bytecode and `MessageType` into SMT-LIB2 and checks:
+   - `init_invariant` (when `invariant` is exported): `invariant(start) === true` without runtime fault.
+   - `handle_no_panic`: for every state satisfying the declared `State` shape (and `invariant(state) === true` when exported) and every message fitting `MessageType`, `handle(state, msg)` never ends with `error` or `unsupported`, and satisfies the loop unwinding bound `k`.
+   - `inductive_invariant` (when `invariant` is exported): whenever `handle(state, msg)` returns `[nextState, reply]`, `invariant(nextState) === true` without runtime fault.
+3. **Counterexamples and certificates.** When Z3 finds a counterexample (`sat`), `tts prove` extracts concrete JSON `(state, msg)` (confirming it against the VM when materializable) and reports it with `<file>:<line>:<col>`, exiting with status 1 (loop bounds or solver timeouts that leave an obligation unproved also exit with status 1). When `--cert=<file.md>` is given, `tts prove` writes a deterministic Markdown proof and capability certificate recording SHA-256 digests, capability grants, taint/sanitizer audits and Z3 obligation verdicts.

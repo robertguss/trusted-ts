@@ -4,7 +4,7 @@ use std::fmt::{self, Debug, Write};
 use oxc_ast::ast::{
     BindingPattern, Expression, FormalParameter, Function, NumericLiteral, ObjectPropertyKind,
     PropertyKey, PropertyKind, TSLiteral, TSSignature, TSTupleElement, TSType, TSTypeAnnotation,
-    TSTypeName,
+    TSTypeLiteral, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
@@ -314,6 +314,56 @@ fn annotation_at(
     })
 }
 
+pub fn label_brand<'a>(literal: &'a TSTypeLiteral<'a>) -> Allowed<Option<&'a str>> {
+    if let [TSSignature::TSPropertySignature(property)] = literal.members.as_slice()
+        && !property.computed
+        && property.readonly
+        && matches!(&property.key, PropertyKey::StaticIdentifier(id) if id.name == "__label")
+    {
+        if !property.optional {
+            return refuse(
+                property.span,
+                "a __label brand must write readonly __label?: \"<tag>\"",
+            );
+        }
+        let Some(annotation) = &property.type_annotation else {
+            return refuse(
+                property.span,
+                "a __label brand must write readonly __label?: \"<tag>\"",
+            );
+        };
+        let mut inner = &annotation.type_annotation;
+        while let TSType::TSParenthesizedType(paren) = inner {
+            inner = &paren.type_annotation;
+        }
+        if let TSType::TSLiteralType(lit) = inner
+            && let TSLiteral::StringLiteral(tag) = &lit.literal
+            && let Some(text) = tag.value.as_str()
+            && !text.is_empty()
+        {
+            return Ok(Some(text));
+        }
+        return refuse(
+            property.span,
+            "a __label brand must hold one non-empty string literal",
+        );
+    }
+    Ok(None)
+}
+
+pub fn alias_type(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
+    let mut inner = ty;
+    while let TSType::TSParenthesizedType(paren) = inner {
+        inner = &paren.type_annotation;
+    }
+    if let TSType::TSTypeLiteral(literal) = inner
+        && label_brand(literal)?.is_some()
+    {
+        return Ok(());
+    }
+    type_of(ty, aliases)
+}
+
 pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
     type_at(ty, aliases, 0)
 }
@@ -372,7 +422,33 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
             .types
             .iter()
             .try_for_each(|member| type_at(member, aliases, depth + 1)),
+        TSType::TSIntersectionType(inter) => {
+            if inter.types.len() < 2 {
+                return refuse(inter.span, "only __label brand intersections are allowed");
+            }
+            type_at(&inter.types[0], aliases, depth + 1)?;
+            for rhs in &inter.types[1..] {
+                let mut target = rhs;
+                while let TSType::TSParenthesizedType(paren) = target {
+                    target = &paren.type_annotation;
+                }
+                match target {
+                    TSType::TSTypeLiteral(literal) if label_brand(literal)?.is_some() => {}
+                    TSType::TSTypeReference(reference)
+                        if reference.type_arguments.is_none()
+                            && matches!(
+                                &reference.type_name,
+                                TSTypeName::IdentifierReference(name) if aliases.contains(name.name.as_str())
+                            ) => {}
+                    _ => return refuse(rhs.span(), "only __label brand intersections are allowed"),
+                }
+            }
+            Ok(())
+        }
         TSType::TSTypeLiteral(literal) => {
+            if label_brand(literal)?.is_some() {
+                return refuse(literal.span, "a __label brand must intersect a base type");
+            }
             literal.members.iter().try_for_each(|member| match member {
                 TSSignature::TSPropertySignature(property)
                     if !property.computed

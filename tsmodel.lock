@@ -9,7 +9,7 @@
     "src/bin/tts-box/host.rs#Host::expire": "34719427bee9",
     "src/bin/tts-box/host.rs#Host::kill": "21895bb45cbd",
     "src/bin/tts-box/host.rs#Host::peer_call": "59235459d8d5",
-    "src/bin/tts-box/host.rs#Host::replied": "318b2f0f6f36",
+    "src/bin/tts-box/host.rs#Host::replied": "cf9484300fd4",
     "src/bin/tts-box/host.rs#Host::restart_boxes": "5fe26972e90b",
     "src/bin/tts-box/host.rs#Host::serve": "f06d64ff8b6c",
     "src/bin/tts-box/host.rs#Host::stop_actor": "40a496d8a94d",
@@ -30,9 +30,9 @@
     "src/bin/tts-box/wal.rs#WalStore::record_turn": "74a0d8e53f9b",
     "src/bin/tts-box/wal.rs#WalStore::save_snapshot": "694f3caba16b",
     "src/runtime/mod.rs#Runtime::send": "ffe4f069dfc6",
-    "src/runtime/mod.rs#Runtime::spawn": "7eedb97877c6",
-    "src/runtime/mod.rs#Runtime::stop": "1066da4b17d6",
+    "src/runtime/mod.rs#Runtime::spawn": "67f271a34537",
+    "src/runtime/mod.rs#Runtime::stop": "7038b24df723",
     "src/runtime/mod.rs#serve": "9487e95b0eba",
-    "src/runtime/sched.rs#Process::advance": "d89f6523d919"
+    "src/runtime/sched.rs#Process::advance": "f89209676495"
   }
 }

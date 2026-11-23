@@ -966,15 +966,15 @@ impl Host {
                 .get("error")
                 .and_then(Json::text)
                 .unwrap_or("peer_ended");
-            let peer_err = if err_code == "no_memory" {
-                "no_memory"
-            } else {
-                "peer_ended"
+            let (caller_detail, peer_err) = match err_code {
+                "no_memory" => (r#""error":"no_memory""#, "no_memory"),
+                "invariant_violated" => (r#""error":"invariant_violated""#, "invariant_violated"),
+                _ => (r#""error":"no_memory""#, "peer_ended"),
             };
             let frames = self.router.take_frames_of_actor(actor);
             self.router.reclaim_pool_actor(actor);
             for frame in frames {
-                self.propagate_frame_failure(frame, r#""error":"no_memory""#, peer_err);
+                self.propagate_frame_failure(frame, caller_detail, peer_err);
             }
         }
     }
@@ -1146,7 +1146,12 @@ impl Host {
                 .get("at")
                 .map_or(String::new(), |at| format!(r#","at":{}"#, at.raw));
             let detail = format!(r#""error":{}{reason}{at}"#, error.raw);
-            return self.fail_frame_detail(frame_id, &detail, "peer_ended");
+            let peer_err = if err_text == Some("invariant_violated") {
+                "invariant_violated"
+            } else {
+                "peer_ended"
+            };
+            return self.fail_frame_detail(frame_id, &detail, peer_err);
         }
         match json.get("reply").map_or(&[][..], Json::entries) {
             [(key, value)] if key == "reply" => {

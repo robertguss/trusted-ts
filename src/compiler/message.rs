@@ -99,6 +99,9 @@ fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
 fn object_props<'a>(
     literal: &'a TSTypeLiteral<'a>,
 ) -> Allowed<Vec<(&'a str, bool, &'a TSType<'a>)>> {
+    if allow::label_brand(literal)?.is_some() {
+        return refuse(literal.span, "a __label brand must intersect a base type");
+    }
     let mut props = Vec::with_capacity(literal.members.len());
     for member in &literal.members {
         let TSSignature::TSPropertySignature(property) = member else {
@@ -107,6 +110,12 @@ fn object_props<'a>(
                 "only plain properties are allowed in an object type",
             );
         };
+        if property.computed || property.readonly {
+            return refuse(
+                property.span,
+                "only plain properties are allowed in an object type",
+            );
+        }
         let PropertyKey::StaticIdentifier(id) = &property.key else {
             return refuse(
                 property.span,
@@ -169,6 +178,9 @@ impl<'a> Builder<'a, '_, '_> {
         loop {
             match ty {
                 TSType::TSParenthesizedType(inner) => ty = &inner.type_annotation,
+                TSType::TSIntersectionType(inter) if !inter.types.is_empty() => {
+                    ty = &inter.types[0];
+                }
                 TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
                     if let TSTypeName::IdentifierReference(id) = &reference.type_name {
                         let name = id.name.as_str();
@@ -211,6 +223,15 @@ impl<'a> Builder<'a, '_, '_> {
                     self.flatten(mod_id, member, seen, path, out, depth + 1)?;
                 }
                 Ok(())
+            }
+            TSType::TSIntersectionType(inter) => {
+                if inter.types.len() < 2 {
+                    return refuse(inter.span, "only __label brand intersections are allowed");
+                }
+                for rhs in &inter.types[1..] {
+                    verify_brand_rhs(mod_id, rhs, self.aliases, path, depth + 1)?;
+                }
+                self.flatten(mod_id, &inter.types[0], seen, path, out, depth + 1)
             }
             TSType::TSTypeReference(reference) => {
                 if reference.type_arguments.is_some() {
@@ -456,5 +477,195 @@ impl<'a> Builder<'a, '_, '_> {
         }
         self.types[id as usize] = Type::Union(members.into_boxed_slice());
         Ok(id)
+    }
+}
+
+pub fn verify_brand_rhs<'a>(
+    mut mod_id: usize,
+    mut ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    path: &mut Vec<(usize, &'a str)>,
+    depth: usize,
+) -> Allowed<&'a str> {
+    if depth > allow::MAX_NESTING {
+        return allow::too_deep(ty.span().start as usize);
+    }
+    let mut local_path = Vec::new();
+    loop {
+        match ty {
+            TSType::TSParenthesizedType(paren) => ty = &paren.type_annotation,
+            TSType::TSTypeLiteral(literal) => {
+                return allow::label_brand(literal)?.ok_or_else(|| {
+                    allow::refuse::<()>(
+                        literal.span,
+                        "only __label brand intersections are allowed",
+                    )
+                    .unwrap_err()
+                });
+            }
+            TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
+                let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+                    return refuse(
+                        reference.span,
+                        "only __label brand intersections are allowed",
+                    );
+                };
+                let name = id.name.as_str();
+                let Some(entry) = aliases[mod_id].get(name) else {
+                    return refuse(id.span, format!("the type {name} is not a declared alias"));
+                };
+                let AliasEntry::Defined {
+                    module: next_mod,
+                    ty: target,
+                } = *entry
+                else {
+                    return refuse(id.span, format!("the type {name} is declared twice"));
+                };
+                let key = (next_mod, name);
+                if path.contains(&key) || local_path.contains(&key) {
+                    return refuse(reference.span, format!("the type {name} stands for itself"));
+                }
+                local_path.push(key);
+                mod_id = next_mod;
+                ty = target;
+            }
+            other => return refuse(other.span(), "only __label brand intersections are allowed"),
+        }
+    }
+}
+
+pub fn is_boolean_annotation<'a>(
+    mut mod_id: usize,
+    mut ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+) -> bool {
+    let mut seen = HashSet::new();
+    loop {
+        match ty {
+            TSType::TSParenthesizedType(paren) => ty = &paren.type_annotation,
+            TSType::TSBooleanKeyword(_) => return true,
+            TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
+                let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+                    return false;
+                };
+                let name = id.name.as_str();
+                if !seen.insert((mod_id, name)) {
+                    return false;
+                }
+                let Some(AliasEntry::Defined {
+                    module: next_mod,
+                    ty: target,
+                }) = aliases[mod_id].get(name)
+                else {
+                    return false;
+                };
+                mod_id = *next_mod;
+                ty = target;
+            }
+            _ => return false,
+        }
+    }
+}
+
+pub fn check_type_brands<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    allow_bare_brand: bool,
+    depth: usize,
+) -> Allowed<()> {
+    if depth > allow::MAX_NESTING {
+        return allow::too_deep(ty.span().start as usize);
+    }
+    match ty {
+        TSType::TSParenthesizedType(paren) => check_type_brands(
+            mod_id,
+            &paren.type_annotation,
+            aliases,
+            allow_bare_brand,
+            depth + 1,
+        ),
+        TSType::TSLiteralType(_)
+        | TSType::TSNumberKeyword(_)
+        | TSType::TSStringKeyword(_)
+        | TSType::TSBooleanKeyword(_)
+        | TSType::TSNullKeyword(_)
+        | TSType::TSUndefinedKeyword(_) => Ok(()),
+        TSType::TSTypeReference(reference) => {
+            if let Some(args) = &reference.type_arguments {
+                for param in &args.params {
+                    check_type_brands(mod_id, param, aliases, false, depth + 1)?;
+                }
+            } else if let TSTypeName::IdentifierReference(id) = &reference.type_name
+                && !allow_bare_brand
+            {
+                let mut cur_mod = mod_id;
+                let mut cur_name = id.name.as_str();
+                let mut seen = HashSet::new();
+                while seen.insert((cur_mod, cur_name))
+                    && let Some(AliasEntry::Defined {
+                        module: next_mod,
+                        ty: target,
+                    }) = aliases[cur_mod].get(cur_name)
+                {
+                    let mut inner = *target;
+                    while let TSType::TSParenthesizedType(p) = inner {
+                        inner = &p.type_annotation;
+                    }
+                    if let TSType::TSTypeLiteral(lit) = inner
+                        && allow::label_brand(lit)?.is_some()
+                    {
+                        return refuse(
+                            reference.span,
+                            "a __label brand must intersect a base type",
+                        );
+                    }
+                    if let TSType::TSTypeReference(next_ref) = inner
+                        && next_ref.type_arguments.is_none()
+                        && let TSTypeName::IdentifierReference(next_id) = &next_ref.type_name
+                    {
+                        cur_mod = *next_mod;
+                        cur_name = next_id.name.as_str();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            Ok(())
+        }
+        TSType::TSUnionType(union) => union
+            .types
+            .iter()
+            .try_for_each(|m| check_type_brands(mod_id, m, aliases, false, depth + 1)),
+        TSType::TSIntersectionType(inter) => {
+            check_type_brands(mod_id, &inter.types[0], aliases, false, depth + 1)?;
+            for rhs in &inter.types[1..] {
+                verify_brand_rhs(mod_id, rhs, aliases, &mut Vec::new(), depth + 1)?;
+            }
+            Ok(())
+        }
+        TSType::TSArrayType(arr) => {
+            check_type_brands(mod_id, &arr.element_type, aliases, false, depth + 1)
+        }
+        TSType::TSTupleType(tuple) => tuple.element_types.iter().try_for_each(|el| {
+            check_type_brands(mod_id, el.to_ts_type(), aliases, false, depth + 1)
+        }),
+        TSType::TSTypeLiteral(lit) => {
+            if allow::label_brand(lit)?.is_some() {
+                if allow_bare_brand {
+                    return Ok(());
+                }
+                return refuse(lit.span, "a __label brand must intersect a base type");
+            }
+            for member in &lit.members {
+                if let TSSignature::TSPropertySignature(prop) = member
+                    && let Some(ann) = &prop.type_annotation
+                {
+                    check_type_brands(mod_id, &ann.type_annotation, aliases, false, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }

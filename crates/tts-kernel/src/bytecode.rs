@@ -117,6 +117,7 @@ pub fn bound(function: &Function) -> usize {
 pub struct Program {
     pub functions: Vec<Function>,
     pub handle: u32,
+    pub invariant: Option<u32>,
     pub start: Image,
     pub message: MessageType,
     pub numbers: Vec<f64>,
@@ -222,6 +223,9 @@ impl Program {
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn verify_stack_safety(&self) -> bool {
         (self.handle as usize) < self.functions.len()
+            && self.invariant.is_none_or(|inv| {
+                (inv as usize) < self.functions.len() && self.functions[inv as usize].params == 1
+            })
             && self.functions.iter().all(|f| self.verify_function_stack(f))
     }
 }

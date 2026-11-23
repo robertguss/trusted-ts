@@ -173,7 +173,7 @@ fn translate_modules_with_err<'a>(
         for imp in &module.imports {
             if imp.local == "undefined"
                 || imp.local == "start"
-                || (module.is_entry && imp.local == "handle")
+                || (module.is_entry && (imp.local == "handle" || imp.local == "invariant"))
             {
                 return Err(fail(
                     m_idx,
@@ -278,16 +278,17 @@ fn translate_modules_with_err<'a>(
             if let Some((function, exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
                 let index = context.program.functions.len() as u32;
+                let entry_export = name == "handle" || name == "invariant";
                 let bad_name = name == "undefined"
                     || name == "start"
-                    || (module.is_entry && exported != (name == "handle"));
+                    || (module.is_entry && exported != entry_export);
                 if bad_name {
                     return Err(fail(
                         m_idx,
                         Refused {
                             at: function.span.start,
                             what: format!(
-                                "a function may not be named {name} here; only handle is exported"
+                                "a function may not be named {name} here; only handle and invariant may be exported"
                             ),
                         },
                         raw_out,
@@ -307,12 +308,56 @@ fn translate_modules_with_err<'a>(
                         raw_out,
                     ));
                 }
+                for param in &function.params.items {
+                    if let Some(ann) = &param.type_annotation {
+                        message::check_type_brands(
+                            m_idx,
+                            &ann.type_annotation,
+                            &alias_maps,
+                            false,
+                            0,
+                        )
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    }
+                }
+                if let Some(ret) = &function.return_type {
+                    message::check_type_brands(m_idx, &ret.type_annotation, &alias_maps, false, 0)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                }
+                if module.is_entry && exported && name == "invariant" {
+                    if function.params.items.len() != 1 {
+                        return Err(fail(
+                            m_idx,
+                            Refused {
+                                at: function.params.span.start,
+                                what: "invariant must take exactly one parameter".to_string(),
+                            },
+                            raw_out,
+                        ));
+                    }
+                    if let Some(ret) = &function.return_type
+                        && !message::is_boolean_annotation(m_idx, &ret.type_annotation, &alias_maps)
+                    {
+                        return Err(fail(
+                            m_idx,
+                            Refused {
+                                at: ret.span.start,
+                                what: "invariant must have return type boolean".to_string(),
+                            },
+                            raw_out,
+                        ));
+                    }
+                }
                 let compiled =
                     emit::function(&mut context, function).map_err(|r| fail(m_idx, r, raw_out))?;
                 context.program.functions.push(compiled);
                 if module.is_entry && exported {
-                    context.program.handle = index;
-                    handle = Some(function);
+                    if name == "handle" {
+                        context.program.handle = index;
+                        handle = Some(function);
+                    } else {
+                        context.program.invariant = Some(index);
+                    }
                 }
                 continue;
             }
@@ -320,7 +365,9 @@ fn translate_modules_with_err<'a>(
                 && alias.type_parameters.is_none()
                 && !alias.declare
             {
-                allow::type_of(&alias.type_annotation, &context.aliases)
+                allow::alias_type(&alias.type_annotation, &context.aliases)
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                message::check_type_brands(m_idx, &alias.type_annotation, &alias_maps, true, 0)
                     .map_err(|r| fail(m_idx, r, raw_out))?;
                 continue;
             }
@@ -410,7 +457,7 @@ fn starting_state<'a>(
     }
     refuse(
         declaration.span(),
-        "only `const start = <constant data>` and `function handle` may be exported",
+        "only `const start = <constant data>`, `function handle` and `function invariant` may be exported",
     )
 }
 
