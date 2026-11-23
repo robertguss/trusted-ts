@@ -1,0 +1,32 @@
+{
+  "flags": ["--cap=1048576"],
+  "processes": [
+    {
+      "name": "desk",
+      "program": "desk.ts",
+      "peers": ["board:*"],
+      "timer": true
+    }
+  ],
+  "pools": [
+    {
+      "name": "board",
+      "program": "board.ts",
+      "cap": 262144,
+      "allowLabels": ["internal"]
+    }
+  ],
+  "listen": [
+    {
+      "name": "http",
+      "bind": "127.0.0.1:8787",
+      "to": "desk"
+    }
+  ],
+  "boxes": [],
+  "limits": {
+    "deadline": 5000,
+    "waiting": 64,
+    "snapshotEvery": 50
+  }
+}
