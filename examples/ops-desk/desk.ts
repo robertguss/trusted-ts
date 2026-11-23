@@ -1,10 +1,10 @@
 import {
-  extractField,
+  clampSeverity,
   isValidSlug,
-  parseSmallSeverity,
   slaMsForSeverity,
   type BoardCmd,
   type BoardReply,
+  type CreateTaskBody,
   type InternalNote,
   type TicketStatus,
 } from "./lib/triage.ts";
@@ -42,7 +42,7 @@ type In =
       method: string;
       path: string;
       headers: [string, string][];
-      body: string;
+      body: CreateTaskBody | null;
     }
   | { from: "peer"; tag: number; ok: BoardReply }
   | { from: "peer"; tag: number; error: string }
@@ -90,6 +90,10 @@ export const start: State = {
 
 export function invariant(state: State): boolean {
   return (
+    Number.isInteger(state.totalRequests) &&
+    Number.isInteger(state.routedPeers) &&
+    Number.isInteger(state.slaTimersFired) &&
+    Number.isInteger(state.nextTag) &&
     state.totalRequests >= 0 &&
     state.routedPeers >= 0 &&
     state.slaTimersFired >= 0 &&
@@ -116,24 +120,21 @@ function takePending(state: State, tag: number): Pending | null {
   return found;
 }
 
-function asPeerEnvelope(m: {
-  from: "peer";
-  tag: number;
-  ok?: BoardReply;
-  error?: string;
-}): { ok?: BoardReply; error?: string } {
-  return m;
-}
-
-function asTimerEnvelope(m: { from: "timer"; tag: number; error?: string }): { error?: string } {
-  return m;
-}
-
 function respondFor(channel: PendingKind, status: number, body: CallerReply): Out {
   if (channel === "listen") {
     return { reply: { status, json: body } };
   }
   return { reply: body };
+}
+
+function buildCreateCmd(
+  title: string,
+  severity: number,
+  note: InternalNote | undefined,
+): BoardCmd {
+  return note !== undefined
+    ? { op: "create", title, severity, note }
+    : { op: "create", title, severity };
 }
 
 function routeToBoard(
@@ -163,7 +164,7 @@ function handleListen(
   state: State,
   method: string,
   path: string,
-  body: string,
+  body: CreateTaskBody | null,
 ): [State, Out] {
   if (method === "GET" && path === "/health") {
     return [
@@ -190,18 +191,25 @@ function handleListen(
       return routeToBoard(state, "listen", project, "list", { op: "list" });
     }
     if (method === "POST" && suffix === "/tasks") {
-      const title = extractField(body, "title");
-      const severity = parseSmallSeverity(extractField(body, "severity"));
-      return routeToBoard(state, "listen", project, "create", {
-        op: "create",
-        title,
-        severity,
-      });
+      if (body === null) {
+        return [state, { reply: { status: 400, json: { ok: false, error: "missing_body" } } }];
+      }
+      const severity = clampSeverity(body.severity ?? 2);
+      return routeToBoard(
+        state,
+        "listen",
+        project,
+        "create",
+        buildCreateCmd(body.title, severity, body.note),
+      );
     }
   }
   return [state, { reply: { status: 404, json: { ok: false, error: "not_found" } } }];
 }
 
+/**
+ * Triage incident and project tasks across MCP and HTTP, routing per-project tickets to isolated board actors and scheduling SLA timers.
+ */
 export function handle(state: State, msg: In): [State, Out] {
   if (msg.from === "caller") {
     if (state.totalRequests + 1 > 1000000000) {
@@ -210,41 +218,14 @@ export function handle(state: State, msg: In): [State, Out] {
     state.totalRequests += 1;
     const cmd = msg.msg;
     switch (cmd.op) {
-      case "create": {
-        if (!isValidSlug(cmd.project)) {
-          return [state, { reply: { ok: false, error: "invalid_project_slug" } }];
-        }
-        if (state.pending.length >= 8) {
-          return [state, { reply: { ok: false, error: "desk_busy" } }];
-        }
-        if (state.routedPeers + 1 > state.totalRequests || state.nextTag + 1 > 1000000001) {
-          return [state, { reply: { ok: false, error: "counter_limit" } }];
-        }
-        const tag = state.nextTag;
-        state.nextTag += 1;
-        state.routedPeers += 1;
-        state.pending.push({
-          tag,
-          channel: "caller",
-          project: cmd.project,
-          action: "create",
-          severity: 0,
-        });
-        const boardCmd: BoardCmd =
-          cmd.note !== undefined
-            ? {
-                op: "create",
-                title: cmd.title,
-                severity: cmd.severity,
-                note: cmd.note,
-              }
-            : {
-                op: "create",
-                title: cmd.title,
-                severity: cmd.severity,
-              };
-        return [state, { peer: { to: `board:${cmd.project}`, msg: boardCmd, tag } }];
-      }
+      case "create":
+        return routeToBoard(
+          state,
+          "caller",
+          cmd.project,
+          "create",
+          buildCreateCmd(cmd.title, cmd.severity, cmd.note),
+        );
       case "advance":
         return routeToBoard(state, "caller", cmd.project, "advance", {
           op: "advance",
@@ -300,24 +281,19 @@ export function handle(state: State, msg: In): [State, Out] {
     const entry = takePending(state, msg.tag);
     const channel: PendingKind = entry !== null ? entry.channel : "caller";
     const project = entry !== null ? entry.project : "unknown";
-    const peerEnv = asPeerEnvelope(msg);
-    if (peerEnv.error !== undefined) {
-      return [state, respondFor(channel, 502, { ok: false, error: peerEnv.error, project })];
+    if ("error" in msg) {
+      return [state, respondFor(channel, 502, { ok: false, error: msg.error, project })];
     }
-    if (peerEnv.ok === undefined) {
-      return [state, respondFor(channel, 502, { ok: false, error: "missing_peer_ok", project })];
-    }
-    const status = peerEnv.ok.ok ? 200 : 400;
-    return [state, respondFor(channel, status, { ok: peerEnv.ok.ok, project, board: peerEnv.ok })];
+    const status = msg.ok.ok ? 200 : 400;
+    return [state, respondFor(channel, status, { ok: msg.ok.ok, project, board: msg.ok })];
   }
 
   // msg.from === "timer"
   const entry = takePending(state, msg.tag);
   const channel: PendingKind = entry !== null ? entry.channel : "caller";
   const project = entry !== null ? entry.project : "unknown";
-  const timerEnv = asTimerEnvelope(msg);
-  if (timerEnv.error !== undefined) {
-    return [state, respondFor(channel, 500, { ok: false, error: timerEnv.error, project })];
+  if ("error" in msg) {
+    return [state, respondFor(channel, 500, { ok: false, error: msg.error, project })];
   }
   if (state.slaTimersFired + 1 <= state.totalRequests) {
     state.slaTimersFired += 1;

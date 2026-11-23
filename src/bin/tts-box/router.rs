@@ -285,6 +285,10 @@ impl Router {
         self.frames.get(&id)
     }
 
+    pub fn open_frames(&self) -> usize {
+        self.frames.len()
+    }
+
     pub fn take_frame(&mut self, id: FrameId) -> Option<Frame> {
         let frame = self.frames.remove(&id)?;
         if matches!(frame.origin, Origin::Peer { .. }) && self.actors[frame.actor].open_peers > 0 {

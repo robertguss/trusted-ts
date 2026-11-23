@@ -528,10 +528,10 @@ export function handle(state: State, msg: In) {
         "{resp_wf}"
     );
 
-    // 4. Error responses: 400 malformed / Transfer-Encoding, 413 oversized, 502 bad actor reply, 504 slowloris, 503 waiting cap!
+    // 4. Error responses: 400 malformed / unsupported Transfer-Encoding, 413 oversized, 502 bad actor reply, 504 slowloris, 503 waiting cap!
     let resp_400 = raw_http(
         &web_addr,
-        b"POST /json HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"POST /json HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n",
     );
     assert!(
         resp_400.starts_with("HTTP/1.1 400 Bad Request\r\n"),

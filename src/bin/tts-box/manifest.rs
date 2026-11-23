@@ -49,9 +49,16 @@ pub enum PeerGrant {
     Pool(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ListenParse {
+    Text,
+    Json,
+}
+
 pub struct Process {
     pub name: String,
     pub program: PathBuf,
+    pub description: Option<String>,
     pub boxes: Vec<usize>,
     pub http: Vec<usize>,
     pub peers: Vec<PeerGrant>,
@@ -80,6 +87,7 @@ pub struct Listener {
     pub name: String,
     pub bind: SocketAddr,
     pub to: usize,
+    pub parse: ListenParse,
 }
 
 pub struct Boxed {
@@ -472,6 +480,30 @@ fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, Str
     }
 }
 
+fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<String>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    let desc = text(val, &format!("process {name} description"))?;
+    if desc.is_empty() || desc.len() > 512 {
+        return Err(format!(
+            "process {name}: description must be 1 to 512 UTF-8 bytes"
+        ));
+    }
+    Ok(Some(desc))
+}
+
+fn parse_listen_mode(val: Option<&Json>, name: &str) -> Result<ListenParse, String> {
+    match val {
+        None => Ok(ListenParse::Text),
+        Some(v) => match v.text() {
+            Some("text") => Ok(ListenParse::Text),
+            Some("json") => Ok(ListenParse::Json),
+            _ => Err(format!("listen {name}: parse must be \"text\" or \"json\"")),
+        },
+    }
+}
+
 #[allow(dead_code)]
 pub fn read(file: &Path) -> Result<Manifest, String> {
     read_with_db(file, None)
@@ -613,6 +645,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             "a process",
             &["name", "program"],
             &[
+                "description",
                 "boxes",
                 "http",
                 "peers",
@@ -624,6 +657,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         let name = text(found.get("name").unwrap(), "a process's name")?;
         valid_actor_name(&name, "process")?;
         let program = real(&base.join(text(found.get("program").unwrap(), "program")?))?;
+        let description = parse_process_description(found.get("description"), &name)?;
         let mut held = Vec::new();
         if let Some(boxes_list) = found.get("boxes") {
             for wanted in texts(boxes_list, "a process's boxes")? {
@@ -666,6 +700,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         processes.push(Process {
             name,
             program,
+            description,
             boxes: held,
             http: granted_http,
             peers: Vec::new(),
@@ -753,7 +788,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let mut listen = Vec::new();
     if let Some(listen_json) = json.get("listen") {
         for found in list(listen_json, "listen")? {
-            let found = object(found, "a listen entry", &["name", "bind", "to"], &[])?;
+            let found = object(found, "a listen entry", &["name", "bind", "to"], &["parse"])?;
             let name = text(found.get("name").unwrap(), "a listen entry's name")?;
             if name.is_empty() {
                 return Err("a listen entry's name must not be empty".to_string());
@@ -767,7 +802,13 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 .iter()
                 .position(|p| p.name == to_name)
                 .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
-            listen.push(Listener { name, bind, to });
+            let parse = parse_listen_mode(found.get("parse"), &name)?;
+            listen.push(Listener {
+                name,
+                bind,
+                to,
+                parse,
+            });
         }
     }
     unique(listen.iter().map(|l| &l.name), "listen entries")?;
@@ -828,4 +869,52 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         bound,
         descriptors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListenParse, parse_listen_mode, parse_process_description};
+    use crate::json::{DEPTH, Json};
+
+    #[test]
+    fn validates_process_description_and_listen_parse_modes() {
+        assert_eq!(parse_process_description(None, "p").unwrap(), None);
+        let max_desc = "x".repeat(512);
+        let max_raw = format!(r#""{max_desc}""#);
+        let max_json = Json::parse(&max_raw, DEPTH).unwrap();
+        assert_eq!(
+            parse_process_description(Some(&max_json), "p")
+                .unwrap()
+                .as_deref(),
+            Some(max_desc.as_str())
+        );
+
+        let over_raw = format!(r#""{}""#, "x".repeat(513));
+        for bad_raw in [r#""""#, "42", "null", "true", over_raw.as_str()] {
+            let j = Json::parse(bad_raw, DEPTH).unwrap();
+            assert!(
+                parse_process_description(Some(&j), "p").is_err(),
+                "expected refusal for description {bad_raw}"
+            );
+        }
+
+        assert_eq!(parse_listen_mode(None, "web").unwrap(), ListenParse::Text);
+        let t_json = Json::parse(r#""text""#, DEPTH).unwrap();
+        let j_json = Json::parse(r#""json""#, DEPTH).unwrap();
+        assert_eq!(
+            parse_listen_mode(Some(&t_json), "web").unwrap(),
+            ListenParse::Text
+        );
+        assert_eq!(
+            parse_listen_mode(Some(&j_json), "web").unwrap(),
+            ListenParse::Json
+        );
+        for bad_parse in [r#""xml""#, r#""""#, "123", "true"] {
+            let j = Json::parse(bad_parse, DEPTH).unwrap();
+            assert!(
+                parse_listen_mode(Some(&j), "web").is_err(),
+                "expected refusal for parse {bad_parse}"
+            );
+        }
+    }
 }
