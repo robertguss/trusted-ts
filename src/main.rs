@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::exit;
 
 use tts::compiler::{compile_file, typecheck_files};
+use tts::prove;
 use tts::runtime::{Config, Kind, serve};
 use tts::sim;
 use tts_kernel::bytecode::Program;
@@ -82,9 +83,10 @@ fn main() {
         }
         Some("check") if arguments.len() > 1 => i32::from(!check(&arguments[1..])),
         Some("sim") => sim::cli(&arguments[1..]),
+        Some("prove") => prove::cli(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts sim [flags] <file.ts | manifest.json> | tts --version"
+                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts --version"
             );
             2
         }

@@ -134,6 +134,22 @@ impl Image {
         let at = object.index() + 2 + 2 * index;
         (self.words[at], Value::from_bits(self.words[at + 1]))
     }
+
+    pub fn map_entries(&self, map: Value) -> Vec<(Value, Value)> {
+        let at = map.index();
+        let size = high(self.words[at]);
+        if size == 0 {
+            return Vec::new();
+        }
+        let entries_buf = low(self.words[at + 1]);
+        let mut out = Vec::with_capacity(size);
+        for idx in 0..size {
+            let k = Value::from_bits(self.words[entries_buf + 1 + 2 * idx]);
+            let v = Value::from_bits(self.words[entries_buf + 2 + 2 * idx]);
+            out.push((k, v));
+        }
+        out
+    }
 }
 
 impl Region {

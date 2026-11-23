@@ -2,6 +2,7 @@ mod allow;
 mod bundle;
 mod emit;
 pub mod message;
+pub mod meta;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -94,6 +95,16 @@ pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
     translate_modules(&modules, names)
 }
 
+pub fn compile_file_with_meta(
+    path: &Path,
+    names: &mut Names,
+) -> Result<(Program, meta::ProgramMeta), String> {
+    let allocator = Allocator::default();
+    let modules = load_graph(path, &allocator)?;
+    let mut ignored = None;
+    translate_modules_full(&modules, names, &mut ignored, true).map(|(p, m)| (p, m.unwrap()))
+}
+
 fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
     allow::nesting(source)?;
     let allocator = Allocator::default();
@@ -151,7 +162,7 @@ fn top_type_alias<'a>(
 
 fn translate_modules<'a>(modules: &'a [Module<'a>], names: &mut Names) -> Result<Program, String> {
     let mut ignored = None;
-    translate_modules_with_err(modules, names, &mut ignored)
+    translate_modules_full(modules, names, &mut ignored, false).map(|(p, _)| p)
 }
 
 fn translate_modules_with_err<'a>(
@@ -159,6 +170,15 @@ fn translate_modules_with_err<'a>(
     names: &mut Names,
     raw_out: &mut Option<Refused>,
 ) -> Result<Program, String> {
+    translate_modules_full(modules, names, raw_out, false).map(|(p, _)| p)
+}
+
+fn translate_modules_full<'a>(
+    modules: &'a [Module<'a>],
+    names: &mut Names,
+    raw_out: &mut Option<Refused>,
+    want_meta: bool,
+) -> Result<(Program, Option<meta::ProgramMeta>), String> {
     let fail = |mod_idx: usize, r: Refused, raw: &mut Option<Refused>| -> String {
         let msg = format_refused(
             &modules[mod_idx].shown,
@@ -465,7 +485,16 @@ fn translate_modules_with_err<'a>(
                     .map_err(|r| fail(entry_idx, r, raw_out))?;
             debug_assert!(context.program.verify_stack_safety());
             debug_assert!(context.program.message.is_well_formed());
-            Ok(context.program)
+            let built_meta = want_meta.then(|| {
+                meta::extract_meta(
+                    modules,
+                    &alias_maps,
+                    &local_fns,
+                    context.program.handle,
+                    context.names,
+                )
+            });
+            Ok((context.program, built_meta))
         }
         (false, _) => Err(fail(
             entry_idx,

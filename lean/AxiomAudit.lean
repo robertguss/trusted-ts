@@ -18,3 +18,6 @@ import TtsProofs
 #print axioms TtsProofs.Preemption.copier_scan_preemption_equiv
 #print axioms TtsProofs.Preemption.full_turn_preemption_equiv
 #print axioms TtsProofs.Preemption.guarded_turn_preemption_equiv
+#print axioms TtsProofs.Verify.rollback_preserves_invariant
+#print axioms TtsProofs.Verify.inductive_vc_sound
+#print axioms TtsProofs.Verify.taint_crossing_noninterference

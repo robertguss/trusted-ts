@@ -62,6 +62,8 @@ jobs:
       - run: cargo build --release
       - run: target/release/tts-box status
       - run: target/release/tts check corpus/*.ts
+      - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
+      - run: target/release/tts prove --cert=/tmp/escrow-cert.md corpus/verified_escrow.ts
       - run: node contract/smoke/run.mjs "target/release/tts run"
       - run: node contract/compare.mjs corpus "target/release/tts run"
       - run: cargo build

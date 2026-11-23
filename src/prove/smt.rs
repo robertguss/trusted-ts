@@ -1,0 +1,430 @@
+//! Z3 4.16.0 SMT-LIB2 solver discovery, IEEE-754/String prelude, and model parser (`contract.md` §10.2).
+
+use std::collections::HashMap;
+use std::env;
+use std::fmt::Write;
+use std::io::Write as IoWrite;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const SMT_PRELUDE: &str = r#"(set-logic ALL)
+(set-option :produce-models true)
+(declare-datatypes ((SymNum 0)) (((mk-num (nkind Int) (nval Real)))))
+(define-fun num-finite ((r Real)) SymNum (mk-num 0 r))
+(define-fun num-nan () SymNum (mk-num 2 0.0))
+(define-fun num-pinf () SymNum (mk-num 1 0.0))
+(define-fun num-ninf () SymNum (mk-num (- 1) 0.0))
+(define-fun num-truthy ((a SymNum)) Bool
+  (and (not (= (nkind a) 2))
+       (or (not (= (nkind a) 0)) (not (= (nval a) 0.0)))))
+(define-fun num-neg ((a SymNum)) SymNum
+  (ite (= (nkind a) 2) num-nan
+  (ite (= (nkind a) 1) num-ninf
+  (ite (= (nkind a) (- 1)) num-pinf
+       (mk-num 0 (- (nval a)))))))
+(define-fun num-add ((a SymNum) (b SymNum)) SymNum
+  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
+  (ite (or (and (= (nkind a) 1) (= (nkind b) (- 1)))
+           (and (= (nkind a) (- 1)) (= (nkind b) 1))) num-nan
+  (ite (or (= (nkind a) 1) (= (nkind b) 1)) num-pinf
+  (ite (or (= (nkind a) (- 1)) (= (nkind b) (- 1))) num-ninf
+       (mk-num 0 (+ (nval a) (nval b))))))))
+(define-fun num-sub ((a SymNum) (b SymNum)) SymNum
+  (num-add a (num-neg b)))
+(define-fun num-sign ((a SymNum)) Int
+  (ite (= (nkind a) 1) 1
+  (ite (= (nkind a) (- 1)) (- 1)
+  (ite (> (nval a) 0.0) 1
+  (ite (< (nval a) 0.0) (- 1) 0)))))
+(define-fun num-mul ((a SymNum) (b SymNum)) SymNum
+  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
+  (ite (or (and (not (= (nkind a) 0)) (= (nkind b) 0) (= (nval b) 0.0))
+           (and (not (= (nkind b) 0)) (= (nkind a) 0) (= (nval a) 0.0))) num-nan
+  (ite (or (not (= (nkind a) 0)) (not (= (nkind b) 0)))
+       (ite (= (num-sign a) (num-sign b)) num-pinf num-ninf)
+       (mk-num 0 (* (nval a) (nval b)))))))
+(define-fun num-div ((a SymNum) (b SymNum)) SymNum
+  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
+  (ite (and (not (= (nkind a) 0)) (not (= (nkind b) 0))) num-nan
+  (ite (not (= (nkind a) 0))
+       (ite (>= (num-sign b) 0) a (num-neg a))
+  (ite (not (= (nkind b) 0)) (mk-num 0 0.0)
+  (ite (= (nval b) 0.0)
+       (ite (= (nval a) 0.0) num-nan
+       (ite (> (nval a) 0.0) num-pinf num-ninf))
+       (mk-num 0 (/ (nval a) (nval b)))))))))
+(define-fun num-eq ((a SymNum) (b SymNum)) Bool
+  (and (not (= (nkind a) 2))
+       (not (= (nkind b) 2))
+       (= (nkind a) (nkind b))
+       (or (not (= (nkind a) 0)) (= (nval a) (nval b)))))
+(define-fun num-lt ((a SymNum) (b SymNum)) Bool
+  (and (not (= (nkind a) 2))
+       (not (= (nkind b) 2))
+       (or (and (= (nkind a) (- 1)) (not (= (nkind b) (- 1))))
+           (and (= (nkind b) 1) (not (= (nkind a) 1)))
+           (and (= (nkind a) 0) (= (nkind b) 0) (< (nval a) (nval b))))))
+(define-fun num-le ((a SymNum) (b SymNum)) Bool
+  (or (num-lt a b) (num-eq a b)))
+(define-fun num-gt ((a SymNum) (b SymNum)) Bool
+  (num-lt b a))
+(define-fun num-ge ((a SymNum) (b SymNum)) Bool
+  (num-le b a))
+(define-fun is-valid-index ((a SymNum)) Bool
+  (and (= (nkind a) 0)
+       (>= (nval a) 0.0)
+       (<= (nval a) 4294967294.0)
+       (is_int (nval a))))
+(define-fun num-is-int ((a SymNum)) Bool
+  (and (= (nkind a) 0) (is_int (nval a))))
+(define-fun num-rem1 ((a SymNum)) SymNum
+  (ite (not (= (nkind a) 0)) num-nan
+  (ite (is_int (nval a)) (num-finite 0.0)
+  (ite (>= (nval a) 0.0)
+       (mk-num 0 (- (nval a) (to_real (to_int (nval a)))))
+       (mk-num 0 (- (to_real (to_int (- (nval a)))) (- (nval a))))))))
+"#;
+
+pub fn find_z3() -> Result<(PathBuf, String), String> {
+    if let Some(explicit) = env::var_os("TTS_Z3").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        let ver = probe_z3(&p)
+            .ok_or_else(|| format!("TTS_Z3={} could not be executed as Z3", p.display()))?;
+        return Ok((p, ver));
+    }
+    if let Some(path_env) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_env) {
+            let candidate = dir.join("z3");
+            if candidate.is_file()
+                && let Some(ver) = probe_z3(&candidate)
+            {
+                return Ok((candidate, ver));
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let verus_z3 = Path::new(&home).join(".verus/verus-x86-linux/z3");
+        if verus_z3.is_file()
+            && let Some(ver) = probe_z3(&verus_z3)
+        {
+            return Ok((verus_z3, ver));
+        }
+    }
+    Err(
+        "z3 solver not found (set TTS_Z3, add z3 to PATH, or install ~/.verus/verus-x86-linux/z3)"
+            .to_string(),
+    )
+}
+
+fn probe_z3(bin: &Path) -> Option<String> {
+    let out = Command::new(bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn smt_real_literal(n: f64) -> String {
+    if n.is_nan() {
+        return "num-nan".to_string();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_positive() {
+            "num-pinf".to_string()
+        } else {
+            "num-ninf".to_string()
+        };
+    }
+    if n == 0.0 {
+        return "(num-finite 0.0)".to_string();
+    }
+    let abs = n.abs();
+    if abs.fract() == 0.0 && abs <= 9_007_199_254_740_992.0 {
+        let whole = abs as u64;
+        if n < 0.0 {
+            return format!("(num-finite (- {whole}.0))");
+        }
+        return format!("(num-finite {whole}.0)");
+    }
+    // Exact decimal rational conversion for finite floats:
+    let mut b = ryu_js::Buffer::new();
+    let s = b.format(abs);
+    let rational = decimal_to_smt_real(s);
+    if n < 0.0 {
+        format!("(num-finite (- {rational}))")
+    } else {
+        format!("(num-finite {rational})")
+    }
+}
+
+fn decimal_to_smt_real(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let (mant, exp_val): (&str, i32) = match lower.split_once('e') {
+        Some((m, e)) => (m, e.parse().unwrap_or(0)),
+        None => (lower.as_str(), 0),
+    };
+    let (int_part, frac_part) = match mant.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mant, ""),
+    };
+    let digits = format!("{int_part}{frac_part}");
+    let digits_trimmed = digits.trim_start_matches('0');
+    if digits_trimmed.is_empty() {
+        return "0.0".to_string();
+    }
+    let total_exp = exp_val - (frac_part.len() as i32);
+    if total_exp == 0 {
+        format!("{digits_trimmed}.0")
+    } else if total_exp > 0 {
+        let zeros = "0".repeat(total_exp as usize);
+        format!("{digits_trimmed}{zeros}.0")
+    } else {
+        let den_zeros = "0".repeat((-total_exp) as usize);
+        format!("(/ {digits_trimmed}.0 1{den_zeros}.0)")
+    }
+}
+
+pub fn smt_string_literal(units: &[u16]) -> String {
+    let mut out = String::from("\"");
+    for ch in char::decode_utf16(units.iter().copied()) {
+        match ch {
+            Ok('"') => out.push_str("\"\""),
+            Ok(c) if (' '..='~').contains(&c) && c != '\\' => out.push(c),
+            Ok(c) => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            Err(surr) => {
+                let _ = write!(out, "\\u{{{:x}}}", surr.unpaired_surrogate());
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Clone, Debug)]
+pub enum SmtVal {
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Str(String),
+}
+
+pub enum CheckResult {
+    Unsat,
+    Sat(HashMap<String, SmtVal>),
+    Unknown(String),
+}
+
+pub fn run_z3_query(
+    z3_bin: &Path,
+    timeout_ms: u64,
+    declarations_and_asserts: &str,
+    model_vars: &[String],
+) -> Result<CheckResult, String> {
+    let timeout_arg = format!("-T:{}", timeout_ms.div_ceil(1000).max(1));
+    let mut script =
+        String::with_capacity(SMT_PRELUDE.len() + declarations_and_asserts.len() + 256);
+    script.push_str(SMT_PRELUDE);
+    script.push_str(declarations_and_asserts);
+    script.push_str("\n(check-sat)\n");
+    if !model_vars.is_empty() {
+        script.push_str("(get-value (");
+        for (i, v) in model_vars.iter().enumerate() {
+            if i > 0 {
+                script.push(' ');
+            }
+            script.push_str(v);
+        }
+        script.push_str("))\n");
+    }
+
+    let mut child = Command::new(z3_bin)
+        .args(["-in", "-smt2", &timeout_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch z3: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for z3: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("(error"));
+    let Some(first) = lines.next() else {
+        return Ok(CheckResult::Unknown("empty z3 output".to_string()));
+    };
+    match first {
+        "unsat" => Ok(CheckResult::Unsat),
+        "sat" => {
+            let rest: String = lines.collect::<Vec<_>>().join(" ");
+            let model = parse_get_value(&rest);
+            Ok(CheckResult::Sat(model))
+        }
+        other => Ok(CheckResult::Unknown(other.to_string())),
+    }
+}
+
+#[derive(Debug)]
+enum Sexp {
+    Atom(String),
+    Str(String),
+    List(Vec<Sexp>),
+}
+
+fn parse_sexp(input: &str) -> Vec<Sexp> {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    let mut out = Vec::new();
+    while let Some(s) = parse_one(bytes, &mut pos) {
+        out.push(s);
+    }
+    out
+}
+
+fn parse_one(bytes: &[u8], pos: &mut usize) -> Option<Sexp> {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+    if *pos >= bytes.len() {
+        return None;
+    }
+    match bytes[*pos] {
+        b'(' => {
+            *pos += 1;
+            let mut items = Vec::new();
+            loop {
+                while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                    *pos += 1;
+                }
+                if *pos >= bytes.len() {
+                    break;
+                }
+                if bytes[*pos] == b')' {
+                    *pos += 1;
+                    break;
+                }
+                if let Some(child) = parse_one(bytes, pos) {
+                    items.push(child);
+                } else {
+                    break;
+                }
+            }
+            Some(Sexp::List(items))
+        }
+        b'"' => {
+            *pos += 1;
+            let mut s = String::new();
+            while *pos < bytes.len() {
+                if bytes[*pos] == b'"' {
+                    if bytes.get(*pos + 1) == Some(&b'"') {
+                        s.push('"');
+                        *pos += 2;
+                        continue;
+                    }
+                    *pos += 1;
+                    break;
+                }
+                if bytes[*pos] == b'\\'
+                    && bytes.get(*pos + 1) == Some(&b'u')
+                    && bytes.get(*pos + 2) == Some(&b'{')
+                    && let Some(end_brace) = bytes[*pos + 3..].iter().position(|&c| c == b'}')
+                {
+                    let hex =
+                        std::str::from_utf8(&bytes[*pos + 3..*pos + 3 + end_brace]).unwrap_or("0");
+                    if let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        s.push(ch);
+                    }
+                    *pos += 4 + end_brace;
+                    continue;
+                }
+                let ch = std::str::from_utf8(&bytes[*pos..])
+                    .ok()
+                    .and_then(|r| r.chars().next())
+                    .unwrap_or('?');
+                s.push(ch);
+                *pos += ch.len_utf8();
+            }
+            Some(Sexp::Str(s))
+        }
+        _ => {
+            let start = *pos;
+            while *pos < bytes.len()
+                && !bytes[*pos].is_ascii_whitespace()
+                && bytes[*pos] != b'('
+                && bytes[*pos] != b')'
+            {
+                *pos += 1;
+            }
+            let atom = String::from_utf8_lossy(&bytes[start..*pos]).into_owned();
+            Some(Sexp::Atom(atom))
+        }
+    }
+}
+
+fn eval_sexp_val(s: &Sexp) -> Option<SmtVal> {
+    match s {
+        Sexp::Str(st) => Some(SmtVal::Str(st.clone())),
+        Sexp::Atom(a) => {
+            if a == "true" {
+                return Some(SmtVal::Bool(true));
+            }
+            if a == "false" {
+                return Some(SmtVal::Bool(false));
+            }
+            if !a.contains('.')
+                && let Ok(i) = a.parse::<i64>()
+            {
+                return Some(SmtVal::Int(i));
+            }
+            a.parse::<f64>().ok().map(SmtVal::Real)
+        }
+        Sexp::List(items) => match items.as_slice() {
+            [Sexp::Atom(op), arg] if op == "-" => match eval_sexp_val(arg)? {
+                SmtVal::Int(i) => Some(SmtVal::Int(-i)),
+                SmtVal::Real(r) => Some(SmtVal::Real(-r)),
+                _ => None,
+            },
+            [Sexp::Atom(op), num, den] if op == "/" => {
+                let n = match eval_sexp_val(num)? {
+                    SmtVal::Int(i) => i as f64,
+                    SmtVal::Real(r) => r,
+                    _ => return None,
+                };
+                let d = match eval_sexp_val(den)? {
+                    SmtVal::Int(i) => i as f64,
+                    SmtVal::Real(r) => r,
+                    _ => return None,
+                };
+                Some(SmtVal::Real(n / d))
+            }
+            _ => None,
+        },
+    }
+}
+
+fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
+    let mut map = HashMap::new();
+    for top in parse_sexp(raw) {
+        if let Sexp::List(pairs) = top {
+            for pair in pairs {
+                if let Sexp::List(kv) = pair
+                    && let [Sexp::Atom(var), val_sexp] = kv.as_slice()
+                    && let Some(v) = eval_sexp_val(val_sexp)
+                {
+                    map.insert(var.clone(), v);
+                }
+            }
+        }
+    }
+    map
+}
