@@ -1,0 +1,682 @@
+//! Caller line protocol, MCP JSON-RPC 2.0 server, WAL turn commit, and `poll` event loop (`contract/boxes.md` §6, §7).
+
+use std::io::{Write, stdout};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::process::exit;
+use std::time::Instant;
+
+use super::super::http::HttpResult;
+use super::super::json::{Json, Kind, clipped, quoted};
+use super::super::listen::{self, InboundRequest};
+use super::super::peer::{Lines, read};
+use super::super::router::{ActorId, ActorState, FrameId, Origin};
+use super::{EngineOp, Host, Mode};
+
+const CALLER: usize = 0;
+const ENGINE: usize = 1;
+const HTTP_WAKE: usize = 3;
+const OUTPUT: usize = 4;
+const ERROR: usize = 5;
+const EACH: usize = 3;
+const REAP: i32 = 5;
+
+fn say(line: &str) {
+    let mut out = stdout().lock();
+    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+        exit(1);
+    }
+}
+
+fn mcp_error(rpc_id: &str, code: i32, message: &str) {
+    say(&format!(
+        r#"{{"jsonrpc":"2.0","id":{rpc_id},"error":{{"code":{code},"message":{}}}}}"#,
+        quoted(message)
+    ));
+}
+
+fn watch(fd: Option<&OwnedFd>, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd: fd.map_or(-1, AsRawFd::as_raw_fd),
+        events: if fd.is_some() { events } else { 0 },
+        revents: 0,
+    }
+}
+
+fn body(json: &Json) -> Option<String> {
+    let text = |key: &str| json.get(key).map(|part| part.text().map(|_| part.raw));
+    match (json.get("reply"), text("error"), text("text")) {
+        (Some(reply), None, _) => Some(format!(r#""ok":{}"#, reply.raw)),
+        (None, Some(Some(code)), None) => Some(format!(r#""error":"box_error","code":{code}"#)),
+        (None, Some(Some(code)), Some(Some(text))) => Some(format!(
+            r#""error":"box_error","code":{code},"text":{text}"#
+        )),
+        _ => None,
+    }
+}
+
+fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
+    let text = std::str::from_utf8(line.as_deref()?).ok()?;
+    Json::parse(text, depth)
+}
+
+impl Host {
+    pub(super) fn emit_reply(&mut self, caller: u64, value_raw: &str) {
+        match &mut self.mode {
+            Mode::Line => say(&format!(r#"{{"id":{caller},"reply":{value_raw}}}"#)),
+            Mode::Serve => {}
+            Mode::Mcp { calls, .. } => {
+                if let Some(rpc_id) = calls.remove(&caller) {
+                    let text = quoted(value_raw);
+                    say(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{text}}}],"isError":false}}}}"#
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_error_detail(&mut self, caller: u64, error_fields: &str) {
+        match &mut self.mode {
+            Mode::Line => say(&format!(r#"{{"id":{caller},{error_fields}}}"#)),
+            Mode::Serve => {}
+            Mode::Mcp { calls, .. } => {
+                if let Some(rpc_id) = calls.remove(&caller) {
+                    let payload = format!("{{{error_fields}}}");
+                    let text = quoted(&payload);
+                    say(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{text}}}],"isError":true}}}}"#
+                    ));
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, caller: u64, code: &str) {
+        self.emit_error_detail(caller, &format!(r#""error":"{code}""#));
+    }
+
+    fn finish(&mut self, status: i32) -> ! {
+        let boxes = self.boxes.iter_mut().filter_map(|held| held.child.as_mut());
+        for child in boxes.chain([&mut self.engine]) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        exit(status);
+    }
+
+    fn gone(&mut self) -> ! {
+        for caller in self.router.caller_ids() {
+            self.fail(caller, "engine_gone");
+        }
+        for conn_id in self.router.listen_conn_ids() {
+            self.listen.respond_status(conn_id, 502);
+        }
+        self.finish(1);
+    }
+
+    fn log_durability_conform(&mut self, envelope_str: &str) {
+        let Some(dlog) = self.durability_conform.as_mut() else {
+            return;
+        };
+        let Some(env_json) = Json::parse(envelope_str, self.manifest.depth) else {
+            return;
+        };
+        match env_json.get("from").and_then(Json::text) {
+            Some("caller") => {
+                if let Some(wf) = env_json
+                    .get("msg")
+                    .and_then(|m| m.get("wf"))
+                    .and_then(Json::text)
+                {
+                    dlog.write(&format!(
+                        r#"{{"instance":"Host","key":"startWorkflow","from":"Caller","payload":{{"wf":{}}}}}"#,
+                        quoted(wf)
+                    ));
+                }
+            }
+            Some("http") => {
+                if let Some(wf) = env_json.get("tag").and_then(Json::text) {
+                    let epoch = dlog.epoch;
+                    dlog.write(&format!(
+                        r#"{{"instance":"Host","key":"stepOutcome","from":"External","payload":{{"wf":{},"step":"http","epoch":{epoch}}}}}"#,
+                        quoted(wf)
+                    ));
+                }
+            }
+            Some("box") => {
+                if let Some(wf) = env_json.get("tag").and_then(Json::text) {
+                    let epoch = dlog.epoch;
+                    dlog.write(&format!(
+                        r#"{{"instance":"Host","key":"stepOutcome","from":"External","payload":{{"wf":{},"step":"box","epoch":{epoch}}}}}"#,
+                        quoted(wf)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_wal_turn(
+        &mut self,
+        frame_id: FrameId,
+        actor_id: ActorId,
+        envelope: &str,
+        effect_kind: &str,
+        effect_json: &str,
+    ) {
+        let Some(wf_id) = self.router.frame(frame_id).map(|f| f.workflow_id) else {
+            return;
+        };
+        if self.wal.is_none() {
+            return;
+        }
+        let actor_name = self.router.actors[actor_id].name.clone();
+        let (kind_name, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
+        let seq = match self.wal.as_mut().unwrap().record_turn(
+            wf_id,
+            &actor_name,
+            &kind_name,
+            cap,
+            envelope,
+            effect_kind,
+            effect_json,
+        ) {
+            Ok(seq) => seq,
+            Err(err) => {
+                eprintln!("tts-box: {err}");
+                self.finish(1);
+            }
+        };
+        let should_snap = matches!(effect_kind, "reply")
+            && !self.router.actor_has_other_frames(actor_id, frame_id)
+            && self
+                .wal
+                .as_ref()
+                .unwrap()
+                .should_snapshot(&actor_name, self.manifest.snapshot_every);
+        if should_snap {
+            let snap_line = format!(
+                r#"{{"id":{},"op":"snapshot","name":{}}}"#,
+                self.next,
+                quoted(&actor_name)
+            );
+            self.chains.insert(
+                self.next,
+                EngineOp::Snapshot {
+                    process: actor_name,
+                    kind: kind_name,
+                    cap,
+                    seq,
+                },
+            );
+            self.next += 1;
+            self.input.push(&snap_line);
+        }
+    }
+
+    fn replied(&mut self, line: Option<Vec<u8>>) {
+        let json = parsed(&line, self.manifest.depth);
+        let id = json.as_ref().and_then(|json| json.get("id")?.whole());
+        let (Some(json), Some(op)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
+            self.gone();
+        };
+        let (frame_id, envelope, crossing) = match op {
+            EngineOp::StopActor => return,
+            EngineOp::SpawnPool { actor } => return self.spawned_pool(actor, &json),
+            EngineOp::Snapshot {
+                process,
+                kind,
+                cap,
+                seq,
+            } => {
+                if let (Some(wal), Some(state_val)) = (self.wal.as_mut(), json.get("state"))
+                    && let Err(err) = wal.save_snapshot(&process, seq, &kind, cap, state_val.raw)
+                {
+                    eprintln!("tts-box: {err}");
+                    self.finish(1);
+                }
+                return;
+            }
+            EngineOp::Send {
+                frame,
+                envelope,
+                crossing,
+            } => (frame, envelope, crossing),
+        };
+        let Some(actor_id) = self.router.frame(frame_id).map(|f| f.actor) else {
+            return;
+        };
+        if let Some(error) = json.get("error") {
+            let err_text = error.text();
+            if err_text == Some("bad_message") {
+                if let Some((source, tag)) = crossing {
+                    if source == "peer_call" {
+                        if let Some(child) = self.router.take_frame(frame_id)
+                            && let Origin::Peer { parent, tag: ptag } = child.origin
+                        {
+                            self.peer_answer(parent, &ptag, r#""error":"bad_call""#);
+                        }
+                        return;
+                    }
+                    return self.crossing_answer(
+                        source,
+                        frame_id,
+                        &tag,
+                        r#""error":"bad_answer""#,
+                        false,
+                    );
+                }
+                if envelope.starts_with(r#"{"from":"listen","#)
+                    && listen::is_body_bad_message(&json)
+                    && let Some(Origin::Listen { conn_id }) =
+                        self.router.frame(frame_id).map(|f| &f.origin).cloned()
+                    && self.listen.is_json_conn(conn_id)
+                {
+                    let _ = self.router.take_frame(frame_id);
+                    self.listen.respond_status(conn_id, 400);
+                    return;
+                }
+            }
+            if err_text == Some("ended") {
+                let ended_reason = json.get("reason").and_then(Json::text).unwrap_or("error");
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "ended", ended_reason);
+                self.router.actors[actor_id].state = ActorState::Ended;
+                self.timers.cancel_actor(actor_id);
+            }
+            let reason = json.get("reason");
+            let reason = reason.map_or(String::new(), |reason| {
+                format!(r#","reason":{}"#, reason.raw)
+            });
+            let at = json
+                .get("at")
+                .map_or(String::new(), |at| format!(r#","at":{}"#, at.raw));
+            let detail = format!(r#""error":{}{reason}{at}"#, error.raw);
+            let peer_err = if err_text == Some("invariant_violated") {
+                "invariant_violated"
+            } else {
+                "peer_ended"
+            };
+            return self.fail_frame_detail(frame_id, &detail, peer_err);
+        }
+        match json.get("reply").map_or(&[][..], Json::entries) {
+            [(key, value)] if key == "reply" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "reply", value.raw);
+                self.log_durability_conform(&envelope);
+                self.complete_frame(frame_id, value.raw);
+            }
+            [(key, value)] if key == "stop" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "stop", value.raw);
+                self.log_durability_conform(&envelope);
+                self.complete_frame(frame_id, value.raw);
+                self.stop_actor(actor_id);
+            }
+            [(key, value)] if key == "ask" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "ask", value.raw);
+                self.log_durability_conform(&envelope);
+                self.ask(frame_id, value);
+            }
+            [(key, value)] if key == "peer" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "peer", value.raw);
+                self.log_durability_conform(&envelope);
+                self.peer_call(frame_id, value);
+            }
+            [(key, value)] if key == "http" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "http", value.raw);
+                self.log_durability_conform(&envelope);
+                self.http_call(frame_id, value);
+            }
+            [(key, value)] if key == "timer" => {
+                self.commit_wal_turn(frame_id, actor_id, &envelope, "timer", value.raw);
+                self.log_durability_conform(&envelope);
+                self.timer_call(frame_id, value);
+            }
+            _ => self.fail_frame(frame_id, "bad_return"),
+        }
+    }
+
+    fn answered(&mut self, index: usize, line: Option<Vec<u8>>) {
+        let depth = self.manifest.depth;
+        let shallow = line.as_deref().and_then(|line| clipped(line, depth));
+        let deep = shallow.is_some();
+        let line = shallow.or(line);
+        let json = parsed(&line, depth);
+        let large = || r#""error":"too_large""#.to_string();
+        let body = json.as_ref().and_then(body);
+        let body = body.map(|body| if deep { large() } else { body });
+        let asked = json.as_ref().and_then(|json| json.get("id")?.whole());
+        let open = &mut self.boxes[index].open;
+        match (body, asked.and_then(|id| open.remove(&id))) {
+            (Some(body), Some(ask)) => {
+                if let (Some(log), Some(ct)) = (self.conform.as_mut(), ask.conform_tag.as_deref()) {
+                    log.write(&format!(
+                        r#"{{"instance":"Host","key":"boxOk","from":"Box","payload":{{"tag":"{ct}"}}}}"#
+                    ));
+                }
+                self.answer(ask.frame, &ask.tag, &body, !deep);
+            }
+            (_, ask) => {
+                open.extend(asked.zip(ask));
+                self.kill(index);
+            }
+        }
+    }
+
+    fn alloc_workflow(&mut self) -> u64 {
+        if let Some(wal) = self.wal.as_mut() {
+            wal.alloc_workflow()
+        } else {
+            let id = self.next;
+            self.next += 1;
+            id
+        }
+    }
+
+    fn dispatch_listen(&mut self, req: InboundRequest) {
+        let actor_id = req.to_process;
+        if matches!(
+            self.router.actors[actor_id].state,
+            ActorState::Stopped | ActorState::Ended
+        ) {
+            return self.listen.respond_status(req.conn_id, 502);
+        }
+        let wf_id = self.alloc_workflow();
+        let frame = self.router.open_listen_frame(req.conn_id, actor_id, wf_id);
+        self.deliver(frame, &req.envelope);
+    }
+
+    fn dispatch_caller(&mut self, caller: u64, to: &str, msg_raw: &str) {
+        let Some(actor_id) = self.router.lookup_static(to) else {
+            return self.fail(caller, "unknown_name");
+        };
+        if matches!(self.router.actors[actor_id].state, ActorState::Stopped) {
+            return self.emit_error_detail(caller, r#""error":"ended","reason":"stopped""#);
+        }
+        let wf_id = self.alloc_workflow();
+        let frame = self.router.open_caller_frame(caller, actor_id, wf_id);
+        let envelope = format!(r#"{{"from":"caller","msg":{msg_raw}}}"#);
+        self.deliver(frame, &envelope);
+    }
+
+    fn asked(&mut self, line: Option<Vec<u8>>) {
+        if matches!(self.mode, Mode::Mcp { .. }) {
+            return self.mcp_asked(line);
+        }
+        if line.is_none() {
+            return say(r#"{"id":null,"error":"too_large"}"#);
+        }
+        let json = parsed(&line, self.manifest.depth);
+        let id = json.as_ref().and_then(|json| json.get("id")?.whole());
+        let (Some(json), Some(caller)) = (json, id) else {
+            return say(r#"{"id":null,"error":"bad_request"}"#);
+        };
+        let Some(op) = json.get("op").and_then(Json::text) else {
+            return self.fail(caller, "bad_request");
+        };
+        if op != "send" {
+            return self.fail(caller, "unknown_op");
+        }
+        let (Some(to), Some(message)) = (json.get("to").and_then(Json::text), json.get("msg"))
+        else {
+            return self.fail(caller, "bad_request");
+        };
+        self.dispatch_caller(caller, to, message.raw);
+    }
+
+    fn mcp_asked(&mut self, line: Option<Vec<u8>>) {
+        let Some(json) = parsed(&line, self.manifest.depth) else {
+            return mcp_error("null", -32700, "Parse error");
+        };
+        if !matches!(json.kind, Kind::Object(_)) {
+            return mcp_error("null", -32600, "Invalid Request");
+        }
+        let rpc_id = match json.get("id") {
+            None => None,
+            Some(v) if matches!(v.kind, Kind::Number(_) | Kind::String(_) | Kind::Null) => {
+                Some(v.raw)
+            }
+            Some(_) => return mcp_error("null", -32600, "Invalid Request"),
+        };
+        let valid_rpc = json.get("jsonrpc").and_then(Json::text) == Some("2.0");
+        let method = json.get("method").and_then(Json::text);
+        let (true, Some(method)) = (valid_rpc, method) else {
+            return mcp_error(rpc_id.unwrap_or("null"), -32600, "Invalid Request");
+        };
+        let Some(rpc_id) = rpc_id else {
+            return;
+        };
+        match method {
+            "initialize" => {
+                let wanted = json
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Json::text);
+                let version = match wanted {
+                    Some("2024-11-05") => "2024-11-05",
+                    Some("2025-03-26") => "2025-03-26",
+                    _ => "2024-11-05",
+                };
+                let commit = env!("TTS_COMMIT");
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"protocolVersion":"{version}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"tts-box","version":"{commit}"}}}}}}"#
+                ));
+            }
+            "ping" => say(&format!(
+                r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{}}}}"#
+            )),
+            "tools/list" => {
+                let Mode::Mcp { tools_json, .. } = &self.mode else {
+                    return;
+                };
+                say(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"tools":{tools_json}}}}}"#
+                ));
+            }
+            "tools/call" => {
+                let Some(params) = json
+                    .get("params")
+                    .filter(|p| matches!(p.kind, Kind::Object(_)))
+                else {
+                    return mcp_error(rpc_id, -32602, "Invalid params");
+                };
+                let Some(name) = params.get("name").and_then(Json::text) else {
+                    return mcp_error(rpc_id, -32602, "Invalid params");
+                };
+                if self.router.lookup_static(name).is_none() {
+                    return mcp_error(rpc_id, -32602, "Unknown tool");
+                }
+                let args_raw = params.get("arguments").map_or("{}", |args| args.raw);
+                let caller = match &mut self.mode {
+                    Mode::Mcp {
+                        calls, next_caller, ..
+                    } => {
+                        let id_num = *next_caller;
+                        *next_caller += 1;
+                        calls.insert(id_num, rpc_id.to_string());
+                        id_num
+                    }
+                    Mode::Line | Mode::Serve => unreachable!(),
+                };
+                self.dispatch_caller(caller, name, args_raw);
+            }
+            _ => mcp_error(rpc_id, -32601, "Method not found"),
+        }
+    }
+
+    fn check_stop(&mut self, drain_until: &mut Option<Instant>) {
+        let stops = listen::stop_count();
+        if stops == 0 {
+            return;
+        }
+        if stops >= 2 || !matches!(self.mode, Mode::Serve) {
+            self.finish(0);
+        }
+        let now = Instant::now();
+        let deadline = *drain_until.get_or_insert_with(|| {
+            self.listen.stop_accepting();
+            now + self.manifest.deadline
+        });
+        if (self.listen.active_conns() == 0 && self.router.open_frames() == 0) || now >= deadline {
+            self.finish(0);
+        }
+    }
+
+    pub(super) fn serve(&mut self, mut caller: Option<Lines>) -> ! {
+        listen::install_signal_handlers(self.http_tx.as_raw_fd());
+        let mut drain_until: Option<Instant> = None;
+        let mut scratch = vec![0; 4096];
+        loop {
+            self.check_stop(&mut drain_until);
+            if !self.input.flush() {
+                self.gone();
+            }
+            for index in 0..self.boxes.len() {
+                if self.boxes[index]
+                    .input
+                    .as_mut()
+                    .is_some_and(|input| !input.flush())
+                {
+                    self.kill(index);
+                }
+            }
+            let room = self.input.pending() < 4 * self.manifest.line;
+            let caller_fd = caller.as_ref().filter(|_| room).map(|c| &c.fd);
+            let mut fds = vec![
+                watch(caller_fd, libc::POLLIN),
+                watch(Some(&self.output.fd), libc::POLLIN),
+                watch(
+                    (self.input.pending() > 0).then_some(&self.input.fd),
+                    libc::POLLOUT,
+                ),
+                watch(Some(&self.http_rx), libc::POLLIN),
+            ];
+            for held in &self.boxes {
+                fds.push(watch(
+                    held.output.as_ref().map(|output| &output.fd),
+                    libc::POLLIN,
+                ));
+                fds.push(watch(held.error.as_ref(), libc::POLLIN));
+                let input = held
+                    .input
+                    .as_ref()
+                    .filter(|input| input.pending() > 0)
+                    .map(|input| &input.fd);
+                fds.push(watch(input, libc::POLLOUT));
+            }
+            let listen_base = fds.len();
+            self.listen.push_pollfds(&mut fds);
+
+            let now = Instant::now();
+            let box_deadlines = self
+                .boxes
+                .iter()
+                .flat_map(|held| held.open.values().map(|ask| ask.deadline));
+            let restart_deadlines = self
+                .boxes
+                .iter()
+                .filter_map(|held| held.supervisor.next_due());
+            let http_deadlines = self.http_open.values().map(|pending| pending.deadline);
+            let timer_deadline = self.timers.next_due();
+            let listen_deadline = self.listen.next_deadline();
+            let wait = box_deadlines
+                .chain(restart_deadlines)
+                .chain(http_deadlines)
+                .chain(timer_deadline)
+                .chain(listen_deadline)
+                .chain(drain_until)
+                .min()
+                .map_or(-1, |first| {
+                    if first <= now {
+                        0
+                    } else {
+                        let left = first.saturating_duration_since(now);
+                        i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
+                    }
+                });
+            let ended = self.boxes.iter_mut().filter(|held| !held.alive);
+            let dying = ended.fold(false, |dying, held| {
+                dying
+                    | held
+                        .child
+                        .as_mut()
+                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+            });
+            let wait = if dying && !(0..REAP).contains(&wait) {
+                REAP
+            } else {
+                wait
+            };
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+            self.check_stop(&mut drain_until);
+            let ready = |index: usize| fds[index].revents != 0;
+            if ready(HTTP_WAKE) {
+                while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}
+                let completed: Vec<(u64, HttpResult)> =
+                    self.http_done.lock().unwrap().drain(..).collect();
+                for (call_id, result) in completed {
+                    self.http_answered(call_id, result);
+                }
+            }
+            for index in 0..self.boxes.len() {
+                let held = &mut self.boxes[index];
+                if held.alive
+                    && ready(ERROR + EACH * index)
+                    && let Some(error) = held.error.take()
+                {
+                    let mut keep = true;
+                    loop {
+                        match read(&error, &mut scratch) {
+                            Some(0) => break,
+                            Some(n) => held.stderr.push(&scratch[..n]),
+                            None => {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                    if keep {
+                        held.error = Some(error);
+                    }
+                }
+                if ready(OUTPUT + EACH * index)
+                    && let Some(output) = held.output.as_mut()
+                {
+                    let (lines, open) = output.pull();
+                    for line in lines {
+                        if self.boxes[index].alive {
+                            self.answered(index, line);
+                        }
+                    }
+                    if !open && self.boxes[index].alive {
+                        self.kill(index);
+                    }
+                }
+            }
+            self.expire();
+            self.restart_boxes();
+            let inbound = self.listen.drive(&fds[listen_base..], Instant::now());
+            for req in inbound {
+                self.dispatch_listen(req);
+            }
+            if ready(ENGINE) {
+                let (lines, open) = self.output.pull();
+                for line in lines {
+                    self.replied(line);
+                }
+                if !open {
+                    self.gone();
+                }
+            }
+            if ready(CALLER)
+                && let Some(caller_lines) = caller.as_mut()
+            {
+                let (lines, open) = caller_lines.pull();
+                for line in lines {
+                    self.asked(line);
+                }
+                if !open {
+                    self.finish(0);
+                }
+            }
+        }
+    }
+}

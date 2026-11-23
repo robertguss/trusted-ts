@@ -66,7 +66,7 @@ const Host = defineActor({
       on: StartWf,
       description: "Runs initial turn (+1), commits WAL before emitting outbound http call.",
       sources: [
-        "src/bin/tts-box/host.rs#Host::replied",
+        "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
         "src/bin/tts-box/wal.rs#WalStore::record_turn",
       ],
       sends: [ExtCall],
@@ -93,7 +93,7 @@ const Host = defineActor({
       on: ExtOk,
       description: "Commits side-effect outcome to WAL, snapshots when due, and emits next effect or final reply.",
       sources: [
-        "src/bin/tts-box/host.rs#Host::replied",
+        "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
         "src/bin/tts-box/wal.rs#WalStore::record_turn",
         "src/bin/tts-box/wal.rs#WalStore::save_snapshot",
       ],
@@ -148,7 +148,7 @@ const Host = defineActor({
       description: "Restores actor state from (latest_snapshot, wal_tail) without re-sending answered calls and re-drives any uncommitted tail effect.",
       sources: [
         "src/bin/tts-box/wal.rs#WalStore::load_recovery_plan",
-        "src/bin/tts-box/host.rs#engine_with_recovery",
+        "src/bin/tts-box/host/recovery.rs#engine_with_recovery",
       ],
       when: (s) => !s.up,
       sends: [ExtCall],

@@ -41,7 +41,7 @@ const Host = defineActor({
     ask: {
       on: Ask,
       description: "Calls the box, or answers at once for a box that is dead or busy.",
-      sources: ["src/bin/tts-box/host.rs#Host::ask"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::ask"],
       sends: [Answer, Call],
       run(state, msg, ctx): void {
         if (!state.alive) return ctx.reply(Answer, { tag: msg.tag, body: "box_dead" });
@@ -54,7 +54,7 @@ const Host = defineActor({
     result: {
       on: Result,
       description: "Passes a result to its asker, or ends a box that answers a call nobody made.",
-      sources: ["src/bin/tts-box/host.rs#Host::answered"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered"],
       sends: [Answer],
       run(state, msg, ctx): void {
         if (!state.alive) return;
@@ -68,7 +68,7 @@ const Host = defineActor({
     badResult: {
       on: BadResult,
       description: "Ends a box whose line names a call and holds no result.",
-      sources: ["src/bin/tts-box/host.rs#Host::answered", "src/bin/tts-box/host.rs#Host::kill"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::kill"],
       sends: [Answer],
       run(state, msg, ctx): void {
         if (!state.alive) return;
@@ -79,7 +79,7 @@ const Host = defineActor({
     garbage: {
       on: Garbage,
       description: "Ends a box that writes a line that is not an answer.",
-      sources: ["src/bin/tts-box/host.rs#Host::answered", "src/bin/tts-box/host.rs#Host::kill"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::kill"],
       sends: [Answer],
       run(state, _msg, ctx): void {
         if (state.alive) end(state, (tag, body) => ctx.send(ctx.the(Engine), Answer, { tag, body }));
@@ -88,7 +88,7 @@ const Host = defineActor({
     closed: {
       on: Closed,
       description: "Ends a box whose output ended.",
-      sources: ["src/bin/tts-box/host.rs#Host::serve", "src/bin/tts-box/host.rs#Host::kill"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::serve", "src/bin/tts-box/host/calls.rs#Host::kill"],
       sends: [Answer],
       run(state, _msg, ctx): void {
         if (state.alive) end(state, (tag, body) => ctx.send(ctx.the(Engine), Answer, { tag, body }));
@@ -96,7 +96,7 @@ const Host = defineActor({
     },
     expire: {
       description: "The oldest ask passed its deadline: answers it with timeout and ends the box.",
-      sources: ["src/bin/tts-box/host.rs#Host::expire", "src/bin/tts-box/host.rs#Host::kill"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::expire", "src/bin/tts-box/host/calls.rs#Host::kill"],
       when: (s) => deadlines.on && s.alive && Object.keys(s.open).length > 0,
       sends: [Answer],
       run(state, _, ctx): void {
@@ -199,7 +199,7 @@ const Engine = defineActor({
       with: [atMost(3)],
       label: "Ask the box",
       description: "A strict process asks its box.",
-      sources: ["src/bin/tts-box/host.rs#Host::replied"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::replied"],
       sends: [Ask],
       run(state, _inputs, ctx): void {
         const tag = ctx.fresh("tag");
@@ -212,7 +212,7 @@ const Engine = defineActor({
     answer: {
       on: Answer,
       description: "The strict process gets the answer.",
-      sources: ["src/bin/tts-box/host.rs#Host::answer"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::answer"],
       run(state, msg): void {
         (state.answers[msg.tag] ??= []).push(msg.body);
       },

@@ -1,35 +1,63 @@
+#[cfg(target_os = "linux")]
 mod add;
+#[cfg(target_os = "linux")]
 mod filter;
+#[cfg(target_os = "linux")]
 mod grant;
+#[cfg(target_os = "linux")]
 mod group;
+#[cfg(target_os = "linux")]
 mod host;
+#[cfg(target_os = "linux")]
 mod http;
+#[cfg(target_os = "linux")]
 mod install;
+#[cfg(target_os = "linux")]
 mod json;
+#[cfg(target_os = "linux")]
 mod listen;
+#[cfg(target_os = "linux")]
 mod lock;
+#[cfg(target_os = "linux")]
 mod manifest;
+#[cfg(target_os = "linux")]
 mod mcp;
+#[cfg(target_os = "linux")]
 mod path;
+#[cfg(target_os = "linux")]
 mod peer;
+#[cfg(target_os = "linux")]
 mod replay;
+#[cfg(target_os = "linux")]
 mod router;
+#[cfg(target_os = "linux")]
 mod supervise;
+#[cfg(target_os = "linux")]
 mod timer;
+#[cfg(target_os = "linux")]
 mod wal;
 
+#[cfg(target_os = "linux")]
 use std::convert::Infallible;
+#[cfg(target_os = "linux")]
 use std::env;
+#[cfg(target_os = "linux")]
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
 use std::io::{Write, stderr};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+#[cfg(target_os = "linux")]
 use grant::Grant;
+#[cfg(target_os = "linux")]
 use install::Failed;
 
+#[cfg(target_os = "linux")]
 const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box host [--db=<file>] <manifest> | tts-box serve [--db=<file>] <manifest> | tts-box mcp [--db=<file>] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box status | tts-box --version";
 
+#[cfg(target_os = "linux")]
 fn parse_host_args(args: &[OsString]) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
     let mut db: Option<PathBuf> = None;
     let mut manifest: Option<PathBuf> = None;
@@ -49,6 +77,7 @@ fn parse_host_args(args: &[OsString]) -> Result<(PathBuf, Option<PathBuf>), &'st
     Ok((manifest.ok_or(USAGE)?, db))
 }
 
+#[cfg(target_os = "linux")]
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments
         .iter()
@@ -59,6 +88,13 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     lock::enter(&grant, Path::new(program), rest)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("tts-box requires Linux (Landlock + seccomp)");
+    exit(2);
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let status = match arguments.first().and_then(|command| command.to_str()) {
