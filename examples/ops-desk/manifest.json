@@ -20,7 +20,8 @@
     {
       "name": "http",
       "bind": "127.0.0.1:8787",
-      "to": "desk"
+      "to": "desk",
+      "parse": "json"
     }
   ],
   "boxes": [],

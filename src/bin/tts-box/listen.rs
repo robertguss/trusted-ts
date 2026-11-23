@@ -5,23 +5,32 @@ use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::TcpListener;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::http::{is_header_token, is_header_value};
 use super::json::{Json, Kind, quoted};
-use super::manifest::Manifest;
+use super::manifest::{ListenParse, Manifest};
 use super::peer::{read, unblock};
 
-static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+static STOP_SIGNALS: AtomicUsize = AtomicUsize::new(0);
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_stop_signal(_sig: libc::c_int) {
-    STOP_SIGNAL.store(true, Ordering::SeqCst);
+    STOP_SIGNALS.fetch_add(1, Ordering::SeqCst);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = b's';
+        unsafe {
+            let _ = libc::write(fd, (&raw const byte).cast(), 1);
+        }
+    }
 }
 
-pub fn install_signal_handlers() {
-    STOP_SIGNAL.store(false, Ordering::SeqCst);
+pub fn install_signal_handlers(wake_fd: RawFd) {
+    STOP_SIGNALS.store(0, Ordering::SeqCst);
+    SIGNAL_WAKE_FD.store(wake_fd, Ordering::SeqCst);
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = on_stop_signal as *const () as libc::sighandler_t;
@@ -32,8 +41,8 @@ pub fn install_signal_handlers() {
     }
 }
 
-pub fn stop_requested() -> bool {
-    STOP_SIGNAL.load(Ordering::SeqCst)
+pub fn stop_count() -> usize {
+    STOP_SIGNALS.load(Ordering::SeqCst)
 }
 
 pub struct InboundRequest {
@@ -52,15 +61,20 @@ enum ConnPhase {
 struct Conn {
     listener_idx: usize,
     fd: OwnedFd,
+    accepted_at: Instant,
     deadline: Instant,
     counted: bool,
+    logged: bool,
+    method: Option<String>,
+    path: Option<String>,
     phase: ConnPhase,
 }
 
 struct BoundListener {
     name: String,
     to_process: usize,
-    listener: TcpListener,
+    parse: ListenParse,
+    listener: Option<TcpListener>,
     open: usize,
 }
 
@@ -70,7 +84,9 @@ pub struct ListenHub {
     next_conn: u64,
     max_waiting: usize,
     max_line: usize,
+    json_depth: usize,
     deadline: Duration,
+    log_http: bool,
 }
 
 fn reason_phrase(status: u16) -> &'static str {
@@ -111,12 +127,16 @@ fn is_forbidden_response_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("connection")
 }
 
-pub fn encode_actor_reply(value_raw: &str, depth: usize, is_head: bool) -> Vec<u8> {
+pub fn encode_actor_reply_with_status(
+    value_raw: &str,
+    depth: usize,
+    is_head: bool,
+) -> (u16, Vec<u8>) {
     let Some(json) = Json::parse(value_raw, depth) else {
-        return plain_response(502);
+        return (502, plain_response(502));
     };
     if !matches!(json.kind, Kind::Object(_)) {
-        return plain_response(502);
+        return (502, plain_response(502));
     }
     let allowed = ["status", "headers", "body", "json"];
     if json
@@ -124,7 +144,7 @@ pub fn encode_actor_reply(value_raw: &str, depth: usize, is_head: bool) -> Vec<u
         .iter()
         .any(|(k, _)| !allowed.contains(&k.as_str()))
     {
-        return plain_response(502);
+        return (502, plain_response(502));
     }
     let Some(status) = json
         .get("status")
@@ -132,36 +152,36 @@ pub fn encode_actor_reply(value_raw: &str, depth: usize, is_head: bool) -> Vec<u
         .and_then(|n| u16::try_from(n).ok())
         .filter(|&s| (100..=599).contains(&s))
     else {
-        return plain_response(502);
+        return (502, plain_response(502));
     };
 
     let mut headers: Vec<(String, String)> = Vec::new();
     if let Some(hdrs) = json.get("headers") {
         let Some(items) = hdrs.items() else {
-            return plain_response(502);
+            return (502, plain_response(502));
         };
         for tuple in items {
             let Some([k, v]) = tuple.items() else {
-                return plain_response(502);
+                return (502, plain_response(502));
             };
             let (Some(k_str), Some(v_str)) = (k.text(), v.text()) else {
-                return plain_response(502);
+                return (502, plain_response(502));
             };
             if !is_header_token(k_str)
                 || !is_header_value(v_str)
                 || is_forbidden_response_header(k_str)
             {
-                return plain_response(502);
+                return (502, plain_response(502));
             }
             headers.push((k_str.to_string(), v_str.to_string()));
         }
     }
 
     let (body_bytes, add_json_ct): (&[u8], bool) = match (json.get("body"), json.get("json")) {
-        (Some(_), Some(_)) => return plain_response(502),
+        (Some(_), Some(_)) => return (502, plain_response(502)),
         (Some(b), None) => {
             let Some(text) = b.text() else {
-                return plain_response(502);
+                return (502, plain_response(502));
             };
             (text.as_bytes(), false)
         }
@@ -198,9 +218,42 @@ pub fn encode_actor_reply(value_raw: &str, depth: usize, is_head: bool) -> Vec<u
     if !omit_body {
         out.extend_from_slice(body_bytes);
     }
+    (status, out)
+}
+
+pub fn compact_validated_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if !matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
     out
 }
 
+pub fn is_body_bad_message(json: &Json) -> bool {
+    json.get("at")
+        .and_then(Json::items)
+        .and_then(|items| items.first())
+        .and_then(Json::text)
+        == Some("body")
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum ParseOutcome {
     NeedMore,
     BadRequest,
@@ -211,6 +264,94 @@ enum ParseOutcome {
         headers: Vec<(String, String)>,
         body: String,
     },
+}
+
+fn decode_chunked_body(
+    buf: &[u8],
+    headers_end: usize,
+    max_line: usize,
+) -> Result<Option<String>, ParseOutcome> {
+    let mut cursor = headers_end;
+    let mut decoded: Vec<u8> = Vec::new();
+    loop {
+        let rest = &buf[cursor..];
+        let Some(rel_crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let Ok(line_str) = std::str::from_utf8(&rest[..rel_crlf]) else {
+            return Err(ParseOutcome::BadRequest);
+        };
+        let (size_part, ext_part) = match line_str.split_once(';') {
+            Some((s, e)) => (s, Some(e)),
+            None => (line_str, None),
+        };
+        if let Some(ext) = ext_part
+            && !is_header_value(ext)
+        {
+            return Err(ParseOutcome::BadRequest);
+        }
+        let size_hex = size_part.trim_end_matches([' ', '\t']);
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ParseOutcome::BadRequest);
+        }
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return Err(ParseOutcome::BadRequest);
+        };
+        cursor += rel_crlf + 2;
+
+        if size == 0 {
+            loop {
+                let tail = &buf[cursor..];
+                let Some(line_end) = tail.windows(2).position(|w| w == b"\r\n") else {
+                    return Ok(None);
+                };
+                if line_end == 0 {
+                    break;
+                }
+                let Ok(tline) = std::str::from_utf8(&tail[..line_end]) else {
+                    return Err(ParseOutcome::BadRequest);
+                };
+                let Some((tname, tval)) = tline.split_once(':') else {
+                    return Err(ParseOutcome::BadRequest);
+                };
+                let tval = tval.trim_matches([' ', '\t']);
+                if !is_header_token(tname) || !is_header_value(tval) {
+                    return Err(ParseOutcome::BadRequest);
+                }
+                cursor += line_end + 2;
+            }
+            break;
+        }
+
+        let Some(next_decoded) = decoded
+            .len()
+            .checked_add(size)
+            .and_then(|n| headers_end.checked_add(n))
+        else {
+            return Err(ParseOutcome::TooLarge);
+        };
+        if next_decoded > max_line {
+            return Err(ParseOutcome::TooLarge);
+        }
+        let Some(chunk_wire_end) = cursor.checked_add(size).and_then(|n| n.checked_add(2)) else {
+            return Err(ParseOutcome::TooLarge);
+        };
+        if chunk_wire_end > max_line {
+            return Err(ParseOutcome::TooLarge);
+        }
+        if buf.len() < chunk_wire_end {
+            return Ok(None);
+        }
+        if &buf[cursor + size..chunk_wire_end] != b"\r\n" {
+            return Err(ParseOutcome::BadRequest);
+        }
+        decoded.extend_from_slice(&buf[cursor..cursor + size]);
+        cursor = chunk_wire_end;
+    }
+
+    String::from_utf8(decoded)
+        .map(Some)
+        .map_err(|_| ParseOutcome::BadRequest)
 }
 
 fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
@@ -249,6 +390,7 @@ fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
 
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
+    let mut chunked = false;
     for line in lines {
         let Some((raw_name, raw_val)) = line.split_once(':') else {
             return ParseOutcome::BadRequest;
@@ -259,9 +401,14 @@ fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
         }
         let lower = raw_name.to_ascii_lowercase();
         if lower == "transfer-encoding" {
-            return ParseOutcome::BadRequest;
-        }
-        if lower == "content-length" {
+            if chunked || content_length.is_some() || !val.eq_ignore_ascii_case("chunked") {
+                return ParseOutcome::BadRequest;
+            }
+            chunked = true;
+        } else if lower == "content-length" {
+            if chunked || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return ParseOutcome::BadRequest;
+            }
             let Ok(parsed_len) = val.parse::<usize>() else {
                 return ParseOutcome::BadRequest;
             };
@@ -273,6 +420,19 @@ fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
             content_length = Some(parsed_len);
         }
         headers.push((lower, val.to_string()));
+    }
+
+    if chunked {
+        return match decode_chunked_body(buf, headers_end, max_line) {
+            Ok(Some(body)) => ParseOutcome::Ready {
+                method: method.to_string(),
+                path: path.to_string(),
+                headers,
+                body,
+            },
+            Ok(None) => ParseOutcome::NeedMore,
+            Err(err) => err,
+        };
     }
 
     let want_body = content_length.unwrap_or(0);
@@ -294,6 +454,21 @@ fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
         headers,
         body: body.to_string(),
     }
+}
+
+fn peek_request_line(buf: &[u8]) -> Option<(String, String)> {
+    let end = buf.windows(2).position(|w| w == b"\r\n")?;
+    let line = std::str::from_utf8(&buf[..end]).ok()?;
+    let mut parts = line.split(' ');
+    let (m, p) = (parts.next()?, parts.next()?);
+    if m.is_empty()
+        || p.is_empty()
+        || m.bytes().any(|b| b <= b' ' || b >= 0x7f)
+        || p.bytes().any(|b| b <= b' ' || b >= 0x7f)
+    {
+        return None;
+    }
+    Some((m.to_string(), p.to_string()))
 }
 
 fn try_write_bytes(fd: &OwnedFd, buf: &[u8]) -> Result<usize, ()> {
@@ -330,7 +505,8 @@ impl ListenHub {
             listeners.push(BoundListener {
                 name: spec.name.clone(),
                 to_process: spec.to,
-                listener,
+                parse: spec.parse,
+                listener: Some(listener),
                 open: 0,
             });
         }
@@ -339,21 +515,44 @@ impl ListenHub {
             fs::write(&path, text)
                 .map_err(|e| format!("{}: {e}", std::path::Path::new(&path).display()))?;
         }
+        let log_http = env::var_os("TTS_BOX_LOG_HTTP").is_some_and(|v| !v.is_empty());
         Ok(ListenHub {
             listeners,
             conns: BTreeMap::new(),
             next_conn: 1,
             max_waiting: manifest.waiting,
             max_line: manifest.line,
+            json_depth: manifest.depth,
             deadline: manifest.deadline,
+            log_http,
         })
+    }
+
+    pub fn stop_accepting(&mut self) {
+        for bound in &mut self.listeners {
+            bound.listener = None;
+        }
+    }
+
+    pub fn active_conns(&self) -> usize {
+        self.conns.len()
+    }
+
+    pub fn is_json_conn(&self, conn_id: u64) -> bool {
+        self.conns
+            .get(&conn_id)
+            .is_some_and(|c| self.listeners[c.listener_idx].parse == ListenParse::Json)
     }
 
     pub fn push_pollfds(&self, fds: &mut Vec<libc::pollfd>) {
         for bound in &self.listeners {
             fds.push(libc::pollfd {
-                fd: bound.listener.as_raw_fd(),
-                events: libc::POLLIN,
+                fd: bound.listener.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: if bound.listener.is_some() {
+                    libc::POLLIN
+                } else {
+                    0
+                },
                 revents: 0,
             });
         }
@@ -394,11 +593,14 @@ impl ListenHub {
 
         // 2. Accept new connections on ready listeners.
         for idx in 0..num_listeners {
-            if pollfds.get(idx).is_none_or(|pfd| pfd.revents == 0) {
+            if pollfds.get(idx).is_none_or(|pfd| pfd.revents == 0)
+                || self.listeners[idx].listener.is_none()
+            {
                 continue;
             }
             loop {
-                let Ok((stream, _)) = self.listeners[idx].listener.accept() else {
+                let Ok((stream, _)) = self.listeners[idx].listener.as_ref().unwrap().accept()
+                else {
                     break;
                 };
                 let fd: OwnedFd = stream.into();
@@ -406,6 +608,9 @@ impl ListenHub {
                 let conn_id = self.next_conn;
                 self.next_conn += 1;
                 if self.listeners[idx].open >= self.max_waiting {
+                    if self.log_http {
+                        eprintln!("listen {} - - -> 503 0ms", self.listeners[idx].name);
+                    }
                     let resp = plain_response(503);
                     let written = try_write_bytes(&fd, &resp).unwrap_or(resp.len());
                     if written < resp.len() {
@@ -414,8 +619,12 @@ impl ListenHub {
                             Conn {
                                 listener_idx: idx,
                                 fd,
+                                accepted_at: now,
                                 deadline: now + Duration::from_secs(1),
                                 counted: false,
+                                logged: true,
+                                method: None,
+                                path: None,
                                 phase: ConnPhase::Writing {
                                     buf: resp,
                                     pos: written,
@@ -431,8 +640,12 @@ impl ListenHub {
                             Conn {
                                 listener_idx: idx,
                                 fd,
+                                accepted_at: now,
                                 deadline: now + Duration::from_millis(100),
                                 counted: false,
+                                logged: true,
+                                method: None,
+                                path: None,
                                 phase: ConnPhase::Draining,
                             },
                         );
@@ -445,8 +658,12 @@ impl ListenHub {
                     Conn {
                         listener_idx: idx,
                         fd,
+                        accepted_at: now,
                         deadline: now + self.deadline,
                         counted: true,
+                        logged: false,
+                        method: None,
+                        path: None,
                         phase: ConnPhase::Reading { buf: Vec::new() },
                     },
                 );
@@ -468,7 +685,12 @@ impl ListenHub {
             };
             match conn.phase {
                 ConnPhase::Reading { .. } | ConnPhase::WaitingActor { .. } => {
-                    self.start_response(conn_id, plain_response(504), now + Duration::from_secs(1));
+                    self.start_response(
+                        conn_id,
+                        504,
+                        plain_response(504),
+                        now + Duration::from_secs(1),
+                    );
                 }
                 ConnPhase::Writing { .. } | ConnPhase::Draining => {
                     self.close_conn(conn_id);
@@ -486,8 +708,13 @@ impl ListenHub {
         }) else {
             return;
         };
-        let bytes = encode_actor_reply(value_raw, depth, is_head);
-        self.start_response(conn_id, bytes, Instant::now() + Duration::from_secs(2));
+        let (status, bytes) = encode_actor_reply_with_status(value_raw, depth, is_head);
+        self.start_response(
+            conn_id,
+            status,
+            bytes,
+            Instant::now() + Duration::from_secs(2),
+        );
     }
 
     pub fn respond_status(&mut self, conn_id: u64, status: u16) {
@@ -498,13 +725,39 @@ impl ListenHub {
         if is_waiting {
             self.start_response(
                 conn_id,
+                status,
                 plain_response(status),
                 Instant::now() + Duration::from_secs(2),
             );
         }
     }
 
-    fn start_response(&mut self, conn_id: u64, bytes: Vec<u8>, write_deadline: Instant) {
+    fn log_conn_response(&mut self, conn_id: u64, status: u16) {
+        if !self.log_http {
+            return;
+        }
+        let Some(conn) = self.conns.get_mut(&conn_id) else {
+            return;
+        };
+        if conn.logged {
+            return;
+        }
+        conn.logged = true;
+        let name = &self.listeners[conn.listener_idx].name;
+        let method = conn.method.as_deref().unwrap_or("-");
+        let path = conn.path.as_deref().unwrap_or("-");
+        let ms = conn.accepted_at.elapsed().as_millis();
+        eprintln!("listen {name} {method} {path} -> {status} {ms}ms");
+    }
+
+    fn start_response(
+        &mut self,
+        conn_id: u64,
+        status: u16,
+        bytes: Vec<u8>,
+        write_deadline: Instant,
+    ) {
+        self.log_conn_response(conn_id, status);
         let Some(conn) = self.conns.get_mut(&conn_id) else {
             return;
         };
@@ -565,10 +818,15 @@ impl ListenHub {
                 method: String,
                 path: String,
                 headers: Vec<(String, String)>,
-                body: String,
+                body_json: String,
             },
         }
         let max_line = self.max_line;
+        let json_depth = self.json_depth;
+        let parse_mode = self
+            .conns
+            .get(&conn_id)
+            .map(|c| self.listeners[c.listener_idx].parse)?;
         let action = {
             let conn = self.conns.get_mut(&conn_id)?;
             let listener_idx = conn.listener_idx;
@@ -599,22 +857,50 @@ impl ListenHub {
                                 Action::None
                             }
                         }
-                        ParseOutcome::BadRequest => Action::Respond(400),
-                        ParseOutcome::TooLarge => Action::Respond(413),
+                        ParseOutcome::BadRequest => {
+                            if let Some((m, p)) = peek_request_line(buf) {
+                                conn.method = Some(m);
+                                conn.path = Some(p);
+                            }
+                            Action::Respond(400)
+                        }
+                        ParseOutcome::TooLarge => {
+                            if let Some((m, p)) = peek_request_line(buf) {
+                                conn.method = Some(m);
+                                conn.path = Some(p);
+                            }
+                            Action::Respond(413)
+                        }
                         ParseOutcome::Ready {
                             method,
                             path,
                             headers,
                             body,
                         } => {
-                            let is_head = method == "HEAD";
-                            Action::Deliver {
-                                listener_idx,
-                                is_head,
-                                method,
-                                path,
-                                headers,
-                                body,
+                            conn.method = Some(method.clone());
+                            conn.path = Some(path.clone());
+                            let body_out = match parse_mode {
+                                ListenParse::Text => Ok(quoted(&body)),
+                                ListenParse::Json => {
+                                    if body.is_empty() {
+                                        Ok("null".to_string())
+                                    } else {
+                                        Json::parse(&body, json_depth)
+                                            .map(|parsed| compact_validated_json(parsed.raw))
+                                            .ok_or(400_u16)
+                                    }
+                                }
+                            };
+                            match body_out {
+                                Ok(body_json) => Action::Deliver {
+                                    listener_idx,
+                                    is_head: method == "HEAD",
+                                    method,
+                                    path,
+                                    headers,
+                                    body_json,
+                                },
+                                Err(status) => Action::Respond(status),
                             }
                         }
                     }
@@ -657,6 +943,7 @@ impl ListenHub {
             Action::Respond(status) => {
                 self.start_response(
                     conn_id,
+                    status,
                     plain_response(status),
                     now + Duration::from_secs(1),
                 );
@@ -668,7 +955,7 @@ impl ListenHub {
                 method,
                 path,
                 headers,
-                body,
+                body_json,
             } => {
                 if let Some(conn) = self.conns.get_mut(&conn_id) {
                     conn.phase = ConnPhase::WaitingActor { is_head };
@@ -680,12 +967,11 @@ impl ListenHub {
                 let listener_name = &self.listeners[listener_idx].name;
                 let to_process = self.listeners[listener_idx].to_process;
                 let envelope = format!(
-                    r#"{{"from":"listen","listener":{},"method":{},"path":{},"headers":[{}],"body":{}}}"#,
+                    r#"{{"from":"listen","listener":{},"method":{},"path":{},"headers":[{}],"body":{body_json}}}"#,
                     quoted(listener_name),
                     quoted(&method),
                     quoted(&path),
                     hdrs_json.join(","),
-                    quoted(&body)
                 );
                 Some(InboundRequest {
                     conn_id,
@@ -703,5 +989,102 @@ impl ListenHub {
         {
             self.listeners[conn.listener_idx].open -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParseOutcome, compact_validated_json, is_body_bad_message, parse_http_request};
+    use crate::json::Json;
+
+    #[test]
+    fn chunked_parser_handles_extensions_trailers_limits_and_malformed_frames() {
+        let ok = parse_http_request(
+            b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: Chunked\r\n\r\n5;ext=1\r\nhello\r\n7 ;b=2\r\n\nworld!\r\n0;done\r\nX-Check: ok\r\n\r\n",
+            4096,
+        );
+        assert_eq!(
+            ok,
+            ParseOutcome::Ready {
+                method: "POST".to_string(),
+                path: "/items".to_string(),
+                headers: vec![
+                    ("host".to_string(), "localhost".to_string()),
+                    ("transfer-encoding".to_string(), "Chunked".to_string()),
+                ],
+                body: "hello\nworld!".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_http_request(
+                b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab",
+                4096
+            ),
+            ParseOutcome::NeedMore
+        );
+        assert_eq!(
+            parse_http_request(
+                b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+                4096
+            ),
+            ParseOutcome::NeedMore
+        );
+
+        for bad in [
+            &b"POST /x HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\nhi\r\n0\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nhi\r\n0\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nbad-trailer\r\n\r\n"[..],
+            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\xfe\r\n0\r\n\r\n"[..],
+        ] {
+            assert_eq!(
+                parse_http_request(bad, 4096),
+                ParseOutcome::BadRequest,
+                "expected BadRequest for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Oversize declared chunk (> max_line) -> TooLarge even before full wire bytes arrive.
+        assert_eq!(
+            parse_http_request(
+                b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n200\r\nhi",
+                128
+            ),
+            ParseOutcome::TooLarge
+        );
+        // Wire framing overhead pushing total wire bytes over max_line -> TooLarge.
+        assert_eq!(
+            parse_http_request(
+                b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Long: 12345678901234567890\r\n\r\n",
+                80
+            ),
+            ParseOutcome::TooLarge
+        );
+    }
+
+    #[test]
+    fn compacts_multiline_json_preserving_strings_escapes_and_numbers() {
+        let pretty = "{\n  \"title\": \"Fix  spaces\\nand \\\"quotes\\\" \\\\ ok\",\r\n  \"nums\": [ -0, 1.25e+4, true, false, null ]\n}";
+        let parsed = Json::parse(pretty, 16).unwrap();
+        let line = compact_validated_json(parsed.raw);
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(
+            line,
+            r#"{"title":"Fix  spaces\nand \"quotes\" \\ ok","nums":[-0,1.25e+4,true,false,null]}"#
+        );
+
+        let body_err = Json::parse(r#"{"error":"bad_message","at":["body","title"]}"#, 16).unwrap();
+        let root_err = Json::parse(r#"{"error":"bad_message","at":[]}"#, 16).unwrap();
+        let method_err = Json::parse(r#"{"error":"bad_message","at":["method"]}"#, 16).unwrap();
+        assert!(is_body_bad_message(&body_err));
+        assert!(!is_body_bad_message(&root_err));
+        assert!(!is_body_bad_message(&method_err));
     }
 }

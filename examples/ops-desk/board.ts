@@ -31,6 +31,11 @@ export const start: State = {
 
 export function invariant(state: State): boolean {
   return (
+    Number.isInteger(state.open) &&
+    Number.isInteger(state.inProgress) &&
+    Number.isInteger(state.done) &&
+    Number.isInteger(state.totalCreated) &&
+    Number.isInteger(state.nextId) &&
     state.open >= 0 &&
     state.inProgress >= 0 &&
     state.done >= 0 &&

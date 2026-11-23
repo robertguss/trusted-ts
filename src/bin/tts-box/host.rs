@@ -80,8 +80,16 @@ struct Held {
     supervisor: Supervisor,
 }
 
+#[derive(Clone, Copy)]
+enum StartMode {
+    Line,
+    Serve,
+    Mcp,
+}
+
 enum Mode {
     Line,
+    Serve,
     Mcp {
         tools_json: String,
         calls: HashMap<u64, String>,
@@ -189,7 +197,7 @@ fn mcp_error(rpc_id: &str, code: i32, message: &str) {
 fn watch(fd: Option<&OwnedFd>, events: i16) -> libc::pollfd {
     libc::pollfd {
         fd: fd.map_or(-1, AsRawFd::as_raw_fd),
-        events,
+        events: if fd.is_some() { events } else { 0 },
         revents: 0,
     }
 }
@@ -223,6 +231,7 @@ impl Host {
     fn emit_reply(&mut self, caller: u64, value_raw: &str) {
         match &mut self.mode {
             Mode::Line => say(&format!(r#"{{"id":{caller},"reply":{value_raw}}}"#)),
+            Mode::Serve => {}
             Mode::Mcp { calls, .. } => {
                 if let Some(rpc_id) = calls.remove(&caller) {
                     let text = quoted(value_raw);
@@ -237,6 +246,7 @@ impl Host {
     fn emit_error_detail(&mut self, caller: u64, error_fields: &str) {
         match &mut self.mode {
             Mode::Line => say(&format!(r#"{{"id":{caller},{error_fields}}}"#)),
+            Mode::Serve => {}
             Mode::Mcp { calls, .. } => {
                 if let Some(rpc_id) = calls.remove(&caller) {
                     let payload = format!("{{{error_fields}}}");
@@ -1113,24 +1123,34 @@ impl Host {
         };
         if let Some(error) = json.get("error") {
             let err_text = error.text();
-            if err_text == Some("bad_message")
-                && let Some((source, tag)) = crossing
-            {
-                if source == "peer_call" {
-                    if let Some(child) = self.router.take_frame(frame_id)
-                        && let Origin::Peer { parent, tag: ptag } = child.origin
-                    {
-                        self.peer_answer(parent, &ptag, r#""error":"bad_call""#);
+            if err_text == Some("bad_message") {
+                if let Some((source, tag)) = crossing {
+                    if source == "peer_call" {
+                        if let Some(child) = self.router.take_frame(frame_id)
+                            && let Origin::Peer { parent, tag: ptag } = child.origin
+                        {
+                            self.peer_answer(parent, &ptag, r#""error":"bad_call""#);
+                        }
+                        return;
                     }
+                    return self.crossing_answer(
+                        source,
+                        frame_id,
+                        &tag,
+                        r#""error":"bad_answer""#,
+                        false,
+                    );
+                }
+                if envelope.starts_with(r#"{"from":"listen","#)
+                    && listen::is_body_bad_message(&json)
+                    && let Some(Origin::Listen { conn_id }) =
+                        self.router.frame(frame_id).map(|f| &f.origin).cloned()
+                    && self.listen.is_json_conn(conn_id)
+                {
+                    let _ = self.router.take_frame(frame_id);
+                    self.listen.respond_status(conn_id, 400);
                     return;
                 }
-                return self.crossing_answer(
-                    source,
-                    frame_id,
-                    &tag,
-                    r#""error":"bad_answer""#,
-                    false,
-                );
             }
             if err_text == Some("ended") {
                 let ended_reason = json.get("reason").and_then(Json::text).unwrap_or("error");
@@ -1396,7 +1416,7 @@ impl Host {
                         calls.insert(id_num, rpc_id.to_string());
                         id_num
                     }
-                    Mode::Line => unreachable!(),
+                    Mode::Line | Mode::Serve => unreachable!(),
                 };
                 self.dispatch_caller(caller, name, args_raw);
             }
@@ -1404,13 +1424,30 @@ impl Host {
         }
     }
 
-    fn serve(&mut self, mut caller: Lines) -> ! {
-        listen::install_signal_handlers();
+    fn check_stop(&mut self, drain_until: &mut Option<Instant>) {
+        let stops = listen::stop_count();
+        if stops == 0 {
+            return;
+        }
+        if stops >= 2 || !matches!(self.mode, Mode::Serve) {
+            self.finish(0);
+        }
+        let now = Instant::now();
+        let deadline = *drain_until.get_or_insert_with(|| {
+            self.listen.stop_accepting();
+            now + self.manifest.deadline
+        });
+        if (self.listen.active_conns() == 0 && self.router.open_frames() == 0) || now >= deadline {
+            self.finish(0);
+        }
+    }
+
+    fn serve(&mut self, mut caller: Option<Lines>) -> ! {
+        listen::install_signal_handlers(self.http_tx.as_raw_fd());
+        let mut drain_until: Option<Instant> = None;
         let mut scratch = vec![0; 4096];
         loop {
-            if listen::stop_requested() {
-                self.finish(0);
-            }
+            self.check_stop(&mut drain_until);
             if !self.input.flush() {
                 self.gone();
             }
@@ -1424,8 +1461,9 @@ impl Host {
                 }
             }
             let room = self.input.pending() < 4 * self.manifest.line;
+            let caller_fd = caller.as_ref().filter(|_| room).map(|c| &c.fd);
             let mut fds = vec![
-                watch(room.then_some(&caller.fd), libc::POLLIN),
+                watch(caller_fd, libc::POLLIN),
                 watch(Some(&self.output.fd), libc::POLLIN),
                 watch(
                     (self.input.pending() > 0).then_some(&self.input.fd),
@@ -1466,6 +1504,7 @@ impl Host {
                 .chain(http_deadlines)
                 .chain(timer_deadline)
                 .chain(listen_deadline)
+                .chain(drain_until)
                 .min()
                 .map_or(-1, |first| {
                     if first <= now {
@@ -1489,9 +1528,7 @@ impl Host {
                 wait
             };
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
-            if listen::stop_requested() {
-                self.finish(0);
-            }
+            self.check_stop(&mut drain_until);
             let ready = |index: usize| fds[index].revents != 0;
             if ready(HTTP_WAKE) {
                 while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}
@@ -1551,8 +1588,10 @@ impl Host {
                     self.gone();
                 }
             }
-            if ready(CALLER) {
-                let (lines, open) = caller.pull();
+            if ready(CALLER)
+                && let Some(caller_lines) = caller.as_mut()
+            {
+                let (lines, open) = caller_lines.pull();
                 for line in lines {
                     self.asked(line);
                 }
@@ -1851,10 +1890,13 @@ fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
 fn start_with_mode(
     file: &Path,
     db_file: Option<&Path>,
-    mcp_mode: bool,
+    start_mode: StartMode,
 ) -> Result<Infallible, String> {
     let failed = |error: io::Error| error.to_string();
     let manifest = manifest::read_with_db(file, db_file)?;
+    if matches!(start_mode, StartMode::Serve) && manifest.listen.is_empty() {
+        return Err("serve requires at least one listen entry in the manifest".to_string());
+    }
     let mut wal = match db_file {
         Some(db) => Some(WalStore::open(db)?),
         None => None,
@@ -1870,14 +1912,14 @@ fn start_with_mode(
     if matches!(manifest.bound, Bound::Group { .. }) && !manifest.boxes.is_empty() {
         trial(&own, &node, &manifest)?;
     }
-    let mode = if mcp_mode {
-        Mode::Mcp {
+    let mode = match start_mode {
+        StartMode::Line => Mode::Line,
+        StartMode::Serve => Mode::Serve,
+        StartMode::Mcp => Mode::Mcp {
             tools_json: mcp::build_tools_json(&manifest)?,
             calls: HashMap::new(),
             next_caller: 1,
-        }
-    } else {
-        Mode::Line
+        },
     };
     let mut router = Router::new(&manifest);
     let (engine, input, output, pending, had_prior_history) =
@@ -1888,8 +1930,13 @@ fn start_with_mode(
     }
     let (http_rx, http_tx) = wake_pipe()?;
     let http_counts = vec![0; manifest.http.len()];
-    let caller = stdin().as_fd().try_clone_to_owned().map_err(failed)?;
-    let caller = Lines::new(caller, manifest.line);
+    let caller = match start_mode {
+        StartMode::Serve => None,
+        StartMode::Line | StartMode::Mcp => {
+            let fd = stdin().as_fd().try_clone_to_owned().map_err(failed)?;
+            Some(Lines::new(fd, manifest.line))
+        }
+    };
     let mut durability_conform = DurabilityConformLog::from_env();
     if had_prior_history && let Some(dlog) = durability_conform.as_mut() {
         dlog.write(r#"{"instance":"Host","key":"recover"}"#);
@@ -1923,9 +1970,13 @@ fn start_with_mode(
 }
 
 pub fn run(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
-    start_with_mode(file, db_file, false)
+    start_with_mode(file, db_file, StartMode::Line)
+}
+
+pub fn run_serve(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
+    start_with_mode(file, db_file, StartMode::Serve)
 }
 
 pub fn run_mcp(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
-    start_with_mode(file, db_file, true)
+    start_with_mode(file, db_file, StartMode::Mcp)
 }
