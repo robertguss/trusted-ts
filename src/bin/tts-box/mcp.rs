@@ -257,7 +257,17 @@ fn matches_export_function_handle(rest: &str) -> bool {
     if trimmed1.len() == after_export.len() {
         return false;
     }
-    let Some(after_fn) = trimmed1.strip_prefix("function") else {
+    let before_fn = if let Some(after_async) = trimmed1.strip_prefix("async") {
+        let t = after_async.trim_start();
+        if t.len() == after_async.len() {
+            trimmed1
+        } else {
+            t
+        }
+    } else {
+        trimmed1
+    };
+    let Some(after_fn) = before_fn.strip_prefix("function") else {
         return false;
     };
     let trimmed2 = after_fn.trim_start();

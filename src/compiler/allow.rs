@@ -368,6 +368,110 @@ pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
     type_at(ty, aliases, 0)
 }
 
+pub fn check_no_disallowed_alias(
+    ty: &TSType,
+    disallowed: &HashSet<&str>,
+    depth: usize,
+) -> Allowed<()> {
+    if depth > MAX_NESTING {
+        return too_deep(ty.span().start as usize);
+    }
+    match ty {
+        TSType::TSTypeReference(r) => {
+            if let TSTypeName::IdentifierReference(id) = &r.type_name
+                && r.type_arguments.is_none()
+                && disallowed.contains(id.name.as_str())
+            {
+                return refuse(
+                    id.span,
+                    format!(
+                        "Caps type {} may appear only as the third parameter of async handle",
+                        id.name
+                    ),
+                );
+            }
+            if let Some(args) = &r.type_arguments {
+                for p in &args.params {
+                    check_no_disallowed_alias(p, disallowed, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        TSType::TSParenthesizedType(p) => {
+            check_no_disallowed_alias(&p.type_annotation, disallowed, depth + 1)
+        }
+        TSType::TSUnionType(u) => u
+            .types
+            .iter()
+            .try_for_each(|m| check_no_disallowed_alias(m, disallowed, depth + 1)),
+        TSType::TSIntersectionType(i) => i
+            .types
+            .iter()
+            .try_for_each(|m| check_no_disallowed_alias(m, disallowed, depth + 1)),
+        TSType::TSArrayType(a) => check_no_disallowed_alias(&a.element_type, disallowed, depth + 1),
+        TSType::TSTupleType(t) => t
+            .element_types
+            .iter()
+            .try_for_each(|e| check_no_disallowed_alias(e.to_ts_type(), disallowed, depth + 1)),
+        TSType::TSTypeLiteral(lit) => lit.members.iter().try_for_each(|m| match m {
+            TSSignature::TSPropertySignature(p) => p.type_annotation.as_ref().map_or(Ok(()), |a| {
+                check_no_disallowed_alias(&a.type_annotation, disallowed, depth + 1)
+            }),
+            _ => Ok(()),
+        }),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn annotation_non_caps<'a>(
+    annotation: &Option<oxc_allocator::Box<'a, TSTypeAnnotation<'a>>>,
+    aliases: &HashSet<&str>,
+    mod_id: usize,
+    alias_maps: &[HashMap<&'a str, super::message::AliasEntry<'a>>],
+    caps_aliases: &HashSet<(usize, &'a str)>,
+) -> Allowed<()> {
+    annotation.as_ref().map_or(Ok(()), |a| {
+        type_non_caps(
+            &a.type_annotation,
+            aliases,
+            mod_id,
+            alias_maps,
+            caps_aliases,
+        )
+    })
+}
+
+pub(super) fn type_non_caps<'a>(
+    ty: &'a TSType<'a>,
+    aliases: &HashSet<&str>,
+    mod_id: usize,
+    alias_maps: &[HashMap<&'a str, super::message::AliasEntry<'a>>],
+    caps_aliases: &HashSet<(usize, &'a str)>,
+) -> Allowed<()> {
+    type_of(ty, aliases)?;
+    let disallowed: HashSet<&str> = alias_maps[mod_id]
+        .iter()
+        .filter_map(|(&local, entry)| match *entry {
+            super::message::AliasEntry::Defined { module, .. }
+                if caps_aliases.contains(&(module, local))
+                    || caps_aliases.iter().any(|&(cm, cn)| {
+                        cm == module
+                            && alias_maps[cm].get(cn).is_some_and(|ce| {
+                                matches!((*ce, *entry), (
+                                    super::message::AliasEntry::Defined { target: t1, .. },
+                                    super::message::AliasEntry::Defined { target: t2, .. }
+                                ) if t1.ptr_eq(t2))
+                            })
+                    }) =>
+            {
+                Some(local)
+            }
+            _ => None,
+        })
+        .collect();
+    check_no_disallowed_alias(ty, &disallowed, 0)
+}
+
 fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
     if depth > MAX_NESTING {
         return too_deep(ty.span().start as usize);

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { messageType, misfit } from "./fits.mjs";
+import { misfit, programSignature } from "./fits.mjs";
 
 const files = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
 const kinds = new Map();
@@ -25,11 +25,19 @@ for (const file of files) {
   }
   if (!("start" in module)) refuse(`${file}: missing export: start`);
   if (typeof module.handle !== "function") refuse(`${file}: missing export: handle`);
-  if ("invariant" in module && typeof module.invariant !== "function") {
-    refuse(`${file}: invariant must be a function`);
+  if ("invariant" in module) {
+    if (typeof module.invariant !== "function") refuse(`${file}: invariant must be a function`);
+    if (module.invariant.constructor.name === "AsyncFunction") refuse(`${file}: invariant may not be async`);
   }
   try {
-    kinds.set(kind, { module, type: messageType(readFileSync(file, "utf8"), file) });
+    const sig = programSignature(readFileSync(file, "utf8"), file);
+    kinds.set(kind, {
+      module,
+      type: sig.type,
+      isAsync: module.handle.constructor.name === "AsyncFunction",
+      capsOps: sig.capsOps,
+      answerFroms: new Set([...sig.capsOps].map((op) => (op === "ask" ? "box" : op))),
+    });
   } catch (error) {
     refuse(`${file}: ${error.message}`);
   }
@@ -58,7 +66,7 @@ function spawn(request) {
   if (cap !== undefined && !(Number.isInteger(cap) && cap >= 1)) return fail(id, "bad_request");
   if (!kinds.has(kind)) return fail(id, "unknown_kind");
   if (processes.has(name)) return fail(id, "name_taken");
-  const { module, type } = kinds.get(kind);
+  const { module, type, isAsync, capsOps, answerFroms } = kinds.get(kind);
   const initial = "state" in request ? structuredClone(request.state) : structuredClone(module.start);
   if (module.invariant !== undefined) {
     let ok = false;
@@ -73,14 +81,231 @@ function spawn(request) {
     handle: module.handle,
     invariant: module.invariant,
     type,
+    isAsync,
+    capsOps,
+    answerFroms,
     state: initial,
     reason: null,
     handled: 0,
+    nextTag: 0,
+    frames: new Map(),
   });
   return JSON.stringify({ id, ok: true });
 }
 
-function send(request) {
+function isCapabilityAnswer(target, msg) {
+  return (
+    target.isAsync &&
+    msg !== null &&
+    typeof msg === "object" &&
+    !Array.isArray(msg) &&
+    target.answerFroms.has(msg.from) &&
+    typeof msg.tag === "string" &&
+    !("peer" in msg)
+  );
+}
+
+function stripAnswer(msg) {
+  if (msg.from === "timer") {
+    return "error" in msg ? { error: msg.error } : { ok: true };
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(msg)) {
+    if (k !== "from" && k !== "tag") out[k] = structuredClone(v);
+  }
+  return out;
+}
+
+async function stepFrame(target, workingState, entryMsg, existingFrame, resumePayload) {
+  if (existingFrame === null) {
+    let notifySuspend;
+    const suspendPromise = new Promise((res) => {
+      notifySuspend = res;
+    });
+    const frame = {
+      initialState: structuredClone(workingState),
+      entryMsg: structuredClone(entryMsg),
+      workingState,
+      history: [],
+      notifySuspend,
+      resumeFn: null,
+      donePromise: null,
+    };
+    const suspendOp = (buildEffect) => {
+      let resumeFn;
+      const waitPromise = new Promise((resolveResume) => {
+        resumeFn = resolveResume;
+      });
+      frame.notifySuspend({ kind: "suspended", buildEffect, resumeFn });
+      return waitPromise;
+    };
+    const caps = {};
+    if (target.capsOps.has("ask")) {
+      caps.ask = (box, fn, args) =>
+        suspendOp((tag) => ({ ask: { box, fn, args: structuredClone(args), tag } }));
+    }
+    if (target.capsOps.has("peer")) {
+      caps.peer = (to, msg) =>
+        suspendOp((tag) => ({ peer: { to, msg: structuredClone(msg), tag } }));
+    }
+    if (target.capsOps.has("http")) {
+      caps.http = (req) =>
+        suspendOp((tag) => ({ http: { ...structuredClone(req), tag } }));
+    }
+    if (target.capsOps.has("timer")) {
+      caps.timer = (afterMs) =>
+        suspendOp((tag) => ({ timer: { afterMs, tag } }));
+    }
+    Object.freeze(caps);
+    try {
+      frame.donePromise = Promise.resolve(target.handle(workingState, entryMsg, caps)).then(
+        (result) => ({ kind: "returned", result }),
+        (error) => ({ kind: "threw", error }),
+      );
+    } catch (error) {
+      frame.donePromise = Promise.resolve({ kind: "threw", error });
+    }
+    const outcome = await Promise.race([frame.donePromise, suspendPromise]);
+    return { frame, outcome };
+  }
+  const suspendPromise = new Promise((res) => {
+    existingFrame.notifySuspend = res;
+  });
+  existingFrame.resumeFn(resumePayload);
+  const outcome = await Promise.race([existingFrame.donePromise, suspendPromise]);
+  return { frame: existingFrame, outcome };
+}
+
+async function rebuildPausedFrame(target, saved) {
+  let { frame, outcome } = await stepFrame(
+    target,
+    structuredClone(saved.initialState),
+    structuredClone(saved.entryMsg),
+    null,
+    undefined,
+  );
+  frame.resumeFn = outcome.resumeFn;
+  for (const past of saved.history) {
+    ({ frame, outcome } = await stepFrame(target, frame.workingState, null, frame, structuredClone(past)));
+    frame.resumeFn = outcome.resumeFn;
+    frame.history.push(structuredClone(past));
+  }
+  return frame;
+}
+
+function checkInvariant(target, candidate) {
+  if (target.invariant === undefined) return { endedReason: null, ok: true };
+  try {
+    return { endedReason: null, ok: target.invariant(structuredClone(candidate)) === true };
+  } catch (error) {
+    return { endedReason: error instanceof RangeError ? "stack" : "error", ok: false };
+  }
+}
+
+async function sendAsync(id, target, msg) {
+  const preState = target.invariant !== undefined ? structuredClone(target.state) : null;
+  const preNextTag = target.nextTag;
+  let resumedTag = null;
+  let savedSnapshot = null;
+  let frame;
+  let outcome;
+
+  if (isCapabilityAnswer(target, msg)) {
+    resumedTag = msg.tag;
+    const existing = target.frames.get(resumedTag);
+    if (existing === undefined) {
+      target.reason = "error";
+      target.frames.clear();
+      return ended(id, "error");
+    }
+    target.frames.delete(resumedTag);
+    savedSnapshot = {
+      initialState: structuredClone(existing.initialState),
+      entryMsg: structuredClone(existing.entryMsg),
+      history: structuredClone(existing.history),
+    };
+    const payload = stripAnswer(msg);
+    ({ frame, outcome } = await stepFrame(target, existing.workingState, null, existing, payload));
+    frame.history.push(payload);
+  } else {
+    const working = structuredClone(target.state);
+    ({ frame, outcome } = await stepFrame(target, working, structuredClone(msg), null, undefined));
+  }
+
+  const rollback = async () => {
+    target.state = preState;
+    target.nextTag = preNextTag;
+    if (resumedTag !== null && savedSnapshot !== null) {
+      const restored = await rebuildPausedFrame(target, savedSnapshot);
+      target.frames.set(resumedTag, restored);
+    }
+  };
+
+  if (outcome.kind === "threw") {
+    target.reason = outcome.error instanceof RangeError ? "stack" : "error";
+    target.frames.clear();
+    return ended(id, target.reason);
+  }
+
+  if (outcome.kind === "suspended") {
+    const inv = checkInvariant(target, frame.workingState);
+    if (inv.endedReason !== null) {
+      target.reason = inv.endedReason;
+      target.frames.clear();
+      return ended(id, target.reason);
+    }
+    if (!inv.ok) {
+      await rollback();
+      return fail(id, "invariant_violated");
+    }
+    const nextTagNum = target.nextTag + 1;
+    const tag = `__k${nextTagNum}`;
+    const effect = outcome.buildEffect(tag);
+    target.state = structuredClone(frame.workingState);
+    target.nextTag = nextTagNum;
+    frame.resumeFn = outcome.resumeFn;
+    target.frames.set(tag, frame);
+    if (hasMap(effect)) return fail(id, "bad_reply");
+    let line;
+    try {
+      line = JSON.stringify({ id, reply: effect });
+    } catch {
+      return fail(id, "bad_reply");
+    }
+    target.handled += 1;
+    return line;
+  }
+
+  const { result } = outcome;
+  if (!Array.isArray(result)) {
+    target.reason = "error";
+    target.frames.clear();
+    return ended(id, "error");
+  }
+  const inv = checkInvariant(target, result[0]);
+  if (inv.endedReason !== null) {
+    target.reason = inv.endedReason;
+    target.frames.clear();
+    return ended(id, target.reason);
+  }
+  if (!inv.ok) {
+    await rollback();
+    return fail(id, "invariant_violated");
+  }
+  target.state = result[0];
+  if (target.frames.size === 0) target.nextTag = 0;
+  if (hasMap(result[1])) return fail(id, "bad_reply");
+  let line;
+  try {
+    line = JSON.stringify({ id, reply: result[1] });
+  } catch {
+    return fail(id, "bad_reply");
+  }
+  target.handled += 1;
+  return line;
+}
+
+async function send(request) {
   const { id, to } = request;
   if (typeof to !== "string" || !("msg" in request)) return fail(id, "bad_request");
   const target = processes.get(to);
@@ -88,6 +313,7 @@ function send(request) {
   if (target.reason !== null) return ended(id, target.reason);
   const at = misfit(target.type, request.msg);
   if (at !== undefined) return JSON.stringify({ id, error: "bad_message", at });
+  if (target.isAsync) return sendAsync(id, target, request.msg);
   const working = target.invariant !== undefined ? structuredClone(target.state) : target.state;
   let result;
   try {
@@ -165,7 +391,7 @@ function snapshot(request) {
   }
 }
 
-function answer(bytes) {
+async function answer(bytes) {
   let request;
   try {
     request = JSON.parse(decoder.decode(bytes));
@@ -187,12 +413,25 @@ function answer(bytes) {
 }
 
 let pending = Buffer.alloc(0);
+const inbox = [];
+let draining = false;
+
+async function drain() {
+  if (draining) return;
+  draining = true;
+  while (inbox.length > 0) {
+    process.stdout.write((await answer(inbox.shift())) + "\n");
+  }
+  draining = false;
+}
+
 process.stdin.on("data", (chunk) => {
   pending = Buffer.concat([pending, chunk]);
   let end = pending.indexOf(10);
   while (end !== -1) {
-    process.stdout.write(answer(pending.subarray(0, end)) + "\n");
+    inbox.push(pending.subarray(0, end));
     pending = pending.subarray(end + 1);
     end = pending.indexOf(10);
   }
+  drain();
 });

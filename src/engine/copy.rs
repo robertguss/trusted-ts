@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::iter::successors;
 
 use tts_kernel::object::{
@@ -192,4 +193,113 @@ impl PreservingCopier {
             old.set(at, head);
         }
     }
+}
+
+pub(crate) fn clone_in_region(
+    region: &mut Region,
+    meter: &mut Meter,
+    fuel: &mut i64,
+    root: Value,
+) -> Result<Value, End> {
+    let mut seen: HashMap<usize, Value> = HashMap::new();
+    let mut work: Vec<(Value, Value)> = Vec::new();
+
+    let shallow = |region: &mut Region,
+                   meter: &mut Meter,
+                   fuel: &mut i64,
+                   seen: &mut HashMap<usize, Value>,
+                   work: &mut Vec<(Value, Value)>,
+                   val: Value|
+     -> Result<Value, End> {
+        if !val.is_ref() {
+            return Ok(val);
+        }
+        let at = val.index();
+        if let Some(&existing) = seen.get(&at) {
+            return Ok(existing);
+        }
+        let cloned = match val.tag() {
+            Tag::Str => {
+                let len = region.units(val).len();
+                *fuel -= str_words(len) as i64 / 2;
+                region.slice_string(meter, val, 0, len)?
+            }
+            Tag::Arr => {
+                let len = region.array_len(val);
+                *fuel -= array_words(len) as i64 / 2;
+                let c = region.new_array(meter, len)?;
+                if len > 0 {
+                    work.push((val, c));
+                }
+                c
+            }
+            Tag::Map => {
+                let size = region.map_size(val);
+                *fuel -= (3 + 2 * size) as i64 / 2;
+                let c = region.new_map(meter)?;
+                if size > 0 {
+                    work.push((val, c));
+                }
+                c
+            }
+            _ => {
+                let mut keys = Vec::new();
+                for (ch, used) in chunks(region, at) {
+                    for i in 0..used {
+                        keys.push(region.entry(ch, i).0 as u32);
+                    }
+                }
+                *fuel -= object_words(keys.len()) as i64 / 2;
+                let c = region.new_object(meter, &keys)?;
+                if !keys.is_empty() {
+                    work.push((val, c));
+                }
+                c
+            }
+        };
+        seen.insert(at, cloned);
+        Ok(cloned)
+    };
+
+    let out = shallow(region, meter, fuel, &mut seen, &mut work, root)?;
+    while let Some((src, dst)) = work.pop() {
+        match src.tag() {
+            Tag::Arr => {
+                let len = region.array_len(src);
+                for i in 0..len {
+                    *fuel -= 1;
+                    let item = region.item(src, i);
+                    let ci = shallow(region, meter, fuel, &mut seen, &mut work, item)?;
+                    region.set_item(dst, i, ci);
+                }
+            }
+            Tag::Map => {
+                let used = region.map_used(src);
+                for idx in 0..used {
+                    let (k, v) = region.map_entry(src, idx);
+                    if k == Value::UNDEFINED {
+                        continue;
+                    }
+                    *fuel -= 1;
+                    let ck = shallow(region, meter, fuel, &mut seen, &mut work, k)?;
+                    let cv = shallow(region, meter, fuel, &mut seen, &mut work, v)?;
+                    region.map_set(meter, dst, ck, cv, fuel)?;
+                }
+            }
+            _ => {
+                let mut vals = Vec::new();
+                for (ch, used) in chunks(region, src.index()) {
+                    for i in 0..used {
+                        vals.push(region.entry(ch, i).1);
+                    }
+                }
+                for (idx, v) in vals.into_iter().enumerate() {
+                    *fuel -= 1;
+                    let cv = shallow(region, meter, fuel, &mut seen, &mut work, v)?;
+                    region.set_field(dst, idx, cv);
+                }
+            }
+        }
+    }
+    Ok(out)
 }

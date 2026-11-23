@@ -70,3 +70,14 @@
 {"id":70,"reply":"BAR-1|4|00a!#true#0#true#3#haha#4"}
 {"id":71,"reply":"{\"bagKeys\":[\"b\"],\"hasA\":false,\"count\":10}"}
 {"id":72,"error":"bad_message","at":["bag","a"]}
+{"id":73,"ok":true}
+{"id":74,"reply":{"ask":{"box":"calc","fn":"scale","args":[3,2],"tag":"__k1"}}}
+{"id":75,"error":"bad_message","at":["ok"]}
+{"id":76,"reply":{"ask":{"box":"calc","fn":"scale","args":[4,2],"tag":"__k2"}}}
+{"id":77,"reply":{"http":{"origin":"api","method":"POST","path":"/report","body":"14","tag":"__k3"}}}
+{"id":78,"reply":{"reply":"14:201:saved"}}
+{"id":79,"state":{"total":14,"runs":1}}
+{"id":80,"error":"invariant_violated"}
+{"id":81,"reply":{"ask":{"box":"calc","fn":"scale","args":[5,1],"tag":"__k1"}}}
+{"id":82,"reply":{"timer":{"afterMs":5,"tag":"__k2"}}}
+{"id":83,"reply":{"reply":"19:timer"}}

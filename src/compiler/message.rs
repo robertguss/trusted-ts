@@ -8,6 +8,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
 use super::allow::{self, Allowed, refuse};
+use super::cps_caps::{SynthEnvelope, SynthField};
 use tts_kernel::message::{Field, Literal, Member, MessageType, Object, TagKey, Type};
 use tts_kernel::names::Names;
 
@@ -15,6 +16,16 @@ use tts_kernel::names::Names;
 pub enum AliasTarget<'a> {
     Type(&'a TSType<'a>),
     Interface(&'a TSInterfaceBody<'a>),
+}
+
+impl<'a> AliasTarget<'a> {
+    pub(super) fn ptr_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (AliasTarget::Type(a), AliasTarget::Type(b)) => std::ptr::eq(a, b),
+            (AliasTarget::Interface(a), AliasTarget::Interface(b)) => std::ptr::eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +87,35 @@ pub fn build<'a>(
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
     names: &mut Names,
 ) -> Allowed<MessageType> {
+    build_with_envelopes(sources, entry_mod, handle, aliases, &[], names)
+}
+
+pub(super) fn validate_crossing_type<'a>(
+    sources: &[&'a str],
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    names: &mut Names,
+) -> Allowed<()> {
+    let mut builder = Builder {
+        sources,
+        aliases,
+        names,
+        types: Vec::new(),
+        ready: HashMap::new(),
+    };
+    let _ = builder.prepare(mod_id, ty, 0)?;
+    Ok(())
+}
+
+pub(super) fn build_with_envelopes<'a>(
+    sources: &[&'a str],
+    entry_mod: usize,
+    handle: &'a Function<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    envelopes: &[SynthEnvelope<'a>],
+    names: &mut Names,
+) -> Allowed<MessageType> {
     let Some(parameter) = handle.params.items.get(1) else {
         return refuse(
             handle.params.span,
@@ -99,7 +139,11 @@ pub fn build<'a>(
         types: Vec::new(),
         ready: HashMap::new(),
     };
-    let root = builder.prepare(entry_mod, &annotation.type_annotation, 0)?;
+    let root = if envelopes.is_empty() {
+        builder.prepare(entry_mod, &annotation.type_annotation, 0)?
+    } else {
+        builder.prepare_augmented_root(entry_mod, &annotation.type_annotation, envelopes)?
+    };
     Ok(MessageType {
         root,
         types: builder.types,
@@ -111,7 +155,7 @@ fn describe(source: &str, span: Span) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
+pub(super) fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
     match literal {
         TSLiteral::BooleanLiteral(value) => Ok(Literal::Bool(value.value)),
         TSLiteral::StringLiteral(value) => Ok(Literal::Text(value.value.encode_utf16().collect())),
@@ -126,7 +170,7 @@ fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
     }
 }
 
-fn object_props<'a>(
+pub(super) fn object_props<'a>(
     literal: &'a TSTypeLiteral<'a>,
 ) -> Allowed<Vec<(&'a str, bool, &'a TSType<'a>)>> {
     if allow::label_brand(literal)?.is_some() {
@@ -135,7 +179,7 @@ fn object_props<'a>(
     object_signatures(&literal.members)
 }
 
-fn object_signatures<'a>(
+pub(super) fn object_signatures<'a>(
     members: &'a [TSSignature<'a>],
 ) -> Allowed<Vec<(&'a str, bool, &'a TSType<'a>)>> {
     let mut props = Vec::with_capacity(members.len());
@@ -584,6 +628,159 @@ impl<'a> Builder<'a, '_, '_> {
         }
         self.types[id as usize] = Type::Union(members.into_boxed_slice());
         Ok(id)
+    }
+
+    fn prepare_augmented_root(
+        &mut self,
+        entry_mod: usize,
+        entry_ty: &'a TSType<'a>,
+        envelopes: &[SynthEnvelope<'a>],
+    ) -> Allowed<u32> {
+        let mut entry_list = Vec::new();
+        self.flatten(
+            entry_mod,
+            entry_ty,
+            &mut HashSet::new(),
+            &mut Vec::new(),
+            &mut entry_list,
+            0,
+        )?;
+        let total = entry_list.len() + envelopes.len();
+        let mut infos: Vec<MemberInfo<'a>> = Vec::with_capacity(total);
+        let mut labels: Vec<String> = Vec::with_capacity(total);
+        for &(m_id, member) in &entry_list {
+            infos.push(self.member_info(m_id, member, 1)?);
+            labels.push(describe(self.sources[m_id], member.span()));
+        }
+        for env in envelopes {
+            let mut props = Vec::with_capacity(env.fields.len());
+            let mut desc_parts = Vec::with_capacity(env.fields.len());
+            for &(fname, optional, sfield) in &env.fields {
+                let literals = if optional {
+                    None
+                } else {
+                    match sfield {
+                        SynthField::LiteralStr(s) => {
+                            Some(vec![Literal::Text(s.encode_utf16().collect())])
+                        }
+                        SynthField::AnyString => None,
+                        SynthField::AstType(m, fty) => self.literals_of(m, fty, 1)?,
+                    }
+                };
+                let fdesc = match sfield {
+                    SynthField::LiteralStr(s) => format!("{fname}: {s:?}"),
+                    SynthField::AnyString => format!("{fname}: string"),
+                    SynthField::AstType(m, fty) => {
+                        let q = if optional { "?" } else { "" };
+                        format!("{fname}{q}: {}", describe(self.sources[m], fty.span()))
+                    }
+                };
+                desc_parts.push(fdesc);
+                props.push(Prop {
+                    name: fname,
+                    optional,
+                    literals,
+                });
+            }
+            infos.push(MemberInfo::Object(props));
+            labels.push(format!("{{ {} }}", desc_parts.join("; ")));
+        }
+
+        for i in 0..infos.len() {
+            for j in (i + 1)..infos.len() {
+                if !apart(&infos[i], &infos[j]) {
+                    let span = if j >= entry_list.len() {
+                        envelopes[j - entry_list.len()].span
+                    } else {
+                        entry_ty.span()
+                    };
+                    return refuse(
+                        span,
+                        format!(
+                            "union members {} and {} cannot be told apart",
+                            labels[i], labels[j]
+                        ),
+                    );
+                }
+            }
+        }
+
+        let root_id = self.reserve();
+        let mut members = Vec::with_capacity(total);
+        for i in 0..total {
+            let mut tags = Vec::new();
+            if let MemberInfo::Object(props) = &infos[i] {
+                for (field, prop) in props.iter().enumerate() {
+                    let Some(values) = &prop.literals else {
+                        continue;
+                    };
+                    let shared = infos.iter().enumerate().any(|(j, other)| {
+                        j != i
+                            && matches!(other, MemberInfo::Object(other_props) if other_props
+                                .iter()
+                                .any(|q| q.name == prop.name && q.literals.is_some()))
+                    });
+                    if shared {
+                        tags.push(TagKey {
+                            field: field as u32,
+                            values: values.clone().into_boxed_slice(),
+                        });
+                    }
+                }
+            }
+            let member_ty = if i < entry_list.len() {
+                let (m_id, member) = entry_list[i];
+                self.prepare_node(m_id, member, 1)?
+            } else {
+                self.build_synth_envelope(&envelopes[i - entry_list.len()])?
+            };
+            members.push(Member {
+                ty: member_ty,
+                tags: tags.into_boxed_slice(),
+            });
+        }
+        self.types[root_id as usize] = Type::Union(members.into_boxed_slice());
+        Ok(root_id)
+    }
+
+    fn build_synth_envelope(&mut self, env: &SynthEnvelope<'a>) -> Allowed<u32> {
+        let obj_id = self.reserve();
+        let mut fields = Vec::with_capacity(env.fields.len());
+        let mut by_key = Vec::with_capacity(env.fields.len());
+        let mut required = 0usize;
+        for (index, &(fname, optional, sfield)) in env.fields.iter().enumerate() {
+            let key = self.names.intern_str(fname);
+            let fty = match sfield {
+                SynthField::LiteralStr(s) => {
+                    let tid = self.reserve();
+                    self.types[tid as usize] =
+                        Type::Literal(Literal::Text(s.encode_utf16().collect()));
+                    tid
+                }
+                SynthField::AnyString => {
+                    let tid = self.reserve();
+                    self.types[tid as usize] = Type::String;
+                    tid
+                }
+                SynthField::AstType(m, ast_ty) => self.prepare(m, ast_ty, 1)?,
+            };
+            if !optional {
+                required += 1;
+            }
+            fields.push(Field {
+                key,
+                optional,
+                ty: fty,
+            });
+            by_key.push((key, index as u32));
+        }
+        by_key.sort_unstable_by_key(|&(k, _)| k);
+        self.types[obj_id as usize] = Type::Object(Object {
+            fields: fields.into_boxed_slice(),
+            by_key: by_key.into_boxed_slice(),
+            required,
+        });
+        Ok(obj_id)
     }
 }
 

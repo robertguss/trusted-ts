@@ -4,7 +4,13 @@ import { fileURLToPath } from "node:url";
 import { runScript, readLines } from "../session.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const programs = [join(here, "counter.ts"), join(here, "echo.ts"), join(here, "guarded.ts"), join(here, "daily.ts")];
+const programs = [
+  join(here, "counter.ts"),
+  join(here, "echo.ts"),
+  join(here, "guarded.ts"),
+  join(here, "daily.ts"),
+  join(here, "async_workflow.ts"),
+];
 const limitFlags = [
   "--cap=4194304",
   "--total=8388608",

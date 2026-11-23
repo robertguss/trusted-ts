@@ -7,13 +7,85 @@ use super::encode::Limits;
 use super::mailbox::Mailbox;
 use super::protocol::{bad_message, ended, failure};
 use super::{Runtime, Slot};
-use crate::engine::copy::PreservingCopier;
+use crate::engine::copy::{PreservingCopier, clone_in_region};
 use crate::engine::interp::{Machine, Step};
 use tts_kernel::End;
 use tts_kernel::bytecode::Program;
 use tts_kernel::image::Image;
+use tts_kernel::names::Names;
 use tts_kernel::region::{PIECE, Region, Release, Releases};
 use tts_kernel::value::{Tag, Value};
+
+const FRAMES_U16: [u16; 12] = [
+    b'_' as u16,
+    b'_' as u16,
+    b't' as u16,
+    b't' as u16,
+    b's' as u16,
+    b'_' as u16,
+    b'f' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'm' as u16,
+    b'e' as u16,
+    b's' as u16,
+];
+const STATE_U16: [u16; 11] = [
+    b'_' as u16,
+    b'_' as u16,
+    b't' as u16,
+    b't' as u16,
+    b's' as u16,
+    b'_' as u16,
+    b's' as u16,
+    b't' as u16,
+    b'a' as u16,
+    b't' as u16,
+    b'e' as u16,
+];
+
+fn isolate_async_state(
+    program: &Program,
+    names: &Names,
+    machine: &mut Machine,
+    fuel: &mut i64,
+    state: Value,
+) -> Result<(), End> {
+    if !program.async_handle || state.tag() != Tag::Obj {
+        return Ok(());
+    }
+    let (Some(fk), Some(sk)) = (names.find(&FRAMES_U16), names.find(&STATE_U16)) else {
+        return Ok(());
+    };
+    if machine.region.field(state, fk, fuel).tag() == Tag::Arr {
+        let cur = machine.region.field(state, sk, fuel);
+        let isolated = clone_in_region(&mut machine.region, &mut machine.meter, fuel, cur)?;
+        machine
+            .region
+            .put(&mut machine.meter, state, sk, isolated, fuel)?;
+    }
+    Ok(())
+}
+
+pub(super) fn unwrap_async_snapshot(
+    program: &Program,
+    names: &Names,
+    region: &Region,
+    state: Value,
+) -> Value {
+    if !program.async_handle || state.tag() != Tag::Obj {
+        return state;
+    }
+    let (Some(fk), Some(sk)) = (names.find(&FRAMES_U16), names.find(&STATE_U16)) else {
+        return state;
+    };
+    let mut dummy = i64::MAX / 4;
+    if region.field(state, fk, &mut dummy).tag() == Tag::Arr {
+        region.field(state, sk, &mut dummy)
+    } else {
+        state
+    }
+}
 
 pub struct TurnClone {
     pub working: Region,
@@ -172,6 +244,13 @@ impl Process {
                                 }));
                             } else {
                                 self.phase = Phase::Running;
+                                isolate_async_state(
+                                    program,
+                                    limits.names,
+                                    &mut self.machine,
+                                    &mut self.fuel,
+                                    self.state,
+                                )?;
                                 let msg = self
                                     .machine
                                     .region
@@ -197,6 +276,13 @@ impl Process {
                     let working_state = tc.copier.root;
                     let committed = mem::replace(&mut self.machine.region, tc.working);
                     self.backup = Some((committed, self.state));
+                    isolate_async_state(
+                        program,
+                        limits.names,
+                        &mut self.machine,
+                        &mut self.fuel,
+                        working_state,
+                    )?;
                     let msg = self.machine.region.load(&mut self.machine.meter, &tc.msg)?;
                     self.fuel -= tc.msg.bytes() as i64 / 16;
                     self.machine.start(program, [working_state, msg])?;

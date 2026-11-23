@@ -15,7 +15,7 @@ use super::interp_sym::{explore_fn, format_loc};
 use super::smt::{CheckResult, run_z3_query};
 use crate::compiler::meta::ProgramMeta;
 use crate::runtime::{Config, Kind, Runtime};
-use crate::sim::synth::quote_utf16;
+use crate::sim::synth::{is_async_answer_member, quote_utf16};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObligationStatus {
@@ -137,7 +137,13 @@ pub fn verify_actor_program(
     }
 
     let branch_types: Vec<u32> = match &program.message.types[program.message.root as usize] {
-        Type::Union(members) => members.iter().map(|m| m.ty).collect(),
+        Type::Union(members) => members
+            .iter()
+            .map(|m| m.ty)
+            .filter(|&bty| {
+                !program.async_handle || !is_async_answer_member(&program.message, names, bty)
+            })
+            .collect(),
         _ => vec![program.message.root],
     };
 

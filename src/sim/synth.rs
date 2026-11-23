@@ -123,6 +123,63 @@ fn is_leaf_type(mt: &MessageType, ty_id: u32) -> bool {
     )
 }
 
+pub(crate) fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bool {
+    let Some(Type::Object(obj)) = mt.types.get(ty_id as usize) else {
+        return false;
+    };
+    let mut from_ok = false;
+    let mut tag_str = false;
+    for f in obj.fields.iter() {
+        let u = names.units(f.key);
+        if u.iter().copied().eq("peer".encode_utf16()) {
+            return false;
+        }
+        if !f.optional && u.iter().copied().eq("from".encode_utf16()) {
+            if let Some(Type::Literal(Literal::Text(lit))) = mt.types.get(f.ty as usize) {
+                from_ok = ["box", "peer", "http", "timer"]
+                    .iter()
+                    .any(|s| lit.iter().copied().eq(s.encode_utf16()));
+            }
+        } else if !f.optional && u.iter().copied().eq("tag".encode_utf16()) {
+            tag_str = matches!(mt.types.get(f.ty as usize), Some(Type::String));
+        }
+    }
+    from_ok && tag_str
+}
+
+pub(crate) fn gen_entry_json(
+    mt: &MessageType,
+    names: &Names,
+    async_handle: bool,
+    rng: &mut Rng,
+    step_hint: usize,
+) -> Option<String> {
+    if async_handle && let Some(Type::Union(members)) = mt.types.get(mt.root as usize) {
+        let entry_idxs: Vec<usize> = members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !is_async_answer_member(mt, names, m.ty))
+            .map(|(i, _)| i)
+            .collect();
+        if !entry_idxs.is_empty() {
+            let start = step_hint % entry_idxs.len();
+            for off in 0..entry_idxs.len() {
+                let idx = entry_idxs[(start + off) % entry_idxs.len()];
+                let member = &members[idx];
+                let generated = match mt.types.get(member.ty as usize) {
+                    Some(Type::Object(obj)) => gen_object(mt, names, obj, Some(member), rng, 1),
+                    _ => gen_at(mt, names, member.ty, rng, 1, None),
+                };
+                if generated.is_some() {
+                    return generated;
+                }
+            }
+            return None;
+        }
+    }
+    gen_fitting_json(mt, names, rng, step_hint)
+}
+
 pub fn gen_fitting_json(
     mt: &MessageType,
     names: &Names,

@@ -32,6 +32,6 @@
     "src/runtime/mod.rs#Runtime::spawn": "83421937b9c6",
     "src/runtime/mod.rs#Runtime::stop": "7038b24df723",
     "src/runtime/mod.rs#serve": "e5ce07afb71e",
-    "src/runtime/sched.rs#Process::advance": "4f1781f2429e"
+    "src/runtime/sched.rs#Process::advance": "c4ec386bd0c9"
   }
 }
