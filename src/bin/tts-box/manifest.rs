@@ -12,6 +12,7 @@ use super::http::{
 };
 use super::install::programs;
 use super::json::{DEPTH, Json, Kind};
+use super::listen::auth::{InboundAuth, parse_listen_auth};
 use super::path::{beside, flag, links, real, settled};
 use super::supervise::RestartPolicy;
 use tts::runtime::Config;
@@ -83,11 +84,22 @@ pub struct Pool {
     pub reply_labels: Vec<String>,
 }
 
+pub(crate) enum ListenTarget {
+    Http {
+        to: usize,
+        parse: ListenParse,
+    },
+    Mcp {
+        path: String,
+        allowed_origins: Vec<String>,
+    },
+}
+
 pub struct Listener {
     pub name: String,
     pub bind: SocketAddr,
-    pub to: usize,
-    pub parse: ListenParse,
+    pub(crate) target: ListenTarget,
+    pub(crate) auth: Option<InboundAuth>,
 }
 
 pub struct Boxed {
@@ -124,6 +136,14 @@ pub struct Manifest {
     pub descriptors: u64,
     pub line: usize,
     pub depth: usize,
+}
+
+impl Manifest {
+    pub(crate) fn has_mcp_listen(&self) -> bool {
+        self.listen
+            .iter()
+            .any(|l| matches!(l.target, ListenTarget::Mcp { .. }))
+    }
 }
 
 fn object<'j, 'a>(
@@ -788,7 +808,12 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let mut listen = Vec::new();
     if let Some(listen_json) = json.get("listen") {
         for found in list(listen_json, "listen")? {
-            let found = object(found, "a listen entry", &["name", "bind", "to"], &["parse"])?;
+            let found = object(
+                found,
+                "a listen entry",
+                &["name", "bind"],
+                &["mode", "to", "parse", "path", "allowedOrigins", "auth"],
+            )?;
             let name = text(found.get("name").unwrap(), "a listen entry's name")?;
             if name.is_empty() {
                 return Err("a listen entry's name must not be empty".to_string());
@@ -797,17 +822,67 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             let bind: SocketAddr = bind_raw
                 .parse()
                 .map_err(|_| format!("listen {name}: invalid bind address {bind_raw:?}"))?;
-            let to_name = text(found.get("to").unwrap(), "a listen entry's to")?;
-            let to = processes
-                .iter()
-                .position(|p| p.name == to_name)
-                .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
-            let parse = parse_listen_mode(found.get("parse"), &name)?;
+            let mode = match found.get("mode") {
+                None => "http",
+                Some(v) => match v.text() {
+                    Some("http") => "http",
+                    Some("mcp") => "mcp",
+                    _ => return Err(format!("listen {name}: mode must be \"http\" or \"mcp\"")),
+                },
+            };
+            let target = if mode == "http" {
+                if found.get("path").is_some() || found.get("allowedOrigins").is_some() {
+                    return Err(format!(
+                        "listen {name}: path and allowedOrigins are refused in \"http\" mode"
+                    ));
+                }
+                let to_val = found
+                    .get("to")
+                    .ok_or_else(|| format!("listen {name} has no to"))?;
+                let to_name = text(to_val, "a listen entry's to")?;
+                let to = processes
+                    .iter()
+                    .position(|p| p.name == to_name)
+                    .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
+                let parse = parse_listen_mode(found.get("parse"), &name)?;
+                ListenTarget::Http { to, parse }
+            } else {
+                if found.get("to").is_some() || found.get("parse").is_some() {
+                    return Err(format!(
+                        "listen {name}: to and parse are refused in \"mcp\" mode"
+                    ));
+                }
+                let path = match found.get("path") {
+                    None => "/mcp".to_string(),
+                    Some(v) => text(v, &format!("listen {name} path"))?,
+                };
+                if !path.starts_with('/')
+                    || path
+                        .bytes()
+                        .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
+                    || path.chars().any(char::is_whitespace)
+                {
+                    return Err(format!("listen {name}: invalid mcp path {path:?}"));
+                }
+                let mut allowed_origins = Vec::new();
+                if let Some(origins_val) = found.get("allowedOrigins") {
+                    for orig in texts(origins_val, &format!("listen {name} allowedOrigins"))? {
+                        parse_origin_url(&orig, true)
+                            .map_err(|reason| format!("listen {name} allowedOrigins: {reason}"))?;
+                        allowed_origins.push(orig);
+                    }
+                }
+                ListenTarget::Mcp {
+                    path,
+                    allowed_origins,
+                }
+            };
+            let auth = parse_listen_auth(found.get("auth"), &name)?;
             listen.push(Listener {
                 name,
                 bind,
-                to,
-                parse,
+                target,
+                auth,
             });
         }
     }

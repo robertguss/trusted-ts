@@ -47,6 +47,16 @@ impl Host {
                 let status = if peer_code == "too_large" { 413 } else { 502 };
                 self.listen.respond_status(conn_id, status);
             }
+            Origin::McpHttp {
+                conn_id,
+                rpc_id,
+                session_id,
+            } => {
+                let payload = format!("{{{caller_detail}}}");
+                let body = super::super::listen::mcp_tool_result_json(&rpc_id, &payload, true);
+                self.listen
+                    .respond_mcp_json(conn_id, session_id.as_deref(), &body);
+            }
             Origin::Recovered => {}
             Origin::Peer { parent, tag } => {
                 let err = format!(r#""error":"{peer_code}""#);
@@ -74,6 +84,15 @@ impl Host {
             Origin::Listen { conn_id } => {
                 self.listen
                     .respond_actor(conn_id, value_raw, self.manifest.depth);
+            }
+            Origin::McpHttp {
+                conn_id,
+                rpc_id,
+                session_id,
+            } => {
+                let body = super::super::listen::mcp_tool_result_json(&rpc_id, value_raw, false);
+                self.listen
+                    .respond_mcp_json(conn_id, session_id.as_deref(), &body);
             }
             Origin::Recovered => {}
             Origin::Peer { parent, tag } => {
@@ -711,7 +730,10 @@ impl Host {
                     .frame(child_frame)
                     .and_then(|f| match &f.origin {
                         Origin::Peer { tag, .. } => Some(tag.clone()),
-                        Origin::Caller(_) | Origin::Listen { .. } | Origin::Recovered => None,
+                        Origin::Caller(_)
+                        | Origin::Listen { .. }
+                        | Origin::McpHttp { .. }
+                        | Origin::Recovered => None,
                     })
                 else {
                     continue;

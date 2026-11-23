@@ -12,9 +12,19 @@ pub type FrameId = u64;
 #[derive(Clone)]
 pub enum Origin {
     Caller(u64),
-    Listen { conn_id: u64 },
+    Listen {
+        conn_id: u64,
+    },
+    McpHttp {
+        conn_id: u64,
+        rpc_id: String,
+        session_id: Option<String>,
+    },
     Recovered,
-    Peer { parent: FrameId, tag: String },
+    Peer {
+        parent: FrameId,
+        tag: String,
+    },
 }
 
 pub struct Frame {
@@ -243,6 +253,32 @@ impl Router {
         id
     }
 
+    pub(crate) fn open_mcp_http_frame(
+        &mut self,
+        conn_id: u64,
+        rpc_id: String,
+        session_id: Option<String>,
+        actor: ActorId,
+        workflow_id: u64,
+    ) -> FrameId {
+        let id = self.next_frame;
+        self.next_frame += 1;
+        self.frames.insert(
+            id,
+            Frame {
+                origin: Origin::McpHttp {
+                    conn_id,
+                    rpc_id,
+                    session_id,
+                },
+                actor,
+                depth: 0,
+                workflow_id,
+            },
+        );
+        id
+    }
+
     pub fn open_recovered_frame(&mut self, actor: ActorId, workflow_id: u64) -> FrameId {
         let id = self.next_frame;
         self.next_frame += 1;
@@ -313,7 +349,10 @@ impl Router {
             .values()
             .filter_map(|frame| match frame.origin {
                 Origin::Caller(caller) => Some(caller),
-                Origin::Listen { .. } | Origin::Recovered | Origin::Peer { .. } => None,
+                Origin::Listen { .. }
+                | Origin::McpHttp { .. }
+                | Origin::Recovered
+                | Origin::Peer { .. } => None,
             })
             .collect()
     }
@@ -323,7 +362,24 @@ impl Router {
             .values()
             .filter_map(|frame| match frame.origin {
                 Origin::Listen { conn_id } => Some(conn_id),
-                Origin::Caller(_) | Origin::Recovered | Origin::Peer { .. } => None,
+                Origin::Caller(_)
+                | Origin::McpHttp { .. }
+                | Origin::Recovered
+                | Origin::Peer { .. } => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn mcp_http_frames(&self) -> Vec<(u64, String, Option<String>)> {
+        self.frames
+            .values()
+            .filter_map(|frame| match &frame.origin {
+                Origin::McpHttp {
+                    conn_id,
+                    rpc_id,
+                    session_id,
+                } => Some((*conn_id, rpc_id.clone(), session_id.clone())),
+                _ => None,
             })
             .collect()
     }

@@ -1,9 +1,12 @@
 //! SQLite WAL persistence and crash-recovery planner (`contract/boxes.md` §6.9, §8).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+use super::path::beside;
 
 #[derive(Clone, Debug)]
 pub struct SnapshotRow {
@@ -199,72 +202,17 @@ impl WalStore {
 
         let all_turns = query_all_turns(&self.conn, None)?;
         let mut replay_turns = Vec::new();
-        let mut by_workflow: BTreeMap<u64, Vec<TurnRow>> = BTreeMap::new();
         let mut counts_after_snap: HashMap<String, u64> = HashMap::new();
 
-        for turn in all_turns {
+        for turn in &all_turns {
             let snap_seq = snapshots.get(&turn.process).map_or(0, |s| s.snap_seq);
             if turn.seq > snap_seq {
                 *counts_after_snap.entry(turn.process.clone()).or_insert(0) += 1;
                 replay_turns.push(turn.clone());
             }
-            by_workflow.entry(turn.workflow_id).or_default().push(turn);
         }
         self.turns_since_snap = counts_after_snap;
-
-        let mut pending_workflows = Vec::new();
-        for (workflow_id, turns) in by_workflow {
-            let mut stack: Vec<OpenStep> = Vec::new();
-            for turn in turns {
-                match turn.effect_kind.as_str() {
-                    "reply" | "stop" | "ended" => {
-                        if stack.last().is_some_and(|top| top.process == turn.process) {
-                            stack.pop();
-                        }
-                    }
-                    "ask" | "http" | "timer" => {
-                        if let Some(top) = stack.last_mut().filter(|t| t.process == turn.process) {
-                            top.effect_kind = turn.effect_kind;
-                            top.effect_json = turn.effect_json;
-                        } else {
-                            let peer_tag_in_parent = stack.last().and_then(|parent| {
-                                (parent.effect_kind == "peer")
-                                    .then(|| extract_tag_raw(&parent.effect_json))
-                                    .flatten()
-                            });
-                            stack.push(OpenStep {
-                                process: turn.process,
-                                effect_kind: turn.effect_kind,
-                                effect_json: turn.effect_json,
-                                peer_tag_in_parent,
-                            });
-                        }
-                    }
-                    "peer" => {
-                        if let Some(top) = stack.last_mut().filter(|t| t.process == turn.process) {
-                            top.effect_kind = turn.effect_kind;
-                            top.effect_json = turn.effect_json;
-                        } else {
-                            let peer_tag_in_parent = stack.last().and_then(|parent| {
-                                (parent.effect_kind == "peer")
-                                    .then(|| extract_tag_raw(&parent.effect_json))
-                                    .flatten()
-                            });
-                            stack.push(OpenStep {
-                                process: turn.process,
-                                effect_kind: turn.effect_kind,
-                                effect_json: turn.effect_json,
-                                peer_tag_in_parent,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if !stack.is_empty() {
-                pending_workflows.push(PendingWorkflow { workflow_id, stack });
-            }
-        }
+        let pending_workflows = compute_pending_workflows(&all_turns);
 
         Ok(RecoveryPlan {
             snapshots,
@@ -274,12 +222,58 @@ impl WalStore {
     }
 }
 
+pub(crate) fn compute_pending_workflows(all_turns: &[TurnRow]) -> Vec<PendingWorkflow> {
+    let mut by_workflow: BTreeMap<u64, Vec<&TurnRow>> = BTreeMap::new();
+    for turn in all_turns {
+        by_workflow.entry(turn.workflow_id).or_default().push(turn);
+    }
+    let mut pending_workflows = Vec::new();
+    for (workflow_id, turns) in by_workflow {
+        let mut stack: Vec<OpenStep> = Vec::new();
+        for turn in turns {
+            match turn.effect_kind.as_str() {
+                "reply" | "stop" | "ended" => {
+                    if stack.last().is_some_and(|top| top.process == turn.process) {
+                        stack.pop();
+                    }
+                }
+                "ask" | "http" | "timer" | "peer" => {
+                    if let Some(top) = stack.last_mut().filter(|t| t.process == turn.process) {
+                        top.effect_kind = turn.effect_kind.clone();
+                        top.effect_json = turn.effect_json.clone();
+                    } else {
+                        let peer_tag_in_parent = stack.last().and_then(|parent| {
+                            (parent.effect_kind == "peer")
+                                .then(|| extract_tag_raw(&parent.effect_json))
+                                .flatten()
+                        });
+                        stack.push(OpenStep {
+                            process: turn.process.clone(),
+                            effect_kind: turn.effect_kind.clone(),
+                            effect_json: turn.effect_json.clone(),
+                            peer_tag_in_parent,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !stack.is_empty() {
+            pending_workflows.push(PendingWorkflow { workflow_id, stack });
+        }
+    }
+    pending_workflows
+}
+
 fn extract_tag_raw(effect_json: &str) -> Option<String> {
     let parsed = super::json::Json::parse(effect_json, super::json::DEPTH)?;
     Some(parsed.get("tag")?.raw.to_string())
 }
 
-fn query_all_turns(conn: &Connection, max_seq: Option<u64>) -> Result<Vec<TurnRow>, String> {
+pub(crate) fn query_all_turns(
+    conn: &Connection,
+    max_seq: Option<u64>,
+) -> Result<Vec<TurnRow>, String> {
     let limit = max_seq.unwrap_or(i64::MAX as u64) as i64;
     let mut stmt = conn
         .prepare(
@@ -312,13 +306,36 @@ fn query_all_turns(conn: &Connection, max_seq: Option<u64>) -> Result<Vec<TurnRo
 
 pub type ProcessPlan = (Option<SnapshotRow>, Vec<TurnRow>);
 
+pub(crate) fn validate_wal_schema(conn: &Connection, path: &Path) -> Result<(), String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('wal_turns', 'wal_snapshots')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if count != 2 {
+        return Err(format!("{}: not a tts-box WAL database", path.display()));
+    }
+    let check: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if check != "ok" {
+        return Err(format!(
+            "{}: corrupt WAL database ({check})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 pub struct ReadOnlyWal {
     conn: Connection,
 }
 
 impl ReadOnlyWal {
     pub fn open(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
+        if !path.is_file() {
             return Err(format!("{}: database file does not exist", path.display()));
         }
         let conn = Connection::open_with_flags(
@@ -326,32 +343,35 @@ impl ReadOnlyWal {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
-        let has_table: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wal_turns'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if has_table.is_none() {
-            return Err(format!("{}: not a tts-box WAL database", path.display()));
-        }
+        validate_wal_schema(&conn, path)?;
         Ok(ReadOnlyWal { conn })
     }
 
     pub fn max_seq(&self) -> Result<u64, String> {
-        let max_s: Option<i64> = self
+        let max_s: i64 = self
             .conn
-            .query_row("SELECT MAX(seq) FROM wal_turns", [], |r| r.get(0))
+            .query_row(
+                "SELECT MAX(s) FROM (
+                    SELECT COALESCE(MAX(seq), 0) AS s FROM wal_turns
+                    UNION ALL
+                    SELECT COALESCE(MAX(snap_seq), 0) AS s FROM wal_snapshots
+                )",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
-        Ok(max_s.map_or(0, |m| m.max(0) as u64))
+        Ok(max_s.max(0) as u64)
     }
 
     pub fn processes_up_to(&self, target_seq: u64) -> Result<Vec<String>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT process FROM wal_turns WHERE seq <= ?1 ORDER BY process ASC")
+            .prepare(
+                "SELECT process FROM wal_turns WHERE seq <= ?1
+                 UNION
+                 SELECT process FROM wal_snapshots WHERE snap_seq <= ?1
+                 ORDER BY process ASC",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![target_seq as i64], |r| r.get::<_, String>(0))
@@ -423,4 +443,31 @@ impl ReadOnlyWal {
         }
         Ok(Some((snap, turns)))
     }
+}
+
+pub(crate) fn wal_status(path: &Path) -> Result<String, String> {
+    let ro = ReadOnlyWal::open(path)?;
+    let (turns, latest_seq): (i64, i64) = ro
+        .conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM wal_turns",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let snapshots: i64 = ro
+        .conn
+        .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let all_turns = query_all_turns(&ro.conn, None)?;
+    let pending = compute_pending_workflows(&all_turns).len();
+    let main_bytes = fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let wal_bytes = fs::metadata(beside(path, "-wal")).map_or(0, |m| m.len());
+    let shm_bytes = fs::metadata(beside(path, "-shm")).map_or(0, |m| m.len());
+    let bytes = main_bytes + wal_bytes + shm_bytes;
+    Ok(format!(
+        r#"{{"turns":{turns},"snapshots":{snapshots},"pendingWorkflows":{pending},"latestSeq":{latest_seq},"bytes":{bytes}}}"#
+    ))
 }

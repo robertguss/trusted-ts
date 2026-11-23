@@ -97,6 +97,11 @@ fn engine_with_recovery(
             engine.env_remove(secret_var);
         }
     }
+    for listener in &manifest.listen {
+        if let Some(auth) = &listener.auth {
+            engine.env_remove(auth.env_name());
+        }
+    }
     engine.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut engine = engine.spawn().map_err(failed)?;
     let mut input = Writer::new(engine.stdin.take().unwrap().into());
@@ -378,7 +383,12 @@ pub(super) fn start_with_mode(
     };
     let node = node()?;
     let own = env::current_exe().map_err(failed)?;
-    let listen = ListenHub::bind(&manifest)?;
+    let tools_json = if matches!(start_mode, StartMode::Mcp) || manifest.has_mcp_listen() {
+        Some(mcp::build_tools_json(&manifest)?)
+    } else {
+        None
+    };
+    let listen = ListenHub::bind(&manifest, tools_json.clone())?;
     if matches!(manifest.bound, Bound::Group { .. }) && !manifest.boxes.is_empty() {
         trial(&own, &node, &manifest)?;
     }
@@ -386,7 +396,7 @@ pub(super) fn start_with_mode(
         StartMode::Line => Mode::Line,
         StartMode::Serve => Mode::Serve,
         StartMode::Mcp => Mode::Mcp {
-            tools_json: mcp::build_tools_json(&manifest)?,
+            tools_json: tools_json.unwrap(),
             calls: HashMap::new(),
             next_caller: 1,
         },
