@@ -62,8 +62,9 @@ fn is_bool_true_expr(val: &SymVal) -> String {
     for (cs, leaf) in flatten_choices(val) {
         if let SymVal::Bool(b) = leaf {
             let mut all = cs;
-            all.push(b);
-            disj.push(smt_and_all(&all));
+            if push_conds(&mut all, &[b]) {
+                disj.push(smt_and_all(&all));
+            }
         }
     }
     smt_or_all(&disj)
@@ -175,8 +176,9 @@ pub fn verify_actor_program(
             let mut disj = Vec::new();
             for (rc, _, rv) in &pre_sum.returns {
                 let mut conj = rc.clone();
-                conj.push(is_bool_true_expr(rv));
-                disj.push(smt_and_all(&conj));
+                if push_conds(&mut conj, &[is_bool_true_expr(rv)]) {
+                    disj.push(smt_and_all(&conj));
+                }
             }
             smt_or_all(&disj)
         } else {
@@ -378,13 +380,18 @@ pub fn verify_actor_program(
                     let mut true_disj = Vec::new();
                     for (iconds, _, irval) in &post_sum.returns {
                         let mut tcs = iconds.clone();
-                        tcs.push(is_bool_true_expr(irval));
-                        true_disj.push(smt_and_all(&tcs));
+                        if push_conds(&mut tcs, &[is_bool_true_expr(irval)]) {
+                            true_disj.push(smt_and_all(&tcs));
+                        }
                     }
                     let inv_post_true = smt_or_all(&true_disj);
                     let mut viol = path_cs;
-                    viol.push(smt_not(&inv_post_true));
-                    branch_ind_viols.push(smt_and_all(&viol));
+                    if push_conds(&mut viol, &[smt_not(&inv_post_true)]) {
+                        let conj = smt_and_all(&viol);
+                        if !branch_ind_viols.contains(&conj) {
+                            branch_ind_viols.push(conj);
+                        }
+                    }
                 }
             }
         }
@@ -413,8 +420,38 @@ pub fn verify_actor_program(
                     });
                 }
                 CheckResult::Unknown(r) => {
-                    ind_status = ObligationStatus::Unproved;
-                    ind_detail = format!("solver returned `{r}` checking `inductive_invariant`");
+                    for single in &branch_ind_viols {
+                        match check_assertion(z3_bin, timeout_ms, &ctx, single)? {
+                            CheckResult::Unsat => {}
+                            CheckResult::Sat(model) => {
+                                let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
+                                let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
+                                let vm_c = confirm_in_vm(
+                                    kind_name,
+                                    program,
+                                    names,
+                                    st_j.as_deref(),
+                                    msg_j.as_deref(),
+                                );
+                                ind_status = ObligationStatus::Falsified;
+                                ind_detail = "`invariant(nextState)` evaluates to non-`true` (`invariant_violated`)".to_string();
+                                ind_cex = Some(Counterexample {
+                                    location: format_loc(program, inv_fn, 0),
+                                    state_json: st_j,
+                                    msg_json: msg_j,
+                                    vm_confirmation: vm_c,
+                                });
+                                break;
+                            }
+                            CheckResult::Unknown(r2) => {
+                                ind_status = ObligationStatus::Unproved;
+                                ind_detail = format!(
+                                    "solver returned `{r2}` checking `inductive_invariant` (after `{r}`)"
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -498,8 +535,9 @@ fn check_init_invariant(
         let mut true_disj = Vec::new();
         for (rconds, _, rval) in &summary.returns {
             let mut tcs = rconds.clone();
-            tcs.push(is_bool_true_expr(rval));
-            true_disj.push(smt_and_all(&tcs));
+            if push_conds(&mut tcs, &[is_bool_true_expr(rval)]) {
+                true_disj.push(smt_and_all(&tcs));
+            }
         }
         let formula = smt_not(&smt_or_all(&true_disj));
         match check_assertion(z3_bin, timeout_ms, &ctx, &formula)? {

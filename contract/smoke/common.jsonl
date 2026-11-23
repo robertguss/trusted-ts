@@ -64,3 +64,9 @@
 {"id":64,"op":"snapshot","name":"g"}
 {"id":65,"op":"send","to":"g","msg":{"kind":"add","n":5}}
 {"id":66,"op":"send","to":"g","msg":{"kind":"log"}}
+{"id":67,"op":"spawn","kind":"daily","name":"dy"}
+{"id":68,"op":"send","to":"dy","msg":{"from":"peer","tag":1,"error":"  TIMEOUT "}}
+{"id":69,"op":"send","to":"dy","msg":{"from":"peer","tag":2,"ok":-7.6}}
+{"id":70,"op":"send","to":"dy","msg":{"kind":"ingest","raw":" foo_1, , 4 ","extra":{"source":" a ","mult":4}}}
+{"id":71,"op":"send","to":"dy","msg":{"kind":"inspect","bag":{"b":"ok"}}}
+{"id":72,"op":"send","to":"dy","msg":{"kind":"inspect","bag":{"a":"wrong"}}}

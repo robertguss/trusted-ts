@@ -1,0 +1,10 @@
+{"id":1,"op":"spawn","kind":"v8_daily","name":"d1"}
+{"id":2,"op":"send","to":"d1","msg":{"from":"peer","error":"  TIMED_OUT \n"}}
+{"id":3,"op":"send","to":"d1","msg":{"from":"peer","ok":-12.5}}
+{"id":4,"op":"send","to":"d1","msg":{"kind":"text","raw":" foo , , bar_baz , foo "}}
+{"id":5,"op":"send","to":"d1","msg":{"kind":"text","raw":"x,y","cfg":{"prefix":"  hi ","factor":3,"tags":["  first "]}}}
+{"id":6,"op":"send","to":"d1","msg":{"kind":"math","nums":[1,2],"rawInt":"  -0x1fzz","rawFloat":"  -2.5e2px"}}
+{"id":7,"op":"send","to":"d1","msg":{"kind":"math","nums":[],"rawInt":"0x10","radix":10,"rawFloat":"Infinity"}}
+{"id":8,"op":"send","to":"d1","msg":{"kind":"math","nums":[],"rawInt":"zz","radix":36,"rawFloat":"nope"}}
+{"id":9,"op":"send","to":"d1","msg":{"kind":"obj","bag":{"alpha":7}}}
+{"id":10,"op":"send","to":"d1","msg":{"kind":"obj","bag":{}}}

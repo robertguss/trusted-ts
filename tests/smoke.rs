@@ -19,6 +19,7 @@ fn replay(part: &str, flags: &[&str]) {
         Path::new("contract/smoke/counter.ts"),
         Path::new("contract/smoke/echo.ts"),
         Path::new("contract/smoke/guarded.ts"),
+        Path::new("contract/smoke/daily.ts"),
     ];
     let mut session = Session::start(flags, &programs);
     for (request, expected) in requests.lines().zip(expected.lines()) {

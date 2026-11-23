@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
-    AssignmentTarget, BindingPattern, Declaration, Expression, ForStatementLeft, Function,
-    ObjectPropertyKind, PropertyKey, Statement, TSLiteral, TSSignature, TSTupleElement, TSType,
-    TSTypeName,
+    BindingPattern, Declaration, Expression, Function, PropertyKey, Statement, TSLiteral,
+    TSSignature, TSTupleElement, TSType, TSTypeName,
 };
 use oxc_syntax::operator::UnaryOperator;
 use tts_kernel::message::Literal;
@@ -13,7 +12,8 @@ use tts_kernel::names::Names;
 
 use super::allow;
 use super::bundle::{Module, line_col};
-use super::message::{AliasEntry, verify_brand_rhs};
+use super::message::{AliasEntry, AliasTarget, verify_brand_rhs};
+use super::meta_taint::TaintAnalyzer;
 
 #[derive(Clone, Debug)]
 pub struct ShapeField {
@@ -220,6 +220,33 @@ pub enum CrossingEffect {
     HostTimer,
 }
 
+impl CrossingEffect {
+    pub fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
+        match self {
+            CrossingEffect::StandaloneReply(tv) => {
+                CrossingEffect::StandaloneReply(tv.strip_labels(stripped))
+            }
+            CrossingEffect::HostReply { is_stop, taint } => CrossingEffect::HostReply {
+                is_stop: *is_stop,
+                taint: taint.strip_labels(stripped),
+            },
+            CrossingEffect::HostAsk { box_name, taint } => CrossingEffect::HostAsk {
+                box_name: box_name.clone(),
+                taint: taint.strip_labels(stripped),
+            },
+            CrossingEffect::HostHttp { origin_name, taint } => CrossingEffect::HostHttp {
+                origin_name: origin_name.clone(),
+                taint: taint.strip_labels(stripped),
+            },
+            CrossingEffect::HostPeer { to_name, taint } => CrossingEffect::HostPeer {
+                to_name: to_name.clone(),
+                taint: taint.strip_labels(stripped),
+            },
+            CrossingEffect::HostTimer => CrossingEffect::HostTimer,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HandleReturnSite {
     pub file: String,
@@ -266,6 +293,36 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
         id
     }
 
+    fn build_object_signatures(
+        &mut self,
+        mod_id: usize,
+        members: &'a [TSSignature<'a>],
+        key: (usize, usize),
+        depth: usize,
+    ) -> u32 {
+        let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
+        self.memo.insert(key, slot);
+        let mut fields = Vec::new();
+        for member in members {
+            if let TSSignature::TSPropertySignature(prop) = member
+                && let PropertyKey::StaticIdentifier(id_key) = &prop.key
+                && let Some(ann) = &prop.type_annotation
+            {
+                let name = id_key.name.to_string();
+                let interned = self.names.intern_str(&name);
+                let fty = self.build(mod_id, &ann.type_annotation, depth + 1);
+                fields.push(ShapeField {
+                    name,
+                    key: interned,
+                    optional: prop.optional,
+                    ty: fty,
+                });
+            }
+        }
+        self.nodes[slot as usize].kind = ShapeKind::Object(fields);
+        slot
+    }
+
     fn build(&mut self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) -> u32 {
         if depth > 96 {
             return self.alloc(ShapeKind::Any, BTreeSet::new());
@@ -300,12 +357,29 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                     if r.type_arguments.is_none()
                         && let Some(AliasEntry::Defined {
                             module: target_mod,
-                            ty: target_ty,
+                            target,
                         }) = self.aliases[mod_id].get(id_ref.name.as_str())
                     {
                         let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
                         self.memo.insert(key, slot);
-                        let built = self.build(*target_mod, target_ty, depth + 1);
+                        let built = match *target {
+                            AliasTarget::Type(target_ty) => {
+                                self.build(*target_mod, target_ty, depth + 1)
+                            }
+                            AliasTarget::Interface(body) => {
+                                let ikey = (*target_mod, body as *const _ as usize);
+                                if let Some(&existing) = self.memo.get(&ikey) {
+                                    existing
+                                } else {
+                                    self.build_object_signatures(
+                                        *target_mod,
+                                        &body.body,
+                                        ikey,
+                                        depth + 1,
+                                    )
+                                }
+                            }
+                        };
                         self.nodes[slot as usize] = self.nodes[built as usize].clone();
                         return slot;
                     }
@@ -381,27 +455,7 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                 slot
             }
             TSType::TSTypeLiteral(lit) => {
-                let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
-                self.memo.insert(key, slot);
-                let mut fields = Vec::new();
-                for member in &lit.members {
-                    if let TSSignature::TSPropertySignature(prop) = member
-                        && let PropertyKey::StaticIdentifier(id_key) = &prop.key
-                        && let Some(ann) = &prop.type_annotation
-                    {
-                        let name = id_key.name.to_string();
-                        let interned = self.names.intern_str(&name);
-                        let fty = self.build(mod_id, &ann.type_annotation, depth + 1);
-                        fields.push(ShapeField {
-                            name,
-                            key: interned,
-                            optional: prop.optional,
-                            ty: fty,
-                        });
-                    }
-                }
-                self.nodes[slot as usize].kind = ShapeKind::Object(fields);
-                slot
+                self.build_object_signatures(mod_id, &lit.members, key, depth)
             }
             _ => self.alloc(ShapeKind::Any, BTreeSet::new()),
         }
@@ -445,10 +499,10 @@ pub fn schema_to_taint(schema: &ShapeSchema, id: u32, depth: usize) -> TaintVal 
     tv
 }
 
-struct FnAst<'a> {
-    mod_idx: usize,
-    func: &'a Function<'a>,
-    sanitizer: Option<SanitizerInfo>,
+pub(super) struct FnAst<'a> {
+    pub mod_idx: usize,
+    pub func: &'a Function<'a>,
+    pub sanitizer: Option<SanitizerInfo>,
 }
 
 pub fn extract_meta<'a>(
@@ -511,7 +565,6 @@ pub fn extract_meta<'a>(
         }
     }
 
-    // Build State schema and Msg schema:
     let state_ty_ast = handle_ast
         .and_then(|h| h.params.items.first())
         .and_then(|p| p.type_annotation.as_ref().map(|a| &a.type_annotation))
@@ -553,7 +606,6 @@ pub fn extract_meta<'a>(
     state_schema.reachable_labels(state_schema.root, &mut HashSet::new(), &mut declared_labels);
     msg_schema.reachable_labels(msg_schema.root, &mut HashSet::new(), &mut declared_labels);
 
-    // Identify explicit sanitizer functions across all modules:
     let mut sanitizers = Vec::new();
     for (fn_id, entry) in fn_asts.iter_mut().enumerate() {
         let f = entry.func;
@@ -602,25 +654,11 @@ pub fn extract_meta<'a>(
         }
     }
 
-    // Run interprocedural taint analysis starting at `handle(state, msg)`:
     let state_seed = schema_to_taint(&state_schema, state_schema.root, 0);
     let msg_seed = schema_to_taint(&msg_schema, msg_schema.root, 0);
-    let mut analyzer = TaintAnalyzer {
-        modules,
-        fn_asts: &fn_asts,
-        local_fns,
-        sanitizer_calls: Vec::new(),
-        seen_call_sites: HashSet::new(),
-        handle_returns: Vec::new(),
-    };
-    if let Some(h_entry) = fn_asts.get(handle_fn_id as usize) {
-        analyzer.eval_function(
-            handle_fn_id as usize,
-            &[state_seed, msg_seed],
-            true,
-            &mut HashSet::new(),
-        );
-        let _ = h_entry;
+    let mut analyzer = TaintAnalyzer::new(modules, &fn_asts, local_fns);
+    if fn_asts.get(handle_fn_id as usize).is_some() {
+        analyzer.run_handle(handle_fn_id as usize, state_seed, msg_seed);
     }
 
     ProgramMeta {
@@ -632,555 +670,4 @@ pub fn extract_meta<'a>(
         sanitizer_calls: analyzer.sanitizer_calls,
         handle_returns: analyzer.handle_returns,
     }
-}
-
-struct TaintAnalyzer<'a, 'm> {
-    modules: &'m [Module<'a>],
-    fn_asts: &'m [FnAst<'a>],
-    local_fns: &'m [HashMap<&'a str, (u32, u32)>],
-    sanitizer_calls: Vec<SanitizerCallSite>,
-    seen_call_sites: HashSet<(usize, u32)>,
-    handle_returns: Vec<HandleReturnSite>,
-}
-
-impl<'a> TaintAnalyzer<'a, '_> {
-    fn eval_function(
-        &mut self,
-        fn_id: usize,
-        args: &[TaintVal],
-        is_handle: bool,
-        call_stack: &mut HashSet<usize>,
-    ) -> TaintVal {
-        let Some(entry) = self.fn_asts.get(fn_id) else {
-            return TaintVal::default();
-        };
-        if !call_stack.insert(fn_id) {
-            let mut fallback = TaintVal::default();
-            for a in args {
-                fallback.join(a);
-            }
-            return fallback;
-        }
-        let mut env: HashMap<String, TaintVal> = HashMap::new();
-        for (idx, param) in entry.func.params.items.iter().enumerate() {
-            if let BindingPattern::BindingIdentifier(id) = &param.pattern {
-                env.insert(
-                    id.name.to_string(),
-                    args.get(idx).cloned().unwrap_or_default(),
-                );
-            }
-        }
-        let mut ret_acc = TaintVal::default();
-        if let Some(body) = &entry.func.body {
-            for stmt in &body.statements {
-                self.eval_stmt(
-                    entry.mod_idx,
-                    stmt,
-                    &mut env,
-                    &mut ret_acc,
-                    is_handle,
-                    call_stack,
-                );
-            }
-        }
-        call_stack.remove(&fn_id);
-        ret_acc
-    }
-
-    fn bind_pattern(
-        &self,
-        pat: &BindingPattern<'a>,
-        val: &TaintVal,
-        env: &mut HashMap<String, TaintVal>,
-    ) {
-        match pat {
-            BindingPattern::BindingIdentifier(id) => {
-                env.insert(id.name.to_string(), val.clone());
-            }
-            BindingPattern::ObjectPattern(obj) => {
-                for prop in &obj.properties {
-                    if let PropertyKey::StaticIdentifier(k) = &prop.key {
-                        let sub = val.get_field(k.name.as_str());
-                        self.bind_pattern(&prop.value, &sub, env);
-                    }
-                }
-            }
-            BindingPattern::ArrayPattern(arr) => {
-                for (i, el) in arr.elements.iter().enumerate() {
-                    if let Some(p) = el {
-                        let sub = val
-                            .fields
-                            .get(&i.to_string())
-                            .cloned()
-                            .unwrap_or_else(|| val.get_elem());
-                        self.bind_pattern(p, &sub, env);
-                    }
-                }
-            }
-            BindingPattern::AssignmentPattern(a) => self.bind_pattern(&a.left, val, env),
-        }
-    }
-
-    fn eval_stmt(
-        &mut self,
-        mod_idx: usize,
-        stmt: &Statement<'a>,
-        env: &mut HashMap<String, TaintVal>,
-        ret_acc: &mut TaintVal,
-        is_handle: bool,
-        call_stack: &mut HashSet<usize>,
-    ) {
-        match stmt {
-            Statement::BlockStatement(block) => {
-                let mut inner = env.clone();
-                for s in &block.body {
-                    self.eval_stmt(mod_idx, s, &mut inner, ret_acc, is_handle, call_stack);
-                }
-                for (k, v) in env.iter_mut() {
-                    if let Some(iv) = inner.get(k) {
-                        v.join(iv);
-                    }
-                }
-            }
-            Statement::VariableDeclaration(decl) => {
-                for d in &decl.declarations {
-                    let tv = d.init.as_ref().map_or_else(TaintVal::default, |e| {
-                        self.eval_expr(mod_idx, e, env, call_stack)
-                    });
-                    self.bind_pattern(&d.id, &tv, env);
-                }
-            }
-            Statement::ExpressionStatement(es) => {
-                if let Expression::AssignmentExpression(assign) = &es.expression {
-                    let rhs = self.eval_expr(mod_idx, &assign.right, env, call_stack);
-                    match &assign.left {
-                        AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                            let entry = env.entry(id.name.to_string()).or_default();
-                            if assign.operator.is_assign() {
-                                *entry = rhs;
-                            } else {
-                                entry.join(&rhs);
-                            }
-                        }
-                        AssignmentTarget::StaticMemberExpression(mem) => {
-                            if let Expression::Identifier(obj_id) = &mem.object {
-                                let entry = env.entry(obj_id.name.to_string()).or_default();
-                                let prop = mem.property.name.to_string();
-                                if assign.operator.is_assign() {
-                                    entry.fields.insert(prop, rhs);
-                                } else {
-                                    entry.fields.entry(prop).or_default().join(&rhs);
-                                }
-                            }
-                        }
-                        AssignmentTarget::ComputedMemberExpression(comp) => {
-                            if let Expression::Identifier(arr_id) = &comp.object {
-                                let entry = env.entry(arr_id.name.to_string()).or_default();
-                                match &mut entry.elem {
-                                    Some(el) => el.join(&rhs),
-                                    None => entry.elem = Some(Box::new(rhs)),
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                } else {
-                    let _ = self.eval_expr(mod_idx, &es.expression, env, call_stack);
-                }
-            }
-            Statement::IfStatement(ifs) => {
-                let _ = self.eval_expr(mod_idx, &ifs.test, env, call_stack);
-                let mut then_env = env.clone();
-                self.eval_stmt(
-                    mod_idx,
-                    &ifs.consequent,
-                    &mut then_env,
-                    ret_acc,
-                    is_handle,
-                    call_stack,
-                );
-                let mut else_env = env.clone();
-                if let Some(alt) = &ifs.alternate {
-                    self.eval_stmt(mod_idx, alt, &mut else_env, ret_acc, is_handle, call_stack);
-                }
-                for (k, v) in env.iter_mut() {
-                    if let Some(tv) = then_env.get(k) {
-                        v.clone_from(tv);
-                    }
-                    if let Some(ev) = else_env.get(k) {
-                        v.join(ev);
-                    }
-                }
-            }
-            Statement::WhileStatement(ws) => {
-                for _ in 0..2 {
-                    let _ = self.eval_expr(mod_idx, &ws.test, env, call_stack);
-                    let mut body_env = env.clone();
-                    self.eval_stmt(
-                        mod_idx,
-                        &ws.body,
-                        &mut body_env,
-                        ret_acc,
-                        is_handle,
-                        call_stack,
-                    );
-                    for (k, v) in env.iter_mut() {
-                        if let Some(bv) = body_env.get(k) {
-                            v.join(bv);
-                        }
-                    }
-                }
-            }
-            Statement::ForOfStatement(fos) => {
-                let iter_tv = self.eval_expr(mod_idx, &fos.right, env, call_stack);
-                let elem_tv = iter_tv.get_elem();
-                for _ in 0..2 {
-                    let mut body_env = env.clone();
-                    if let ForStatementLeft::VariableDeclaration(vd) = &fos.left {
-                        for d in &vd.declarations {
-                            self.bind_pattern(&d.id, &elem_tv, &mut body_env);
-                        }
-                    }
-                    self.eval_stmt(
-                        mod_idx,
-                        &fos.body,
-                        &mut body_env,
-                        ret_acc,
-                        is_handle,
-                        call_stack,
-                    );
-                    for (k, v) in env.iter_mut() {
-                        if let Some(bv) = body_env.get(k) {
-                            v.join(bv);
-                        }
-                    }
-                }
-            }
-            Statement::SwitchStatement(sw) => {
-                let _ = self.eval_expr(mod_idx, &sw.discriminant, env, call_stack);
-                let orig = env.clone();
-                for case in &sw.cases {
-                    let mut c_env = orig.clone();
-                    for s in &case.consequent {
-                        self.eval_stmt(mod_idx, s, &mut c_env, ret_acc, is_handle, call_stack);
-                    }
-                    for (k, v) in env.iter_mut() {
-                        if let Some(cv) = c_env.get(k) {
-                            v.join(cv);
-                        }
-                    }
-                }
-            }
-            Statement::ReturnStatement(ret) => {
-                let tv = ret.argument.as_ref().map_or_else(TaintVal::default, |e| {
-                    self.eval_expr(mod_idx, e, env, call_stack)
-                });
-                if is_handle && let Some(arg_expr) = &ret.argument {
-                    self.record_handle_return(
-                        mod_idx,
-                        ret.span.start,
-                        arg_expr,
-                        &tv,
-                        env,
-                        call_stack,
-                    );
-                }
-                ret_acc.join(&tv);
-            }
-            _ => {}
-        }
-    }
-
-    fn record_handle_return(
-        &mut self,
-        mod_idx: usize,
-        offset: u32,
-        expr: &Expression<'a>,
-        whole_tv: &TaintVal,
-        env: &mut HashMap<String, TaintVal>,
-        call_stack: &mut HashSet<usize>,
-    ) {
-        let (line, col) = line_col(self.modules[mod_idx].source, offset);
-        let file = self.modules[mod_idx].shown.clone();
-        if let Expression::ArrayExpression(arr) = expr {
-            let s_tv = arr
-                .elements
-                .first()
-                .and_then(|e| e.as_expression())
-                .map_or_else(TaintVal::default, |e| {
-                    self.eval_expr(mod_idx, e, env, call_stack)
-                });
-            let eff_expr = arr.elements.get(1).and_then(|e| e.as_expression());
-            let effect = match eff_expr {
-                Some(e) => self.classify_effect(mod_idx, e, env, call_stack),
-                None => CrossingEffect::StandaloneReply(TaintVal::default()),
-            };
-            self.handle_returns.push(HandleReturnSite {
-                file,
-                line,
-                col,
-                next_state_taint: s_tv,
-                effect,
-            });
-        } else {
-            self.handle_returns.push(HandleReturnSite {
-                file,
-                line,
-                col,
-                next_state_taint: whole_tv.get_field("0"),
-                effect: CrossingEffect::StandaloneReply(whole_tv.get_field("1")),
-            });
-        }
-    }
-
-    fn classify_effect(
-        &mut self,
-        mod_idx: usize,
-        expr: &Expression<'a>,
-        env: &mut HashMap<String, TaintVal>,
-        call_stack: &mut HashSet<usize>,
-    ) -> CrossingEffect {
-        let tv = self.eval_expr(mod_idx, expr, env, call_stack);
-        if let Expression::ObjectExpression(obj) = expr
-            && obj.properties.len() == 1
-            && let ObjectPropertyKind::ObjectProperty(prop) = &obj.properties[0]
-            && let PropertyKey::StaticIdentifier(key_id) = &prop.key
-        {
-            match key_id.name.as_str() {
-                "reply" => {
-                    let inner = self.eval_expr(mod_idx, &prop.value, env, call_stack);
-                    return CrossingEffect::HostReply {
-                        is_stop: false,
-                        taint: inner,
-                    };
-                }
-                "stop" => {
-                    let inner = self.eval_expr(mod_idx, &prop.value, env, call_stack);
-                    return CrossingEffect::HostReply {
-                        is_stop: true,
-                        taint: inner,
-                    };
-                }
-                "ask" => {
-                    let inner = self.eval_expr(mod_idx, &prop.value, env, call_stack);
-                    let box_name = extract_string_prop(&prop.value, "box");
-                    return CrossingEffect::HostAsk {
-                        box_name,
-                        taint: inner,
-                    };
-                }
-                "http" => {
-                    let inner = self.eval_expr(mod_idx, &prop.value, env, call_stack);
-                    let origin_name = extract_string_prop(&prop.value, "origin");
-                    return CrossingEffect::HostHttp {
-                        origin_name,
-                        taint: inner,
-                    };
-                }
-                "peer" => {
-                    let inner = self.eval_expr(mod_idx, &prop.value, env, call_stack);
-                    let to_name = extract_string_prop(&prop.value, "to");
-                    return CrossingEffect::HostPeer {
-                        to_name,
-                        taint: inner.get_field("msg"),
-                    };
-                }
-                "timer" => return CrossingEffect::HostTimer,
-                _ => {}
-            }
-        }
-        CrossingEffect::StandaloneReply(tv)
-    }
-
-    fn eval_expr(
-        &mut self,
-        mod_idx: usize,
-        expr: &Expression<'a>,
-        env: &mut HashMap<String, TaintVal>,
-        call_stack: &mut HashSet<usize>,
-    ) -> TaintVal {
-        match expr {
-            Expression::ParenthesizedExpression(p) => {
-                self.eval_expr(mod_idx, &p.expression, env, call_stack)
-            }
-            Expression::Identifier(id) => env.get(id.name.as_str()).cloned().unwrap_or_default(),
-            Expression::TemplateLiteral(tpl) => {
-                let mut direct = BTreeSet::new();
-                for sub in &tpl.expressions {
-                    direct.extend(self.eval_expr(mod_idx, sub, env, call_stack).all_labels());
-                }
-                TaintVal::from_labels(direct)
-            }
-            Expression::ObjectExpression(obj) => {
-                let mut tv = TaintVal::default();
-                for prop in &obj.properties {
-                    if let ObjectPropertyKind::ObjectProperty(p) = prop
-                        && let PropertyKey::StaticIdentifier(k) = &p.key
-                    {
-                        let v_tv = self.eval_expr(mod_idx, &p.value, env, call_stack);
-                        tv.fields.insert(k.name.to_string(), v_tv);
-                    }
-                }
-                tv
-            }
-            Expression::ArrayExpression(arr) => {
-                let mut tv = TaintVal::default();
-                let mut elem_join = TaintVal::default();
-                for (i, el) in arr.elements.iter().enumerate() {
-                    if let Some(e) = el.as_expression() {
-                        let sub = self.eval_expr(mod_idx, e, env, call_stack);
-                        elem_join.join(&sub);
-                        tv.fields.insert(i.to_string(), sub);
-                    }
-                }
-                tv.elem = Some(Box::new(elem_join));
-                tv
-            }
-            Expression::NewExpression(ne) => {
-                let mut tv = TaintVal::default();
-                for arg in &ne.arguments {
-                    if let Some(e) = arg.as_expression() {
-                        let sub = self.eval_expr(mod_idx, e, env, call_stack);
-                        tv.elem = Some(Box::new(sub.get_elem()));
-                    }
-                }
-                tv
-            }
-            Expression::StaticMemberExpression(mem) => {
-                let prop = mem.property.name.as_str();
-                if matches!(prop, "length" | "size") {
-                    let _ = self.eval_expr(mod_idx, &mem.object, env, call_stack);
-                    return TaintVal::default();
-                }
-                self.eval_expr(mod_idx, &mem.object, env, call_stack)
-                    .get_field(prop)
-            }
-            Expression::ComputedMemberExpression(comp) => {
-                let _ = self.eval_expr(mod_idx, &comp.expression, env, call_stack);
-                self.eval_expr(mod_idx, &comp.object, env, call_stack)
-                    .get_elem()
-            }
-            Expression::UnaryExpression(u) => {
-                if u.operator == UnaryOperator::LogicalNot {
-                    let _ = self.eval_expr(mod_idx, &u.argument, env, call_stack);
-                    TaintVal::default()
-                } else {
-                    TaintVal::from_labels(
-                        self.eval_expr(mod_idx, &u.argument, env, call_stack)
-                            .all_labels(),
-                    )
-                }
-            }
-            Expression::BinaryExpression(b) => {
-                let l = self.eval_expr(mod_idx, &b.left, env, call_stack);
-                let r = self.eval_expr(mod_idx, &b.right, env, call_stack);
-                if b.operator.is_equality() || b.operator.is_compare() {
-                    TaintVal::default()
-                } else {
-                    let mut direct = l.all_labels();
-                    direct.extend(r.all_labels());
-                    TaintVal::from_labels(direct)
-                }
-            }
-            Expression::LogicalExpression(log) => {
-                let l = self.eval_expr(mod_idx, &log.left, env, call_stack);
-                let r = self.eval_expr(mod_idx, &log.right, env, call_stack);
-                l.joined(&r)
-            }
-            Expression::ConditionalExpression(cond) => {
-                let _ = self.eval_expr(mod_idx, &cond.test, env, call_stack);
-                let c = self.eval_expr(mod_idx, &cond.consequent, env, call_stack);
-                let a = self.eval_expr(mod_idx, &cond.alternate, env, call_stack);
-                c.joined(&a)
-            }
-            Expression::CallExpression(call) => {
-                let arg_tvs: Vec<TaintVal> = call
-                    .arguments
-                    .iter()
-                    .filter_map(|a| a.as_expression())
-                    .map(|e| self.eval_expr(mod_idx, e, env, call_stack))
-                    .collect();
-                match &call.callee {
-                    Expression::Identifier(id) => {
-                        if let Some(&(callee_id, _)) = self.local_fns[mod_idx].get(id.name.as_str())
-                        {
-                            let callee_idx = callee_id as usize;
-                            let mut raw =
-                                self.eval_function(callee_idx, &arg_tvs, false, call_stack);
-                            if let Some(san) = &self.fn_asts[callee_idx].sanitizer {
-                                let strip_set: BTreeSet<String> =
-                                    san.stripped_labels.iter().cloned().collect();
-                                let mut input_labels = BTreeSet::new();
-                                for a in &arg_tvs {
-                                    input_labels.extend(a.all_labels());
-                                }
-                                raw.join(&TaintVal::from_labels(input_labels));
-                                raw = raw.strip_labels(&strip_set);
-                                if self.seen_call_sites.insert((mod_idx, call.span.start)) {
-                                    let (line, col) =
-                                        line_col(self.modules[mod_idx].source, call.span.start);
-                                    self.sanitizer_calls.push(SanitizerCallSite {
-                                        function: san.function.clone(),
-                                        file: self.modules[mod_idx].shown.clone(),
-                                        line,
-                                        col,
-                                        stripped_labels: san.stripped_labels.clone(),
-                                    });
-                                }
-                            }
-                            return raw;
-                        }
-                        TaintVal::default()
-                    }
-                    Expression::StaticMemberExpression(mem) => {
-                        let method = mem.property.name.as_str();
-                        let mut recv_tv = self.eval_expr(mod_idx, &mem.object, env, call_stack);
-                        if let Expression::Identifier(obj_id) = &mem.object {
-                            match method {
-                                "push" | "set" => {
-                                    let val_tv = arg_tvs
-                                        .get(if method == "set" { 1 } else { 0 })
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    let entry = env.entry(obj_id.name.to_string()).or_default();
-                                    match &mut entry.elem {
-                                        Some(el) => el.join(&val_tv),
-                                        None => entry.elem = Some(Box::new(val_tv.clone())),
-                                    }
-                                    recv_tv.join(entry);
-                                }
-                                _ => {}
-                            }
-                        }
-                        match method {
-                            "has" | "delete" | "startsWith" | "endsWith" | "indexOf" => {
-                                TaintVal::default()
-                            }
-                            "pop" | "get" => recv_tv.get_elem(),
-                            "slice" => recv_tv,
-                            "charCodeAt" => TaintVal::from_labels(recv_tv.all_labels()),
-                            _ => recv_tv,
-                        }
-                    }
-                    _ => TaintVal::default(),
-                }
-            }
-            _ => TaintVal::default(),
-        }
-    }
-}
-
-fn extract_string_prop<'a>(expr: &'a Expression<'a>, key_name: &str) -> Option<String> {
-    if let Expression::ObjectExpression(obj) = expr {
-        for prop in &obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop
-                && let PropertyKey::StaticIdentifier(k) = &p.key
-                && k.name == key_name
-                && let Expression::StringLiteral(s) = &p.value
-            {
-                return s.value.as_str().map(str::to_string);
-            }
-        }
-    }
-    None
 }

@@ -201,42 +201,48 @@ impl Process {
                     self.fuel -= tc.msg.bytes() as i64 / 16;
                     self.machine.start(program, [working_state, msg])?;
                 }
-                Phase::Running => match self.machine.run(program, &mut self.fuel) {
-                    Step::Paused => break,
-                    Step::Ended(end) => return Err(end),
-                    Step::Returned(result) => {
-                        if program.invariant.is_some() {
-                            if result.tag() != Tag::Arr {
-                                return Err(End::Error);
-                            }
-                            let cand_state = if self.machine.region.array_len(result) > 0 {
-                                self.machine.region.item(result, 0)
+                Phase::Running => {
+                    match self
+                        .machine
+                        .run_with_names(program, limits.names, &mut self.fuel)
+                    {
+                        Step::Paused => break,
+                        Step::Ended(end) => return Err(end),
+                        Step::Returned(result) => {
+                            if program.invariant.is_some() {
+                                if result.tag() != Tag::Arr {
+                                    return Err(End::Error);
+                                }
+                                let cand_state = if self.machine.region.array_len(result) > 0 {
+                                    self.machine.region.item(result, 0)
+                                } else {
+                                    Value::UNDEFINED
+                                };
+                                let mut inv_region =
+                                    self.machine.region.twin().ok_or(End::Memory)?;
+                                let copier = PreservingCopier::begin(
+                                    &mut self.machine.region,
+                                    &mut inv_region,
+                                    &mut self.machine.meter,
+                                    &mut self.fuel,
+                                    cand_state,
+                                )?;
+                                self.phase = Phase::CheckingInvariant(Box::new(InvCheck {
+                                    result,
+                                    stage: InvStage::Cloning { inv_region, copier },
+                                }));
                             } else {
-                                Value::UNDEFINED
-                            };
-                            let mut inv_region = self.machine.region.twin().ok_or(End::Memory)?;
-                            let copier = PreservingCopier::begin(
-                                &mut self.machine.region,
-                                &mut inv_region,
-                                &mut self.machine.meter,
-                                &mut self.fuel,
-                                cand_state,
-                            )?;
-                            self.phase = Phase::CheckingInvariant(Box::new(InvCheck {
-                                result,
-                                stage: InvStage::Cloning { inv_region, copier },
-                            }));
-                        } else {
-                            let commit = Commit::begin(
-                                &mut self.machine,
-                                result,
-                                self.current,
-                                &mut self.fuel,
-                            )?;
-                            self.phase = Phase::Committing(Box::new(commit));
+                                let commit = Commit::begin(
+                                    &mut self.machine,
+                                    result,
+                                    self.current,
+                                    &mut self.fuel,
+                                )?;
+                                self.phase = Phase::Committing(Box::new(commit));
+                            }
                         }
                     }
-                },
+                }
                 Phase::CheckingInvariant(inv) => match &mut inv.stage {
                     InvStage::Cloning { inv_region, copier } => {
                         if !copier.step(
@@ -265,43 +271,52 @@ impl Process {
                             &[cand_clone],
                         )?;
                     }
-                    InvStage::Running { .. } => match self.machine.run(program, &mut self.fuel) {
-                        Step::Paused => break,
-                        Step::Ended(end) => return Err(end),
-                        Step::Returned(verdict) => {
-                            let Phase::CheckingInvariant(boxed_inv) =
-                                mem::replace(&mut self.phase, Phase::Idle)
-                            else {
-                                unreachable!()
-                            };
-                            let InvStage::Running { working_region } = boxed_inv.stage else {
-                                unreachable!()
-                            };
-                            let inv_region = mem::replace(&mut self.machine.region, working_region);
-                            self.machine.meter.refund(inv_region.heap_bytes());
-                            self.retired.push(inv_region);
-                            let (backup_region, backup_state) = self.backup.take().unwrap();
-                            if verdict == Value::boolean(true) {
-                                self.machine.meter.refund(backup_region.heap_bytes());
-                                self.retired.push(backup_region);
-                                let commit = Commit::begin(
-                                    &mut self.machine,
-                                    boxed_inv.result,
-                                    self.current,
-                                    &mut self.fuel,
-                                )?;
-                                self.phase = Phase::Committing(Box::new(commit));
-                            } else {
-                                let discarded =
-                                    mem::replace(&mut self.machine.region, backup_region);
-                                self.machine.meter.refund(discarded.heap_bytes());
-                                self.state = backup_state;
-                                self.phase =
-                                    Release::of(discarded).map_or(Phase::Idle, Phase::Releasing);
-                                return Ok(Some(failure(Some(self.current), "invariant_violated")));
+                    InvStage::Running { .. } => {
+                        match self
+                            .machine
+                            .run_with_names(program, limits.names, &mut self.fuel)
+                        {
+                            Step::Paused => break,
+                            Step::Ended(end) => return Err(end),
+                            Step::Returned(verdict) => {
+                                let Phase::CheckingInvariant(boxed_inv) =
+                                    mem::replace(&mut self.phase, Phase::Idle)
+                                else {
+                                    unreachable!()
+                                };
+                                let InvStage::Running { working_region } = boxed_inv.stage else {
+                                    unreachable!()
+                                };
+                                let inv_region =
+                                    mem::replace(&mut self.machine.region, working_region);
+                                self.machine.meter.refund(inv_region.heap_bytes());
+                                self.retired.push(inv_region);
+                                let (backup_region, backup_state) = self.backup.take().unwrap();
+                                if verdict == Value::boolean(true) {
+                                    self.machine.meter.refund(backup_region.heap_bytes());
+                                    self.retired.push(backup_region);
+                                    let commit = Commit::begin(
+                                        &mut self.machine,
+                                        boxed_inv.result,
+                                        self.current,
+                                        &mut self.fuel,
+                                    )?;
+                                    self.phase = Phase::Committing(Box::new(commit));
+                                } else {
+                                    let discarded =
+                                        mem::replace(&mut self.machine.region, backup_region);
+                                    self.machine.meter.refund(discarded.heap_bytes());
+                                    self.state = backup_state;
+                                    self.phase = Release::of(discarded)
+                                        .map_or(Phase::Idle, Phase::Releasing);
+                                    return Ok(Some(failure(
+                                        Some(self.current),
+                                        "invariant_violated",
+                                    )));
+                                }
                             }
                         }
-                    },
+                    }
                 },
                 Phase::Committing(commit) => {
                     let Some((line, replied)) =

@@ -34,6 +34,34 @@ pub(super) enum SymVal {
 pub(super) enum ElemOrigin {
     StateSchema(u32),
     MsgType(u32),
+    FreshString,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SymField {
+    pub present: String,
+    pub val: SymVal,
+}
+
+impl SymField {
+    pub fn definite(val: SymVal) -> Self {
+        SymField {
+            present: "true".to_string(),
+            val,
+        }
+    }
+
+    pub fn get_val(&self) -> SymVal {
+        if self.present == "true" {
+            self.val.clone()
+        } else {
+            SymVal::Choice {
+                cond: self.present.clone(),
+                then_val: Box::new(self.val.clone()),
+                else_val: Box::new(SymVal::Undefined),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -56,13 +84,13 @@ pub(super) struct SymMap {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SymHeap {
-    pub objs: Vec<BTreeMap<u32, SymVal>>,
+    pub objs: Vec<BTreeMap<u32, SymField>>,
     pub arrays: Vec<SymArr>,
     pub maps: Vec<SymMap>,
 }
 
 impl SymHeap {
-    pub fn alloc_obj(&mut self, fields: BTreeMap<u32, SymVal>) -> usize {
+    pub fn alloc_obj(&mut self, fields: BTreeMap<u32, SymField>) -> usize {
         let id = self.objs.len();
         self.objs.push(fields);
         id
@@ -205,7 +233,10 @@ impl<'p> SymCtx<'p> {
                 let mut fields = BTreeMap::new();
                 for i in 0..len {
                     let (k, v) = image.object_entry(val, i);
-                    fields.insert(k as u32, self.load_image(image, v, heap));
+                    fields.insert(
+                        k as u32,
+                        SymField::definite(self.load_image(image, v, heap)),
+                    );
                 }
                 SymVal::Obj(heap.alloc_obj(fields))
             }
@@ -300,15 +331,14 @@ impl<'p> SymCtx<'p> {
                         self.decl_const(&pv, "Bool", record_model);
                         map.insert(
                             f.key,
-                            SymVal::Choice {
-                                cond: pv.clone(),
-                                then_val: Box::new(v),
-                                else_val: Box::new(SymVal::Undefined),
+                            SymField {
+                                present: pv.clone(),
+                                val: v,
                             },
                         );
                         tpl_fields.push((f.name.clone(), Some(pv), t));
                     } else {
-                        map.insert(f.key, v);
+                        map.insert(f.key, SymField::definite(v));
                         tpl_fields.push((f.name.clone(), None, t));
                     }
                 }
@@ -405,15 +435,14 @@ impl<'p> SymCtx<'p> {
                         self.decl_const(&pv, "Bool", record_model);
                         map.insert(
                             f.key,
-                            SymVal::Choice {
-                                cond: pv.clone(),
-                                then_val: Box::new(v),
-                                else_val: Box::new(SymVal::Undefined),
+                            SymField {
+                                present: pv.clone(),
+                                val: v,
                             },
                         );
                         tpl_fields.push((key_name, Some(pv), t));
                     } else {
-                        map.insert(f.key, v);
+                        map.insert(f.key, SymField::definite(v));
                         tpl_fields.push((key_name, None, t));
                     }
                 }
@@ -474,6 +503,7 @@ impl<'p> SymCtx<'p> {
                 concrete_idx.is_some(),
                 2,
             ),
+            ElemOrigin::FreshString => self.fresh_str("arr_s", false),
         };
         if let Some(ci) = concrete_idx {
             self.arr_elem_tpls.insert((arr_id, ci), tpl);

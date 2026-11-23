@@ -286,3 +286,75 @@ test("slice 7 phantom __label brand intersections erase on the wire and invarian
     '{"id":7,"stats":{"state":"idle","cap":null,"used":null,"queued":0,"handled":1}}',
   ]);
 });
+
+test("slice 8 interface, export interface, and readonly properties work in fits.mjs and tsc 7.0.2", () => {
+  const modFile = join(work, "iface_types.ts");
+  const entryFile = join(work, "iface_entry.ts");
+  writeFileSync(
+    modFile,
+    [
+      "export interface TaskPayload {",
+      "  readonly title: string;",
+      "  readonly severity?: 1 | 2 | 3;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const entrySource = [
+    'import { type TaskPayload } from "./iface_types.ts";',
+    "interface CreateCmd {",
+    '  readonly kind: "create";',
+    "  readonly payload: TaskPayload;",
+    "}",
+    "type ListCmd = { readonly kind: \"list\"; readonly limit?: number };",
+    "export const start = 0;",
+    "export function handle(state: number, msg: CreateCmd | ListCmd) {",
+    "  return [state + 1, msg];",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(entryFile, entrySource);
+
+  const checked = spawnSync(process.execPath, [tsc, ...flags, entryFile], { encoding: "utf8" });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+
+  const mt = messageType(entrySource, entryFile);
+  assert.equal(misfit(mt, { kind: "create", payload: { title: "ship", severity: 1 } }), undefined);
+  assert.equal(misfit(mt, { kind: "list" }), undefined);
+  assert.deepEqual(misfit(mt, { kind: "create", payload: { title: "ship", severity: 9 } }), ["payload", "severity"]);
+  assert.deepEqual(misfit(mt, { kind: "list", extra: true }), []);
+
+  const literalReadonlySrc = program("{ readonly: boolean; readonly x: number }");
+  const readonlyFile = join(work, "readonly_key.ts");
+  writeFileSync(readonlyFile, literalReadonlySrc);
+  const readonlyChecked = spawnSync(process.execPath, [tsc, ...flags, readonlyFile], { encoding: "utf8" });
+  assert.equal(readonlyChecked.status, 0, readonlyChecked.stdout + readonlyChecked.stderr);
+  const literalReadonlyKey = messageType(literalReadonlySrc);
+  assert.equal(misfit(literalReadonlyKey, { readonly: true, x: 42 }), undefined);
+  assert.deepEqual(misfit(literalReadonlyKey, { readonly: "nope", x: 42 }), ["readonly"]);
+  assert.deepEqual(misfit(literalReadonlyKey, { readonly: true, x: "bad" }), ["x"]);
+  const optionalReadonlyKey = messageType(program("{ readonly?: boolean; readonly x: number }"));
+  assert.equal(misfit(optionalReadonlyKey, { x: 1 }), undefined);
+  assert.deepEqual(misfit(optionalReadonlyKey, { readonly: 1, x: 1 }), ["readonly"]);
+
+  assert.throws(
+    () => messageType(program("A", "interface A { x: number }\ninterface A { y: string }\n")),
+    /the type A is declared twice/,
+  );
+  assert.throws(
+    () => messageType(program("A", "type A = { x: number };\ninterface A { y: string }\n")),
+    /the type A is declared twice/,
+  );
+  assert.throws(
+    () => messageType(program("B", "interface A { x: number }\ninterface B extends A { y: string }\n")),
+    /interface type parameters and extends are not allowed/,
+  );
+  assert.throws(
+    () => messageType(program("Box", "interface Box<T> { val: T }\n")),
+    /interface type parameters and extends are not allowed/,
+  );
+  assert.throws(
+    () => messageType(program('{ a: number; readonly __label?: "secret" }')),
+    /a __label brand must hold one non-empty string literal/,
+  );
+});

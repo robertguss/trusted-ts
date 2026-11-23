@@ -1,6 +1,7 @@
 //! Push-button `tts prove` formal verifier, crossing taint checker, and certificate CLI (`contract.md` §1, §10.2).
 
 mod builtins_sym;
+mod builtins_sym_ext;
 pub mod cert;
 mod domain;
 mod interp_sym;

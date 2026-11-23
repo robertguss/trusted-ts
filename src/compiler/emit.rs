@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression,
-    ForOfStatement, ForStatementLeft, Function, IdentifierReference, PropertyKey, Statement,
-    StaticMemberExpression, SwitchStatement, TemplateLiteral, VariableDeclaration,
-    VariableDeclarationKind,
+    AssignmentExpression, AssignmentTarget, BindingPattern, Expression, ForOfStatement,
+    ForStatement, ForStatementInit, ForStatementLeft, Function, IdentifierReference, PropertyKey,
+    SimpleAssignmentTarget, Statement, StaticMemberExpression, SwitchStatement, TemplateLiteral,
+    UpdateExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
+use oxc_syntax::operator::{AssignmentOperator, UpdateOperator};
 
 use super::allow::{self, Allowed, refuse, refuse_kind, refuse_operator};
 use super::bundle::line_col;
@@ -28,39 +28,39 @@ pub struct Context<'a, 'n> {
 }
 
 #[derive(Clone, Copy)]
-struct Local {
-    slot: u32,
-    constant: bool,
+pub(super) struct Local {
+    pub slot: u32,
+    pub constant: bool,
 }
 
 #[derive(Default)]
-struct Scope<'a> {
-    declared: HashMap<&'a str, Local>,
-    later: HashSet<&'a str>,
+pub(super) struct Scope<'a> {
+    pub declared: HashMap<&'a str, Local>,
+    pub later: HashSet<&'a str>,
 }
 
-enum FlowKind {
+pub(super) enum FlowKind {
     Loop { continue_jumps: Vec<usize> },
     Switch,
 }
 
-struct Flow {
-    kind: FlowKind,
-    break_jumps: Vec<usize>,
+pub(super) struct Flow {
+    pub kind: FlowKind,
+    pub break_jumps: Vec<usize>,
 }
 
-struct Emitter<'a, 'c, 'n> {
-    context: &'c mut Context<'a, 'n>,
-    code: Vec<Op>,
-    spans: Vec<(u32, u32)>,
-    current_span: Span,
-    scopes: Vec<Scope<'a>>,
-    flows: Vec<Flow>,
-    slots: u32,
-    most_slots: u32,
-    depth: u32,
-    most_depth: u32,
-    nesting: usize,
+pub(super) struct Emitter<'a, 'c, 'n> {
+    pub context: &'c mut Context<'a, 'n>,
+    pub code: Vec<Op>,
+    pub spans: Vec<(u32, u32)>,
+    pub current_span: Span,
+    pub scopes: Vec<Scope<'a>>,
+    pub flows: Vec<Flow>,
+    pub slots: u32,
+    pub most_slots: u32,
+    pub depth: u32,
+    pub most_depth: u32,
+    pub nesting: usize,
 }
 
 pub fn function<'a>(
@@ -108,7 +108,10 @@ pub fn function<'a>(
     })
 }
 
-fn collect_pattern_names<'a>(pattern: &'a BindingPattern<'a>, out: &mut HashSet<&'a str>) {
+pub(super) fn collect_pattern_names<'a>(
+    pattern: &'a BindingPattern<'a>,
+    out: &mut HashSet<&'a str>,
+) {
     match pattern {
         BindingPattern::BindingIdentifier(id) => {
             out.insert(id.name.as_str());
@@ -129,7 +132,7 @@ fn collect_pattern_names<'a>(pattern: &'a BindingPattern<'a>, out: &mut HashSet<
     }
 }
 
-fn declared_in<'a>(statements: &'a [Statement<'a>]) -> HashSet<&'a str> {
+pub(super) fn declared_in<'a>(statements: &'a [Statement<'a>]) -> HashSet<&'a str> {
     let mut out = HashSet::new();
     for statement in statements {
         if let Statement::VariableDeclaration(declaration) = statement {
@@ -142,7 +145,7 @@ fn declared_in<'a>(statements: &'a [Statement<'a>]) -> HashSet<&'a str> {
 }
 
 impl<'a> Emitter<'a, '_, '_> {
-    fn emit(&mut self, op: Op) {
+    pub(super) fn emit(&mut self, op: Op) {
         let (pops, pushes) =
             bytecode::stack_effect(op, &self.context.program.shapes, &self.context.arity);
         self.depth = self.depth - pops + pushes;
@@ -152,7 +155,7 @@ impl<'a> Emitter<'a, '_, '_> {
             .push(line_col(self.context.source, self.current_span.start));
     }
 
-    fn emit_number(&mut self, value: f64) {
+    pub(super) fn emit_number(&mut self, value: f64) {
         let at = *self
             .context
             .numbers
@@ -165,7 +168,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Number(at));
     }
 
-    fn emit_text_units(&mut self, units: Box<[u16]>) {
+    pub(super) fn emit_text_units(&mut self, units: Box<[u16]>) {
         let at = match self.context.texts.get(&units) {
             Some(&at) => at,
             None => {
@@ -178,17 +181,30 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Text(at));
     }
 
-    fn jump(&mut self, make: fn(u32) -> Op) -> usize {
+    pub(super) fn intern_shape(&mut self, keys: Vec<u32>) -> u32 {
+        let shape: Box<[u32]> = keys.into();
+        match self.context.shapes.get(&shape) {
+            Some(&at) => at,
+            None => {
+                let at = self.context.program.shapes.len() as u32;
+                self.context.program.shapes.push(shape.clone());
+                self.context.shapes.insert(shape, at);
+                at
+            }
+        }
+    }
+
+    pub(super) fn jump(&mut self, make: fn(u32) -> Op) -> usize {
         self.emit(make(0));
         self.code.len() - 1
     }
 
-    fn land(&mut self, jump: usize) {
+    pub(super) fn land(&mut self, jump: usize) {
         let here = self.code.len() as u32;
         self.land_to(jump, here);
     }
 
-    fn land_to(&mut self, jump: usize, target: u32) {
+    pub(super) fn land_to(&mut self, jump: usize, target: u32) {
         self.code[jump] = match self.code[jump] {
             Op::JumpIfNot(_) => Op::JumpIfNot(target),
             Op::And(_) => Op::And(target),
@@ -197,14 +213,14 @@ impl<'a> Emitter<'a, '_, '_> {
         };
     }
 
-    fn scratch_slot(&mut self) -> u32 {
+    pub(super) fn scratch_slot(&mut self) -> u32 {
         let slot = self.slots;
         self.slots += 1;
         self.most_slots = self.most_slots.max(self.slots);
         slot
     }
 
-    fn declare(&mut self, name: &'a str, constant: bool) -> u32 {
+    pub(super) fn declare(&mut self, name: &'a str, constant: bool) -> u32 {
         let slot = self.scratch_slot();
         if let Some(scope) = self.scopes.last_mut() {
             scope.declared.insert(name, Local { slot, constant });
@@ -212,7 +228,7 @@ impl<'a> Emitter<'a, '_, '_> {
         slot
     }
 
-    fn resolve(&self, name: &str, span: Span) -> Allowed<Option<Local>> {
+    pub(super) fn resolve(&self, name: &str, span: Span) -> Allowed<Option<Local>> {
         for scope in self.scopes.iter().rev() {
             if let Some(local) = scope.declared.get(name) {
                 return Ok(Some(*local));
@@ -224,7 +240,7 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(None)
     }
 
-    fn block(&mut self, statements: &'a [Statement<'a>]) -> Allowed<()> {
+    pub(super) fn block(&mut self, statements: &'a [Statement<'a>]) -> Allowed<()> {
         let slots = self.slots;
         self.scopes.push(Scope {
             declared: HashMap::new(),
@@ -238,7 +254,7 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn statement(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
+    pub(super) fn statement(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
         if self.nesting >= allow::MAX_NESTING {
             return allow::too_deep(statement.span().start as usize);
         }
@@ -256,6 +272,7 @@ impl<'a> Emitter<'a, '_, '_> {
             Statement::VariableDeclaration(declaration) => self.declaration(declaration)?,
             Statement::ExpressionStatement(statement) => match &statement.expression {
                 Expression::AssignmentExpression(assignment) => self.assignment(assignment)?,
+                Expression::UpdateExpression(update) => self.update_expression(update, false)?,
                 expression => {
                     self.expression(expression)?;
                     self.emit(Op::Pop);
@@ -297,6 +314,7 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.land(b);
                 }
             }
+            Statement::ForStatement(for_stmt) => self.for_statement(for_stmt)?,
             Statement::ForOfStatement(for_of) => self.for_of(for_of)?,
             Statement::SwitchStatement(sw) => self.switch_statement(sw)?,
             Statement::BreakStatement(brk) => {
@@ -339,6 +357,80 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             other => return refuse_kind(other),
         }
+        Ok(())
+    }
+
+    fn for_statement(&mut self, for_stmt: &'a ForStatement<'a>) -> Allowed<()> {
+        let saved_slots = self.slots;
+        let mut init_later = HashSet::new();
+        if let Some(ForStatementInit::VariableDeclaration(decl)) = &for_stmt.init {
+            for declarator in &decl.declarations {
+                collect_pattern_names(&declarator.id, &mut init_later);
+            }
+        }
+        self.scopes.push(Scope {
+            declared: HashMap::new(),
+            later: init_later,
+        });
+        if let Some(init) = &for_stmt.init {
+            match init {
+                ForStatementInit::VariableDeclaration(decl) => self.declaration(decl)?,
+                other => match other.as_expression() {
+                    Some(Expression::AssignmentExpression(assign)) => self.assignment(assign)?,
+                    Some(Expression::UpdateExpression(upd)) => {
+                        self.update_expression(upd, false)?
+                    }
+                    _ => {
+                        return refuse(
+                            other.span(),
+                            "for initialiser must be a const or let declaration, assignment or ++/-- update",
+                        );
+                    }
+                },
+            }
+        }
+        let head = self.code.len() as u32;
+        let exit = if let Some(test) = &for_stmt.test {
+            self.expression(test)?;
+            Some(self.jump(Op::JumpIfNot))
+        } else {
+            None
+        };
+        self.flows.push(Flow {
+            kind: FlowKind::Loop {
+                continue_jumps: Vec::new(),
+            },
+            break_jumps: Vec::new(),
+        });
+        self.block(std::slice::from_ref(&for_stmt.body))?;
+        let flow = self.flows.pop().unwrap();
+        let update_pc = self.code.len() as u32;
+        if let FlowKind::Loop { continue_jumps } = flow.kind {
+            for c in continue_jumps {
+                self.land_to(c, update_pc);
+            }
+        }
+        if let Some(upd) = &for_stmt.update {
+            match upd {
+                Expression::AssignmentExpression(assign) => self.assignment(assign)?,
+                Expression::UpdateExpression(u) => self.update_expression(u, false)?,
+                other => {
+                    return refuse(
+                        other.span(),
+                        "for update must be an assignment or ++/-- update",
+                    );
+                }
+            }
+        }
+        self.emit(Op::Jump(head));
+        if let Some(e) = exit {
+            self.land(e);
+        }
+        for b in flow.break_jumps {
+            self.land(b);
+        }
+        self.scopes.pop();
+        self.slots = saved_slots;
         Ok(())
     }
 
@@ -655,11 +747,14 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn assignment(&mut self, assignment: &'a AssignmentExpression<'a>) -> Allowed<()> {
+    pub(super) fn assignment(&mut self, assignment: &'a AssignmentExpression<'a>) -> Allowed<()> {
         let compound_op = match assignment.operator {
             AssignmentOperator::Assign => None,
             AssignmentOperator::Addition => Some(Op::Add),
             AssignmentOperator::Subtraction => Some(Op::Sub),
+            AssignmentOperator::Multiplication => Some(Op::Mul),
+            AssignmentOperator::Division => Some(Op::Div),
+            AssignmentOperator::Remainder => Some(Op::Rem),
             other => return refuse_operator(assignment.span, other.as_str()),
         };
         match &assignment.left {
@@ -740,7 +835,150 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn member(&mut self, member: &'a StaticMemberExpression<'a>) -> Allowed<u32> {
+    pub(super) fn update_expression(
+        &mut self,
+        upd: &'a UpdateExpression<'a>,
+        keep_value: bool,
+    ) -> Allowed<()> {
+        // Subtracting -1.0 for `++` (and +1.0 for `--`) via `Op::Sub` preserves exact
+        // IEEE-754 float semantics while rejecting non-number operands with `unsupported` (situation 2).
+        let sub_rhs = match upd.operator {
+            UpdateOperator::Increment => -1.0,
+            UpdateOperator::Decrement => 1.0,
+        };
+        match &upd.argument {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(target) => {
+                let name = target.name.as_str();
+                let Some(local) = self.resolve(name, target.span)? else {
+                    return refuse(
+                        target.span,
+                        format!("{name} is not a local or a parameter and may not be assigned to"),
+                    );
+                };
+                if local.constant {
+                    return refuse(
+                        target.span,
+                        format!("the constant {name} may not be assigned to"),
+                    );
+                }
+                if !keep_value {
+                    self.emit(Op::Load(local.slot));
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::Store(local.slot));
+                } else if upd.prefix {
+                    self.emit(Op::Load(local.slot));
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::Store(local.slot));
+                    self.emit(Op::Load(local.slot));
+                } else {
+                    let saved = self.slots;
+                    let old_slot = self.scratch_slot();
+                    self.emit(Op::Load(local.slot));
+                    self.emit(Op::Store(old_slot));
+                    self.emit(Op::Load(old_slot));
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::Store(local.slot));
+                    self.emit(Op::Load(old_slot));
+                    self.slots = saved;
+                }
+            }
+            SimpleAssignmentTarget::StaticMemberExpression(member) => {
+                if member.optional {
+                    return refuse(member.span, "optional chaining is not allowed");
+                }
+                allow::property(member.property.span, &member.property.name)?;
+                let key = self.context.names.intern_str(&member.property.name);
+                let saved = self.slots;
+                self.expression(&member.object)?;
+                let obj_slot = self.scratch_slot();
+                self.emit(Op::Store(obj_slot));
+                if !keep_value {
+                    self.emit(Op::Load(obj_slot));
+                    self.emit(Op::Load(obj_slot));
+                    self.emit(Op::Get(key));
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::Set(key));
+                } else if upd.prefix {
+                    let res_slot = self.scratch_slot();
+                    self.emit(Op::Load(obj_slot));
+                    self.emit(Op::Get(key));
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::Store(res_slot));
+                    self.emit(Op::Load(obj_slot));
+                    self.emit(Op::Load(res_slot));
+                    self.emit(Op::Set(key));
+                    self.emit(Op::Load(res_slot));
+                } else {
+                    let old_slot = self.scratch_slot();
+                    self.emit(Op::Load(obj_slot));
+                    self.emit(Op::Get(key));
+                    self.emit(Op::Store(old_slot));
+                    self.emit(Op::Load(obj_slot));
+                    self.emit(Op::Load(old_slot));
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::Set(key));
+                    self.emit(Op::Load(old_slot));
+                }
+                self.slots = saved;
+            }
+            SimpleAssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
+                let saved = self.slots;
+                self.expression(&member.object)?;
+                let arr_slot = self.scratch_slot();
+                self.emit(Op::Store(arr_slot));
+                self.expression(&member.expression)?;
+                let idx_slot = self.scratch_slot();
+                self.emit(Op::Store(idx_slot));
+                if !keep_value {
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
+                    self.emit(Op::Index);
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::SetIndex);
+                } else if upd.prefix {
+                    let res_slot = self.scratch_slot();
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
+                    self.emit(Op::Index);
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::Store(res_slot));
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
+                    self.emit(Op::Load(res_slot));
+                    self.emit(Op::SetIndex);
+                    self.emit(Op::Load(res_slot));
+                } else {
+                    let old_slot = self.scratch_slot();
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
+                    self.emit(Op::Index);
+                    self.emit(Op::Store(old_slot));
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
+                    self.emit(Op::Load(old_slot));
+                    self.emit_number(sub_rhs);
+                    self.emit(Op::Sub);
+                    self.emit(Op::SetIndex);
+                    self.emit(Op::Load(old_slot));
+                }
+                self.slots = saved;
+            }
+            other => return refuse_kind(other),
+        }
+        Ok(())
+    }
+
+    pub(super) fn member(&mut self, member: &'a StaticMemberExpression<'a>) -> Allowed<u32> {
         if member.optional {
             return refuse(member.span, "optional chaining is not allowed");
         }
@@ -749,7 +987,7 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(self.context.names.intern_str(&member.property.name))
     }
 
-    fn load(&mut self, name: &IdentifierReference<'a>) -> Allowed<()> {
+    pub(super) fn load(&mut self, name: &IdentifierReference<'a>) -> Allowed<()> {
         let text = name.name.as_str();
         match self.resolve(text, name.span)? {
             Some(local) => self.emit(Op::Load(local.slot)),
@@ -770,103 +1008,7 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn call(&mut self, call: &'a CallExpression<'a>) -> Allowed<()> {
-        if call.optional || call.type_arguments.is_some() {
-            return refuse(
-                call.span,
-                "optional calls and type arguments are not allowed",
-            );
-        }
-        match &call.callee {
-            Expression::Identifier(name) => {
-                if self.resolve(name.name.as_str(), name.span)?.is_some() {
-                    return refuse(
-                        name.span,
-                        "only a declared function or built-in method may be called",
-                    );
-                }
-                let Some(&(callee, params)) = self.context.functions.get(name.name.as_str()) else {
-                    return refuse(
-                        name.span,
-                        format!("{} is not a declared function", name.name),
-                    );
-                };
-                for (at, argument) in call.arguments.iter().enumerate() {
-                    self.argument(argument)?;
-                    if at as u32 >= params {
-                        self.emit(Op::Pop);
-                    }
-                }
-                for _ in call.arguments.len() as u32..params {
-                    self.emit(Op::Undefined);
-                }
-                self.emit(Op::Call(callee));
-            }
-            Expression::StaticMemberExpression(member)
-                if member.property.name == "push" && !member.optional =>
-            {
-                self.expression(&member.object)?;
-                let [argument] = call.arguments.as_slice() else {
-                    return refuse(call.span, "push takes exactly one argument");
-                };
-                self.emit(Op::Receiver);
-                self.argument(argument)?;
-                self.emit(Op::Push);
-            }
-            Expression::StaticMemberExpression(member) if !member.optional => {
-                let (builtin, min_args, max_args) = match member.property.name.as_str() {
-                    "pop" => (Builtin::Pop, 0, 0),
-                    "slice" => (Builtin::Slice, 0, 2),
-                    "indexOf" => (Builtin::IndexOf, 1, 2),
-                    "startsWith" => (Builtin::StartsWith, 1, 2),
-                    "endsWith" => (Builtin::EndsWith, 1, 2),
-                    "charCodeAt" => (Builtin::CharCodeAt, 1, 1),
-                    "get" => (Builtin::MapGet, 1, 1),
-                    "set" => (Builtin::MapSet, 2, 2),
-                    "has" => (Builtin::MapHas, 1, 1),
-                    "delete" => (Builtin::MapDelete, 1, 1),
-                    _ => {
-                        return refuse(
-                            call.callee.span(),
-                            "only a declared function or built-in method may be called",
-                        );
-                    }
-                };
-                let argc = call.arguments.len();
-                if argc < min_args || argc > max_args {
-                    return refuse(
-                        call.span,
-                        format!(
-                            "{} takes between {min_args} and {max_args} arguments",
-                            member.property.name
-                        ),
-                    );
-                }
-                self.expression(&member.object)?;
-                self.emit(Op::Receiver);
-                for argument in &call.arguments {
-                    self.argument(argument)?;
-                }
-                self.emit(Op::Builtin(builtin, argc as u8));
-            }
-            other => {
-                return refuse(
-                    other.span(),
-                    "only a declared function or built-in method may be called",
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn argument(&mut self, argument: &'a Argument<'a>) -> Allowed<()> {
-        match argument.as_expression() {
-            Some(expression) => self.expression(expression),
-            None => refuse_kind(argument),
-        }
-    }
-
-    fn template_literal(&mut self, tpl: &'a TemplateLiteral<'a>) -> Allowed<()> {
+    pub(super) fn template_literal(&mut self, tpl: &'a TemplateLiteral<'a>) -> Allowed<()> {
         for quasi in &tpl.quasis {
             if quasi.value.cooked.is_none() {
                 return refuse(quasi.span, "invalid escape sequence in template literal");
@@ -894,216 +1036,6 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit_text_units(next_units);
                 self.emit(Op::Add);
             }
-        }
-        Ok(())
-    }
-
-    fn expression(&mut self, expression: &'a Expression<'a>) -> Allowed<()> {
-        if self.nesting >= allow::MAX_NESTING {
-            return allow::too_deep(expression.span().start as usize);
-        }
-        let prev_span = self.current_span;
-        self.current_span = expression.span();
-        self.nesting += 1;
-        let result = self.expression_inner(expression);
-        self.nesting -= 1;
-        self.current_span = prev_span;
-        result
-    }
-
-    fn expression_inner(&mut self, expression: &'a Expression<'a>) -> Allowed<()> {
-        match expression {
-            Expression::NumericLiteral(literal) => {
-                let value = allow::number(literal)?;
-                self.emit_number(value);
-            }
-            Expression::StringLiteral(literal) => {
-                self.emit_text_units(literal.value.encode_utf16().collect());
-            }
-            Expression::TemplateLiteral(tpl) => self.template_literal(tpl)?,
-            Expression::BooleanLiteral(literal) => {
-                self.emit(if literal.value { Op::True } else { Op::False })
-            }
-            Expression::NullLiteral(_) => self.emit(Op::Null),
-            Expression::Identifier(name) => self.load(name)?,
-            Expression::ObjectExpression(object) => {
-                let mut keys = Vec::new();
-                for property in &object.properties {
-                    let (name, span, value) = allow::key(property)?;
-                    let key = self.context.names.intern_str(name);
-                    if keys.contains(&key) {
-                        return refuse(span, format!("the key {name} is repeated"));
-                    }
-                    keys.push(key);
-                    self.expression(value)?;
-                }
-                let shape: Box<[u32]> = keys.into();
-                let at = match self.context.shapes.get(&shape) {
-                    Some(&at) => at,
-                    None => {
-                        let at = self.context.program.shapes.len() as u32;
-                        self.context.program.shapes.push(shape.clone());
-                        self.context.shapes.insert(shape, at);
-                        at
-                    }
-                };
-                self.emit(Op::Object(at));
-            }
-            Expression::ArrayExpression(array) => {
-                for element in &array.elements {
-                    match element.as_expression() {
-                        Some(item) => self.expression(item)?,
-                        None => return refuse_kind(element),
-                    }
-                }
-                self.emit(Op::Array(array.elements.len() as u32));
-            }
-            Expression::NewExpression(made) => {
-                let Expression::Identifier(name) = &made.callee else {
-                    return refuse_kind(expression);
-                };
-                if name.name != "Map" || self.resolve("Map", name.span)?.is_some() {
-                    return refuse_kind(expression);
-                }
-                if let Some(targs) = &made.type_arguments {
-                    if targs.params.len() != 2 {
-                        return refuse(targs.span, "Map requires exactly two type arguments");
-                    }
-                    allow::type_of(&targs.params[0], &self.context.aliases)?;
-                    allow::type_of(&targs.params[1], &self.context.aliases)?;
-                }
-                match made.arguments.as_slice() {
-                    [] => self.emit(Op::NewMap(0)),
-                    [arg] => {
-                        self.argument(arg)?;
-                        self.emit(Op::NewMap(1));
-                    }
-                    _ => return refuse(made.span, "new Map takes at most one argument"),
-                }
-            }
-            Expression::StaticMemberExpression(member)
-                if member.property.name == "length" && !member.optional =>
-            {
-                self.expression(&member.object)?;
-                self.emit(Op::Length);
-            }
-            Expression::StaticMemberExpression(member)
-                if member.property.name == "size" && !member.optional =>
-            {
-                self.expression(&member.object)?;
-                self.emit(Op::Size);
-            }
-            Expression::StaticMemberExpression(member) if member.property.name == "push" => {
-                return refuse(
-                    member.property.span,
-                    "push may appear only as a call a.push(v)",
-                );
-            }
-            Expression::StaticMemberExpression(member)
-                if matches!(
-                    member.property.name.as_str(),
-                    "pop" | "slice" | "indexOf" | "startsWith" | "endsWith" | "charCodeAt"
-                ) =>
-            {
-                return refuse(
-                    member.property.span,
-                    format!("{} may appear only as a method call", member.property.name),
-                );
-            }
-            Expression::StaticMemberExpression(member) => {
-                let key = self.member(member)?;
-                self.emit(Op::Get(key));
-            }
-            Expression::ComputedMemberExpression(member) if !member.optional => {
-                self.expression(&member.object)?;
-                self.expression(&member.expression)?;
-                self.emit(Op::Index);
-            }
-            Expression::CallExpression(call) => self.call(call)?,
-            Expression::UnaryExpression(unary) => {
-                let op = match unary.operator {
-                    UnaryOperator::UnaryNegation => Op::Neg,
-                    UnaryOperator::LogicalNot => Op::Not,
-                    other => return refuse_operator(unary.span, other.as_str()),
-                };
-                self.expression(&unary.argument)?;
-                self.emit(op);
-            }
-            Expression::BinaryExpression(binary) => {
-                let op = match binary.operator {
-                    BinaryOperator::Addition => Op::Add,
-                    BinaryOperator::Subtraction => Op::Sub,
-                    BinaryOperator::Multiplication => Op::Mul,
-                    BinaryOperator::Division => Op::Div,
-                    BinaryOperator::Remainder => Op::Rem,
-                    BinaryOperator::LessThan => Op::Lt,
-                    BinaryOperator::LessEqualThan => Op::Le,
-                    BinaryOperator::GreaterThan => Op::Gt,
-                    BinaryOperator::GreaterEqualThan => Op::Ge,
-                    BinaryOperator::StrictEquality => Op::Eq,
-                    BinaryOperator::StrictInequality => Op::Ne,
-                    other => return refuse_operator(binary.span, other.as_str()),
-                };
-                self.expression(&binary.left)?;
-                self.expression(&binary.right)?;
-                self.emit(op);
-            }
-            Expression::LogicalExpression(logical) => match logical.operator {
-                LogicalOperator::And => {
-                    self.expression(&logical.left)?;
-                    let skip = self.jump(Op::And);
-                    self.expression(&logical.right)?;
-                    self.land(skip);
-                }
-                LogicalOperator::Or => {
-                    self.expression(&logical.left)?;
-                    let skip = self.jump(Op::Or);
-                    self.expression(&logical.right)?;
-                    self.land(skip);
-                }
-                LogicalOperator::Coalesce => {
-                    let saved = self.slots;
-                    let base_depth = self.depth;
-                    self.expression(&logical.left)?;
-                    let tmp = self.scratch_slot();
-                    self.emit(Op::Store(tmp));
-                    self.emit(Op::Load(tmp));
-                    self.emit(Op::Null);
-                    self.emit(Op::Eq);
-                    let is_null = self.jump(Op::Or);
-                    self.emit(Op::Load(tmp));
-                    self.emit(Op::Undefined);
-                    self.emit(Op::Eq);
-                    self.land(is_null);
-                    let keep_left = self.jump(Op::JumpIfNot);
-                    self.expression(&logical.right)?;
-                    let to_end = self.jump(Op::Jump);
-                    self.depth = base_depth;
-                    self.land(keep_left);
-                    self.emit(Op::Load(tmp));
-                    self.land(to_end);
-                    self.slots = saved;
-                }
-            },
-            Expression::ConditionalExpression(cond) => {
-                let base_depth = self.depth;
-                self.expression(&cond.test)?;
-                let to_alt = self.jump(Op::JumpIfNot);
-                self.expression(&cond.consequent)?;
-                let to_end = self.jump(Op::Jump);
-                self.depth = base_depth;
-                self.land(to_alt);
-                self.expression(&cond.alternate)?;
-                self.land(to_end);
-            }
-            Expression::ParenthesizedExpression(inner) => self.expression(&inner.expression)?,
-            Expression::AssignmentExpression(assignment) => {
-                return refuse(
-                    assignment.span,
-                    "an assignment inside an expression is not allowed",
-                );
-            }
-            other => return refuse_kind(other),
         }
         Ok(())
     }

@@ -375,13 +375,16 @@ fn kinds_are_named_by_file_stems_and_refusals_exit_with_2() {
     );
     let broken = source(
         "broken",
-        "export const start = 0;\nexport function handle(state, msg: number) {\n  for (;;) {}\n}\n",
+        "export const start = 0;\nexport function handle(state, msg: number) {\n  do {} while (false);\n}\n",
     );
     let (status, output, error) = refused(&["run", broken.to_str().unwrap()]);
     assert_eq!((status, output.as_str()), (Some(2), ""));
     assert_eq!(
         error,
-        format!("{}:3:3: ForStatement is not allowed\n", broken.display())
+        format!(
+            "{}:3:3: DoWhileStatement is not allowed\n",
+            broken.display()
+        )
     );
     let nested = source(
         "nested",
@@ -441,13 +444,16 @@ fn check_passes_only_what_tsc_and_the_language_rules_both_pass() {
     assert_eq!(check(&mistyped).0, Some(1));
     let looping = source(
         "looping",
-        &format!("{typed}  for (;;) {{}}\n  return [state, msg];\n}}\n"),
+        &format!("{typed}  do {{}} while (false);\n  return [state, msg];\n}}\n"),
     );
     assert_eq!(
         check(&looping),
         (
             Some(1),
-            format!("{}:3:3: ForStatement is not allowed\n", looping.display())
+            format!(
+                "{}:3:3: DoWhileStatement is not allowed\n",
+                looping.display()
+            )
         )
     );
 }

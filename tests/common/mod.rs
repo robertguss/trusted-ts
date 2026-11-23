@@ -154,7 +154,10 @@ impl Lab {
 
     pub fn run(&mut self, msg: f64) -> Result<Value, End> {
         self.start(msg);
-        match self.machine.run(&self.program, &mut i64::MAX.clone()) {
+        match self
+            .machine
+            .run_with_names(&self.program, &self.names, &mut i64::MAX.clone())
+        {
             Step::Returned(result) => Ok(result),
             Step::Ended(end) => Err(end),
             Step::Paused => unreachable!(),
