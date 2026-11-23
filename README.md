@@ -1,8 +1,8 @@
 # trusted-ts
 
-`trusted-ts` runs untrusted or AI-authored TypeScript as lightweight, preemptible processes on one OS thread (`tts`), paired with zero-trust capability boxes for existing npm packages (`tts-box`).
+`trusted-ts` runs untrusted or AI-authored TypeScript as lightweight, preemptible, verifiable processes on one OS thread (`tts`), paired with zero-trust capability boxes and a durable actor host (`tts-box`).
 
-A runaway, buggy, or compromised process or npm dependency cannot starve its neighbours, read ungranted files or secrets, or escape its declared bounds.
+A runaway, buggy, or compromised process or npm dependency cannot starve its neighbours, read ungranted files or secrets, violate declared state invariants, leak tainted data across capability boundaries, or escape its declared bounds.
 
 ## Why
 
@@ -10,19 +10,21 @@ Modern TypeScript software increasingly combines machine-generated application l
 
 `trusted-ts` splits execution across a strict capability boundary:
 
-1. **`tts` (Strict TypeScript Engine)**: Compiles a deterministic, prototype-free subset of standard TypeScript directly to compact bytecode with zero runtime I/O or syscalls. Thousands of isolated processes share a single OS thread (~50 KB RSS per idle process), each inside its own capped virtual-memory region with instruction-fuel preemption, transactional state commits, and runtime message-type validation before `handle(state, msg)` runs.
-2. **`tts-box` (Locked npm Boxes & Host)**: Installs and runs unmodified npm packages inside locked Linux sandboxes enforced by Landlock filesystem/IPC scopes, a 64-bit `x86_64` seccomp-BPF allow-list, descriptor limits, `OOMScoreAdj=1000`, and per-box `systemd` cgroup v2 memory groups (`MemorySwapMax=0`). Strict processes interact with boxes solely through typed JSON `ask` / answer envelopes mediated by `tts-box host`.
+1. **`tts` (Strict TypeScript Engine & Verifier)**: Compiles a deterministic, prototype-free subset of standard TypeScript (including local `.ts` module bundling, `Map<string, V>`, UTF-16 string/array builtins, `switch`, `for … of`, destructuring, templates, `??`, and `?:`) to a tiny 41-opcode bytecode VM with zero runtime I/O or syscalls. Thousands of isolated processes share one OS thread (~50 KB RSS per idle process), each inside its own buddy-allocated virtual-memory region with instruction-fuel preemption, runtime message-type validation, transactional `export function invariant(state)` rollback, first-class adversarial fuzzing (`tts sim`), and push-button Z3 formal verification + crossing taint checking (`tts prove`).
+2. **`tts-box` (Locked npm Boxes, Durable Host & MCP Server)**: Resolves (`tts-box add` with a 7-day release-age cooldown and optional `adapter.mjs`) and installs (`tts-box install`) unmodified npm packages inside locked Linux sandboxes enforced by Landlock v6+ filesystem/TCP-port/IPC scopes, a 64-bit `x86_64`/`aarch64` seccomp-BPF allow-list, descriptor limits, `OOMScoreAdj=1000`, and per-box `systemd` cgroup v2 groups (`MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `CPUWeight`). `tts-box host` and `tts-box mcp` mediate strict actor topologies: on-demand actor `pools` (`<pool>:<key>`), bounded multi-hop `peer` calls, bounded-backoff box supervision, inbound HTTP/1.1 `listen`, host-brokered outbound HTTPS with edge-injected secret headers and post-DNS SSRF/IMDS blocking, deterministic host `timer` wakeups, SQLite WAL durability (`--db`), and offline deterministic time-travel state reconstruction (`tts-box replay`).
 
 ## Guarantees
 
 - **CPU fairness**: Preemptive fuel accounting yields long-running loops and deep state copies without starving neighbouring processes (`<= 5 ms` p99 neighbour latency under hostile load).
-- **Bounded memory**: Each strict process runs inside a buddy-allocated region capped by `--cap` and `--alloc`; each npm box runs alone in its own cgroup v2 memory limit (or `RLIMIT_AS` bound) and open-descriptor cap.
-- **Typed crossings**: Incoming caller messages and box envelopes are validated against the declared `msg` type of `export function handle(state, msg: Msg)` before user code executes; misfits return `bad_message` (or `bad_answer`) while leaving process state untouched.
-- **Zero ambient authority**: Strict code has no `eval`, globals, prototype mutation, or I/O. Boxed npm packages have install scripts disabled (`--ignore-scripts`), read only their box directory plus system shared libraries and explicitly granted paths, and have networking disabled unless granted.
+- **Bounded memory**: Each strict process runs inside a buddy-allocated region capped by `--cap` and `--alloc`; each npm box runs alone in its own cgroup v2 memory/pids/cpu group (or `RLIMIT_AS` bound) and open-descriptor cap.
+- **Typed crossings**: Incoming caller messages, `listen` requests, `peer` calls, `http` responses, `timer` wakeups, and box envelopes are validated against `handle`'s declared `msg` type before user code executes; misfits return `bad_message` (or `bad_answer`) while leaving process state untouched.
+- **Transactional invariants & formal proofs**: `export function invariant(state)` rolls back violating turns without losing committed state; `tts sim` fuzzes types, fuel slices, and capability faults; `tts prove` discharges `init_invariant`, `handle_no_panic`, and `inductive_invariant` in Z3, checks phantom `__label` crossing taint flows, and emits Markdown Proof & Capability Certificates (`--cert`).
+- **Zero ambient authority**: Strict code has no `eval`, globals, clocks, prototype mutation, or I/O. Boxed npm packages have install scripts disabled (`--ignore-scripts`), URL-pinned lockfiles, workspace/HOME/`.git` write guards, and zero network/file/env access unless explicitly granted.
+- **Write-before-effect durability**: With `--db=<file>`, committed turns are written to SQLite WAL (`synchronous = FULL`) before outbound effects leave the host, preventing duplicate already-answered `box`/`http` calls across `SIGKILL` crashes and enabling offline `tts-box replay`.
 
 ## Quickstart
 
-Requirements: Linux `x86_64` with Landlock v6+, user `systemd` with memory cgroup v2 delegation (`systemd-run --user`), Node `24.20.0`, and the pinned Rust toolchain (`rust-toolchain.toml`).
+Requirements: Linux `x86_64` or `aarch64` with Landlock v6+, user `systemd` with memory cgroup v2 delegation (`systemd-run --user`), Node `24.20.0`, the pinned Rust toolchain (`rust-toolchain.toml`), and Z3 (`z3` on `PATH` or `TTS_Z3`) for `tts prove`.
 
 ```sh
 npm ci
@@ -34,9 +36,31 @@ target/release/tts-box status
 # Type-check and validate strict TypeScript programs
 target/release/tts check corpus/*.ts
 
-# Run smoke test and reference differential suite against Node
+# Run adversarial simulation and Z3 formal verification + certificate generation
+target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
+target/release/tts prove --cert=/tmp/escrow-cert.md corpus/verified_escrow.ts
+
+# Run smoke test and reference differential suite against Node 24
 node contract/smoke/run.mjs "target/release/tts run"
 node contract/compare.mjs corpus "target/release/tts run"
+```
+
+### Running the end-to-end durable MCP + HTTP example (`examples/ops-desk`)
+
+```sh
+# Check, simulate, and prove the multi-actor ops-desk manifest
+target/release/tts check examples/ops-desk/desk.ts examples/ops-desk/board.ts
+target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
+target/release/tts prove --cert=/tmp/ops-desk-cert.md examples/ops-desk/manifest.json
+
+# Serve as a durable stdio MCP server (for Claude / T3 Code) + HTTP/1.1 listener
+target/release/tts-box mcp --db=/tmp/ops-desk.db examples/ops-desk/manifest.json
+
+# Or serve the line protocol + HTTP/1.1 listener (`127.0.0.1:8787`)
+target/release/tts-box host --db=/tmp/ops-desk.db examples/ops-desk/manifest.json
+
+# Deterministically reconstruct historical actor state offline from the WAL
+target/release/tts-box replay examples/ops-desk/manifest.json /tmp/ops-desk.db
 ```
 
 ### Adding, installing, and running a boxed npm package
@@ -67,6 +91,8 @@ cargo llvm-cov --workspace --fail-under-lines 85
 cargo build --release
 target/release/tts-box status
 target/release/tts check corpus/*.ts
+target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
+target/release/tts prove --cert=/tmp/escrow-cert.md corpus/verified_escrow.ts
 node contract/smoke/run.mjs "target/release/tts run"
 node contract/compare.mjs corpus "target/release/tts run"
 cargo build
@@ -83,7 +109,8 @@ cargo kani -p tts-kernel
 
 ## Specifications & Roadmap
 
-- [contract/contract.md](contract/contract.md) — Engine contract (`tts` language subset, semantics, memory bounds, message checking, and line protocol)
-- [contract/boxes.md](contract/boxes.md) — Box contract (`tts-box` Landlock/seccomp lock, cgroup v2 bounds, manifests, and host protocol)
+- [contract/contract.md](contract/contract.md) — Engine contract v6 (`tts` language subset, semantics, memory bounds, message checking, `invariant()`, `tts sim`, `tts prove`, and line protocol)
+- [contract/boxes.md](contract/boxes.md) — Box contract v9 (`tts-box` Landlock/seccomp lock, cgroup v2 bounds, manifests, `pools`/`peers`, `listen`, `http`, `timer`, `--db` SQLite WAL, `mcp`, and `replay`)
 - [slices/1/pass-line.md](slices/1/pass-line.md) — Slice 1 latency, memory, and isolation pass line
-- [docs/plans/2026-11-20-roadmap-and-formal-verification.md](docs/plans/2026-11-20-roadmap-and-formal-verification.md) — Implementation & formal verification roadmap
+- [examples/ops-desk/README.md](examples/ops-desk/README.md) — End-to-end dogfood app & v0.7.0 daily-use friction notes
+- [docs/plans/2026-11-20-roadmap-and-formal-verification.md](docs/plans/2026-11-20-roadmap-and-formal-verification.md) — Completed v0.4.0–v0.7.0 implementation & formal verification roadmap
