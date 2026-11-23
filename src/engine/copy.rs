@@ -32,6 +32,17 @@ pub fn forward(
     fuel: &mut i64,
     value: Value,
 ) -> Result<Value, End> {
+    forward_saving(old, new, meter, fuel, value, None)
+}
+
+fn forward_saving(
+    old: &mut Region,
+    new: &mut Region,
+    meter: &mut Meter,
+    fuel: &mut i64,
+    value: Value,
+    saved: Option<&mut Vec<(usize, u64)>>,
+) -> Result<Value, End> {
     if !value.is_ref() {
         return Ok(value);
     }
@@ -68,6 +79,9 @@ pub fn forward(
             (to, object_words(keys))
         }
     };
+    if let Some(log) = saved {
+        log.push((at, head));
+    }
     old.set(at, header(FWD, to));
     *fuel -= words as i64 / 2;
     Ok(value.with_index(to))
@@ -81,6 +95,17 @@ impl Copier {
         meter: &mut Meter,
         fuel: &mut i64,
     ) -> Result<bool, End> {
+        self.scan_saving(old, new, meter, fuel, None)
+    }
+
+    fn scan_saving(
+        &mut self,
+        old: &mut Region,
+        new: &mut Region,
+        meter: &mut Meter,
+        fuel: &mut i64,
+        mut saved: Option<&mut Vec<(usize, u64)>>,
+    ) -> Result<bool, End> {
         while self.scan < new.heap_words() {
             let layout = new.layout(self.scan);
             while self.done < layout.count {
@@ -89,7 +114,14 @@ impl Copier {
                 }
                 *fuel -= 1;
                 let slot = self.scan + layout.first + layout.step * self.done;
-                let moved = forward(old, new, meter, fuel, Value::from_bits(new.get(slot)))?;
+                let moved = forward_saving(
+                    old,
+                    new,
+                    meter,
+                    fuel,
+                    Value::from_bits(new.get(slot)),
+                    saved.as_deref_mut(),
+                )?;
                 new.set(slot, moved.bits());
                 self.done += 1;
             }
@@ -97,5 +129,67 @@ impl Copier {
             self.done = 0;
         }
         Ok(true)
+    }
+}
+
+/// Non-destructive graph copier that restores every `FWD` header written into `old`
+/// once scanning completes or aborts, keeping `old` bit-for-bit intact for rollback.
+pub struct PreservingCopier {
+    copier: Copier,
+    saved: Vec<(usize, u64)>,
+    pub root: Value,
+}
+
+impl PreservingCopier {
+    pub fn begin(
+        old: &mut Region,
+        new: &mut Region,
+        meter: &mut Meter,
+        fuel: &mut i64,
+        value: Value,
+    ) -> Result<PreservingCopier, End> {
+        let mut saved = Vec::new();
+        match forward_saving(old, new, meter, fuel, value, Some(&mut saved)) {
+            Ok(root) => Ok(PreservingCopier {
+                copier: Copier::default(),
+                saved,
+                root,
+            }),
+            Err(end) => {
+                for (at, head) in saved.drain(..) {
+                    old.set(at, head);
+                }
+                Err(end)
+            }
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        old: &mut Region,
+        new: &mut Region,
+        meter: &mut Meter,
+        fuel: &mut i64,
+    ) -> Result<bool, End> {
+        match self
+            .copier
+            .scan_saving(old, new, meter, fuel, Some(&mut self.saved))
+        {
+            Ok(true) => {
+                self.restore(old);
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(end) => {
+                self.restore(old);
+                Err(end)
+            }
+        }
+    }
+
+    pub fn restore(&mut self, old: &mut Region) {
+        for (at, head) in self.saved.drain(..) {
+            old.set(at, head);
+        }
     }
 }

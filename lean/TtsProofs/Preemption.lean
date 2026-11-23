@@ -220,9 +220,10 @@ def copierStep (forwardSlot : Array UInt64 → Array UInt64 → Nat → Nat → 
               usedBytes := used' }
             (wordsCopied / 2)
 
-/-- Full two-phase turn outcome (`Running` -> `Commit::begin` -> `Committing` -> `Commit::finish`). -/
+/-- Full turn outcome (`Running` -> optional `CheckingInvariant` -> `Committing` or `rolledBack`). -/
 inductive TurnOutcome where
   | committed (newState : RegionSnap) (replyLine : List UInt8) (replied : Bool)
+  | rolledBack (preservedState : RegionSnap)
   | failed (reason : Nat)
   deriving Repr, DecidableEq
 
@@ -351,6 +352,73 @@ theorem copier_scan_preemption_equiv
     {out₁ out₂ : Option RegionSnap} {rem₁ rem₂ : Int}
     (h₁ : runSchedule (copierStep forwardSlot) b slices₁ c₀ carry₁ = .inr (out₁, rem₁))
     (h₂ : runSchedule (copierStep forwardSlot) b slices₂ c₀ carry₂ = .inr (out₂, rem₂)) :
+    out₁ = out₂ ∧ out₁ = expected :=
+  schedule_observational_equiv hunb hb slices₁ slices₂ carry₁ carry₂ h₁ h₂
+
+/-- Guarded turn phase (`Running` -> `CheckingInvariant` -> `Committing` or `rolledBack`)
+matching `Process::advance` (`src/runtime/sched.rs`) when `program.invariant.is_some()`. -/
+inductive GuardedTurnState (MachState InvState CommState : Type) where
+  | running (backup : RegionSnap) (m : MachState)
+  | checkingInv (backup : RegionSnap) (candSnap : RegionSnap) (res : UInt64) (inv : InvState)
+  | committing (c : CommState)
+  deriving Repr, DecidableEq
+
+inductive InvOut where
+  | passed
+  | rejected
+  | ended (reason : Nat)
+  deriving Repr, DecidableEq
+
+/-- Combined three-phase step function for invariant-guarded turns:
+- `running` executes `handle`; on return, enters `checkingInv` with `backup` preserved.
+- `checkingInv` executes `invariant`; `passed` enters `committing`, while `rejected`
+  immediately rolls back to `backup` (`TurnOutcome.rolledBack backup`). -/
+def guardedTurnStep
+    (machStep : MachState → StepOut MachState RunningOut)
+    (beginInv : RegionSnap → UInt64 → Sum Nat (InvState × Nat))
+    (invStep : InvState → StepOut InvState InvOut)
+    (beginCommit : RegionSnap → UInt64 → Sum Nat (CommState × Nat))
+    (commStep : CommState → StepOut CommState TurnOutcome) :
+    GuardedTurnState MachState InvState CommState →
+      StepOut (GuardedTurnState MachState InvState CommState) TurnOutcome
+  | .running backup m =>
+      match machStep m with
+      | .cont m' extra => .cont (.running backup m') extra
+      | .done (.ended e) extra => .done (.failed e) extra
+      | .done (.returned snap res) extra =>
+          match beginInv snap res with
+          | .inl err => .done (.failed err) extra
+          | .inr (i0, cost) => .cont (.checkingInv backup snap res i0) (extra + cost)
+  | .checkingInv backup snap res inv =>
+      match invStep inv with
+      | .cont inv' extra => .cont (.checkingInv backup snap res inv') extra
+      | .done (.ended e) extra => .done (.failed e) extra
+      | .done .rejected extra => .done (.rolledBack backup) extra
+      | .done .passed extra =>
+          match beginCommit snap res with
+          | .inl err => .done (.failed err) extra
+          | .inr (c0, cost) => .cont (.committing c0) (extra + cost)
+  | .committing c =>
+      match commStep c with
+      | .cont c' extra => .cont (.committing c') extra
+      | .done out extra => .done out extra
+
+/-- **Guarded Turn Preemption Equivalence (`Running` + `CheckingInvariant` + Rollback/Commit)**:
+Preempting an invariant-guarded turn at any bytecode or heap-cloning step produces the exact
+same committed state or rolled-back `backup` state across all completing fuel schedules! -/
+theorem guarded_turn_preemption_equiv
+    {machStep : MachState → StepOut MachState RunningOut}
+    {beginInv : RegionSnap → UInt64 → Sum Nat (InvState × Nat)}
+    {invStep : InvState → StepOut InvState InvOut}
+    {beginCommit : RegionSnap → UInt64 → Sum Nat (CommState × Nat)}
+    {commStep : CommState → StepOut CommState TurnOutcome}
+    {n b : Nat} {s₀ : GuardedTurnState MachState InvState CommState} {expected : TurnOutcome}
+    (hunb : runUnbounded (guardedTurnStep machStep beginInv invStep beginCommit commStep) n s₀ = some expected)
+    (hb : n ≤ b)
+    (slices₁ slices₂ : List Nat) (carry₁ carry₂ : Int)
+    {out₁ out₂ : TurnOutcome} {rem₁ rem₂ : Int}
+    (h₁ : runSchedule (guardedTurnStep machStep beginInv invStep beginCommit commStep) b slices₁ s₀ carry₁ = .inr (out₁, rem₁))
+    (h₂ : runSchedule (guardedTurnStep machStep beginInv invStep beginCommit commStep) b slices₂ s₀ carry₂ = .inr (out₂, rem₂)) :
     out₁ = out₂ ∧ out₁ = expected :=
   schedule_observational_equiv hunb hb slices₁ slices₂ carry₁ carry₂ h₁ h₂
 

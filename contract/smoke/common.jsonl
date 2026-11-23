@@ -57,3 +57,10 @@
 {"id":57,"op":"snapshot","name":"nobody"}
 {"id":58,"op":"snapshot","name":"e"}
 {"id":59,"op":"snapshot","name":123}
+{"id":60,"op":"spawn","kind":"guarded","name":"g","state":{"balance":-1,"log":[]}}
+{"id":61,"op":"spawn","kind":"guarded","name":"g"}
+{"id":62,"op":"send","to":"g","msg":{"kind":"add","n":10,"note":"raw"}}
+{"id":63,"op":"send","to":"g","msg":{"kind":"add","n":-20}}
+{"id":64,"op":"snapshot","name":"g"}
+{"id":65,"op":"send","to":"g","msg":{"kind":"add","n":5}}
+{"id":66,"op":"send","to":"g","msg":{"kind":"log"}}

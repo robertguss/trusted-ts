@@ -53,18 +53,27 @@ impl Machine {
     }
 
     pub fn start(&mut self, program: &Program, arguments: [Value; 2]) -> Result<(), End> {
+        self.start_fn(program, program.handle, &arguments)
+    }
+
+    pub fn start_fn(
+        &mut self,
+        program: &Program,
+        callee: u32,
+        arguments: &[Value],
+    ) -> Result<(), End> {
         self.literals = HashMap::new();
-        self.last_loc = Some((program.handle, 0));
-        let params = program.functions[program.handle as usize].params as usize;
+        self.last_loc = Some((callee, 0));
+        let params = program.functions[callee as usize].params as usize;
         self.reserve(params.max(arguments.len()), usize::MAX)?;
-        for (slot, argument) in arguments.into_iter().enumerate() {
+        for (slot, &argument) in arguments.iter().enumerate() {
             self.region.set_slot(slot, argument.bits());
         }
         for slot in arguments.len()..params {
             self.region.set_slot(slot, Value::UNDEFINED.bits());
         }
         (self.function, self.top) = (HOST, params);
-        self.enter(program, program.handle)
+        self.enter(program, callee)
     }
 
     pub fn run(&mut self, program: &Program, fuel: &mut i64) -> Step {

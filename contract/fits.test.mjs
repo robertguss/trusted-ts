@@ -227,3 +227,62 @@ test("slice 6 listen and timer envelopes are apart and snapshot/spawn state work
   assert.equal(misfit(type, { from: "timer", tag: 1, error: "no_timer" }), undefined);
   assert.deepEqual(misfit(type, { from: "timer", tag: "bad" }), ["tag"]);
 });
+
+test("slice 7 phantom __label brand intersections erase on the wire and invariant rolls back in-place mutations in node-driver", async () => {
+  const branded = messageType(
+    program(
+      '{ apiKey: Secret; tags: (string & { readonly __label?: "untrusted" })[] }',
+      'type SecretBrand = { readonly __label?: "secret" };\ntype Secret = string & SecretBrand;\n',
+    ),
+  );
+  assert.equal(misfit(branded, { apiKey: "sk-1", tags: ["a", "b"] }), undefined);
+  assert.deepEqual(misfit(branded, { apiKey: 42, tags: ["a"] }), ["apiKey"]);
+  assert.deepEqual(misfit(branded, { apiKey: "sk-1", tags: ["a", 9] }), ["tags", 1]);
+  assert.throws(
+    () => messageType(program("{ a: number } & { b: string }")),
+    /only __label brand intersections are allowed/,
+  );
+  assert.throws(
+    () => messageType(program('{ readonly __label?: "secret" }')),
+    /a __label brand must intersect a base type/,
+  );
+
+  const guarded = join(work, "ledger.ts");
+  writeFileSync(
+    guarded,
+    [
+      "type State = { balance: number; items: number[] };",
+      "export const start: State = { balance: 10, items: [10] };",
+      "export function invariant(state: State): boolean {",
+      "  return state.balance >= 0;",
+      "}",
+      "export function handle(state: State, msg: number): [State, number] {",
+      "  state.balance += msg;",
+      "  state.items.push(state.balance);",
+      "  return [state, state.balance];",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const checked = spawnSync(process.execPath, [tsc, ...flags, guarded], { encoding: "utf8" });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+
+  const replies = await runScript(`node ${driver}`, [guarded], [
+    '{"id":1,"op":"spawn","kind":"ledger","name":"l","state":{"balance":-5,"items":[]}}',
+    '{"id":2,"op":"spawn","kind":"ledger","name":"l"}',
+    '{"id":3,"op":"send","to":"l","msg":-25}',
+    '{"id":4,"op":"snapshot","name":"l"}',
+    '{"id":5,"op":"stats","name":"l"}',
+    '{"id":6,"op":"send","to":"l","msg":5}',
+    '{"id":7,"op":"stats","name":"l"}',
+  ]);
+  assert.deepEqual(replies, [
+    '{"id":1,"error":"invariant_violated"}',
+    '{"id":2,"ok":true}',
+    '{"id":3,"error":"invariant_violated"}',
+    '{"id":4,"state":{"balance":10,"items":[10]}}',
+    '{"id":5,"stats":{"state":"idle","cap":null,"used":null,"queued":0,"handled":0}}',
+    '{"id":6,"reply":15}',
+    '{"id":7,"stats":{"state":"idle","cap":null,"used":null,"queued":0,"handled":1}}',
+  ]);
+});

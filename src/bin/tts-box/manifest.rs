@@ -56,6 +56,10 @@ pub struct Process {
     pub http: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
+    #[allow(dead_code)]
+    pub allow_labels: Vec<String>,
+    #[allow(dead_code)]
+    pub reply_labels: Vec<String>,
 }
 
 pub struct Pool {
@@ -66,6 +70,10 @@ pub struct Pool {
     pub http: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
+    #[allow(dead_code)]
+    pub allow_labels: Vec<String>,
+    #[allow(dead_code)]
+    pub reply_labels: Vec<String>,
 }
 
 pub struct Listener {
@@ -80,6 +88,8 @@ pub struct Boxed {
     pub lockfile: String,
     pub flags: Vec<OsString>,
     pub restart: Option<RestartPolicy>,
+    #[allow(dead_code)]
+    pub allow_labels: Vec<String>,
 }
 
 pub enum Bound {
@@ -159,6 +169,23 @@ fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>, String> {
+    let Some(json) = json else {
+        return Ok(Vec::new());
+    };
+    let mut tags = Vec::new();
+    for tag in texts(json, place)? {
+        if tag.is_empty() || !tag.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Err(format!("{place} must hold non-empty ASCII label tags"));
+        }
+        if tags.contains(&tag) {
+            return Err(format!("{place} lists label {tag} twice"));
+        }
+        tags.push(tag);
+    }
+    Ok(tags)
 }
 
 fn tcp_ports(json: Option<&Json>, place: &str) -> Result<Vec<u16>, String> {
@@ -288,7 +315,7 @@ fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>, String> {
             item,
             "an http entry",
             &["name", "origin"],
-            &["headers", "allowPrivate"],
+            &["headers", "allowPrivate", "allowLabels"],
         )?;
         let name = text(item.get("name").unwrap(), "an http entry's name")?;
         let allow_private = match item.get("allowPrivate").map(|v| &v.kind) {
@@ -344,6 +371,8 @@ fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>, String> {
                 }
             }
         }
+        let allow_labels =
+            label_tags(item.get("allowLabels"), &format!("http {name} allowLabels"))?;
         origins.push(HttpOrigin {
             name,
             https,
@@ -353,6 +382,7 @@ fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>, String> {
             allow_private,
             secret_headers,
             secret_envs,
+            allow_labels,
         });
     }
     unique(origins.iter().map(|o| &o.name), "http entries")?;
@@ -546,7 +576,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let mut paths = Vec::new();
     for found in listed {
         let keys = ["name", "folder", "lockfile", "grant"];
-        let found = object(found, "a box", &keys, &["restart"])?;
+        let found = object(found, "a box", &keys, &["restart", "allowLabels"])?;
         let name = text(found.get("name").unwrap(), "a box's name")?;
         let folder = real(&base.join(text(found.get("folder").unwrap(), "folder")?))?;
         let stamp = beside(&folder, ".stamp");
@@ -559,6 +589,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             ));
         }
         let restart = parse_restart(found.get("restart"), &name)?;
+        let allow_labels =
+            label_tags(found.get("allowLabels"), &format!("box {name} allowLabels"))?;
         let flags = granted(found.get("grant").unwrap(), base, &mut paths)?;
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
@@ -567,6 +599,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             lockfile: approved,
             flags,
             restart,
+            allow_labels,
         });
     }
     unique(boxes.iter().map(|held| &held.name), "boxes")?;
@@ -579,7 +612,14 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             found,
             "a process",
             &["name", "program"],
-            &["boxes", "http", "peers", "timer"],
+            &[
+                "boxes",
+                "http",
+                "peers",
+                "timer",
+                "allowLabels",
+                "replyLabels",
+            ],
         )?;
         let name = text(found.get("name").unwrap(), "a process's name")?;
         valid_actor_name(&name, "process")?;
@@ -613,6 +653,14 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             .get("peers")
             .map_or(Ok(Vec::new()), |p| texts(p, "a process's peers"))?;
         let timer = bool_opt(found.get("timer"), &format!("process {name} timer"), false)?;
+        let allow_labels = label_tags(
+            found.get("allowLabels"),
+            &format!("process {name} allowLabels"),
+        )?;
+        let reply_labels = label_tags(
+            found.get("replyLabels"),
+            &format!("process {name} replyLabels"),
+        )?;
         process_peer_raw.push(raw_peers);
         guarded.push(program.clone());
         processes.push(Process {
@@ -622,6 +670,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             http: granted_http,
             peers: Vec::new(),
             timer,
+            allow_labels,
+            reply_labels,
         });
     }
     unique(processes.iter().map(|process| &process.name), "processes")?;
@@ -634,7 +684,14 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 found,
                 "a pool",
                 &["name", "program"],
-                &["cap", "http", "peers", "timer"],
+                &[
+                    "cap",
+                    "http",
+                    "peers",
+                    "timer",
+                    "allowLabels",
+                    "replyLabels",
+                ],
             )?;
             let name = text(found.get("name").unwrap(), "a pool's name")?;
             valid_actor_name(&name, "pool")?;
@@ -668,6 +725,14 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 .get("peers")
                 .map_or(Ok(Vec::new()), |p| texts(p, "a pool's peers"))?;
             let timer = bool_opt(found.get("timer"), &format!("pool {name} timer"), false)?;
+            let allow_labels = label_tags(
+                found.get("allowLabels"),
+                &format!("pool {name} allowLabels"),
+            )?;
+            let reply_labels = label_tags(
+                found.get("replyLabels"),
+                &format!("pool {name} replyLabels"),
+            )?;
             pool_peer_raw.push(raw_peers);
             guarded.push(program.clone());
             pools.push(Pool {
@@ -678,6 +743,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 http: granted_http,
                 peers: Vec::new(),
                 timer,
+                allow_labels,
+                reply_labels,
             });
         }
     }

@@ -14,10 +14,11 @@ use self::io::{Input, Line, Output};
 use self::mailbox::{Mailbox, Message};
 use self::protocol::{Field, Request, done, ended, failure, is, valid_id};
 use self::sched::{Phase, Process};
-use crate::engine::interp::Machine;
+use crate::engine::interp::{Machine, Step};
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 use tts_kernel::region::{Region, Releases};
+use tts_kernel::value::Value;
 use tts_kernel::{End, Meter};
 
 const OVERHEAD: usize = 512;
@@ -201,14 +202,57 @@ impl Runtime {
             .flatten()
             .ok_or("no_memory")?;
         let mut meter = Meter::new(cap, self.config.alloc);
-        let state = meter
+        let Ok(state) = meter
             .charge(OVERHEAD)
             .and_then(|()| region.load(&mut meter, start))
-            .map_err(|_| "no_memory")?;
+        else {
+            self.releases.push(region);
+            return Err("no_memory");
+        };
+        if let Some(inv_fn) = program.invariant {
+            let Some(mut check_region) = Region::map(cap, program.spare(self.config.depth)) else {
+                self.releases.push(region);
+                return Err("no_memory");
+            };
+            let mut check_meter = Meter::new(cap, self.config.alloc);
+            let loaded = check_meter
+                .charge(OVERHEAD)
+                .and_then(|()| check_region.load(&mut check_meter, start));
+            let Ok(check_state) = loaded else {
+                self.releases.push(check_region);
+                self.releases.push(region);
+                return Err("no_memory");
+            };
+            let mut check_machine = Machine::new(check_region, check_meter, self.config.depth);
+            let outcome = match check_machine.start_fn(program, inv_fn, &[check_state]) {
+                Err(end) => Step::Ended(end),
+                Ok(()) => loop {
+                    let mut slice = i64::MAX / 4;
+                    match check_machine.run(program, &mut slice) {
+                        Step::Paused => continue,
+                        done => break done,
+                    }
+                },
+            };
+            self.releases.push(check_machine.region);
+            match outcome {
+                Step::Returned(val) if val == Value::boolean(true) => {}
+                Step::Ended(End::Memory) => {
+                    self.releases.push(region);
+                    return Err("no_memory");
+                }
+                _ => {
+                    self.releases.push(region);
+                    return Err("invariant_violated");
+                }
+            }
+        }
         let process = Process {
             machine: Machine::new(region, meter, self.config.depth),
             kind,
             state,
+            backup: None,
+            retired: Vec::new(),
             phase: Phase::Waiting,
             mailbox: Mailbox::default(),
             current: 0.0,
@@ -277,25 +321,12 @@ impl Runtime {
                 self.free.push(slot);
                 self.live -= 1;
                 self.reserved -= process.cap;
-                let Process {
-                    machine,
-                    phase,
-                    mailbox,
-                    current,
-                    ..
-                } = *process;
-                let waiting = matches!(phase, Phase::Running | Phase::Committing(_))
-                    .then_some(current)
-                    .into_iter()
-                    .chain(mailbox.ids());
+                let inflight = process.has_inflight().then_some(process.current);
+                let queued_ids: Vec<f64> = process.mailbox.ids().collect();
+                let waiting = inflight.into_iter().chain(queued_ids);
                 self.output
                     .extend(waiting.map(|req_id| ended(req_id, End::Stopped)));
-                self.releases.push(machine.region);
-                match phase {
-                    Phase::Committing(commit) => self.releases.push(commit.fresh),
-                    Phase::Releasing(release) => self.releases.push_release(release),
-                    _ => {}
-                }
+                process.release_all(&mut self.releases);
             }
             Slot::Ended { generation, .. } => {
                 self.slots[slot] = Slot::Free {
