@@ -8,7 +8,7 @@ use tts_kernel::region::{self, RESERVE};
 
 use super::manifest_spec::{JsonVal, load_manifest_spec, parse_json};
 use super::synth::{
-    Rng, gen_capability_reply_envelope, gen_fitting_json, gen_misfit_json, quote_utf16,
+    Rng, gen_capability_reply_envelope, gen_entry_json, gen_misfit_json, quote_utf16,
 };
 use crate::compiler::{compile_file, typecheck_files};
 use crate::runtime::{Config, Kind, Runtime};
@@ -173,6 +173,7 @@ fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, Strin
         let kind_str = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
         let kind_u16: Vec<u16> = kind_str.encode_utf16().collect();
         let program = compile_file(target, &mut names)?;
+        let async_h = program.async_handle;
         Ok(CompiledSuite {
             base_config: Config::default(),
             programs: vec![(kind_u16, program)],
@@ -182,7 +183,7 @@ fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, Strin
                 kind_name: kind_str,
                 cap: None,
                 program_idx: 0,
-                has_capabilities: false,
+                has_capabilities: async_h,
             }],
         })
     }
@@ -342,7 +343,13 @@ pub fn run_simulation(
             let msg_json = if inject_misfit {
                 gen_misfit_json(&prog.message, &mut rng)
             } else {
-                match gen_fitting_json(&prog.message, &suite.names, &mut rng, step_idx - 1) {
+                match gen_entry_json(
+                    &prog.message,
+                    &suite.names,
+                    prog.async_handle,
+                    &mut rng,
+                    step_idx - 1,
+                ) {
                     Some(m) => m,
                     None => gen_misfit_json(&prog.message, &mut rng),
                 }

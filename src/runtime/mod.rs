@@ -462,7 +462,13 @@ impl Runtime {
                     depth: self.config.json_depth,
                     names: &self.names,
                 };
-                encode::snapshot(id, &process.machine.region, &limits, process.state).map(Some)
+                let snap_val = sched::unwrap_async_snapshot(
+                    &self.kinds[process.kind].program,
+                    &self.names,
+                    &process.machine.region,
+                    process.state,
+                );
+                encode::snapshot(id, &process.machine.region, &limits, snap_val).map(Some)
             }
             Slot::Free { .. } => unreachable!(),
         }

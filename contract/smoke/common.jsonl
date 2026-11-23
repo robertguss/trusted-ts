@@ -70,3 +70,14 @@
 {"id":70,"op":"send","to":"dy","msg":{"kind":"ingest","raw":" foo_1, , 4 ","extra":{"source":" a ","mult":4}}}
 {"id":71,"op":"send","to":"dy","msg":{"kind":"inspect","bag":{"b":"ok"}}}
 {"id":72,"op":"send","to":"dy","msg":{"kind":"inspect","bag":{"a":"wrong"}}}
+{"id":73,"op":"spawn","kind":"async_workflow","name":"aw"}
+{"id":74,"op":"send","to":"aw","msg":{"kind":"batch","nums":[3,4],"factor":2,"notify":true}}
+{"id":75,"op":"send","to":"aw","msg":{"from":"box","tag":"__k1","ok":"bad"}}
+{"id":76,"op":"send","to":"aw","msg":{"from":"box","tag":"__k1","ok":6}}
+{"id":77,"op":"send","to":"aw","msg":{"from":"box","tag":"__k2","ok":8}}
+{"id":78,"op":"send","to":"aw","msg":{"from":"http","tag":"__k3","ok":{"status":201,"headers":[],"body":"saved"}}}
+{"id":79,"op":"snapshot","name":"aw"}
+{"id":80,"op":"send","to":"aw","msg":{"kind":"adjust","delta":-20}}
+{"id":81,"op":"send","to":"aw","msg":{"kind":"batch","nums":[5],"factor":1,"notify":false}}
+{"id":82,"op":"send","to":"aw","msg":{"from":"box","tag":"__k1","ok":5}}
+{"id":83,"op":"send","to":"aw","msg":{"from":"timer","tag":"__k2"}}

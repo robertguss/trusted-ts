@@ -606,6 +606,27 @@ pub fn extract_meta<'a>(
     state_schema.reachable_labels(state_schema.root, &mut HashSet::new(), &mut declared_labels);
     msg_schema.reachable_labels(msg_schema.root, &mut HashSet::new(), &mut declared_labels);
 
+    let mut caps_name: Option<String> = None;
+    let mut caps_ans_taint: HashMap<String, TaintVal> = HashMap::new();
+    if let Some(h) = handle_ast
+        && h.r#async
+        && let Some(cp) = h.params.items.get(2)
+    {
+        if let BindingPattern::BindingIdentifier(cid) = &cp.pattern {
+            caps_name = Some(cid.name.to_string());
+        }
+        if let Some(cann) = &cp.type_annotation {
+            extract_caps_taint(
+                entry_idx,
+                &cann.type_annotation,
+                alias_maps,
+                names,
+                &mut declared_labels,
+                &mut caps_ans_taint,
+            );
+        }
+    }
+
     let mut sanitizers = Vec::new();
     for (fn_id, entry) in fn_asts.iter_mut().enumerate() {
         let f = entry.func;
@@ -656,7 +677,7 @@ pub fn extract_meta<'a>(
 
     let state_seed = schema_to_taint(&state_schema, state_schema.root, 0);
     let msg_seed = schema_to_taint(&msg_schema, msg_schema.root, 0);
-    let mut analyzer = TaintAnalyzer::new(modules, &fn_asts, local_fns);
+    let mut analyzer = TaintAnalyzer::new(modules, &fn_asts, local_fns, caps_name, caps_ans_taint);
     if fn_asts.get(handle_fn_id as usize).is_some() {
         analyzer.run_handle(handle_fn_id as usize, state_seed, msg_seed);
     }
@@ -669,5 +690,96 @@ pub fn extract_meta<'a>(
         sanitizers,
         sanitizer_calls: analyzer.sanitizer_calls,
         handle_returns: analyzer.handle_returns,
+    }
+}
+
+fn extract_caps_taint<'a>(
+    mut mod_id: usize,
+    mut ty: &'a TSType<'a>,
+    alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
+    names: &mut Names,
+    declared_labels: &mut BTreeSet<String>,
+    out: &mut HashMap<String, TaintVal>,
+) {
+    let mut seen = HashSet::new();
+    let sigs: &'a [TSSignature<'a>] = loop {
+        match ty {
+            TSType::TSParenthesizedType(p) => ty = &p.type_annotation,
+            TSType::TSTypeLiteral(lit) => break &lit.members,
+            TSType::TSTypeReference(r) if r.type_arguments.is_none() => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    return;
+                };
+                if !seen.insert((mod_id, id.name.as_str())) {
+                    return;
+                }
+                match alias_maps[mod_id].get(id.name.as_str()) {
+                    Some(AliasEntry::Defined {
+                        module: nm,
+                        target: AliasTarget::Type(nt),
+                    }) => {
+                        mod_id = *nm;
+                        ty = *nt;
+                    }
+                    Some(AliasEntry::Defined {
+                        module: nm,
+                        target: AliasTarget::Interface(body),
+                    }) => {
+                        mod_id = *nm;
+                        break &body.body;
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+    };
+    for sig in sigs {
+        let (op_name, ret_ty) = match sig {
+            TSSignature::TSMethodSignature(m) => {
+                let PropertyKey::StaticIdentifier(id) = &m.key else {
+                    continue;
+                };
+                let Some(ra) = &m.return_type else {
+                    continue;
+                };
+                (id.name.as_str(), &ra.type_annotation)
+            }
+            TSSignature::TSPropertySignature(p) => {
+                let PropertyKey::StaticIdentifier(id) = &p.key else {
+                    continue;
+                };
+                let Some(pa) = &p.type_annotation else {
+                    continue;
+                };
+                let mut fty = &pa.type_annotation;
+                while let TSType::TSParenthesizedType(par) = fty {
+                    fty = &par.type_annotation;
+                }
+                let TSType::TSFunctionType(f) = fty else {
+                    continue;
+                };
+                (id.name.as_str(), &f.return_type.type_annotation)
+            }
+            _ => continue,
+        };
+        let mut rty = ret_ty;
+        while let TSType::TSParenthesizedType(par) = rty {
+            rty = &par.type_annotation;
+        }
+        if let TSType::TSTypeReference(pr) = rty
+            && matches!(&pr.type_name, TSTypeName::IdentifierReference(id) if id.name == "Promise")
+            && let Some(targs) = &pr.type_arguments
+            && let Some(ans_ty) = targs.params.first()
+        {
+            let mut sb = SchemaBuilder::new(alias_maps, names);
+            let aid = sb.build(mod_id, ans_ty, 0);
+            let schema = ShapeSchema {
+                root: aid,
+                nodes: sb.nodes,
+            };
+            schema.reachable_labels(aid, &mut HashSet::new(), declared_labels);
+            out.insert(op_name.to_string(), schema_to_taint(&schema, aid, 0));
+        }
     }
 }

@@ -5,6 +5,8 @@ const WORD = /[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*/uy;
 const NUMBER = /(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
 const SPACE = /(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/y;
 const SIMPLE = new Set(["number", "string", "boolean", "null", "undefined"]);
+const CAPS_OPS = new Set(["ask", "peer", "http", "timer"]);
+const HTTP_REQ_KEYS = new Set(["origin", "method", "path", "headers", "body", "json", "parse"]);
 
 function scanTemplate(source, start) {
   let i = start + 1;
@@ -88,6 +90,7 @@ function parseModule(list, requireHandle) {
   let at = 0;
   const peek = () => list[at]?.text;
   const eat = (text) => peek() === text && (at += 1, true);
+  const eatArrow = () => peek() === "=" && list[at + 1]?.text === ">" && (at += 2, true);
   const need = (text) => {
     if (!eat(text)) throw new Error(`expected ${text} in a type`);
   };
@@ -97,6 +100,18 @@ function parseModule(list, requireHandle) {
     at += 1;
     return token.text;
   };
+
+  function paramList() {
+    const params = [];
+    while (!eat(")")) {
+      const name = word();
+      const optional = eat("?");
+      const paramType = eat(":") ? type() : undefined;
+      params.push({ name, optional, type: paramType });
+      if (!eat(",") && peek() !== ")") throw new Error("expected , or ) in parameter list");
+    }
+    return params;
+  }
 
   function objectFields() {
     const keys = [];
@@ -109,8 +124,15 @@ function parseModule(list, requireHandle) {
       }
       if (keys.some((key) => key.name === name)) fault ??= `the key ${name} is declared twice`;
       const optional = eat("?");
-      if (eat(":")) keys.push({ name, optional, type: type() });
-      else fault ??= `the key ${name} has no type`;
+      if (!isReadonly && eat("(")) {
+        const params = paramList();
+        if (eat(":")) keys.push({ name, optional, type: { kind: "fn", params, returnType: type() } });
+        else fault ??= `the key ${name} has no type`;
+      } else if (eat(":")) {
+        keys.push({ name, optional, type: type() });
+      } else {
+        fault ??= `the key ${name} has no type`;
+      }
       if (!eat(";")) eat(",");
     }
     return { kind: "object", keys, fault };
@@ -133,8 +155,29 @@ function parseModule(list, requireHandle) {
       need(">");
       return { kind: "map", keyType, valueType };
     }
+    if (token.text === "Promise" && peek() === "<") {
+      need("<");
+      const inner = type();
+      need(">");
+      return { kind: "promise", inner };
+    }
     if (token.kind === "word") return { kind: "alias", name: token.text };
     if (token.text === "(") {
+      if (peek() === ")" && list[at + 1]?.text === "=" && list[at + 2]?.text === ">") {
+        at += 3;
+        return { kind: "fn", params: [], returnType: type() };
+      }
+      if (
+        list[at]?.kind === "word" &&
+        (list[at + 1]?.text === ":" ||
+          list[at + 1]?.text === "?" ||
+          list[at + 1]?.text === "," ||
+          (list[at + 1]?.text === ")" && list[at + 2]?.text === "=" && list[at + 3]?.text === ">"))
+      ) {
+        const params = paramList();
+        if (!eatArrow()) throw new Error("expected => in function type");
+        return { kind: "fn", params, returnType: type() };
+      }
       const inner = type();
       need(")");
       return inner;
@@ -194,6 +237,8 @@ function parseModule(list, requireHandle) {
   const imports = [];
   const twice = new Set();
   let message;
+  let caps;
+  let isAsync = false;
   let depth = 0;
   while (at < list.length) {
     const token = list[at];
@@ -232,19 +277,32 @@ function parseModule(list, requireHandle) {
       if (aliases.has(name)) twice.add(name);
       aliases.set(name, objectFields());
       if (isExported) exportedAliases.add(name);
-    } else if (token.text === "function" && peek() === "handle" && list[at - 2]?.text === "export") {
-      const parameter = () => (word(), eat("?"), eat(":") ? type() : undefined);
-      at += 1;
-      need("(");
-      depth += 1;
-      if (peek() !== ")") parameter();
-      if (!eat(",") || peek() === ")") throw new Error("handle has no parameter for the message");
-      message = parameter();
-      if (message === undefined) throw new Error("the message parameter of handle has no type");
+    } else if (token.text === "function") {
+      const fnAsync = list[at - 2]?.text === "async";
+      const fnExported = fnAsync ? list[at - 3]?.text === "export" : list[at - 2]?.text === "export";
+      if (fnAsync && !(requireHandle && fnExported && peek() === "handle")) {
+        throw new Error("only exported entry function handle may be async");
+      }
+      if (requireHandle && fnExported && peek() === "handle") {
+        const parameter = () => (word(), eat("?"), eat(":") ? type() : undefined);
+        isAsync = fnAsync;
+        at += 1;
+        need("(");
+        depth += 1;
+        if (peek() !== ")") parameter();
+        if (!eat(",") || peek() === ")") throw new Error("handle has no parameter for the message");
+        message = parameter();
+        if (message === undefined) throw new Error("the message parameter of handle has no type");
+        if (eat(",") && peek() !== ")") {
+          if (!fnAsync) throw new Error("non-async handle may not declare a third parameter");
+          caps = parameter();
+          if (caps === undefined) throw new Error("the caps parameter of async handle has no type");
+        }
+      }
     }
   }
   if (requireHandle && message === undefined) throw new Error("no exported function handle was found");
-  return { aliases, exportedAliases, imports, twice, message };
+  return { aliases, exportedAliases, imports, twice, message, caps, isAsync };
 }
 
 function loadModuleGraph(source, filePath, stack = []) {
@@ -266,6 +324,29 @@ function loadModuleGraph(source, filePath, stack = []) {
   return parsed;
 }
 
+function cloneNode(node) {
+  if (node.kind === "array") return { kind: "array", element: cloneNode(node.element) };
+  if (node.kind === "tuple") return { kind: "tuple", elements: node.elements.map(cloneNode) };
+  if (node.kind === "union") return { kind: "union", members: node.members.map(cloneNode) };
+  if (node.kind === "intersection") return { kind: "intersection", left: cloneNode(node.left), right: cloneNode(node.right) };
+  if (node.kind === "promise") return { kind: "promise", inner: cloneNode(node.inner) };
+  if (node.kind === "fn") {
+    return {
+      kind: "fn",
+      params: node.params.map((p) => ({ name: p.name, optional: p.optional, type: p.type && cloneNode(p.type) })),
+      returnType: cloneNode(node.returnType),
+    };
+  }
+  if (node.kind === "object") {
+    return {
+      kind: "object",
+      fault: node.fault,
+      keys: node.keys.map((k) => ({ name: k.name, optional: k.optional, type: cloneNode(k.type) })),
+    };
+  }
+  return { ...node };
+}
+
 function renameAliases(node, fromAliases, intoAliases, prefix) {
   const copy = (n) => {
     if (n.kind === "alias") {
@@ -281,6 +362,14 @@ function renameAliases(node, fromAliases, intoAliases, prefix) {
     if (n.kind === "tuple") return { kind: "tuple", elements: n.elements.map(copy) };
     if (n.kind === "union") return { kind: "union", members: n.members.map(copy) };
     if (n.kind === "intersection") return { kind: "intersection", left: copy(n.left), right: copy(n.right) };
+    if (n.kind === "promise") return { kind: "promise", inner: copy(n.inner) };
+    if (n.kind === "fn") {
+      return {
+        kind: "fn",
+        params: n.params.map((p) => ({ name: p.name, optional: p.optional, type: p.type && copy(p.type) })),
+        returnType: copy(n.returnType),
+      };
+    }
     if (n.kind === "object") {
       return {
         kind: "object",
@@ -293,8 +382,8 @@ function renameAliases(node, fromAliases, intoAliases, prefix) {
   return copy(node);
 }
 
-export function messageType(source, filePath) {
-  const { aliases, twice, message } = loadModuleGraph(source, filePath);
+export function programSignature(source, filePath) {
+  const { aliases, twice, message, caps, isAsync } = loadModuleGraph(source, filePath);
   const ready = new Map();
 
   function checkBrand(node, path) {
@@ -354,6 +443,8 @@ export function messageType(source, filePath) {
     }
     const [only] = list;
     if (only.kind === "map") throw new Error("Map is not allowed in a message type");
+    if (only.kind === "promise") throw new Error("Promise is not allowed in a message type");
+    if (only.kind === "fn") throw new Error("function types are not allowed in a message type");
     if (only.kind === "brand") throw new Error("a __label brand must intersect a base type");
     if (only.fault !== undefined) throw new Error(only.fault);
     if (ready.has(only)) return ready.get(only);
@@ -365,7 +456,142 @@ export function messageType(source, filePath) {
     return only;
   }
 
-  return prepare(message);
+  const isStringOrLit = (node) => {
+    const list = members(node, new Set(), []);
+    return list.length > 0 && list.every((m) => m.kind === "string" || (m.kind === "literal" && typeof m.value === "string"));
+  };
+  const isNumberOrLit = (node) => {
+    const list = members(node, new Set(), []);
+    return list.length > 0 && list.every((m) => m.kind === "number" || (m.kind === "literal" && typeof m.value === "number"));
+  };
+
+  function validateCrossingArg(node, label) {
+    prepare(cloneNode(node));
+  }
+
+  const capsOps = new Set();
+  const envelopes = [];
+
+  if (caps !== undefined) {
+    const capsList = members(caps, new Set(), []);
+    if (capsList.length !== 1 || capsList[0].kind !== "object") {
+      throw new Error("Caps must be an interface or object type");
+    }
+    const capsObj = capsList[0];
+    if (capsObj.fault !== undefined) throw new Error(capsObj.fault);
+    if (capsObj.keys.length === 0) throw new Error("Caps must declare at least one capability");
+
+    for (const entry of capsObj.keys) {
+      if (!CAPS_OPS.has(entry.name)) throw new Error(`${entry.name} is not a valid Caps capability`);
+      if (entry.optional) throw new Error(`Caps capability ${entry.name} may not be optional`);
+      const fnList = members(entry.type, new Set(), []);
+      if (fnList.length !== 1 || fnList[0].kind !== "fn") {
+        throw new Error(`Caps capability ${entry.name} must be a method or function signature`);
+      }
+      const sig = fnList[0];
+      for (const p of sig.params) {
+        if (p.optional || p.type === undefined) {
+          throw new Error(`parameter ${p.name} of Caps.${entry.name} must be required and typed`);
+        }
+      }
+      if (entry.name === "ask") {
+        if (sig.params.length !== 3) throw new Error("Caps.ask must take (box, fn, args)");
+        if (!isStringOrLit(sig.params[0].type) || !isStringOrLit(sig.params[1].type)) {
+          throw new Error("Caps.ask box and fn parameters must be string or string literals");
+        }
+        const argsList = members(sig.params[2].type, new Set(), []);
+        if (argsList.length === 0 || !argsList.every((m) => m.kind === "array" || m.kind === "tuple")) {
+          throw new Error("Caps.ask args parameter must be a tuple or array type");
+        }
+        validateCrossingArg(sig.params[2].type, "ask");
+      } else if (entry.name === "peer") {
+        if (sig.params.length !== 2) throw new Error("Caps.peer must take (to, msg)");
+        if (!isStringOrLit(sig.params[0].type)) {
+          throw new Error("Caps.peer to parameter must be string or string literals");
+        }
+        validateCrossingArg(sig.params[1].type, "peer");
+      } else if (entry.name === "http") {
+        if (sig.params.length !== 1) throw new Error("Caps.http must take (req)");
+        const reqList = members(sig.params[0].type, new Set(), []);
+        if (reqList.length === 0 || !reqList.every((m) => m.kind === "object")) {
+          throw new Error("Caps.http req parameter must be an object type");
+        }
+        for (const reqObj of reqList) {
+          if (reqObj.fault !== undefined) throw new Error(reqObj.fault);
+          for (const reqName of ["origin", "method", "path"]) {
+            const k = reqObj.keys.find((x) => x.name === reqName && !x.optional);
+            if (!k || !isStringOrLit(k.type)) {
+              throw new Error(`Caps.http req requires string field ${reqName}`);
+            }
+          }
+          for (const k of reqObj.keys) {
+            if (!HTTP_REQ_KEYS.has(k.name)) {
+              throw new Error(`Caps.http req field ${k.name} is not allowed`);
+            }
+          }
+        }
+        validateCrossingArg(sig.params[0].type, "http");
+      } else if (entry.name === "timer") {
+        if (sig.params.length !== 1 || !isNumberOrLit(sig.params[0].type)) {
+          throw new Error("Caps.timer must take (afterMs: number)");
+        }
+      }
+
+      const retList = members(sig.returnType, new Set(), []);
+      if (retList.length !== 1 || retList[0].kind !== "promise") {
+        throw new Error(`Caps.${entry.name} must return Promise<Ans>`);
+      }
+      const ansMembers = members(retList[0].inner, new Set(), []);
+      if (ansMembers.length === 0) throw new Error(`Caps.${entry.name} answer type is empty`);
+      const fromName = entry.name === "ask" ? "box" : entry.name;
+      capsOps.add(entry.name);
+
+      for (const ans of ansMembers) {
+        if (ans.kind !== "object") throw new Error(`Caps.${entry.name} answer member must be an object type`);
+        if (ans.fault !== undefined) throw new Error(ans.fault);
+        const fromField = { name: "from", optional: false, type: { kind: "literal", value: fromName } };
+        const tagField = { name: "tag", optional: false, type: { kind: "string" } };
+        if (ans.keys.length === 1 && ans.keys[0].name === "ok" && !ans.keys[0].optional) {
+          if (entry.name === "timer") {
+            const okList = members(ans.keys[0].type, new Set(), []);
+            if (okList.length !== 1 || okList[0].kind !== "literal" || okList[0].value !== true) {
+              throw new Error("Caps.timer ok member must be { ok: true }");
+            }
+            envelopes.push({ kind: "object", keys: [fromField, tagField] });
+          } else {
+            envelopes.push({
+              kind: "object",
+              keys: [fromField, tagField, { name: "ok", optional: false, type: cloneNode(ans.keys[0].type) }],
+            });
+          }
+        } else if (ans.keys.some((k) => k.name === "error" && !k.optional)) {
+          const allowedErrKeys = entry.name === "ask" ? new Set(["error", "code", "text"]) : new Set(["error"]);
+          for (const k of ans.keys) {
+            if (!allowedErrKeys.has(k.name) || !isStringOrLit(k.type)) {
+              throw new Error(`Caps.${entry.name} error member has invalid key ${k.name}`);
+            }
+          }
+          envelopes.push({
+            kind: "object",
+            keys: [
+              fromField,
+              tagField,
+              ...ans.keys.map((k) => ({ name: k.name, optional: k.optional, type: cloneNode(k.type) })),
+            ],
+          });
+        } else {
+          throw new Error(`Caps.${entry.name} answer member must be an ok or error object`);
+        }
+      }
+    }
+  }
+
+  const combined = envelopes.length > 0 ? { kind: "union", members: [message, ...envelopes] } : message;
+  return { type: prepare(combined), isAsync, capsOps };
+}
+
+export function messageType(source, filePath) {
+  return programSignature(source, filePath).type;
 }
 
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);

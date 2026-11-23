@@ -151,6 +151,7 @@ pub fn bound(function: &Function) -> usize {
 pub struct Program {
     pub functions: Vec<Function>,
     pub handle: u32,
+    pub async_handle: bool,
     pub invariant: Option<u32>,
     pub start: Image,
     pub message: MessageType,

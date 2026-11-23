@@ -1,5 +1,7 @@
 mod allow;
 pub(crate) mod bundle;
+mod cps;
+mod cps_caps;
 mod emit;
 mod emit_ops;
 pub mod message;
@@ -220,6 +222,7 @@ fn translate_modules_full<'a>(
         functions: HashMap::new(),
         arity: Vec::new(),
         aliases: HashSet::new(),
+        disallowed_aliases: HashSet::new(),
         names,
         program,
         numbers: HashMap::new(),
@@ -316,10 +319,13 @@ fn translate_modules_full<'a>(
                         raw_out,
                     ));
                 }
-                let entry = (
-                    context.arity.len() as u32,
-                    function.params.items.len() as u32,
-                );
+                let fn_arity =
+                    if module.is_entry && is_exported && name == "handle" && function.r#async {
+                        2
+                    } else {
+                        function.params.items.len() as u32
+                    };
+                let entry = (context.arity.len() as u32, fn_arity);
                 local_fns[m_idx].entry(name).or_insert(entry);
                 context.arity.push(entry.1);
                 if !module.is_entry && is_exported {
@@ -377,12 +383,42 @@ fn translate_modules_full<'a>(
         }
     }
 
+    let entry_async_handle: Option<&Function<'a>> =
+        modules[entry_idx].program.body.iter().find_map(|st| {
+            top_function(st).and_then(|(f, exp)| {
+                let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
+                (exp && fname == "handle" && f.r#async).then_some(f)
+            })
+        });
+    let caps_aliases = entry_async_handle
+        .map(|h| cps_caps::collect_caps_aliases(entry_idx, h, &alias_maps))
+        .unwrap_or_default();
+
     // Pass 2: Check type aliases, emit functions, and compile entry `start` + `handle`.
     let mut start = false;
     let mut handle: Option<&Function> = None;
+    let mut handle_caps_info: Option<cps_caps::CapsInfo<'a>> = None;
     for (m_idx, module) in modules.iter().enumerate() {
         context.functions = local_fns[m_idx].clone();
         context.aliases = local_types[m_idx].clone();
+        context.disallowed_aliases = alias_maps[m_idx]
+            .iter()
+            .filter_map(|(&lname, entry)| match *entry {
+                AliasEntry::Defined { module: tm, target } => caps_aliases
+                    .iter()
+                    .any(|&(cm, cn)| {
+                        cm == tm
+                            && alias_maps[cm].get(cn).is_some_and(|ce| {
+                                matches!(
+                                    *ce,
+                                    AliasEntry::Defined { target: ct, .. } if ct.ptr_eq(target)
+                                )
+                            })
+                    })
+                    .then_some(lname),
+                AliasEntry::Duplicate => None,
+            })
+            .collect();
         context.source = module.source;
         context.file_id = m_idx as u32;
 
@@ -419,6 +455,58 @@ fn translate_modules_full<'a>(
                         Refused {
                             at: function.span.start,
                             what: format!("the function {name} is declared twice"),
+                        },
+                        raw_out,
+                    ));
+                }
+                if module.is_entry
+                    && entry_async_handle.is_some()
+                    && let Some(body) = &function.body
+                    && let Some(call_span) = find_direct_call(&body.statements, "handle")
+                {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: call_span.start,
+                            what: "async function handle may not be called directly".to_string(),
+                        },
+                        raw_out,
+                    ));
+                }
+                let is_async_entry_handle =
+                    module.is_entry && exported && name == "handle" && function.r#async;
+                if is_async_entry_handle {
+                    let cinfo = cps_caps::validate_async_handle(
+                        &sources,
+                        m_idx,
+                        function,
+                        &local_types,
+                        &alias_maps,
+                        &context.functions,
+                        &caps_aliases,
+                        context.names,
+                    )
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                    let compiled = cps::compile_async_handle(&mut context, function, &cinfo)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    context.program.functions.push(compiled);
+                    context.program.handle = index;
+                    context.program.async_handle = cinfo.caps_name.is_some();
+                    handle = Some(function);
+                    handle_caps_info = Some(cinfo);
+                    continue;
+                }
+                if module.is_entry
+                    && exported
+                    && name == "handle"
+                    && !function.r#async
+                    && function.params.items.len() >= 3
+                {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: function.params.items[2].span.start,
+                            what: "non-async handle may not declare a third parameter".to_string(),
                         },
                         raw_out,
                     ));
@@ -480,23 +568,49 @@ fn translate_modules_full<'a>(
                 && alias.type_parameters.is_none()
                 && !alias.declare
             {
-                allow::alias_type(&alias.type_annotation, &context.aliases)
+                if !caps_aliases.contains(&(m_idx, alias.id.name.as_str())) {
+                    allow::alias_type(&alias.type_annotation, &context.aliases)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    allow::check_no_disallowed_alias(
+                        &alias.type_annotation,
+                        &context.disallowed_aliases,
+                        0,
+                    )
                     .map_err(|r| fail(m_idx, r, raw_out))?;
-                message::check_type_brands(m_idx, &alias.type_annotation, &alias_maps, true, 0)
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                    message::check_type_brands(m_idx, &alias.type_annotation, &alias_maps, true, 0)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                }
                 continue;
             }
             if let Some((iface, _)) = top_interface(statement, !module.is_entry) {
-                allow::interface_declaration(iface, &context.aliases)
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
-                message::check_interface_brands(m_idx, &iface.body, &alias_maps)
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                if !caps_aliases.contains(&(m_idx, iface.id.name.as_str())) {
+                    allow::interface_declaration(iface, &context.aliases)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    for sig in &iface.body.body {
+                        if let oxc_ast::ast::TSSignature::TSPropertySignature(p) = sig
+                            && let Some(ann) = &p.type_annotation
+                        {
+                            allow::check_no_disallowed_alias(
+                                &ann.type_annotation,
+                                &context.disallowed_aliases,
+                                0,
+                            )
+                            .map_err(|r| fail(m_idx, r, raw_out))?;
+                        }
+                    }
+                    message::check_interface_brands(m_idx, &iface.body, &alias_maps)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                }
                 continue;
             }
             match statement {
                 Statement::ExportDeclaration(export) if module.is_entry => {
-                    let initialiser = starting_state(&export.declaration, &context.aliases)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    let initialiser = starting_state(
+                        &export.declaration,
+                        &context.aliases,
+                        &context.disallowed_aliases,
+                    )
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
                     if start {
                         return Err(fail(
                             m_idx,
@@ -536,9 +650,27 @@ fn translate_modules_full<'a>(
 
     match (start, handle) {
         (true, Some(handle)) => {
-            context.program.message =
-                message::build(&sources, entry_idx, handle, &alias_maps, context.names)
-                    .map_err(|r| fail(entry_idx, r, raw_out))?;
+            if context.program.async_handle
+                && let Some(user_inv) = context.program.invariant
+            {
+                let wrap_idx = context.program.functions.len() as u32;
+                context.arity.push(1);
+                let wrap_fn = cps::emit_invariant_wrapper(&mut context, user_inv, entry_idx as u32);
+                context.program.functions.push(wrap_fn);
+                context.program.invariant = Some(wrap_idx);
+            }
+            let envs = handle_caps_info
+                .as_ref()
+                .map_or(&[][..], |c| c.envelopes.as_slice());
+            context.program.message = message::build_with_envelopes(
+                &sources,
+                entry_idx,
+                handle,
+                &alias_maps,
+                envs,
+                context.names,
+            )
+            .map_err(|r| fail(entry_idx, r, raw_out))?;
             debug_assert!(context.program.verify_stack_safety());
             debug_assert!(context.program.message.is_well_formed());
             let built_meta = want_meta.then(|| {
@@ -571,9 +703,135 @@ fn translate_modules_full<'a>(
     }
 }
 
+fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
+    for st in stmts {
+        match st {
+            Statement::BlockStatement(b) => {
+                if let Some(s) = find_direct_call(&b.body, fn_name) {
+                    return Some(s);
+                }
+            }
+            Statement::VariableDeclaration(d) => {
+                for v in &d.declarations {
+                    if let Some(init) = &v.init
+                        && let Some(s) = find_direct_call_expr(init, fn_name)
+                    {
+                        return Some(s);
+                    }
+                }
+            }
+            Statement::ExpressionStatement(e) => {
+                if let Some(s) = find_direct_call_expr(&e.expression, fn_name) {
+                    return Some(s);
+                }
+            }
+            Statement::IfStatement(i) => {
+                if let Some(s) = find_direct_call_expr(&i.test, fn_name)
+                    .or_else(|| find_direct_call(std::slice::from_ref(&i.consequent), fn_name))
+                    .or_else(|| {
+                        i.alternate
+                            .as_ref()
+                            .and_then(|a| find_direct_call(std::slice::from_ref(a), fn_name))
+                    })
+                {
+                    return Some(s);
+                }
+            }
+            Statement::WhileStatement(w) => {
+                if let Some(s) = find_direct_call_expr(&w.test, fn_name)
+                    .or_else(|| find_direct_call(std::slice::from_ref(&w.body), fn_name))
+                {
+                    return Some(s);
+                }
+            }
+            Statement::ForStatement(f) => {
+                if let Some(s) = f
+                    .test
+                    .as_ref()
+                    .and_then(|t| find_direct_call_expr(t, fn_name))
+                    .or_else(|| find_direct_call(std::slice::from_ref(&f.body), fn_name))
+                {
+                    return Some(s);
+                }
+            }
+            Statement::ForOfStatement(fo) => {
+                if let Some(s) = find_direct_call_expr(&fo.right, fn_name)
+                    .or_else(|| find_direct_call(std::slice::from_ref(&fo.body), fn_name))
+                {
+                    return Some(s);
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                if let Some(s) = find_direct_call_expr(&sw.discriminant, fn_name) {
+                    return Some(s);
+                }
+                for c in &sw.cases {
+                    if let Some(s) = find_direct_call(&c.consequent, fn_name) {
+                        return Some(s);
+                    }
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument
+                    && let Some(s) = find_direct_call_expr(arg, fn_name)
+                {
+                    return Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_direct_call_expr(expr: &Expression<'_>, fn_name: &str) -> Option<Span> {
+    match expr {
+        Expression::CallExpression(c) => {
+            if matches!(&c.callee, Expression::Identifier(id) if id.name == fn_name) {
+                return Some(c.span);
+            }
+            find_direct_call_expr(&c.callee, fn_name).or_else(|| {
+                c.arguments.iter().find_map(|a| {
+                    a.as_expression()
+                        .and_then(|e| find_direct_call_expr(e, fn_name))
+                })
+            })
+        }
+        Expression::ParenthesizedExpression(p) => find_direct_call_expr(&p.expression, fn_name),
+        Expression::AwaitExpression(a) => find_direct_call_expr(&a.argument, fn_name),
+        Expression::AssignmentExpression(a) => find_direct_call_expr(&a.right, fn_name),
+        Expression::UnaryExpression(u) => find_direct_call_expr(&u.argument, fn_name),
+        Expression::BinaryExpression(b) => find_direct_call_expr(&b.left, fn_name)
+            .or_else(|| find_direct_call_expr(&b.right, fn_name)),
+        Expression::LogicalExpression(l) => find_direct_call_expr(&l.left, fn_name)
+            .or_else(|| find_direct_call_expr(&l.right, fn_name)),
+        Expression::ConditionalExpression(c) => find_direct_call_expr(&c.test, fn_name)
+            .or_else(|| find_direct_call_expr(&c.consequent, fn_name))
+            .or_else(|| find_direct_call_expr(&c.alternate, fn_name)),
+        Expression::ArrayExpression(arr) => arr.elements.iter().find_map(|el| {
+            el.as_expression()
+                .and_then(|e| find_direct_call_expr(e, fn_name))
+        }),
+        Expression::ObjectExpression(obj) => obj.properties.iter().find_map(|p| match p {
+            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                find_direct_call_expr(&op.value, fn_name)
+            }
+            oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                find_direct_call_expr(&sp.argument, fn_name)
+            }
+        }),
+        Expression::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .find_map(|e| find_direct_call_expr(e, fn_name)),
+        _ => None,
+    }
+}
+
 fn starting_state<'a>(
     declaration: &'a Declaration<'a>,
     aliases: &HashSet<&str>,
+    disallowed_aliases: &HashSet<&str>,
 ) -> Allowed<&'a Expression<'a>> {
     if let Declaration::VariableDeclaration(variable) = declaration
         && let [declarator] = variable.declarations.as_slice()
@@ -584,6 +842,9 @@ fn starting_state<'a>(
         && !variable.declare
     {
         allow::annotation(&declarator.type_annotation, aliases)?;
+        if let Some(ann) = &declarator.type_annotation {
+            allow::check_no_disallowed_alias(&ann.type_annotation, disallowed_aliases, 0)?;
+        }
         return Ok(initialiser);
     }
     refuse(

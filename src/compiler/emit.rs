@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, Expression, ForOfStatement,
     ForStatement, ForStatementInit, ForStatementLeft, Function, IdentifierReference, PropertyKey,
-    SimpleAssignmentTarget, Statement, StaticMemberExpression, SwitchStatement, TemplateLiteral,
-    UpdateExpression, VariableDeclaration, VariableDeclarationKind,
+    SimpleAssignmentTarget, Statement, StaticMemberExpression, SwitchStatement, TSTypeAnnotation,
+    TemplateLiteral, UpdateExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{AssignmentOperator, UpdateOperator};
@@ -18,6 +18,7 @@ pub struct Context<'a, 'n> {
     pub functions: HashMap<&'a str, (u32, u32)>,
     pub arity: Vec<u32>,
     pub aliases: HashSet<&'a str>,
+    pub disallowed_aliases: HashSet<&'a str>,
     pub names: &'n mut Names,
     pub program: Program,
     pub numbers: HashMap<u64, u32>,
@@ -56,6 +57,7 @@ pub(super) struct Emitter<'a, 'c, 'n> {
     pub current_span: Span,
     pub scopes: Vec<Scope<'a>>,
     pub flows: Vec<Flow>,
+    pub caps_name: Option<&'a str>,
     pub slots: u32,
     pub most_slots: u32,
     pub depth: u32,
@@ -68,6 +70,14 @@ pub fn function<'a>(
     function: &'a Function<'a>,
 ) -> Allowed<bytecode::Function> {
     let params = allow::signature(function, &context.aliases, &context.functions)?;
+    for p in &function.params.items {
+        if let Some(ann) = &p.type_annotation {
+            allow::check_no_disallowed_alias(&ann.type_annotation, &context.disallowed_aliases, 0)?;
+        }
+    }
+    if let Some(ret) = &function.return_type {
+        allow::check_no_disallowed_alias(&ret.type_annotation, &context.disallowed_aliases, 0)?;
+    }
     let Some(body) = &function.body else {
         return refuse(function.span, "a function needs a body");
     };
@@ -78,6 +88,7 @@ pub fn function<'a>(
         current_span: function.span,
         scopes: vec![Scope::default()],
         flows: Vec::new(),
+        caps_name: None,
         slots: 0,
         most_slots: 0,
         depth: 0,
@@ -434,7 +445,22 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn validate_pattern(
+    pub(super) fn check_annotation(
+        &self,
+        annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
+    ) -> Allowed<()> {
+        allow::annotation(annotation, &self.context.aliases)?;
+        if let Some(ann) = annotation {
+            allow::check_no_disallowed_alias(
+                &ann.type_annotation,
+                &self.context.disallowed_aliases,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_pattern(
         &self,
         pattern: &'a BindingPattern<'a>,
         seen: &mut HashSet<&'a str>,
@@ -445,6 +471,12 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         match pattern {
             BindingPattern::BindingIdentifier(name) => {
+                if self.caps_name == Some(name.name.as_str()) {
+                    return refuse(
+                        name.span,
+                        format!("the caps parameter {} may not be shadowed", name.name),
+                    );
+                }
                 allow::local(&name.name, name.span, &self.context.functions)?;
                 if !seen.insert(name.name.as_str())
                     || self
@@ -505,7 +537,7 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
-    fn emit_pattern_bind(
+    pub(super) fn emit_pattern_bind(
         &mut self,
         pattern: &'a BindingPattern<'a>,
         constant: bool,
@@ -562,7 +594,7 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn declaration(&mut self, declaration: &'a VariableDeclaration<'a>) -> Allowed<()> {
+    pub(super) fn declaration(&mut self, declaration: &'a VariableDeclaration<'a>) -> Allowed<()> {
         let constant = match declaration.kind {
             VariableDeclarationKind::Const => true,
             VariableDeclarationKind::Let => false,
@@ -586,7 +618,7 @@ impl<'a> Emitter<'a, '_, '_> {
             );
         }
         self.validate_pattern(&declarator.id, &mut HashSet::new(), 0)?;
-        allow::annotation(&declarator.type_annotation, &self.context.aliases)?;
+        self.check_annotation(&declarator.type_annotation)?;
         let Some(initialiser) = &declarator.init else {
             return refuse(
                 declarator.span,
@@ -618,7 +650,7 @@ impl<'a> Emitter<'a, '_, '_> {
         if decl.declare || declarator.definite || declarator.init.is_some() {
             return refuse(declarator.span, "invalid for ... of binding");
         }
-        allow::annotation(&declarator.type_annotation, &self.context.aliases)?;
+        self.check_annotation(&declarator.type_annotation)?;
 
         let saved_slots = self.slots;
         self.expression(&for_of.right)?;
@@ -760,6 +792,12 @@ impl<'a> Emitter<'a, '_, '_> {
         match &assignment.left {
             AssignmentTarget::AssignmentTargetIdentifier(target) => {
                 let name = target.name.as_str();
+                if self.caps_name == Some(name) {
+                    return refuse(
+                        target.span,
+                        format!("the caps parameter {name} may not be assigned to"),
+                    );
+                }
                 let Some(local) = self.resolve(name, target.span)? else {
                     return refuse(
                         target.span,
@@ -849,6 +887,12 @@ impl<'a> Emitter<'a, '_, '_> {
         match &upd.argument {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(target) => {
                 let name = target.name.as_str();
+                if self.caps_name == Some(name) {
+                    return refuse(
+                        target.span,
+                        format!("the caps parameter {name} may not be assigned to"),
+                    );
+                }
                 let Some(local) = self.resolve(name, target.span)? else {
                     return refuse(
                         target.span,
@@ -989,6 +1033,12 @@ impl<'a> Emitter<'a, '_, '_> {
 
     pub(super) fn load(&mut self, name: &IdentifierReference<'a>) -> Allowed<()> {
         let text = name.name.as_str();
+        if self.caps_name == Some(text) {
+            return refuse(
+                name.span,
+                format!("the caps parameter {text} may appear only in await {text}.<op>(...)"),
+            );
+        }
         match self.resolve(text, name.span)? {
             Some(local) => self.emit(Op::Load(local.slot)),
             None if text == "undefined" => self.emit(Op::Undefined),

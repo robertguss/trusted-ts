@@ -74,6 +74,9 @@ pub(super) struct TaintAnalyzer<'a, 'm> {
     modules: &'m [Module<'a>],
     fn_asts: &'m [FnAst<'a>],
     local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+    caps_name: Option<String>,
+    caps_ans_taint: HashMap<String, TaintVal>,
+    state_param_name: Option<String>,
     pub sanitizer_calls: Vec<SanitizerCallSite>,
     seen_call_sites: HashSet<(usize, u32)>,
     pub handle_returns: Vec<HandleReturnSite>,
@@ -84,11 +87,16 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         modules: &'m [Module<'a>],
         fn_asts: &'m [FnAst<'a>],
         local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+        caps_name: Option<String>,
+        caps_ans_taint: HashMap<String, TaintVal>,
     ) -> Self {
         TaintAnalyzer {
             modules,
             fn_asts,
             local_fns,
+            caps_name,
+            caps_ans_taint,
+            state_param_name: None,
             sanitizer_calls: Vec::new(),
             seen_call_sites: HashSet::new(),
             handle_returns: Vec::new(),
@@ -96,6 +104,12 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
     }
 
     pub fn run_handle(&mut self, handle_fn_id: usize, state_seed: TaintVal, msg_seed: TaintVal) {
+        if let Some(entry) = self.fn_asts.get(handle_fn_id)
+            && let Some(p0) = entry.func.params.items.first()
+            && let BindingPattern::BindingIdentifier(id) = &p0.pattern
+        {
+            self.state_param_name = Some(id.name.to_string());
+        }
         let args = [
             ValSummary::from_taint(state_seed),
             ValSummary::from_taint(msg_seed),
@@ -861,8 +875,127 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 c.joined(&a)
             }
             Expression::CallExpression(call) => self.eval_call(mod_idx, call, env, call_stack),
+            Expression::AwaitExpression(aw) => self.eval_await(mod_idx, aw, env, call_stack),
             _ => ValSummary::default(),
         }
+    }
+
+    fn eval_await(
+        &mut self,
+        mod_idx: usize,
+        aw: &oxc_ast::ast::AwaitExpression<'a>,
+        env: &mut HashMap<String, ValSummary>,
+        call_stack: &mut HashSet<usize>,
+    ) -> ValSummary {
+        let Expression::CallExpression(call) = &aw.argument else {
+            return ValSummary::default();
+        };
+        let Expression::StaticMemberExpression(mem) = &call.callee else {
+            return ValSummary::default();
+        };
+        let Expression::Identifier(recv) = &mem.object else {
+            return ValSummary::default();
+        };
+        if self.caps_name.as_deref() != Some(recv.name.as_str()) {
+            return ValSummary::default();
+        }
+        let op = mem.property.name.as_str();
+        let arg_exprs: Vec<&Expression<'a>> = call
+            .arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .collect();
+        let arg_taints: Vec<TaintVal> = arg_exprs
+            .iter()
+            .map(|e| self.eval_expr(mod_idx, e, env, call_stack).taint)
+            .collect();
+
+        let effect = match op {
+            "ask" => {
+                let box_name = arg_exprs.first().and_then(|e| match e {
+                    Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+                    _ => None,
+                });
+                let mut joined = TaintVal::default();
+                for t in &arg_taints {
+                    joined.join(t);
+                }
+                Some(CrossingEffect::HostAsk {
+                    box_name,
+                    taint: joined,
+                })
+            }
+            "peer" => {
+                let to_name = arg_exprs
+                    .first()
+                    .and_then(|e| extract_direct_peer_target(e));
+                let msg_taint = arg_taints.get(1).cloned().unwrap_or_default();
+                Some(CrossingEffect::HostPeer {
+                    to_name,
+                    taint: msg_taint,
+                })
+            }
+            "http" => {
+                let origin_name = arg_exprs
+                    .first()
+                    .and_then(|e| extract_string_prop(e, "origin"));
+                let req_taint = arg_taints.first().cloned().unwrap_or_default();
+                Some(CrossingEffect::HostHttp {
+                    origin_name,
+                    taint: req_taint,
+                })
+            }
+            "timer" => Some(CrossingEffect::HostTimer),
+            _ => None,
+        };
+
+        if let Some(eff) = effect {
+            let (line, col) = line_col(self.modules[mod_idx].source, aw.span.start);
+            let st_taint = self
+                .state_param_name
+                .as_ref()
+                .and_then(|n| env.get(n))
+                .map_or_else(TaintVal::default, |s| s.taint.clone());
+            self.handle_returns.push(HandleReturnSite {
+                file: self.modules[mod_idx].shown.clone(),
+                line,
+                col,
+                next_state_taint: st_taint,
+                effect: eff,
+            });
+        }
+
+        ValSummary::from_taint(self.caps_ans_taint.get(op).cloned().unwrap_or_default())
+    }
+}
+
+fn extract_direct_peer_target<'a>(expr: &'a Expression<'a>) -> Option<String> {
+    match expr {
+        Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        Expression::TemplateLiteral(tpl) => {
+            if let Some(first) = tpl
+                .quasis
+                .first()
+                .and_then(|q| q.value.cooked.as_ref())
+                .and_then(|s| s.as_str())
+                && let Some((pool, _)) = first.split_once(':')
+                && !pool.is_empty()
+            {
+                return Some(format!("{pool}:*"));
+            }
+            None
+        }
+        Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
+            if let Expression::StringLiteral(s) = &bin.left
+                && let Some(text) = s.value.as_str()
+                && let Some((pool, _)) = text.split_once(':')
+                && !pool.is_empty()
+            {
+                return Some(format!("{pool}:*"));
+            }
+            None
+        }
+        _ => None,
     }
 }
 

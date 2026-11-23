@@ -97,7 +97,9 @@ fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, usize, usize)> {
 
 impl<'a> Emitter<'a, '_, '_> {
     fn is_unshadowed_global(&self, name: &str, span: Span) -> Allowed<bool> {
-        Ok(self.resolve(name, span)?.is_none() && !self.context.functions.contains_key(name))
+        Ok(self.caps_name != Some(name)
+            && self.resolve(name, span)?.is_none()
+            && !self.context.functions.contains_key(name))
     }
 
     fn check_argc(
@@ -563,6 +565,16 @@ impl<'a> Emitter<'a, '_, '_> {
                     }
                     allow::type_of(&targs.params[0], &self.context.aliases)?;
                     allow::type_of(&targs.params[1], &self.context.aliases)?;
+                    allow::check_no_disallowed_alias(
+                        &targs.params[0],
+                        &self.context.disallowed_aliases,
+                        0,
+                    )?;
+                    allow::check_no_disallowed_alias(
+                        &targs.params[1],
+                        &self.context.disallowed_aliases,
+                        0,
+                    )?;
                 }
                 match made.arguments.as_slice() {
                     [] => self.emit(Op::NewMap(0)),
@@ -685,6 +697,12 @@ impl<'a> Emitter<'a, '_, '_> {
                 return refuse(
                     assignment.span,
                     "an assignment inside an expression is not allowed",
+                );
+            }
+            Expression::AwaitExpression(aw) => {
+                return refuse(
+                    aw.span,
+                    "await is only allowed as a direct statement, const/let initialiser, or local assignment in async handle",
                 );
             }
             other => return refuse_kind(other),

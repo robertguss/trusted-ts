@@ -358,3 +358,134 @@ test("slice 8 interface, export interface, and readonly properties work in fits.
     /a __label brand must hold one non-empty string literal/,
   );
 });
+
+test("slice 9 export async function handle with Caps augments crossing envelopes and suspends/rolls back in node-driver", async () => {
+  const capsIfaceSrc = [
+    "type BoxAns = { readonly ok: number } | { readonly error: string; readonly code?: string; readonly text?: string };",
+    "type PeerAns = { readonly ok: { readonly name: string } } | { readonly error: string };",
+    "type HttpAns = { readonly ok: { readonly status: number; readonly headers: [string, string][]; readonly body: string } } | { readonly error: string };",
+    "type TimerAns = { readonly ok: true } | { readonly error: string };",
+    "interface Caps {",
+    '  ask(box: "calc", fn: "double", args: [number]): Promise<BoxAns>;',
+    "  readonly peer: (to: string, msg: { readonly id: number }) => Promise<PeerAns>;",
+    '  http(req: { readonly origin: "api"; readonly method: "GET"; readonly path: string }): Promise<HttpAns>;',
+    "  timer(afterMs: number): Promise<TimerAns>;",
+    "}",
+    'type EntryMsg = { readonly from: "caller"; readonly msg: number } | { readonly from: "peer"; readonly peer: string; readonly msg: string };',
+    "export const start = 0;",
+    "export async function handle(state: number, msg: EntryMsg, caps: Caps): Promise<[number, { reply: number | string }]> {",
+    '  if (msg.from === "peer") return [state, { reply: msg.msg }];',
+    '  const r = await caps.ask("calc", "double", [msg.msg]);',
+    '  if ("error" in r) return [state, { reply: r.error }];',
+    "  await caps.timer(10);",
+    "  return [state + r.ok, { reply: state + r.ok }];",
+    "}",
+    "",
+  ].join("\n");
+
+  const capsFile = join(work, "async_caps.ts");
+  writeFileSync(capsFile, capsIfaceSrc);
+  const checked = spawnSync(process.execPath, [tsc, ...flags, capsFile], { encoding: "utf8" });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+
+  const mt = messageType(capsIfaceSrc, capsFile);
+  assert.equal(misfit(mt, { from: "caller", msg: 21 }), undefined);
+  assert.equal(misfit(mt, { from: "peer", peer: "worker", msg: "ping" }), undefined);
+  assert.equal(misfit(mt, { from: "box", tag: "__k1", ok: 42 }), undefined);
+  assert.equal(misfit(mt, { from: "box", tag: "__k1", error: "box_error", code: "threw", text: "boom" }), undefined);
+  assert.equal(misfit(mt, { from: "peer", tag: "__k2", ok: { name: "ada" } }), undefined);
+  assert.equal(misfit(mt, { from: "peer", tag: "__k2", error: "no_peer" }), undefined);
+  assert.equal(misfit(mt, { from: "http", tag: "__k3", ok: { status: 200, headers: [["x-ok", "1"]], body: "hi" } }), undefined);
+  assert.equal(misfit(mt, { from: "http", tag: "__k3", error: "timeout" }), undefined);
+  assert.equal(misfit(mt, { from: "timer", tag: "__k4" }), undefined);
+  assert.equal(misfit(mt, { from: "timer", tag: "__k4", error: "no_timer" }), undefined);
+
+  assert.deepEqual(misfit(mt, { from: "caller", msg: "wrong" }), ["msg"]);
+  assert.deepEqual(misfit(mt, { from: "box", tag: 1, ok: 42 }), ["tag"]);
+  assert.deepEqual(misfit(mt, { from: "box", tag: "__k1", ok: "nan" }), ["ok"]);
+  assert.deepEqual(misfit(mt, { from: "box", tag: "__k1", error: "box_error", code: 99 }), ["code"]);
+  assert.deepEqual(misfit(mt, { from: "peer", tag: "__k2", ok: { name: 7 } }), ["ok", "name"]);
+  assert.deepEqual(misfit(mt, { from: "http", tag: "__k3", ok: { status: "200", headers: [], body: "" } }), ["ok", "status"]);
+  assert.deepEqual(misfit(mt, { from: "timer", tag: "__k4", ok: true }), []);
+
+  const capsTypeAliasSrc = [
+    "type Caps = {",
+    '  timer: (afterMs: 5 | 10) => Promise<{ ok: true } | { error: "no_timer" | "timer_busy" }>;',
+    "};",
+    "export const start = 0;",
+    "export async function handle(state: number, msg: { run: boolean }, caps: Caps): Promise<[number, number]> {",
+    "  if (msg.run) await caps.timer(5);",
+    "  return [state + 1, state + 1];",
+    "}",
+    "",
+  ].join("\n");
+  const mtAlias = messageType(capsTypeAliasSrc);
+  assert.equal(misfit(mtAlias, { run: true }), undefined);
+  assert.equal(misfit(mtAlias, { from: "timer", tag: "__k1" }), undefined);
+  assert.equal(misfit(mtAlias, { from: "timer", tag: "__k1", error: "no_timer" }), undefined);
+  assert.deepEqual(misfit(mtAlias, { from: "timer", tag: "__k1", error: "other" }), ["error"]);
+
+  assert.throws(
+    () => messageType("async function helper() { return 1; }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }\n"),
+    /only exported entry function handle may be async/,
+  );
+  assert.throws(
+    () => messageType("export const start = 0;\nexport function handle(s: number, m: number, caps: { timer(ms: number): Promise<{ ok: true }> }) { return [s, m]; }\n"),
+    /non-async handle may not declare a third parameter/,
+  );
+  assert.throws(
+    () => messageType("export const start = 0;\nexport async function handle(s: number, m: number, caps: {}) { return [s, m]; }\n"),
+    /Caps must declare at least one capability/,
+  );
+  assert.throws(
+    () => messageType("export const start = 0;\nexport async function handle(s: number, m: number, caps: { bogus(x: number): Promise<{ ok: number }> }) { return [s, m]; }\n"),
+    /bogus is not a valid Caps capability/,
+  );
+  assert.throws(
+    () => messageType("export const start = 0;\nexport async function handle(s: number, m: number, caps: { timer(ms: number): { ok: true } }) { return [s, m]; }\n"),
+    /Caps\.timer must return Promise<Ans>/,
+  );
+
+  const wfFile = join(work, "wf_inv.ts");
+  writeFileSync(
+    wfFile,
+    [
+      "type State = { balance: number };",
+      "interface Caps {",
+      '  ask(box: "bank", fn: "delta", args: [number]): Promise<{ ok: number } | { error: string }>;',
+      "}",
+      "export const start: State = { balance: 10 };",
+      "export function invariant(state: State): boolean {",
+      "  return state.balance >= 0;",
+      "}",
+      "export async function handle(state: State, msg: { preDelta: number; amount: number }, caps: Caps): Promise<[State, number]> {",
+      "  state.balance += msg.preDelta;",
+      '  const r = await caps.ask("bank", "delta", [msg.amount]);',
+      '  if ("ok" in r) state.balance += r.ok;',
+      "  return [state, state.balance];",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const wfChecked = spawnSync(process.execPath, [tsc, ...flags, wfFile], { encoding: "utf8" });
+  assert.equal(wfChecked.status, 0, wfChecked.stdout + wfChecked.stderr);
+
+  const replies = await runScript(`node ${driver}`, [wfFile], [
+    '{"id":1,"op":"spawn","kind":"wf_inv","name":"w"}',
+    '{"id":2,"op":"send","to":"w","msg":{"preDelta":-20,"amount":5}}',
+    '{"id":3,"op":"snapshot","name":"w"}',
+    '{"id":4,"op":"send","to":"w","msg":{"preDelta":2,"amount":5}}',
+    '{"id":5,"op":"send","to":"w","msg":{"from":"box","tag":"__k1","ok":-50}}',
+    '{"id":6,"op":"send","to":"w","msg":{"from":"box","tag":"__k1","ok":3}}',
+    '{"id":7,"op":"snapshot","name":"w"}',
+  ]);
+  assert.deepEqual(replies, [
+    '{"id":1,"ok":true}',
+    '{"id":2,"error":"invariant_violated"}',
+    '{"id":3,"state":{"balance":10}}',
+    '{"id":4,"reply":{"ask":{"box":"bank","fn":"delta","args":[5],"tag":"__k1"}}}',
+    '{"id":5,"error":"invariant_violated"}',
+    '{"id":6,"reply":15}',
+    '{"id":7,"state":{"balance":15}}',
+  ]);
+});
