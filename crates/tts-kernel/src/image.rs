@@ -7,6 +7,7 @@ use super::region::Region;
 use super::value::{Tag, Value};
 use super::{End, Meter};
 
+#[derive(Clone)]
 pub struct Image {
     words: Vec<u64>,
     root: Value,

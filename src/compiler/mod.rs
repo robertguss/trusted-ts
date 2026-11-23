@@ -4,7 +4,10 @@ mod emit;
 pub mod message;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::env;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -40,6 +43,49 @@ pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
             message: refused.what,
         }
     })
+}
+
+pub const TSC_FLAGS: [&str; 12] = [
+    "--noEmit",
+    "--strict",
+    "--noUncheckedIndexedAccess",
+    "--exactOptionalPropertyTypes",
+    "--erasableSyntaxOnly",
+    "--allowImportingTsExtensions",
+    "--types",
+    "",
+    "--target",
+    "esnext",
+    "--module",
+    "nodenext",
+];
+
+pub fn find_tsc() -> PathBuf {
+    let beside = env::current_exe().ok();
+    let starts = [env::current_dir().ok(), beside];
+    let found = starts
+        .iter()
+        .flatten()
+        .flat_map(|start| start.ancestors())
+        .map(|folder| folder.join("node_modules/.bin/tsc"));
+    found
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("tsc"))
+}
+
+pub fn typecheck_files<P: AsRef<OsStr>>(files: &[P]) -> bool {
+    match Command::new(find_tsc())
+        .args(TSC_FLAGS)
+        .args(files)
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("tsc could not be run: {error}");
+            false
+        }
+    }
 }
 
 pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {

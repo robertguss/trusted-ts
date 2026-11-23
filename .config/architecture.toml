@@ -15,26 +15,27 @@ authority = [
 core = ["tts-kernel", "tts"]
 
 [size]
-core_token_lines = 9500
-crate = { "tts-kernel" = 2500, tts = 7000 }
+core_token_lines = 26000
+crate = { "tts-kernel" = 6500, tts = 19500 }
 
 [surface]
 "tts-kernel" = 200
-tts = 250
+tts = 350
 
 [crate_graph]
 rule = [
   { name = "tts-kernel", allowed = [], law = "tts-kernel is the verified zero-dependency representation and seccomp kernel" },
-  { name = "tts", allowed = ["tts-kernel"], law = "tts builds compiler, engine, runtime, and box host over tts-kernel" },
+  { name = "tts", allowed = ["tts-kernel"], law = "tts builds compiler, engine, runtime, simulator, verifier, and box host over tts-kernel" },
 ]
 
 [[stage_order]]
 crate = "tts"
-stages = ["compiler", "engine", "runtime", "bin"]
+stages = ["compiler", "engine", "runtime", "sim", "bin"]
 
 [stage_reads.tts]
 runtime = { reads = ["engine"] }
-bin = { reads = ["compiler", "runtime"] }
+sim = { reads = ["compiler", "engine", "runtime"] }
+bin = { reads = ["compiler", "runtime", "sim"] }
 
 [concentration]
 population = ["tts-kernel", "tts"]

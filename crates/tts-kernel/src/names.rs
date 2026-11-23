@@ -24,6 +24,7 @@ pub fn key_index(units: &[u16]) -> Option<u32> {
         .filter(|&index| index <= MAX_INDEX)
 }
 
+#[derive(Clone)]
 pub struct Names {
     ids: HashMap<Rc<[u16]>, u32>,
     list: Vec<(Rc<[u16]>, Option<u32>)>,
