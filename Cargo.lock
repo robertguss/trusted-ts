@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "tts"
-version = "0.9.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "landlock",
  "libc",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "tts-kernel"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "libc",
 ]
