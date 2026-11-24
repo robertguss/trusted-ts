@@ -741,6 +741,7 @@ export async function handle(
         }
         assert!(entered_file.exists(), "w2 did not enter shipper box");
 
+        // SAFETY: `child` is a live un-waited child process spawned in this test.
         unsafe {
             libc::kill(child.id() as i32, libc::SIGKILL);
         }

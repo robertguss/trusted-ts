@@ -391,6 +391,7 @@ export function handle(state: State, msg: In) {
         assert!(box_log_dir.join("entered_hold.txt").exists());
 
         // SIGKILL (`kill -9`) mid-workflow!
+        // SAFETY: `child` is a live un-waited child process spawned in this test.
         unsafe {
             libc::kill(child.id() as i32, libc::SIGKILL);
         }
@@ -450,6 +451,7 @@ export function handle(state: State, msg: In) {
         }
         assert!(http_srv.held_entered.load(Ordering::SeqCst));
 
+        // SAFETY: `child` is a live un-waited child process spawned in this test.
         unsafe {
             libc::kill(child.id() as i32, libc::SIGKILL);
         }
@@ -490,6 +492,7 @@ export function handle(state: State, msg: In) {
             stdout.read_line(&mut reply).unwrap();
             assert!(reply.contains(&format!("shipped:w{i}")), "got: {reply}");
         }
+        // SAFETY: `child` is a live un-waited child process spawned in this test.
         unsafe {
             libc::kill(child.id() as i32, libc::SIGKILL);
         }
@@ -750,6 +753,7 @@ export function handle(state: State, msg: In) {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(entered_file.exists());
+        // SAFETY: `child` is a live un-waited child process spawned in this test.
         unsafe {
             libc::kill(child.id() as i32, libc::SIGKILL);
         }

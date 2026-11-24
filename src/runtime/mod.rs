@@ -116,6 +116,8 @@ pub struct Runtime {
 }
 
 pub fn serve(config: Config, kinds: Vec<Kind>, names: Names) -> ! {
+    // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`1, 0, 0, 0`) and mutates only
+    // the current process's transparent-hugepage attribute.
     #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);

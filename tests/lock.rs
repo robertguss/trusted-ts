@@ -103,7 +103,9 @@ fn unlocked(arguments: &[&str]) -> String {
 }
 
 fn scoped(properties: &[&str]) -> Command {
-    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    // SAFETY: `getuid()` is an infallible thread-safe read of the real UID.
+    let uid = unsafe { libc::getuid() };
+    let runtime = format!("/run/user/{uid}");
     let mut command = Command::new("systemd-run");
     command.args(["--user", "--scope", "-q", "--collect"]);
     for property in properties {
@@ -507,14 +509,18 @@ fn a_box_cannot_use_a_descriptor_its_starter_left_open() {
     let open = File::open(&canary).unwrap();
     let descriptor = open.as_raw_fd();
     let script = "try { require('fs').readSync(200, Buffer.alloc(8)); console.log('read') } catch (error) { console.log(error.code) }";
-    let kept = move || match unsafe { libc::dup2(descriptor, 200) } {
-        200 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
+    let kept = move || {
+        // SAFETY: `dup2` is async-signal-safe and duplicates open `descriptor` onto fd 200 in the forked child.
+        match unsafe { libc::dup2(descriptor, 200) } {
+            200 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
     };
     let mut command = launch(&fresh("box"), &[]);
     command.arg(node()).args(["-e", script]);
     let mut direct = Command::new(node());
     direct.args(["-e", script]).stdin(Stdio::null());
+    // SAFETY: `kept` only invokes async-signal-safe `dup2` and `errno` inspection between `fork` and `exec`.
     unsafe {
         command.pre_exec(kept);
         direct.pre_exec(kept);
@@ -545,12 +551,12 @@ fn the_launcher_starts_nothing_when_it_cannot_lock_safely() {
 
     let (mut master, mut slave) = (0, 0);
     let (name, shape, size) = (std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
-    assert_eq!(
-        unsafe { libc::openpty(&mut master, &mut slave, name, shape, size) },
-        0
-    );
-    let (_master, terminal) =
-        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // SAFETY: `master` and `slave` are valid stack `c_int` out-pointers, optional pointers are null,
+    // and on `0` return both descriptors are freshly opened and transferred to `OwnedFd`.
+    let (_master, terminal) = unsafe {
+        assert_eq!(libc::openpty(&mut master, &mut slave, name, shape, size), 0);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
     let mut on_a_terminal = Command::new(BOX);
     on_a_terminal.args(run).stdin(terminal);
     refused(on_a_terminal, "terminal");

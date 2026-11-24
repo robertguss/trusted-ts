@@ -87,6 +87,7 @@ fn set_abort_close(stream: &TcpStream) {
         l_onoff: 1,
         l_linger: 0,
     };
+    // SAFETY: `stream` is a live `TcpStream` and `linger` is a valid `libc::linger` on the stack.
     unsafe {
         libc::setsockopt(
             stream.as_raw_fd(),
@@ -157,6 +158,7 @@ struct ServerGuard(Child);
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a live un-waited `Child` owned by `ServerGuard`.
         unsafe {
             libc::kill(self.0.id() as i32, libc::SIGTERM);
         }

@@ -585,6 +585,7 @@ fn run_linux_serve_replay_and_mcp(tmp: &Path, repo_root: &Path) {
     );
 
     // - Send SIGKILL mid-run; verify 0 bytes written to stdout and structured HTTP logs on stderr.
+    // SAFETY: `serve1` is a live un-waited child process owned by `ChildGuard`.
     unsafe {
         libc::kill(serve1.id() as i32, libc::SIGKILL);
     }
@@ -634,6 +635,7 @@ fn run_linux_serve_replay_and_mcp(tmp: &Path, repo_root: &Path) {
         Some("Rotate edge TLS certs")
     );
 
+    // SAFETY: `serve2` is a live un-waited child process owned by `ChildGuard`.
     unsafe {
         libc::kill(serve2.id() as i32, libc::SIGTERM);
     }

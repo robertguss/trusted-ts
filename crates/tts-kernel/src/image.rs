@@ -115,6 +115,8 @@ impl Image {
     pub fn units(&self, text: Value) -> &[u16] {
         let at = text.index();
         let len = high(self.words[at]);
+        // SAFETY: `Image::string` allocated `str_words(len)` initialized `u64` words starting at
+        // `at` (which is 8-byte >= 2-byte aligned), so `len` `u16` code units are valid from `at + 1`.
         unsafe { std::slice::from_raw_parts(self.words[at + 1..].as_ptr().cast::<u16>(), len) }
     }
 

@@ -661,7 +661,10 @@ impl Host {
             .stack_size(256 * 1024)
             .spawn(move || {
                 let result = http::execute(spec, tls.as_ref());
-                done.lock().unwrap().push_back((call_id, result));
+                done.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_back((call_id, result));
+                // SAFETY: `wake` is an `Arc<OwnedFd>` keeping the pipe write end open across this call.
                 let _ = unsafe { libc::write(wake.as_raw_fd(), b"!".as_ptr().cast(), 1) };
             });
         if spawned.is_err() {

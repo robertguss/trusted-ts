@@ -266,7 +266,9 @@ fn start_notify_stub() -> NotifyStub {
 
 #[cfg(target_os = "linux")]
 fn runtime_dir() -> String {
-    let own = format!("/run/user/{}", unsafe { libc::getuid() });
+    // SAFETY: `getuid()` is an infallible thread-safe read of the real UID.
+    let uid = unsafe { libc::getuid() };
+    let own = format!("/run/user/{uid}");
     std::env::var("XDG_RUNTIME_DIR").unwrap_or(own)
 }
 
@@ -754,6 +756,7 @@ fn run_linux_webhook_relay_e2e(tmp: &Path, repo_root: &Path) {
     }
 
     // 5d. SIGKILL crash + restart recovery on `--db`, graceful SIGTERM drain, `wal status`, `wal compact`, and `replay`
+    // SAFETY: `serve1` is a live un-waited child process owned by `ChildGuard`.
     unsafe {
         libc::kill(serve1.id() as i32, libc::SIGKILL);
     }
@@ -785,6 +788,7 @@ fn run_linux_webhook_relay_e2e(tmp: &Path, repo_root: &Path) {
     }
     assert_eq!(notify_log.lock().unwrap().len(), 3);
 
+    // SAFETY: `serve2` is a live un-waited child process owned by `ChildGuard`.
     unsafe {
         libc::kill(serve2.id() as i32, libc::SIGTERM);
     }

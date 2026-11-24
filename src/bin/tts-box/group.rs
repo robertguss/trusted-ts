@@ -16,6 +16,7 @@ pub fn held(
     let inner = text.lines().find_map(|line| line.strip_prefix("0::"));
     let inner = inner.ok_or("this process is in no control group of version 2")?;
     let folder = Path::new(TREE).join(inner.trim_start_matches('/'));
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a pure thread-safe query of the kernel page size.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
     let mut limits = vec![
         ("memory.max", wanted - wanted % page),
@@ -53,7 +54,9 @@ fn user(program: &str) -> Command {
     command.arg("--user");
     let named = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
     if named.iter().all(|name| std::env::var_os(name).is_none()) {
-        let own = format!("/run/user/{}", unsafe { libc::getuid() });
+        // SAFETY: `getuid()` is an infallible thread-safe read of the calling process's real UID.
+        let uid = unsafe { libc::getuid() };
+        let own = format!("/run/user/{uid}");
         command.env(named[0], own);
     }
     command

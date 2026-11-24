@@ -1,12 +1,22 @@
 [workspace]
 members = [".", "crates/tts-kernel"]
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [package]
 name = "tts"
 version = "0.9.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 tts-kernel = { path = "crates/tts-kernel" }

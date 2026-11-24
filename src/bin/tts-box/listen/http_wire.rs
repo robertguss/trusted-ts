@@ -459,6 +459,7 @@ pub(super) fn peek_request_line(buf: &[u8]) -> Option<(String, String)> {
 fn try_write_bytes(fd: &std::os::fd::OwnedFd, buf: &[u8]) -> Result<usize, ()> {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
+    // SAFETY: `fd` is a live `OwnedFd` and `buf` is a valid byte slice of `buf.len()` bytes.
     let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
     if n >= 0 {
         return Ok(n as usize);
@@ -525,7 +526,11 @@ impl super::ListenHub {
             {
                 continue;
             }
-            while let Ok((stream, _)) = self.listeners[idx].listener.as_ref().unwrap().accept() {
+            while let Some(Ok((stream, _))) = self.listeners[idx]
+                .listener
+                .as_ref()
+                .map(std::net::TcpListener::accept)
+            {
                 let fd: OwnedFd = stream.into();
                 unblock(&fd);
                 let conn_id = self.next_conn;
@@ -544,6 +549,7 @@ impl super::ListenHub {
                             leftover: Vec::new(),
                         }
                     } else {
+                        // SAFETY: `fd` is a live accepted socket descriptor owned by `OwnedFd`.
                         unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR) };
                         ConnPhase::Draining
                     };
@@ -766,6 +772,7 @@ impl super::ListenHub {
             self.listeners[conn.listener_idx].open =
                 self.listeners[conn.listener_idx].open.saturating_sub(1);
         }
+        // SAFETY: `conn.fd` is a live `OwnedFd` socket descriptor owned by `self.conns`.
         unsafe { libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR) };
         let mut scratch = [0u8; 4096];
         while let Some(n) = read(&conn.fd, &mut scratch) {

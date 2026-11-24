@@ -16,7 +16,7 @@
     "src/bin/tts-box/host/mcp_rpc.rs#say": "187b985cb5f1",
     "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "77625baad4c5",
     "src/bin/tts-box/peer.rs#Lines::pull": "5ee6a3397a65",
-    "src/bin/tts-box/peer.rs#Writer::flush": "af2e1c912e6a",
+    "src/bin/tts-box/peer.rs#Writer::flush": "d179f6499c70",
     "src/bin/tts-box/replay.rs#compact_wal": "fd818480891c",
     "src/bin/tts-box/router.rs#Router::open_caller_frame": "ccbbe4b542b4",
     "src/bin/tts-box/router.rs#Router::open_peer_frame": "013053331d97",
@@ -32,7 +32,7 @@
     "src/runtime/mod.rs#Runtime::send": "ffe4f069dfc6",
     "src/runtime/mod.rs#Runtime::spawn": "83421937b9c6",
     "src/runtime/mod.rs#Runtime::stop": "7038b24df723",
-    "src/runtime/mod.rs#serve": "e5ce07afb71e",
+    "src/runtime/mod.rs#serve": "0bb842d796e2",
     "src/runtime/sched.rs#Process::advance": "c4ec386bd0c9"
   }
 }
