@@ -10,8 +10,8 @@ use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
 
 use super::smt::{SmtVal, smt_real_literal, smt_string_literal};
-use crate::compiler::meta::{ProgramMeta, ShapeKind, ShapeSchema};
-use crate::sim::synth::quote_utf16;
+use tts_engine::compiler::meta::{ProgramMeta, ShapeKind, ShapeSchema};
+use tts_engine::sim::synth::quote_utf16;
 
 #[derive(Clone, Debug)]
 pub(super) enum SymVal {
@@ -577,8 +577,7 @@ fn literal_val_and_tpl(lit: &Literal) -> (SymVal, JsonTpl) {
                     "-1e400".to_string()
                 }
             } else {
-                let mut b = ryu_js::Buffer::new();
-                b.format(*n).to_string()
+                tts_engine::engine::number::format_f64(*n)
             };
             (SymVal::Num(smt_real_literal(*n)), JsonTpl::Const(json))
         }
@@ -636,8 +635,7 @@ pub(super) fn materialize_tpl(
             if !r.is_finite() {
                 return None;
             }
-            let mut b = ryu_js::Buffer::new();
-            Some(b.format(r).to_string())
+            Some(tts_engine::engine::number::format_f64(r))
         }
         JsonTpl::ArrayExact(items) => {
             let mut parts = Vec::with_capacity(items.len());

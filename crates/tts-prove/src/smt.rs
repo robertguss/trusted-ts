@@ -180,9 +180,8 @@ pub fn smt_real_literal(n: f64) -> String {
         return format!("(num-finite {whole}.0)");
     }
     // Exact decimal rational conversion for finite floats:
-    let mut b = ryu_js::Buffer::new();
-    let s = b.format(abs);
-    let rational = decimal_to_smt_real(s);
+    let s = tts_engine::engine::number::format_f64(abs);
+    let rational = decimal_to_smt_real(&s);
     if n < 0.0 {
         format!("(num-finite (- {rational}))")
     } else {

@@ -11,14 +11,14 @@ use super::bundle::line_col;
 use super::emit::{Emitter, Local, Scope};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum LoopKindMeta {
+pub enum LoopKindMeta {
     While,
     For,
     ForOf { idx_slot: u32, items_slot: u32 },
 }
 
 #[derive(Clone)]
-pub(crate) struct LoopMeta {
+pub struct LoopMeta {
     pub fn_id: u32,
     pub head_pc: u32,
     pub guard_jump_pc: Option<u32>,
@@ -43,7 +43,7 @@ impl std::fmt::Debug for LoopMeta {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct AwaitSiteMeta {
+pub struct AwaitSiteMeta {
     pub fn_id: u32,
     pub suspend_pc: u32,
     pub after_restore_pc: u32,

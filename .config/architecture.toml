@@ -12,35 +12,41 @@ authority = [
 ]
 
 [population]
-core = ["tts-kernel", "tts"]
+core = ["tts-kernel", "tts-engine", "tts-prove", "tts"]
 
 [size]
-core_token_lines = 38000
-crate = { "tts-kernel" = 6500, tts = 31500 }
+core_token_lines = 46000
+crate = { "tts-kernel" = 6500, "tts-engine" = 17500, "tts-prove" = 8500, tts = 13500 }
 
 [surface]
 "tts-kernel" = 210
-tts = 450
+"tts-engine" = 250
+"tts-prove" = 120
+tts = 200
 
 [crate_graph]
 rule = [
   { name = "tts-kernel", allowed = [], law = "tts-kernel is the verified zero-dependency representation and seccomp kernel" },
-  { name = "tts", allowed = ["tts-kernel"], law = "tts builds compiler, engine, runtime, simulator, verifier, and box host over tts-kernel" },
+  { name = "tts-engine", allowed = ["tts-kernel"], law = "tts-engine builds compiler, bytecode VM, line-protocol runtime, and simulator over tts-kernel" },
+  { name = "tts-prove", allowed = ["tts-kernel", "tts-engine"], law = "tts-prove builds Z3 SMT verification, taint analysis, and proof certificates over tts-kernel and tts-engine" },
+  { name = "tts", allowed = ["tts-kernel", "tts-engine", "tts-prove"], law = "tts provides the CLI facade and Linux tts-box sandbox host over tts-kernel, tts-engine, and tts-prove" },
 ]
 
 [[stage_order]]
-crate = "tts"
-stages = ["compiler", "engine", "runtime", "sim", "prove", "bin"]
+crate = "tts-engine"
+stages = ["compiler", "engine", "runtime", "sim"]
 
-[stage_reads.tts]
+[stage_reads.tts-engine]
 runtime = { reads = ["engine"] }
 sim = { reads = ["compiler", "engine", "runtime"] }
-prove = { reads = ["compiler", "engine", "runtime", "sim"] }
-bin = { reads = ["compiler", "runtime", "sim", "prove"] }
+
+[[stage_order]]
+crate = "tts"
+stages = ["bin"]
 
 [concentration]
-population = ["tts-kernel", "tts"]
+population = ["tts-kernel", "tts-engine", "tts-prove", "tts"]
 entry_lines = 300
 file_lines = 1200
 conventional_names = ["json", "message", "common"]
-header_uncited = { "tts-kernel" = 10, tts = 35 }
+header_uncited = { "tts-kernel" = 10, "tts-engine" = 10, "tts-prove" = 5, tts = 15 }

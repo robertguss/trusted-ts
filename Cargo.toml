@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/tts-kernel"]
+members = [".", "crates/tts-kernel", "crates/tts-engine", "crates/tts-prove"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -16,22 +16,26 @@ rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[[bin]]
+name = "tts"
+path = "src/main.rs"
+
+[[bin]]
+name = "tts-box"
+path = "src/bin/tts-box/main.rs"
+
 [lints]
 workspace = true
 
 [dependencies]
 tts-kernel = { path = "crates/tts-kernel" }
+tts-engine = { path = "crates/tts-engine" }
+tts-prove = { path = "crates/tts-prove" }
 libc = "=0.2.191"
-oxc_allocator = "=0.158.0"
-oxc_ast = "=0.158.0"
-oxc_parser = "=0.158.0"
-oxc_span = "=0.158.0"
-oxc_syntax = "=0.158.0"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-native-certs = "=0.8.5"
 rustls-pki-types = "=1.16.0"
-ryu-js = "=1.0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.7"

@@ -22,9 +22,9 @@ use self::cert::{render_certificate, sha256_hex};
 use self::smt::find_z3;
 use self::symexec::{ActorProofReport, ObligationStatus, verify_actor_program};
 use self::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
-use crate::compiler::{compile_file_with_meta, typecheck_files};
-use crate::sim::manifest_spec::load_manifest_spec;
-use crate::sim::{SimOptions, run_simulation};
+use tts_engine::compiler::{compile_file_with_meta, typecheck_files};
+use tts_engine::sim::manifest_spec::load_manifest_spec;
+use tts_engine::sim::{SimOptions, run_simulation};
 
 #[derive(Clone, Debug)]
 pub struct ProveOptions {

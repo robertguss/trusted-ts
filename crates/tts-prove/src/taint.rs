@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::compiler::meta::{
+use tts_engine::compiler::meta::{
     CrossingEffect, ProgramMeta, SanitizerCallSite, SanitizerInfo, ShapeKind, ShapeSchema, TaintVal,
 };
-use crate::sim::manifest_spec::{ActorSpec, ManifestSpec};
+use tts_engine::sim::manifest_spec::{ActorSpec, ManifestSpec};
 
 #[derive(Clone, Debug)]
 pub struct TaintViolation {

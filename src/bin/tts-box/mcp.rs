@@ -135,8 +135,7 @@ fn resolves_to_object(mt: &MessageType, ty_id: u32, visiting: &mut HashSet<u32>)
 fn render_literal(lit: &Literal) -> String {
     match lit {
         Literal::Number(n) if n.is_finite() => {
-            let mut buf = ryu_js::Buffer::new();
-            format!(r#"{{"const":{}}}"#, buf.format(*n))
+            format!(r#"{{"const":{}}}"#, tts::engine::number::format_f64(*n))
         }
         Literal::Number(_) => r#"{"not":{}}"#.to_string(),
         Literal::Text(units) => {

@@ -156,7 +156,7 @@ const Engine = defineActor({
   transitions: {
     readSpawn: {
       description: "Reads the next request.",
-      sources: ["src/runtime/mod.rs#serve"],
+      sources: ["crates/tts-engine/src/runtime/mod.rs#serve"],
       when: (s) => s.waits === "nothing",
       sends: [ReadSpawn],
       run(state, _, ctx): void {
@@ -167,7 +167,7 @@ const Engine = defineActor({
     spawnLine: {
       on: SpawnLine,
       description: "Starts the process and writes its reply.",
-      sources: ["src/runtime/mod.rs#Runtime::spawn"],
+      sources: ["crates/tts-engine/src/runtime/server.rs#Runtime::spawn"],
       sends: [WriteReply],
       run(state, _msg, ctx): void {
         state.started += 1;
@@ -178,7 +178,7 @@ const Engine = defineActor({
     replyWritten: {
       on: ReplyWritten,
       description: "The write returned.",
-      sources: ["src/runtime/mod.rs#serve"],
+      sources: ["crates/tts-engine/src/runtime/mod.rs#serve"],
       run(state): void {
         state.waits = "nothing";
       },

@@ -163,7 +163,7 @@ const Engine = defineActor({
     killTenant: {
       on: KillTenant,
       description: "Engine processes op stop on the tenant, dropping any paused turn on it.",
-      sources: ["src/runtime/mod.rs#Runtime::stop"],
+      sources: ["crates/tts-engine/src/runtime/server.rs#Runtime::stop"],
       run(state): void {
         state.pausedTenant = [];
       },
