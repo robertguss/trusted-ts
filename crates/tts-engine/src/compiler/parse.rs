@@ -62,13 +62,18 @@ fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, b
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryMode {
+    Actor,
+    Test,
+}
+
 fn top_type_alias<'a>(
     statement: &'a Statement<'a>,
-    allow_exported: bool,
 ) -> Option<(&'a TSTypeAliasDeclaration<'a>, bool)> {
     match statement {
         Statement::TSTypeAliasDeclaration(alias) => Some((alias, false)),
-        Statement::ExportDeclaration(export) if allow_exported => match &export.declaration {
+        Statement::ExportDeclaration(export) => match &export.declaration {
             Declaration::TSTypeAliasDeclaration(alias) => Some((alias, true)),
             _ => None,
         },
@@ -78,11 +83,10 @@ fn top_type_alias<'a>(
 
 fn top_interface<'a>(
     statement: &'a Statement<'a>,
-    allow_exported: bool,
 ) -> Option<(&'a TSInterfaceDeclaration<'a>, bool)> {
     match statement {
         Statement::TSInterfaceDeclaration(iface) => Some((iface, false)),
-        Statement::ExportDeclaration(export) if allow_exported => match &export.declaration {
+        Statement::ExportDeclaration(export) => match &export.declaration {
             Declaration::TSInterfaceDeclaration(iface) => Some((iface, true)),
             _ => None,
         },
@@ -96,6 +100,15 @@ pub(super) fn translate_modules<'a>(
 ) -> Result<Program, String> {
     let mut ignored = None;
     translate_modules_full(modules, names, &mut ignored, false).map(|(p, _)| p)
+}
+
+pub(super) fn translate_test_modules<'a>(
+    modules: &'a [Module<'a>],
+    names: &mut Names,
+) -> Result<(Program, Vec<(String, u32)>), String> {
+    let mut ignored = None;
+    translate_modules_inner(modules, names, &mut ignored, false, EntryMode::Test)
+        .map(|out| (out.program, out.test_fns))
 }
 
 fn translate_modules_with_err<'a>(
@@ -112,6 +125,23 @@ pub(super) fn translate_modules_full<'a>(
     raw_out: &mut Option<Refused>,
     want_meta: bool,
 ) -> Result<(Program, Option<meta::ProgramMeta>), String> {
+    translate_modules_inner(modules, names, raw_out, want_meta, EntryMode::Actor)
+        .map(|out| (out.program, out.meta))
+}
+
+struct TranslatedModules {
+    program: Program,
+    meta: Option<meta::ProgramMeta>,
+    test_fns: Vec<(String, u32)>,
+}
+
+fn translate_modules_inner<'a>(
+    modules: &'a [Module<'a>],
+    names: &mut Names,
+    raw_out: &mut Option<Refused>,
+    want_meta: bool,
+    entry_mode: EntryMode,
+) -> Result<TranslatedModules, String> {
     let fail = |mod_idx: usize, r: Refused, raw: &mut Option<Refused>| -> String {
         let msg = format_refused(
             &modules[mod_idx].shown,
@@ -132,6 +162,7 @@ pub(super) fn translate_modules_full<'a>(
     let mut context = Context::new_base(names, files, want_meta);
 
     let mut exported_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
+    let mut exported_async_fns: Vec<HashSet<&'a str>> = vec![HashSet::new(); n_mods];
     let mut exported_types: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
     let mut local_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
     let mut local_types: Vec<HashSet<&'a str>> = vec![HashSet::new(); n_mods];
@@ -157,7 +188,10 @@ pub(super) fn translate_modules_full<'a>(
         for imp in &module.imports {
             if imp.local == "undefined"
                 || imp.local == "start"
-                || (module.is_entry && (imp.local == "handle" || imp.local == "invariant"))
+                || imp.imported == "start"
+                || (module.is_entry
+                    && entry_mode == EntryMode::Actor
+                    && (imp.local == "handle" || imp.local == "invariant"))
             {
                 return Err(fail(
                     m_idx,
@@ -174,6 +208,16 @@ pub(super) fn translate_modules_full<'a>(
                     Refused {
                         at: imp.local_span.start,
                         what: format!("the imported name {} is declared twice", imp.local),
+                    },
+                    raw_out,
+                ));
+            }
+            if !imp.type_only && exported_async_fns[imp.target_module].contains(imp.imported) {
+                return Err(fail(
+                    m_idx,
+                    Refused {
+                        at: imp.local_span.start,
+                        what: format!("importing async function {} is not allowed", imp.imported),
                     },
                     raw_out,
                 ));
@@ -218,19 +262,27 @@ pub(super) fn translate_modules_full<'a>(
                         raw_out,
                     ));
                 }
-                let fn_arity =
-                    if module.is_entry && is_exported && name == "handle" && function.r#async {
-                        2
-                    } else {
-                        function.params.items.len() as u32
-                    };
+                if !module.is_entry && is_exported && name == "handle" && function.r#async {
+                    exported_async_fns[m_idx].insert(name);
+                    continue;
+                }
+                let fn_arity = if module.is_entry
+                    && entry_mode == EntryMode::Actor
+                    && is_exported
+                    && name == "handle"
+                    && function.r#async
+                {
+                    2
+                } else {
+                    function.params.items.len() as u32
+                };
                 let entry = (context.arity.len() as u32, fn_arity);
                 local_fns[m_idx].entry(name).or_insert(entry);
                 context.arity.push(entry.1);
                 if !module.is_entry && is_exported {
                     exported_fns[m_idx].entry(name).or_insert(entry);
                 }
-            } else if let Some((alias, is_exported)) = top_type_alias(statement, !module.is_entry) {
+            } else if let Some((alias, is_exported)) = top_type_alias(statement) {
                 let name = alias.id.name.as_str();
                 if seen_interfaces.contains(name) {
                     return Err(fail(
@@ -256,7 +308,7 @@ pub(super) fn translate_modules_full<'a>(
                 if !module.is_entry && is_exported {
                     exported_types[m_idx].insert(name, next_entry);
                 }
-            } else if let Some((iface, is_exported)) = top_interface(statement, !module.is_entry) {
+            } else if let Some((iface, is_exported)) = top_interface(statement) {
                 let name = iface.id.name.as_str();
                 if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
                     return Err(fail(
@@ -282,22 +334,37 @@ pub(super) fn translate_modules_full<'a>(
         }
     }
 
-    let entry_async_handle: Option<&Function<'a>> =
-        modules[entry_idx].program.body.iter().find_map(|st| {
-            top_function(st).and_then(|(f, exp)| {
-                let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
-                (exp && fname == "handle" && f.r#async).then_some(f)
+    let entry_async_handle: Option<&Function<'a>> = (entry_mode == EntryMode::Actor)
+        .then(|| {
+            modules[entry_idx].program.body.iter().find_map(|st| {
+                top_function(st).and_then(|(f, exp)| {
+                    let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
+                    (exp && fname == "handle" && f.r#async).then_some(f)
+                })
             })
-        });
-    let caps_aliases = entry_async_handle
-        .map(|h| cps_caps::collect_caps_aliases(entry_idx, h, &alias_maps))
-        .unwrap_or_default();
+        })
+        .flatten();
+    let mut caps_aliases: HashSet<(usize, &'a str)> = HashSet::new();
+    for (m_idx, module) in modules.iter().enumerate() {
+        if m_idx < entry_idx || entry_mode == EntryMode::Actor {
+            for st in &module.program.body {
+                if let Some((f, true)) = top_function(st)
+                    && f.r#async
+                    && f.id.as_ref().is_some_and(|id| id.name == "handle")
+                {
+                    caps_aliases.extend(cps_caps::collect_caps_aliases(m_idx, f, &alias_maps));
+                }
+            }
+        }
+    }
 
     // Pass 2: Check type aliases, emit functions, and compile entry `start` + `handle`.
     let mut start = false;
     let mut handle: Option<&Function> = None;
     let mut handle_caps_info: Option<cps_caps::CapsInfo<'a>> = None;
+    let mut test_fns: Vec<(String, u32)> = Vec::new();
     for (m_idx, module) in modules.iter().enumerate() {
+        let mut mod_start = false;
         context.functions = local_fns[m_idx].clone();
         context.aliases = local_types[m_idx].clone();
         context.disallowed_aliases = alias_maps[m_idx]
@@ -328,23 +395,53 @@ pub(super) fn translate_modules_full<'a>(
             }
             if let Some((function, exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
+                if !module.is_entry && exported && name == "handle" && function.r#async {
+                    continue;
+                }
                 let index = context.program.functions.len() as u32;
                 context.cur_fn_id = index;
                 let entry_export = name == "handle" || name == "invariant";
                 let bad_name = name == "undefined"
                     || name == "start"
-                    || (module.is_entry && exported != entry_export);
+                    || (module.is_entry
+                        && entry_mode == EntryMode::Actor
+                        && !exported
+                        && entry_export);
                 if bad_name {
                     return Err(fail(
                         m_idx,
                         Refused {
                             at: function.span.start,
-                            what: format!(
-                                "a function may not be named {name} here; only handle and invariant may be exported"
-                            ),
+                            what: format!("a function may not be named {name} here"),
                         },
                         raw_out,
                     ));
+                }
+                if module.is_entry
+                    && entry_mode == EntryMode::Test
+                    && exported
+                    && name.starts_with("test_")
+                {
+                    if function.r#async {
+                        return Err(fail(
+                            m_idx,
+                            Refused {
+                                at: function.span.start,
+                                what: "test functions may not be async".to_string(),
+                            },
+                            raw_out,
+                        ));
+                    }
+                    if !function.params.items.is_empty() || function.params.rest.is_some() {
+                        return Err(fail(
+                            m_idx,
+                            Refused {
+                                at: function.params.span.start,
+                                what: "test functions must take zero parameters".to_string(),
+                            },
+                            raw_out,
+                        ));
+                    }
                 }
                 if context
                     .functions
@@ -374,8 +471,11 @@ pub(super) fn translate_modules_full<'a>(
                         raw_out,
                     ));
                 }
-                let is_async_entry_handle =
-                    module.is_entry && exported && name == "handle" && function.r#async;
+                let is_async_entry_handle = module.is_entry
+                    && entry_mode == EntryMode::Actor
+                    && exported
+                    && name == "handle"
+                    && function.r#async;
                 if is_async_entry_handle {
                     let cinfo = cps_caps::validate_async_handle(
                         &sources,
@@ -398,6 +498,7 @@ pub(super) fn translate_modules_full<'a>(
                     continue;
                 }
                 if module.is_entry
+                    && entry_mode == EntryMode::Actor
                     && exported
                     && name == "handle"
                     && !function.r#async
@@ -428,7 +529,11 @@ pub(super) fn translate_modules_full<'a>(
                     message::check_type_brands(m_idx, &ret.type_annotation, &alias_maps, false, 0)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                 }
-                if module.is_entry && exported && name == "invariant" {
+                if module.is_entry
+                    && entry_mode == EntryMode::Actor
+                    && exported
+                    && name == "invariant"
+                {
                     if function.params.items.len() != 1 {
                         return Err(fail(
                             m_idx,
@@ -455,17 +560,23 @@ pub(super) fn translate_modules_full<'a>(
                 let compiled =
                     emit::function(&mut context, function).map_err(|r| fail(m_idx, r, raw_out))?;
                 context.program.functions.push(compiled);
-                if module.is_entry && exported {
+                if module.is_entry && entry_mode == EntryMode::Actor && exported {
                     if name == "handle" {
                         context.program.handle = index;
                         handle = Some(function);
-                    } else {
+                    } else if name == "invariant" {
                         context.program.invariant = Some(index);
                     }
+                } else if module.is_entry
+                    && entry_mode == EntryMode::Test
+                    && exported
+                    && name.starts_with("test_")
+                {
+                    test_fns.push((name.to_string(), index));
                 }
                 continue;
             }
-            if let Some((alias, _)) = top_type_alias(statement, !module.is_entry)
+            if let Some((alias, _)) = top_type_alias(statement)
                 && alias.type_parameters.is_none()
                 && !alias.declare
             {
@@ -483,7 +594,7 @@ pub(super) fn translate_modules_full<'a>(
                 }
                 continue;
             }
-            if let Some((iface, _)) = top_interface(statement, !module.is_entry) {
+            if let Some((iface, _)) = top_interface(statement) {
                 if !caps_aliases.contains(&(m_idx, iface.id.name.as_str())) {
                     allow::interface_declaration(iface, &context.aliases)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
@@ -505,14 +616,16 @@ pub(super) fn translate_modules_full<'a>(
                 continue;
             }
             match statement {
-                Statement::ExportDeclaration(export) if module.is_entry => {
+                Statement::ExportDeclaration(export)
+                    if (module.is_entry && entry_mode == EntryMode::Actor) || !module.is_entry =>
+                {
                     let initialiser = starting_state(
                         &export.declaration,
                         &context.aliases,
                         &context.disallowed_aliases,
                     )
                     .map_err(|r| fail(m_idx, r, raw_out))?;
-                    if start {
+                    if mod_start {
                         return Err(fail(
                             m_idx,
                             Refused {
@@ -522,15 +635,27 @@ pub(super) fn translate_modules_full<'a>(
                             raw_out,
                         ));
                     }
-                    let root = constant(
-                        initialiser,
-                        &mut context.program.start,
-                        context.names,
-                        &context.aliases,
-                    )
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
-                    context.program.start.seal(root);
-                    start = true;
+                    mod_start = true;
+                    if module.is_entry {
+                        let root = constant(
+                            initialiser,
+                            &mut context.program.start,
+                            context.names,
+                            &context.aliases,
+                        )
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        context.program.start.seal(root);
+                        start = true;
+                    } else {
+                        let mut ignored_img = Image::default();
+                        let _ = constant(
+                            initialiser,
+                            &mut ignored_img,
+                            context.names,
+                            &context.aliases,
+                        )
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    }
                 }
                 other => {
                     return Err(fail(
@@ -547,6 +672,21 @@ pub(super) fn translate_modules_full<'a>(
                 }
             }
         }
+    }
+
+    if entry_mode == EntryMode::Test {
+        debug_assert!(
+            context
+                .program
+                .functions
+                .iter()
+                .all(|f| context.program.verify_function_stack(f))
+        );
+        return Ok(TranslatedModules {
+            program: context.program,
+            meta: None,
+            test_fns,
+        });
     }
 
     match (start, handle) {
@@ -587,7 +727,11 @@ pub(super) fn translate_modules_full<'a>(
                     context.names,
                 )
             });
-            Ok((context.program, built_meta))
+            Ok(TranslatedModules {
+                program: context.program,
+                meta: built_meta,
+                test_fns: Vec::new(),
+            })
         }
         (false, _) => Err(fail(
             entry_idx,
@@ -729,6 +873,33 @@ fn find_direct_call_expr(expr: &Expression<'_>, fn_name: &str) -> Option<Span> {
             .expressions
             .iter()
             .find_map(|e| find_direct_call_expr(e, fn_name)),
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let Some(expr) = arrow.body.as_expression() {
+                find_direct_call_expr(expr, fn_name)
+            } else if let Some(fb) = arrow.body.as_function_body() {
+                find_direct_call(&fb.statements, fn_name)
+            } else {
+                None
+            }
+        }
+        Expression::ChainExpression(ch) => match &ch.expression {
+            oxc_ast::ast::ChainElement::CallExpression(c) => {
+                find_direct_call_expr(&c.callee, fn_name).or_else(|| {
+                    c.arguments.iter().find_map(|a| {
+                        a.as_expression()
+                            .and_then(|e| find_direct_call_expr(e, fn_name))
+                    })
+                })
+            }
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => {
+                find_direct_call_expr(&m.object, fn_name)
+            }
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
+                find_direct_call_expr(&m.object, fn_name)
+                    .or_else(|| find_direct_call_expr(&m.expression, fn_name))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

@@ -23,6 +23,8 @@ pub struct Machine {
     pub region: Region,
     pub meter: Meter,
     literals: HashMap<u32, Value>,
+    pub(super) typeof_strs: [Option<Value>; 5],
+    pub(super) json_depth: usize,
     depth_limit: u32,
     pub(super) function: u32,
     pc: u32,
@@ -40,6 +42,8 @@ impl Machine {
             region,
             meter,
             literals: HashMap::new(),
+            typeof_strs: [None; 5],
+            json_depth: 64,
             depth_limit,
             function: HOST,
             pc: 0,
@@ -50,6 +54,10 @@ impl Machine {
             reserved: 0,
             spared: 0,
         }
+    }
+
+    pub fn set_json_depth(&mut self, json_depth: usize) {
+        self.json_depth = json_depth;
     }
 
     pub fn start(&mut self, program: &Program, arguments: [Value; 2]) -> Result<(), End> {
@@ -63,6 +71,7 @@ impl Machine {
         arguments: &[Value],
     ) -> Result<(), End> {
         self.literals = HashMap::new();
+        self.typeof_strs = [None; 5];
         self.last_loc = Some((callee, 0));
         let params = program.functions[callee as usize].params as usize;
         self.reserve(params.max(arguments.len()), usize::MAX)?;
@@ -90,6 +99,7 @@ impl Machine {
             Ok(None) => Step::Paused,
             Err(end) => {
                 self.literals = HashMap::new();
+                self.typeof_strs = [None; 5];
                 Step::Ended(end)
             }
         }
@@ -156,6 +166,7 @@ impl Machine {
         self.release(high(frame), bound(function));
         if high(from) as u32 == HOST {
             self.literals = HashMap::new();
+            self.typeof_strs = [None; 5];
             self.release(0, usize::MAX);
             return Some(result);
         }

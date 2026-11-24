@@ -10,11 +10,12 @@ use super::allow::{self, Allowed, Refused};
 use super::bundle::line_col;
 use super::emit::{Emitter, Local, Scope};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopKindMeta {
     While,
     For,
     ForOf { idx_slot: u32, items_slot: u32 },
+    Hof,
 }
 
 #[derive(Clone)]

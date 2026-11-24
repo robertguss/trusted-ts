@@ -393,7 +393,9 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
             TSType::TSStringKeyword(_) => self.alloc(ShapeKind::String, BTreeSet::new()),
             TSType::TSBooleanKeyword(_) => self.alloc(ShapeKind::Boolean, BTreeSet::new()),
             TSType::TSNullKeyword(_) => self.alloc(ShapeKind::Null, BTreeSet::new()),
-            TSType::TSUndefinedKeyword(_) => self.alloc(ShapeKind::Undefined, BTreeSet::new()),
+            TSType::TSUndefinedKeyword(_) | TSType::TSVoidKeyword(_) => {
+                self.alloc(ShapeKind::Undefined, BTreeSet::new())
+            }
             TSType::TSLiteralType(lit) => {
                 let parsed = match &lit.literal {
                     TSLiteral::BooleanLiteral(b) => Some(Literal::Bool(b.value)),
@@ -540,8 +542,11 @@ pub(crate) fn extract_meta<'a>(
                 }
                 Statement::ExportDeclaration(exp) => match &exp.declaration {
                     Declaration::FunctionDeclaration(f) => {
+                        let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
+                        if !module.is_entry && fname == "handle" && f.r#async {
+                            continue;
+                        }
                         if module.is_entry {
-                            let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
                             if fname == "handle" {
                                 handle_ast = Some(f);
                             } else if fname == "invariant" {

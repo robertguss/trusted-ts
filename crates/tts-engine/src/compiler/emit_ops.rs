@@ -51,6 +51,13 @@ fn is_method_only_property(name: &str) -> bool {
             | "indexOf"
             | "lastIndexOf"
             | "includes"
+            | "map"
+            | "filter"
+            | "reduce"
+            | "find"
+            | "findIndex"
+            | "some"
+            | "every"
             | "startsWith"
             | "endsWith"
             | "charCodeAt"
@@ -90,7 +97,10 @@ fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, usize, usize)> {
         ("Number", "isInteger") => (Builtin::NumIsInteger, 1, 1),
         ("Number", "isSafeInteger") => (Builtin::NumIsSafeInteger, 1, 1),
         ("Object", "keys") => (Builtin::ObjKeys, 1, 1),
+        ("Object", "values") => (Builtin::ObjValues, 1, 1),
+        ("Object", "entries") => (Builtin::ObjEntries, 1, 1),
         ("JSON", "stringify") => (Builtin::JsonStringify, 1, 1),
+        ("JSON", "parse") => (Builtin::JsonParse, 1, 1),
         _ => return None,
     })
 }
@@ -132,6 +142,9 @@ impl<'a> Emitter<'a, '_, '_> {
         method_name: &str,
         arguments: &'a [Argument<'a>],
     ) -> Allowed<()> {
+        if let Some(hof) = super::emit_hof::HofKind::parse(method_name) {
+            return self.emit_array_hof(call_span, hof, arguments);
+        }
         for argument in arguments {
             if argument.as_expression().is_none() {
                 return refuse_kind(argument);
@@ -602,13 +615,18 @@ impl<'a> Emitter<'a, '_, '_> {
             Expression::UpdateExpression(upd) => self.update_expression(upd, true)?,
             Expression::CallExpression(call) => self.call(call)?,
             Expression::UnaryExpression(unary) => {
-                let op = match unary.operator {
-                    UnaryOperator::UnaryNegation => Op::Neg,
-                    UnaryOperator::LogicalNot => Op::Not,
-                    other => return refuse_operator(unary.span, other.as_str()),
-                };
-                self.expression(&unary.argument)?;
-                self.emit(op);
+                if unary.operator == UnaryOperator::Typeof {
+                    self.expression(&unary.argument)?;
+                    self.emit(Op::Builtin(Builtin::Typeof, 0));
+                } else {
+                    let op = match unary.operator {
+                        UnaryOperator::UnaryNegation => Op::Neg,
+                        UnaryOperator::LogicalNot => Op::Not,
+                        other => return refuse_operator(unary.span, other.as_str()),
+                    };
+                    self.expression(&unary.argument)?;
+                    self.emit(op);
+                }
             }
             Expression::BinaryExpression(binary) => {
                 if binary.operator == BinaryOperator::In {

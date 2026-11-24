@@ -4,7 +4,7 @@
     "crates/tts-engine/src/runtime/mod.rs#serve": "0bb842d796e2",
     "crates/tts-engine/src/runtime/sched.rs#Process::advance": "c4ec386bd0c9",
     "crates/tts-engine/src/runtime/server.rs#Runtime::send": "ffe4f069dfc6",
-    "crates/tts-engine/src/runtime/server.rs#Runtime::spawn": "83421937b9c6",
+    "crates/tts-engine/src/runtime/server.rs#Runtime::spawn": "999894ade199",
     "crates/tts-engine/src/runtime/server.rs#Runtime::stop": "7038b24df723",
     "src/bin/tts-box/host/calls.rs#Host::answer": "974c2ba113d3",
     "src/bin/tts-box/host/calls.rs#Host::ask": "7ade2f985355",

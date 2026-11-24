@@ -52,6 +52,12 @@ pub(super) struct Flow {
     pub break_jumps: Vec<usize>,
 }
 
+pub(super) struct CallbackCtx {
+    pub min_mutable_slot: u32,
+    pub res_slot: u32,
+    pub return_jumps: Vec<usize>,
+}
+
 pub(super) struct Emitter<'a, 'c, 'n> {
     pub context: &'c mut Context<'a, 'n>,
     pub code: Vec<Op>,
@@ -59,6 +65,7 @@ pub(super) struct Emitter<'a, 'c, 'n> {
     pub current_span: Span,
     pub scopes: Vec<Scope<'a>>,
     pub flows: Vec<Flow>,
+    pub callback: Option<CallbackCtx>,
     pub caps_name: Option<&'a str>,
     pub cps: Option<super::cps::CpsState<'a, 'c>>,
     pub slots: u32,
@@ -77,6 +84,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             current_span,
             scopes: vec![Scope::default()],
             flows: Vec::new(),
+            callback: None,
             caps_name: None,
             cps: None,
             slots: 0,
@@ -395,7 +403,17 @@ impl<'a> Emitter<'a, '_, '_> {
                 continues.push(j);
             }
             Statement::ReturnStatement(done) => {
-                if self.cps.is_some() {
+                if let Some(res_slot) = self.callback.as_ref().map(|cb| cb.res_slot) {
+                    match &done.argument {
+                        Some(value) => self.expression(value)?,
+                        None => self.emit(Op::Undefined),
+                    }
+                    self.emit(Op::Store(res_slot));
+                    let j = self.jump(Op::Jump);
+                    if let Some(cb) = self.callback.as_mut() {
+                        cb.return_jumps.push(j);
+                    }
+                } else if self.cps.is_some() {
                     self.emit_terminal_return(done.argument.as_ref())?;
                 } else {
                     match &done.argument {

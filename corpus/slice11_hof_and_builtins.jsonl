@@ -1,0 +1,8 @@
+{"id":1,"op":"spawn","kind":"slice11_hof_and_builtins","name":"p1"}
+{"id":2,"op":"send","to":"p1","msg":{"kind":"compute","nums":[3,-1,8,12],"rows":[[1,-2,3],[0,4]],"maybeNums":[5,6],"scale":2,"bag":{"alpha":10,"beta":20,"extra":30},"rawJson":"{\"2\":\"two\",\"z\":9,\"0\":\"zero\",\"__proto__\":{\"safe\":true},\"z\":11}"}}
+{"id":3,"op":"send","to":"p1","msg":{"kind":"compute","nums":[],"rows":[],"scale":5,"bag":{"alpha":1,"beta":2},"rawJson":"-0"}}
+{"id":4,"op":"send","to":"p1","msg":{"kind":"compute","nums":[2,4],"rows":[[7]],"scale":3,"bag":{"alpha":5,"beta":6},"rawJson":"[\"\\ud83d\\ude00\",\"\\ud800\",true,null,42.5]"}}
+{"id":5,"op":"send","to":"p1","msg":{"kind":"tags","sample":null}}
+{"id":6,"op":"send","to":"p1","msg":{"kind":"tags","sample":"hi","opt":"present"}}
+{"id":7,"op":"snapshot","name":"p1"}
+{"id":8,"op":"send","to":"p1","msg":{"kind":"compute","nums":[1,2],"rows":[],"scale":1,"bag":{"alpha":1,"beta":2},"rawJson":"{\"unclosed\": [1, 2"}}

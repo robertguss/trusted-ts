@@ -331,6 +331,19 @@ fn validate_imported_module(
                     && iface.extends.is_empty() => {}
             Statement::ExportDeclaration(export) => match &export.declaration {
                 Declaration::FunctionDeclaration(_) => {}
+                Declaration::VariableDeclaration(v)
+                    if !v.declare
+                        && v.kind == oxc_ast::ast::VariableDeclarationKind::Const
+                        && matches!(
+                            v.declarations.as_slice(),
+                            [decl]
+                                if decl.init.is_some()
+                                    && matches!(
+                                        &decl.id,
+                                        oxc_ast::ast::BindingPattern::BindingIdentifier(id)
+                                            if id.name == "start"
+                                    )
+                        ) => {}
                 Declaration::TSTypeAliasDeclaration(alias)
                     if alias.type_parameters.is_none() && !alias.declare => {}
                 Declaration::TSInterfaceDeclaration(iface)

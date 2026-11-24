@@ -630,7 +630,25 @@ impl Machine {
             }
             Builtin::HasKey => self.builtin_has_key(program, names, recv, args[0], fuel),
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
+            Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
+            Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),
             Builtin::ObjAssign => self.builtin_obj_assign(program, names, recv, args[0], fuel),
+            Builtin::Typeof => {
+                let (slot, ascii): (usize, &[u8]) = match recv.tag() {
+                    Tag::Undefined => (0, b"undefined"),
+                    Tag::True | Tag::False => (1, b"boolean"),
+                    Tag::Number => (2, b"number"),
+                    Tag::Str => (3, b"string"),
+                    Tag::Null | Tag::Obj | Tag::Arr | Tag::Map => (4, b"object"),
+                };
+                if let Some(cached) = self.typeof_strs[slot] {
+                    return Ok(cached);
+                }
+                let units: Vec<u16> = ascii.iter().map(|&b| u16::from(b)).collect();
+                let s = self.region.new_string(&mut self.meter, &units)?;
+                self.typeof_strs[slot] = Some(s);
+                Ok(s)
+            }
             Builtin::MathFloor
             | Builtin::MathCeil
             | Builtin::MathRound
@@ -695,6 +713,7 @@ impl Machine {
             Builtin::ParseInt => self.builtin_parse_int(program, args[0], arg(1), fuel),
             Builtin::ParseFloat => self.builtin_parse_float(program, args[0], fuel),
             Builtin::JsonStringify => self.builtin_json_stringify(program, names, args[0], fuel),
+            Builtin::JsonParse => self.builtin_json_parse(names, args[0], fuel),
             Builtin::MapGet => {
                 if recv.tag() != Tag::Map {
                     return Err(End::Error);

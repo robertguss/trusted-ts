@@ -61,6 +61,10 @@ inductive Builtin where
   | parseInt
   | parseFloat
   | jsonStringify
+  | jsonParse
+  | objValues
+  | objEntries
+  | typeof_
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

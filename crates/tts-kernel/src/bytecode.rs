@@ -50,6 +50,10 @@ pub enum Builtin {
     ParseInt,
     ParseFloat,
     JsonStringify,
+    JsonParse,
+    ObjValues,
+    ObjEntries,
+    Typeof,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
