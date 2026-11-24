@@ -12,6 +12,7 @@ use super::domain::{
     smt_not, smt_or_all,
 };
 use super::interp_sym::{explore_fn, format_loc};
+use super::loop_inv::{LoopCertEntry, LoopFailure};
 use super::smt::{CheckResult, run_z3_query};
 use crate::compiler::meta::ProgramMeta;
 use crate::runtime::{Config, Kind, Runtime};
@@ -55,6 +56,7 @@ pub struct ObligationReport {
 pub struct ActorProofReport {
     pub actor: String,
     pub obligations: Vec<ObligationReport>,
+    pub(super) loop_invariants: Vec<LoopCertEntry>,
 }
 
 fn is_bool_true_expr(val: &SymVal) -> String {
@@ -160,9 +162,11 @@ pub fn verify_actor_program(
         "all returning `[nextState, reply]` transitions preserve `invariant(nextState) === true`"
             .to_string();
     let mut ind_cex = None;
+    let mut loop_certs: Vec<LoopCertEntry> = Vec::new();
+    let mut loop_fail: Option<(LoopFailure, Option<String>, Option<String>)> = None;
 
     for branch_ty in branch_types {
-        let mut ctx = SymCtx::new(program, names, meta);
+        let mut ctx = SymCtx::new(program, names, meta).with_solver(z3_bin, timeout_ms);
         let mut heap = SymHeap::default();
         let state_schema = meta.state_schema.clone();
         let (state_val, state_tpl) =
@@ -204,16 +208,47 @@ pub fn verify_actor_program(
             unwind,
         );
         panic_paths += handle_sum.paths_checked.max(1);
+        for lc in &ctx.loop_certs {
+            if !loop_certs
+                .iter()
+                .any(|e| e.location == lc.location && e.kind == lc.kind)
+            {
+                loop_certs.push(lc.clone());
+            }
+        }
+        if loop_fail.is_none()
+            && let Some(lf) = ctx.loop_failures.first()
+        {
+            let st_j = lf
+                .model
+                .as_ref()
+                .and_then(|m| materialize_tpl(&state_tpl, m, &ctx.arr_elem_tpls));
+            let msg_j = lf
+                .model
+                .as_ref()
+                .and_then(|m| materialize_tpl(&msg_tpl, m, &ctx.arr_elem_tpls));
+            loop_certs.push(LoopCertEntry {
+                location: lf.location.clone(),
+                kind: "explicit (@invariant)",
+                formula: lf.detail.clone(),
+                status: lf.status,
+            });
+            loop_fail = Some((lf.clone(), st_j, msg_j));
+        }
 
         if panic_status == ObligationStatus::Proved && !handle_sum.faults.is_empty() {
-            let all_faults = smt_or_all(
-                &handle_sum
-                    .faults
-                    .iter()
-                    .map(|f| smt_and_all(&f.conds))
-                    .collect::<Vec<_>>(),
-            );
-            match check_assertion(z3_bin, timeout_ms, &ctx, &all_faults)? {
+            let fault_exprs: Vec<String> = handle_sum
+                .faults
+                .iter()
+                .map(|f| smt_and_all(&f.conds))
+                .collect();
+            match super::smt::check_disjuncts(
+                z3_bin,
+                timeout_ms,
+                &ctx.decls,
+                &ctx.model_vars,
+                &fault_exprs,
+            )? {
                 CheckResult::Unsat => {}
                 CheckResult::Unknown(r) => {
                     panic_status = ObligationStatus::Unproved;
@@ -406,8 +441,13 @@ pub fn verify_actor_program(
             && ind_status == ObligationStatus::Proved
             && !branch_ind_viols.is_empty()
         {
-            let batch_viol = smt_or_all(&branch_ind_viols);
-            match check_assertion(z3_bin, timeout_ms, &ctx, &batch_viol)? {
+            match super::smt::check_disjuncts(
+                z3_bin,
+                timeout_ms,
+                &ctx.decls,
+                &ctx.model_vars,
+                &branch_ind_viols,
+            )? {
                 CheckResult::Unsat => {}
                 CheckResult::Sat(model) => {
                     let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
@@ -463,6 +503,32 @@ pub fn verify_actor_program(
         }
     }
 
+    if let Some((lf, st_j, msg_j)) = loop_fail {
+        obligations.push(ObligationReport {
+            name: "loop_invariant",
+            paths_checked: loop_certs.len().max(1),
+            status: lf.status,
+            detail: lf.detail,
+            counterexample: Some(Counterexample {
+                location: lf.location,
+                state_json: st_j,
+                msg_json: msg_j,
+                vm_confirmation: None,
+            }),
+        });
+    } else if !loop_certs.is_empty() {
+        obligations.push(ObligationReport {
+            name: "loop_invariant",
+            paths_checked: loop_certs.len(),
+            status: ObligationStatus::Proved,
+            detail: format!(
+                "{} loop invariant(s) proved by Z3 Floyd-Hoare induction (initiation + consecution)",
+                loop_certs.len()
+            ),
+            counterexample: None,
+        });
+    }
+
     obligations.push(ObligationReport {
         name: "handle_no_panic",
         paths_checked: panic_paths.max(1),
@@ -484,6 +550,7 @@ pub fn verify_actor_program(
     Ok(ActorProofReport {
         actor: actor_name.to_string(),
         obligations,
+        loop_invariants: loop_certs,
     })
 }
 
@@ -498,7 +565,7 @@ fn check_init_invariant(
     timeout_ms: u64,
     inv_fn: u32,
 ) -> Result<ObligationReport, String> {
-    let mut ctx = SymCtx::new(program, names, meta);
+    let mut ctx = SymCtx::new(program, names, meta).with_solver(z3_bin, timeout_ms);
     let mut heap = SymHeap::default();
     let start_val = ctx.load_image(&program.start, program.start.root(), &mut heap);
     let summary = explore_fn(&mut ctx, inv_fn, &[start_val], heap, Vec::new(), unwind);

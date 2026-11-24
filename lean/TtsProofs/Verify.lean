@@ -1,9 +1,9 @@
 namespace TtsProofs.Verify
 
 /-!
-# Soundness of `tts prove`: Inductive Verification Conditions, Transactional Rollback & Crossing Taint Non-Interference
+# Soundness of `tts prove`: Inductive Verification Conditions, Floyd-Hoare Loop Invariants, Transactional Rollback & Crossing Taint Non-Interference
 
-Mechanizes three core meta-theorems for Milestone 5 (`Slice 7` — Proof-Carrying AI Software Factory):
+Mechanizes four core meta-theorems for `tts prove`:
 1. **`rollback_preserves_invariant`**: Runtime invariant gating with transactional pre-turn rollback
    (`src/runtime/sched.rs`, `src/engine/copy.rs::PreservingCopier`) guarantees `inv s = true` across
    arbitrary message traces—even for unverified `handle` implementations.
@@ -14,6 +14,11 @@ Mechanizes three core meta-theorems for Milestone 5 (`Slice 7` — Proof-Carryin
 3. **`taint_crossing_noninterference`**: Static capability-crossing label tracking with explicit
    redacting sanitizers (`src/compiler/meta.rs`, `src/prove/taint.rs`) enforces relational
    non-interference at every crossing sink (`reply`, `stop`, `ask`, `http`, `peer`).
+4. **`hoare_loop_sound`**: Discharging the Floyd-Hoare loop verification conditions—Initiation
+   (`Inv s₀`), Consecution (`Inv s ∧ guard s = true → Inv (step s)`), and Body No-Panic
+   (`Inv s ∧ guard s = true → ¬ fault s`) (`src/prove/loop_inv.rs`)—guarantees zero runtime faults
+   and `Inv` preservation across arbitrary iteration counts `n`, and `Inv sₙ ∧ guard sₙ = false`
+   upon loop exit.
 -/
 
 /-- Outcome of one invariant-guarded actor turn (`src/runtime/sched.rs`). -/
@@ -283,5 +288,96 @@ theorem taint_crossing_noninterference [DecidableEq Label]
           have hwFiltered : w ∈ (evalTaint varLabels sanStripped arg).filter (fun l => !(sanStripped sid).contains l) :=
             List.mem_filter.mpr ⟨hwMem, hKeep⟩
           exact absurd (hPass w hwFiltered) hwNot
+
+/-!
+## Floyd-Hoare Inductive Loop-Invariant Soundness (`src/prove/loop_inv.rs`)
+-/
+
+/-- Pure `n`-step loop state evolution stopping once `guard s = false`. -/
+def loopIter (guard : State → Bool) (step : State → State) : Nat → State → State
+  | 0, s => s
+  | n + 1, s => if guard s then loopIter guard step n (step s) else s
+
+/-- Outcome of executing a loop for up to `n` iterations with runtime fault detection. -/
+inductive LoopRunOut (State : Type) where
+  | running (curr : State)
+  | exited (final : State)
+  | faulted
+  deriving Repr, DecidableEq
+
+/-- Fault-aware `n`-iteration operational semantics of `while (guard) { body }` / `for` loops. -/
+def runLoop
+    (guard : State → Bool)
+    (fault : State → Prop) [DecidablePred fault]
+    (step : State → State) : Nat → State → LoopRunOut State
+  | 0, s => if guard s then .running s else .exited s
+  | n + 1, s =>
+      if guard s then
+        if fault s then .faulted
+        else runLoop guard fault step n (step s)
+      else .exited s
+
+/-- Inductive lemma: Initiation + Consecution preserves `Inv (loopIter guard step n s₀)` for every `n`. -/
+theorem hoare_iter_preserves_inv
+    {Inv : State → Prop}
+    {guard : State → Bool}
+    {fault : State → Prop}
+    {step : State → State}
+    (vcStep : ∀ s, Inv s → guard s = true → ¬ fault s ∧ Inv (step s)) :
+    ∀ (n : Nat) {s₀ : State}, Inv s₀ → Inv (loopIter guard step n s₀)
+  | 0, _, hInit => hInit
+  | n + 1, s₀, hInit => by
+      simp only [loopIter]
+      cases hg : guard s₀ with
+      | false =>
+          simp
+          exact hInit
+      | true =>
+          simp
+          exact hoare_iter_preserves_inv vcStep n (vcStep s₀ hInit hg).2
+
+/-- **Theorem 4 (`hoare_loop_sound`)**:
+If `tts prove` discharges:
+1. **Initiation** (`vcInit : Inv s₀`), and
+2. **Consecution + Body No-Panic** (`vcStep : ∀ s, Inv s → guard s = true → ¬ fault s ∧ Inv (step s)`),
+then for every iteration bound `n : Nat`:
+- `Inv (loopIter guard step n s₀)` holds,
+- `runLoop` never faults (`runLoop guard fault step n s₀ ≠ .faulted`),
+- if the loop has not yet exited after `n` steps (`.running sₙ`), `sₙ = loopIter guard step n s₀` and
+  `Inv sₙ ∧ guard sₙ = true` holds, and
+- upon loop termination (`.exited sₙ`), `sₙ = loopIter guard step n s₀` and the post-loop condition
+  `Inv sₙ ∧ guard sₙ = false` holds with zero faults. -/
+theorem hoare_loop_sound
+    {Inv : State → Prop}
+    {guard : State → Bool}
+    {fault : State → Prop} [DecidablePred fault]
+    {step : State → State}
+    {s₀ : State}
+    (vcInit : Inv s₀)
+    (vcStep : ∀ s, Inv s → guard s = true → ¬ fault s ∧ Inv (step s))
+    (n : Nat) :
+    Inv (loopIter guard step n s₀) ∧
+    runLoop guard fault step n s₀ ≠ .faulted ∧
+    (∀ sₙ, runLoop guard fault step n s₀ = .running sₙ →
+      sₙ = loopIter guard step n s₀ ∧ Inv sₙ ∧ guard sₙ = true) ∧
+    (∀ sₙ, runLoop guard fault step n s₀ = .exited sₙ →
+      sₙ = loopIter guard step n s₀ ∧ Inv sₙ ∧ guard sₙ = false) := by
+  induction n generalizing s₀ with
+  | zero =>
+      simp only [loopIter, runLoop]
+      cases hg : guard s₀ with
+      | false =>
+          simp [vcInit, hg]
+      | true =>
+          simp [vcInit, hg]
+  | succ k ih =>
+      simp only [loopIter, runLoop]
+      cases hg : guard s₀ with
+      | false =>
+          simp [vcInit, hg]
+      | true =>
+          rcases vcStep s₀ vcInit hg with ⟨hNoFault, hNextInv⟩
+          simp [hNoFault]
+          exact ih hNextInv
 
 end TtsProofs.Verify

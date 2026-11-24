@@ -4,6 +4,7 @@ mod cps;
 mod cps_caps;
 mod emit;
 mod emit_ops;
+pub(crate) mod loop_meta;
 pub mod message;
 pub mod meta;
 mod meta_taint;
@@ -213,24 +214,8 @@ fn translate_modules_full<'a>(
     let n_mods = modules.len();
     let entry_idx = n_mods - 1;
     let sources: Vec<&'a str> = modules.iter().map(|m| m.source).collect();
-    let program = Program {
-        files: modules.iter().map(|m| m.shown.clone()).collect(),
-        ..Program::default()
-    };
-
-    let mut context = Context {
-        functions: HashMap::new(),
-        arity: Vec::new(),
-        aliases: HashSet::new(),
-        disallowed_aliases: HashSet::new(),
-        names,
-        program,
-        numbers: HashMap::new(),
-        texts: HashMap::new(),
-        shapes: HashMap::new(),
-        source: "",
-        file_id: 0,
-    };
+    let files: Vec<String> = modules.iter().map(|m| m.shown.clone()).collect();
+    let mut context = Context::new_base(names, files, want_meta);
 
     let mut exported_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
     let mut exported_types: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
@@ -420,6 +405,7 @@ fn translate_modules_full<'a>(
             })
             .collect();
         context.source = module.source;
+        context.comments = &module.program.comments;
         context.file_id = m_idx as u32;
 
         for statement in &module.program.body {
@@ -429,6 +415,7 @@ fn translate_modules_full<'a>(
             if let Some((function, exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
                 let index = context.program.functions.len() as u32;
+                context.cur_fn_id = index;
                 let entry_export = name == "handle" || name == "invariant";
                 let bad_name = name == "undefined"
                     || name == "start"
@@ -673,12 +660,16 @@ fn translate_modules_full<'a>(
             .map_err(|r| fail(entry_idx, r, raw_out))?;
             debug_assert!(context.program.verify_stack_safety());
             debug_assert!(context.program.message.is_well_formed());
+            let loops = context.loop_invs.take().unwrap_or_default();
+            let await_sites = context.await_sites.take().unwrap_or_default();
             let built_meta = want_meta.then(|| {
                 meta::extract_meta(
                     modules,
                     &alias_maps,
                     &local_fns,
                     context.program.handle,
+                    loops,
+                    await_sites,
                     context.names,
                 )
             });

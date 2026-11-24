@@ -1,16 +1,17 @@
 //! Path-forking symbolic interpreter over all 41 `tts-kernel` bytecode opcodes (`contract.md` §10.2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tts_kernel::End;
-use tts_kernel::bytecode::{Op, Program};
-use tts_kernel::names::{LENGTH, SIZE};
+use tts_kernel::bytecode::{Function as BcFunction, Op, Program};
 
 use super::builtins_sym::{step_builtin, step_new_map};
+use super::builtins_sym_ext::{step_length, step_size};
 use super::domain::{
-    SymArr, SymCtx, SymField, SymHeap, SymMap, SymVal, flatten_choices, num_to_smt_str, push_conds,
+    SymArr, SymCtx, SymField, SymHeap, SymVal, flatten_choices, num_to_smt_str, push_conds,
     smt_not, sym_equal, sym_rem, sym_truthy,
 };
+use super::loop_inv::{InductOutcome, maybe_resume_await, try_induct_loop};
 use super::smt::{smt_real_literal, smt_string_literal};
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,20 @@ pub(super) struct PathState {
     pub heap: SymHeap,
     pub conds: Vec<String>,
     pub back_edges: HashMap<(u32, u32), usize>,
+    pub inducted_pcs: BTreeSet<(u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RunMode<'f> {
+    Normal,
+    CustomFn(&'f BcFunction),
+    LoopBody {
+        target_depth: usize,
+        fn_id: u32,
+        head_pc: u32,
+        exit_pc: u32,
+        dry_limit: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +61,9 @@ pub(super) struct ExecSummary {
     pub returns: Vec<(Vec<String>, SymHeap, SymVal)>,
     pub faults: Vec<FaultPath>,
     pub unwinds: Vec<UnwindPath>,
+    pub back_edges: Vec<PathState>,
+    pub exits: Vec<PathState>,
+    pub caller_returns: Vec<PathState>,
     pub paths_checked: usize,
 }
 
@@ -61,7 +79,7 @@ pub(super) fn format_loc(program: &Program, fn_id: u32, pc: u32) -> String {
     format!("{file}:{line}:{col}")
 }
 
-fn parse_const_finite(s: &str) -> Option<f64> {
+pub(super) fn parse_const_finite(s: &str) -> Option<f64> {
     if let Some(neg) = s
         .strip_prefix("(num-finite (- ")
         .and_then(|r| r.strip_suffix("))"))
@@ -77,18 +95,23 @@ fn parse_const_index(s: &str) -> Option<usize> {
     ((0.0..=4_294_967_294.0).contains(&f) && f.fract() == 0.0).then_some(f as usize)
 }
 
-fn make_entry_frame(program: &Program, fn_id: u32, args: &[SymVal]) -> Frame {
-    let func = &program.functions[fn_id as usize];
+pub(super) fn make_custom_frame(func: &BcFunction, args: &[SymVal]) -> Frame {
     let mut slots = vec![SymVal::Undefined; func.slots as usize];
     for (i, a) in args.iter().take(func.params as usize).enumerate() {
         slots[i] = a.clone();
     }
     Frame {
-        fn_id,
+        fn_id: u32::MAX,
         pc: 0,
         slots,
         stack: Vec::new(),
     }
+}
+
+fn make_entry_frame(program: &Program, fn_id: u32, args: &[SymVal]) -> Frame {
+    let mut f = make_custom_frame(&program.functions[fn_id as usize], args);
+    f.fn_id = fn_id;
+    f
 }
 
 pub(super) fn explore_fn(
@@ -99,19 +122,47 @@ pub(super) fn explore_fn(
     initial_conds: Vec<String>,
     unwind: usize,
 ) -> ExecSummary {
-    let mut worklist = vec![PathState {
+    let init = PathState {
         frames: vec![make_entry_frame(ctx.program, fn_id, args)],
         heap: initial_heap,
         conds: initial_conds,
         back_edges: HashMap::new(),
-    }];
+        inducted_pcs: BTreeSet::new(),
+    };
+    run_states(ctx, vec![init], RunMode::Normal, unwind)
+}
+
+pub(super) fn run_states(
+    ctx: &mut SymCtx<'_>,
+    mut worklist: Vec<PathState>,
+    mode: RunMode<'_>,
+    unwind: usize,
+) -> ExecSummary {
     let mut returns = Vec::new();
     let mut faults = Vec::new();
     let mut unwinds = Vec::new();
+    let mut back_edges = Vec::new();
+    let mut exits = Vec::new();
+    let mut caller_returns = Vec::new();
     let mut paths_checked = 0usize;
+    let is_dry = matches!(
+        mode,
+        RunMode::LoopBody {
+            dry_limit: Some(_),
+            ..
+        }
+    );
+    let path_cap = match mode {
+        RunMode::LoopBody {
+            dry_limit: Some(cap),
+            ..
+        } => cap,
+        _ => 4096,
+    };
 
     while let Some(mut state) = worklist.pop() {
-        if paths_checked > 4096 {
+        let total_done = paths_checked + back_edges.len() + exits.len();
+        if total_done > path_cap {
             let top = state.frames.last().unwrap();
             unwinds.push(UnwindPath {
                 conds: state.conds,
@@ -122,7 +173,61 @@ pub(super) fn explore_fn(
         let f_idx = state.frames.len() - 1;
         let cur_fn = state.frames[f_idx].fn_id;
         let cur_pc = state.frames[f_idx].pc;
-        let op = ctx.program.functions[cur_fn as usize].code[cur_pc as usize];
+
+        if let RunMode::LoopBody {
+            target_depth,
+            fn_id,
+            head_pc,
+            exit_pc,
+            ..
+        } = mode
+            && state.frames.len() == target_depth
+            && cur_fn == fn_id
+        {
+            if cur_pc == exit_pc {
+                exits.push(state);
+                continue;
+            }
+            if cur_pc == head_pc
+                && state
+                    .back_edges
+                    .get(&(fn_id, head_pc))
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            {
+                back_edges.push(state);
+                continue;
+            }
+        }
+
+        if !is_dry
+            && !matches!(mode, RunMode::CustomFn(_))
+            && !state.inducted_pcs.contains(&(cur_fn, cur_pc))
+        {
+            match try_induct_loop(
+                ctx,
+                state,
+                cur_fn,
+                cur_pc,
+                unwind,
+                &mut worklist,
+                &mut returns,
+                &mut faults,
+                &mut unwinds,
+            ) {
+                InductOutcome::Handled => continue,
+                InductOutcome::NotInducted(mut orig) => {
+                    orig.inducted_pcs.insert((cur_fn, cur_pc));
+                    state = *orig;
+                }
+            }
+        }
+
+        let op = match mode {
+            RunMode::CustomFn(cf) if f_idx == 0 => cf.code[cur_pc as usize],
+            _ => ctx.program.functions[cur_fn as usize].code[cur_pc as usize],
+        };
         state.frames[f_idx].pc += 1;
 
         match op {
@@ -400,8 +505,20 @@ pub(super) fn explore_fn(
                 }
             }
             Op::Return => {
-                let ret = state.frames.pop().unwrap().stack.pop().unwrap();
-                if let Some(caller) = state.frames.last_mut() {
+                let mut popped = state.frames.pop().unwrap();
+                let ret = popped.stack.pop().unwrap();
+                maybe_resume_await(ctx, &state, &popped, cur_fn, cur_pc, is_dry, &mut worklist);
+                if let RunMode::LoopBody { target_depth, .. } = mode
+                    && state.frames.len() < target_depth
+                {
+                    if let Some(caller) = state.frames.last_mut() {
+                        caller.stack.push(ret);
+                        caller_returns.push(state);
+                    } else {
+                        paths_checked += 1;
+                        returns.push((state.conds, state.heap, ret));
+                    }
+                } else if let Some(caller) = state.frames.last_mut() {
                     caller.stack.push(ret);
                     worklist.push(state);
                 } else {
@@ -516,106 +633,10 @@ pub(super) fn explore_fn(
         returns,
         faults,
         unwinds,
+        back_edges,
+        exits,
+        caller_returns,
         paths_checked,
-    }
-}
-
-fn step_length(
-    program: &Program,
-    mut state: PathState,
-    f_idx: usize,
-    cur_fn: u32,
-    cur_pc: u32,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
-) {
-    let target = state.frames[f_idx].stack.pop().unwrap();
-    for (cs, leaf) in flatten_choices(&target) {
-        let mut st = state.clone();
-        if !push_conds(&mut st.conds, &cs) {
-            continue;
-        }
-        match leaf {
-            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                conds: st.conds,
-                reason: End::Error,
-                location: format_loc(program, cur_fn, cur_pc),
-            }),
-            SymVal::Obj(oid) => {
-                let v = st.heap.objs[oid]
-                    .get(&LENGTH)
-                    .map_or(SymVal::Undefined, SymField::get_val);
-                st.frames[f_idx].stack.push(v);
-                worklist.push(st);
-            }
-            SymVal::Arr(aid) => {
-                let n_expr = match &st.heap.arrays[aid] {
-                    SymArr::Exact(items) => smt_real_literal(items.len() as f64),
-                    SymArr::Symbolic {
-                        len_var, pushed, ..
-                    } => {
-                        if pushed.is_empty() {
-                            format!("(num-finite (to_real {len_var}))")
-                        } else {
-                            format!("(num-finite (+ (to_real {len_var}) {}.0))", pushed.len())
-                        }
-                    }
-                };
-                st.frames[f_idx].stack.push(SymVal::Num(n_expr));
-                worklist.push(st);
-            }
-            SymVal::Str(s) => {
-                st.frames[f_idx]
-                    .stack
-                    .push(SymVal::Num(format!("(num-finite (to_real (str.len {s})))")));
-                worklist.push(st);
-            }
-            _ => {
-                st.frames[f_idx].stack.push(SymVal::Undefined);
-                worklist.push(st);
-            }
-        }
-    }
-}
-
-fn step_size(
-    ctx: &mut SymCtx<'_>,
-    mut state: PathState,
-    f_idx: usize,
-    cur_fn: u32,
-    cur_pc: u32,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
-) {
-    let target = state.frames[f_idx].stack.pop().unwrap();
-    for (cs, leaf) in flatten_choices(&target) {
-        let mut st = state.clone();
-        if !push_conds(&mut st.conds, &cs) {
-            continue;
-        }
-        match leaf {
-            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                conds: st.conds,
-                reason: End::Error,
-                location: format_loc(ctx.program, cur_fn, cur_pc),
-            }),
-            SymVal::Obj(oid) => {
-                let v = st.heap.objs[oid]
-                    .get(&SIZE)
-                    .map_or(SymVal::Undefined, SymField::get_val);
-                st.frames[f_idx].stack.push(v);
-                worklist.push(st);
-            }
-            SymVal::Map(mid) => {
-                let sz = sym_map_size(ctx, &st.heap.maps[mid]);
-                st.frames[f_idx].stack.push(SymVal::Num(sz));
-                worklist.push(st);
-            }
-            _ => {
-                st.frames[f_idx].stack.push(SymVal::Undefined);
-                worklist.push(st);
-            }
-        }
     }
 }
 
@@ -722,16 +743,6 @@ fn step_short_circuit(
             }
         }
     }
-}
-
-fn sym_map_size(ctx: &mut SymCtx<'_>, m: &SymMap) -> String {
-    if m.entries.is_empty() && m.val_schema.is_none() {
-        return "(num-finite 0.0)".to_string();
-    }
-    let sz = ctx.fresh("map_sz");
-    ctx.decl_const(&sz, "Int", false);
-    ctx.assert_global(&format!("(>= {sz} 0)"));
-    format!("(num-finite (to_real {sz}))")
 }
 
 #[allow(clippy::too_many_arguments)]

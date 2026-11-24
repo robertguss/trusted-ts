@@ -305,6 +305,99 @@ pub fn run_z3_query(
     }
 }
 
+pub(super) fn run_z3_batch_statuses(
+    z3_bin: &Path,
+    timeout_ms: u64,
+    declarations: &str,
+    exprs: &[String],
+) -> Result<Vec<String>, String> {
+    if exprs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let timeout_arg = format!("-T:{}", timeout_ms.div_ceil(1000).max(1));
+    let per_q_ms = timeout_ms.min(2000);
+    let mut script =
+        String::with_capacity((SMT_PRELUDE.len() + declarations.len() + 128) * exprs.len());
+    for (idx, e) in exprs.iter().enumerate() {
+        if idx > 0 {
+            script.push_str("\n(reset)\n");
+        }
+        script.push_str(SMT_PRELUDE);
+        let _ = writeln!(script, "(set-option :timeout {per_q_ms})");
+        script.push_str(declarations);
+        let _ = writeln!(script, "\n(assert {e})\n(check-sat)");
+    }
+    let mut child = Command::new(z3_bin)
+        .args(["-in", "-smt2", &timeout_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch z3: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for z3: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("(error"))
+        .map(str::to_string)
+        .collect())
+}
+
+pub(super) fn check_disjuncts(
+    z3_bin: &Path,
+    timeout_ms: u64,
+    declarations: &str,
+    model_vars: &[String],
+    exprs: &[String],
+) -> Result<CheckResult, String> {
+    let active: Vec<&String> = exprs.iter().filter(|e| e.as_str() != "false").collect();
+    if active.is_empty() {
+        return Ok(CheckResult::Unsat);
+    }
+    if active.len() == 1 {
+        let mut q = declarations.to_string();
+        let _ = writeln!(q, "(assert {})", active[0]);
+        return run_z3_query(z3_bin, timeout_ms, &q, model_vars);
+    }
+    let mut fast_q = declarations.to_string();
+    let _ = writeln!(fast_q, "(set-option :timeout {})", timeout_ms.min(150));
+    fast_q.push_str("\n(assert (or");
+    for e in &active {
+        fast_q.push(' ');
+        fast_q.push_str(e);
+    }
+    fast_q.push_str("))\n");
+    match run_z3_query(z3_bin, timeout_ms.min(1000), &fast_q, model_vars)? {
+        CheckResult::Unsat => return Ok(CheckResult::Unsat),
+        CheckResult::Sat(m) => return Ok(CheckResult::Sat(m)),
+        CheckResult::Unknown(_) => {}
+    }
+    let owned: Vec<String> = active.iter().map(|s| (*s).clone()).collect();
+    let statuses = run_z3_batch_statuses(z3_bin, timeout_ms, declarations, &owned)?;
+    if statuses.len() == owned.len() && statuses.iter().all(|s| s == "unsat") {
+        return Ok(CheckResult::Unsat);
+    }
+    for (i, st) in statuses.iter().enumerate() {
+        if st == "sat"
+            && let Some(e) = owned.get(i)
+        {
+            let mut q = declarations.to_string();
+            let _ = writeln!(q, "(assert {e})");
+            return run_z3_query(z3_bin, timeout_ms, &q, model_vars);
+        }
+    }
+    let reason = statuses
+        .into_iter()
+        .find(|s| s != "unsat")
+        .unwrap_or_else(|| "incomplete batch z3 output".to_string());
+    Ok(CheckResult::Unknown(reason))
+}
+
 #[derive(Debug)]
 enum Sexp {
     Atom(String),

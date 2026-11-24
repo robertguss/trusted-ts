@@ -25,7 +25,11 @@ pub struct Context<'a, 'n> {
     pub texts: HashMap<Box<[u16]>, u32>,
     pub shapes: HashMap<Box<[u32]>, u32>,
     pub source: &'a str,
+    pub comments: &'a [oxc_ast::Comment],
     pub file_id: u32,
+    pub cur_fn_id: u32,
+    pub loop_invs: Option<Vec<super::loop_meta::LoopMeta>>,
+    pub await_sites: Option<Vec<super::loop_meta::AwaitSiteMeta>>,
 }
 
 #[derive(Clone, Copy)]
@@ -304,8 +308,11 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             Statement::WhileStatement(repeat) => {
                 let again = self.code.len() as u32;
+                let live_slots = self.slots;
+                let inv = self.compile_loop_inv(repeat.span.start)?;
                 self.expression(&repeat.test)?;
                 let exit = self.jump(Op::JumpIfNot);
+                let body_pc = self.code.len() as u32;
                 self.flows.push(Flow {
                     kind: FlowKind::Loop {
                         continue_jumps: Vec::new(),
@@ -324,6 +331,15 @@ impl<'a> Emitter<'a, '_, '_> {
                 for b in flow.break_jumps {
                     self.land(b);
                 }
+                self.finish_loop_meta(
+                    again,
+                    Some(exit as u32),
+                    body_pc,
+                    live_slots,
+                    super::loop_meta::LoopKindMeta::While,
+                    repeat.span.start,
+                    inv,
+                );
             }
             Statement::ForStatement(for_stmt) => self.for_statement(for_stmt)?,
             Statement::ForOfStatement(for_of) => self.for_of(for_of)?,
@@ -401,12 +417,15 @@ impl<'a> Emitter<'a, '_, '_> {
             }
         }
         let head = self.code.len() as u32;
+        let live_slots = self.slots;
+        let inv = self.compile_loop_inv(for_stmt.span.start)?;
         let exit = if let Some(test) = &for_stmt.test {
             self.expression(test)?;
             Some(self.jump(Op::JumpIfNot))
         } else {
             None
         };
+        let body_pc = self.code.len() as u32;
         self.flows.push(Flow {
             kind: FlowKind::Loop {
                 continue_jumps: Vec::new(),
@@ -440,6 +459,15 @@ impl<'a> Emitter<'a, '_, '_> {
         for b in flow.break_jumps {
             self.land(b);
         }
+        self.finish_loop_meta(
+            head,
+            exit.map(|e| e as u32),
+            body_pc,
+            live_slots,
+            super::loop_meta::LoopKindMeta::For,
+            for_stmt.span.start,
+            inv,
+        );
         self.scopes.pop();
         self.slots = saved_slots;
         Ok(())
@@ -662,11 +690,14 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Store(idx_slot));
 
         let head = self.code.len() as u32;
+        let live_slots = self.slots;
+        let inv = self.compile_loop_inv(for_of.span.start)?;
         self.emit(Op::Load(idx_slot));
         self.emit(Op::Load(items_slot));
         self.emit(Op::Length);
         self.emit(Op::Lt);
         let exit = self.jump(Op::JumpIfNot);
+        let body_pc = self.code.len() as u32;
 
         let iter_slots = self.slots;
         let body_stmts = match &for_of.body {
@@ -712,6 +743,18 @@ impl<'a> Emitter<'a, '_, '_> {
         for b in flow.break_jumps {
             self.land(b);
         }
+        self.finish_loop_meta(
+            head,
+            Some(exit as u32),
+            body_pc,
+            live_slots,
+            super::loop_meta::LoopKindMeta::ForOf {
+                idx_slot,
+                items_slot,
+            },
+            for_of.span.start,
+            inv,
+        );
         self.slots = saved_slots;
         Ok(())
     }

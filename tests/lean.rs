@@ -566,4 +566,10 @@ export function handle(state: { count: number; history: number[] }, msg: Expr) {
         assert_eq!(r1, r_full);
         assert_eq!(r7, r_full);
     }
+
+    let verify_lean = fs::read_to_string("lean/TtsProofs/Verify.lean").unwrap();
+    assert!(verify_lean.contains("theorem hoare_loop_sound"));
+    assert!(!verify_lean.contains("sorry"));
+    let audit_lean = fs::read_to_string("lean/AxiomAudit.lean").unwrap();
+    assert!(audit_lean.contains("#print axioms TtsProofs.Verify.hoare_loop_sound"));
 }

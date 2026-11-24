@@ -5,6 +5,7 @@ mod builtins_sym_ext;
 pub mod cert;
 mod domain;
 mod interp_sym;
+mod loop_inv;
 pub mod smt;
 pub mod symexec;
 pub mod taint;

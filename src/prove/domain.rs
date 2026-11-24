@@ -35,6 +35,7 @@ pub(super) enum ElemOrigin {
     StateSchema(u32),
     MsgType(u32),
     FreshString,
+    FreshNumber,
 }
 
 #[derive(Clone, Debug)]
@@ -136,11 +137,15 @@ pub(super) struct SymCtx<'p> {
     pub program: &'p Program,
     pub names: &'p Names,
     pub meta: &'p ProgramMeta,
+    pub z3_bin: Option<&'p std::path::Path>,
+    pub timeout_ms: u64,
     pub decls: String,
     pub model_vars: Vec<String>,
     next_id: usize,
     arr_elem_cache: HashMap<(usize, String), SymVal>,
     pub arr_elem_tpls: HashMap<(usize, usize), JsonTpl>,
+    pub(super) loop_certs: Vec<super::loop_inv::LoopCertEntry>,
+    pub(super) loop_failures: Vec<super::loop_inv::LoopFailure>,
 }
 
 impl<'p> SymCtx<'p> {
@@ -149,12 +154,22 @@ impl<'p> SymCtx<'p> {
             program,
             names,
             meta,
+            z3_bin: None,
+            timeout_ms: 10_000,
             decls: String::new(),
             model_vars: Vec::new(),
             next_id: 0,
             arr_elem_cache: HashMap::new(),
             arr_elem_tpls: HashMap::new(),
+            loop_certs: Vec::new(),
+            loop_failures: Vec::new(),
         }
+    }
+
+    pub fn with_solver(mut self, z3_bin: &'p std::path::Path, timeout_ms: u64) -> Self {
+        self.z3_bin = Some(z3_bin);
+        self.timeout_ms = timeout_ms;
+        self
     }
 
     pub fn fresh(&mut self, prefix: &str) -> String {
@@ -184,6 +199,11 @@ impl<'p> SymCtx<'p> {
         let rv = self.fresh(&format!("{prefix}_nv"));
         self.decl_const(&kv, "Int", record_model);
         self.decl_const(&rv, "Real", record_model);
+        if !self.meta.loops.is_empty() {
+            let iv = self.fresh(&format!("{prefix}_ni"));
+            self.decl_const(&iv, "Int", false);
+            self.assert_global(&format!("(=> (is_int {rv}) (= {rv} (to_real {iv})))"));
+        }
         if allow_nan {
             self.assert_global(&format!(
                 "(or (= {kv} 0) (= {kv} 1) (= {kv} (- 1)) (= {kv} 2))"
@@ -267,14 +287,26 @@ impl<'p> SymCtx<'p> {
         record_model: bool,
         depth: usize,
     ) -> (SymVal, JsonTpl) {
+        self.instantiate_schema_node(schema, node_id, heap, true, record_model, depth)
+    }
+
+    pub fn instantiate_schema_node(
+        &mut self,
+        schema: &ShapeSchema,
+        node_id: u32,
+        heap: &mut SymHeap,
+        allow_nan: bool,
+        record_model: bool,
+        depth: usize,
+    ) -> (SymVal, JsonTpl) {
         if depth > 6 {
             return (SymVal::Null, JsonTpl::Const("null".to_string()));
         }
         let Some(node) = schema.nodes.get(node_id as usize) else {
-            return self.fresh_num("st_any", true, record_model);
+            return self.fresh_num("st_any", allow_nan, record_model);
         };
         match &node.kind {
-            ShapeKind::Any | ShapeKind::Number => self.fresh_num("st", true, record_model),
+            ShapeKind::Any | ShapeKind::Number => self.fresh_num("st", allow_nan, record_model),
             ShapeKind::String => self.fresh_str("st", record_model),
             ShapeKind::Boolean => self.fresh_bool("st", record_model),
             ShapeKind::Null => (SymVal::Null, JsonTpl::Const("null".to_string())),
@@ -284,8 +316,14 @@ impl<'p> SymCtx<'p> {
                 let mut vals = Vec::with_capacity(items.len());
                 let mut tpls = Vec::with_capacity(items.len());
                 for &item in items {
-                    let (v, t) =
-                        self.instantiate_state_node(schema, item, heap, record_model, depth + 1);
+                    let (v, t) = self.instantiate_schema_node(
+                        schema,
+                        item,
+                        heap,
+                        allow_nan,
+                        record_model,
+                        depth + 1,
+                    );
                     vals.push(v);
                     tpls.push(t);
                 }
@@ -297,7 +335,7 @@ impl<'p> SymCtx<'p> {
             ShapeKind::Array(elem_ty) => {
                 let lv = self.fresh("st_alen");
                 self.decl_const(&lv, "Int", record_model);
-                self.assert_global(&format!("(>= {lv} 0)"));
+                self.assert_global(&format!("(and (>= {lv} 0) (<= {lv} 4294967295))"));
                 let arr_id = heap.alloc_arr(SymArr::Symbolic {
                     len_var: lv.clone(),
                     origin: ElemOrigin::StateSchema(*elem_ty),
@@ -324,8 +362,14 @@ impl<'p> SymCtx<'p> {
                 let mut map = BTreeMap::new();
                 let mut tpl_fields = Vec::with_capacity(fields.len());
                 for f in fields {
-                    let (v, t) =
-                        self.instantiate_state_node(schema, f.ty, heap, record_model, depth + 1);
+                    let (v, t) = self.instantiate_schema_node(
+                        schema,
+                        f.ty,
+                        heap,
+                        allow_nan,
+                        record_model,
+                        depth + 1,
+                    );
                     if f.optional {
                         let pv = self.fresh("st_opt");
                         self.decl_const(&pv, "Bool", record_model);
@@ -350,7 +394,16 @@ impl<'p> SymCtx<'p> {
             ShapeKind::Union(members) => {
                 let mut built: Vec<(SymVal, JsonTpl)> = members
                     .iter()
-                    .map(|&m| self.instantiate_state_node(schema, m, heap, record_model, depth + 1))
+                    .map(|&m| {
+                        self.instantiate_schema_node(
+                            schema,
+                            m,
+                            heap,
+                            allow_nan,
+                            record_model,
+                            depth + 1,
+                        )
+                    })
                     .collect();
                 if built.is_empty() {
                     return (SymVal::Undefined, JsonTpl::Unserializable);
@@ -409,7 +462,7 @@ impl<'p> SymCtx<'p> {
             Type::Array(elem_ty) => {
                 let lv = self.fresh("msg_alen");
                 self.decl_const(&lv, "Int", record_model);
-                self.assert_global(&format!("(>= {lv} 0)"));
+                self.assert_global(&format!("(and (>= {lv} 0) (<= {lv} 4294967295))"));
                 let arr_id = heap.alloc_arr(SymArr::Symbolic {
                     len_var: lv.clone(),
                     origin: ElemOrigin::MsgType(*elem_ty),
@@ -504,6 +557,7 @@ impl<'p> SymCtx<'p> {
                 2,
             ),
             ElemOrigin::FreshString => self.fresh_str("arr_s", false),
+            ElemOrigin::FreshNumber => self.fresh_num("arr_n", true, false),
         };
         if let Some(ci) = concrete_idx {
             self.arr_elem_tpls.insert((arr_id, ci), tpl);
@@ -806,6 +860,13 @@ pub(super) fn sym_equal(a: &SymVal, b: &SymVal) -> String {
 }
 
 pub(super) fn num_to_smt_str(ctx: &mut SymCtx<'_>, n: &str) -> String {
+    if let Some(f) = super::interp_sym::parse_const_finite(n)
+        && f.fract() == 0.0
+        && f.abs() <= 9_007_199_254_740_991.0
+    {
+        let units: Vec<u16> = format!("{}", f as i64).encode_utf16().collect();
+        return smt_string_literal(&units);
+    }
     let fallback = ctx.fresh("n2s");
     ctx.decl_const(&fallback, "String", false);
     ctx.assert_global(&format!("(not (= {fallback} \"\"))"));

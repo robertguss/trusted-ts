@@ -39,6 +39,15 @@ impl CapOp {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Peer => "peer",
+            Self::Http => "http",
+            Self::Timer => "timer",
+        }
+    }
+
     pub fn arity(self) -> usize {
         match self {
             Self::Ask => 3,

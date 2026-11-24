@@ -547,6 +547,7 @@ impl<'a> CpsEmitter<'a, '_, '_> {
         self.em.emit(Op::Object(wrap_sh));
         self.em.emit(Op::Load(eff_slot));
         self.em.emit(Op::Array(2));
+        let suspend_pc = self.em.code.len() as u32;
         self.em.emit(Op::Return);
 
         self.em.slots = live_slots;
@@ -558,6 +559,15 @@ impl<'a> CpsEmitter<'a, '_, '_> {
             self.em.emit_number(idx as f64);
             self.em.emit(Op::Index);
             self.em.emit(Op::Store(s));
+        }
+        let after_restore_pc = self.em.code.len() as u32;
+        if let Some(sites) = self.em.context.await_sites.as_mut() {
+            sites.push(super::loop_meta::AwaitSiteMeta {
+                fn_id: self.em.context.cur_fn_id,
+                suspend_pc,
+                after_restore_pc,
+                op_name: cap_op.as_str(),
+            });
         }
         Ok(())
     }
@@ -669,8 +679,11 @@ impl<'a> CpsEmitter<'a, '_, '_> {
             }
             Statement::WhileStatement(repeat) => {
                 let again = self.em.code.len() as u32;
+                let live_slots = self.em.slots;
+                let inv = self.em.compile_loop_inv(repeat.span.start)?;
                 self.em.expression(&repeat.test)?;
                 let exit = self.em.jump(Op::JumpIfNot);
+                let body_pc = self.em.code.len() as u32;
                 self.em.flows.push(Flow {
                     kind: FlowKind::Loop {
                         continue_jumps: Vec::new(),
@@ -689,6 +702,15 @@ impl<'a> CpsEmitter<'a, '_, '_> {
                 for b in flow.break_jumps {
                     self.em.land(b);
                 }
+                self.em.finish_loop_meta(
+                    again,
+                    Some(exit as u32),
+                    body_pc,
+                    live_slots,
+                    super::loop_meta::LoopKindMeta::While,
+                    repeat.span.start,
+                    inv,
+                );
             }
             Statement::ForStatement(f) => self.for_statement(f)?,
             Statement::ForOfStatement(fo) => self.for_of(fo)?,
@@ -798,12 +820,15 @@ impl<'a> CpsEmitter<'a, '_, '_> {
             }
         }
         let head = self.em.code.len() as u32;
+        let live_slots = self.em.slots;
+        let inv = self.em.compile_loop_inv(for_stmt.span.start)?;
         let exit = if let Some(test) = &for_stmt.test {
             self.em.expression(test)?;
             Some(self.em.jump(Op::JumpIfNot))
         } else {
             None
         };
+        let body_pc = self.em.code.len() as u32;
         self.em.flows.push(Flow {
             kind: FlowKind::Loop {
                 continue_jumps: Vec::new(),
@@ -837,6 +862,15 @@ impl<'a> CpsEmitter<'a, '_, '_> {
         for b in flow.break_jumps {
             self.em.land(b);
         }
+        self.em.finish_loop_meta(
+            head,
+            exit.map(|e| e as u32),
+            body_pc,
+            live_slots,
+            super::loop_meta::LoopKindMeta::For,
+            for_stmt.span.start,
+            inv,
+        );
         self.em.scopes.pop();
         self.em.slots = saved_slots;
         Ok(())
@@ -875,11 +909,14 @@ impl<'a> CpsEmitter<'a, '_, '_> {
         self.em.emit(Op::Store(idx_slot));
 
         let head = self.em.code.len() as u32;
+        let live_slots = self.em.slots;
+        let inv = self.em.compile_loop_inv(for_of.span.start)?;
         self.em.emit(Op::Load(idx_slot));
         self.em.emit(Op::Load(items_slot));
         self.em.emit(Op::Length);
         self.em.emit(Op::Lt);
         let exit = self.em.jump(Op::JumpIfNot);
+        let body_pc = self.em.code.len() as u32;
 
         let iter_slots = self.em.slots;
         let body_stmts = match &for_of.body {
@@ -926,6 +963,18 @@ impl<'a> CpsEmitter<'a, '_, '_> {
         for b in flow.break_jumps {
             self.em.land(b);
         }
+        self.em.finish_loop_meta(
+            head,
+            Some(exit as u32),
+            body_pc,
+            live_slots,
+            super::loop_meta::LoopKindMeta::ForOf {
+                idx_slot,
+                items_slot,
+            },
+            for_of.span.start,
+            inv,
+        );
         self.em.slots = saved_slots;
         Ok(())
     }

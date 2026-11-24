@@ -651,7 +651,7 @@ pub(super) fn step_builtin(
                                     *ty,
                                     &mut HashSet::new(),
                                 ),
-                                ElemOrigin::FreshString => false,
+                                ElemOrigin::FreshString | ElemOrigin::FreshNumber => false,
                             };
                             if origin_bad {
                                 let mut bst = st_ok.clone();
