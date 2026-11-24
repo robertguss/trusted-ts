@@ -1,8 +1,8 @@
 # The slice 1 contract
 
-Contract version: 8
+Contract version: 9
 
-This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line (through `slices/9/pass-line.md`). The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
+This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line (through `slices/10/pass-line.md`). The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
 
 The reference for what a program means is `node-driver.mjs` in this folder, run on Node 24. `fits.mjs` beside it makes the reference's test of a message (section 3.7). The reference has no limits and no memory accounting. For those, this file is the only source.
 
@@ -16,7 +16,10 @@ The engine is one program named `tts`.
 | `tts check <file.ts>…` | Type-checks the files with the settings of section 9, then applies the language rules of section 2. Exits 0 when both pass and 1 when either fails. |
 | `tts sim [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, then runs deterministic type-directed message, fuel-preemption and (for a manifest) capability-fault schedules checking crash freedom, preemption equivalence and `invariant` (section 10). Exits 0 when all seeds pass, 1 when a seed fails, and 2 on bad usage or a refused file. |
 | `tts prove [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, checks `__label` crossing taint flows, and discharges `invariant` and crash-freedom obligations in Z3, writing an optional Markdown proof and capability certificate with `--cert=<file>` (section 10). Exits 0 when proved, 1 when falsified, unproved or taint-refused, and 2 on bad usage, missing Z3 or a refused file. |
-| `tts --version` | Prints the 40-character commit hash the binary was built from, then a newline. |
+| `tts --help` / `tts -h` | Prints a human-readable subcommand usage summary on standard output and exits 0. |
+| `tts --version` | Prints the 40-character commit hash the binary was built from, then a newline, on standard output and exits 0. |
+
+When `tts` is invoked with no arguments or an unknown subcommand, it prints a usage line on standard error, writes nothing on standard output, and exits with status 2.
 
 Rules for `tts run`:
 
@@ -538,3 +541,12 @@ Programs are type-checked by the standard `tsc` from the npm package `typescript
    - `handle_no_panic`: for every state satisfying the declared `State` shape (and `invariant(state) === true` when exported) and every message fitting `MessageType`, `handle` never ends with `error` or `unsupported`, and every unannotated non-inducted loop satisfies the unwinding bound `k`.
    - `inductive_invariant` (when `invariant` is exported): whenever `handle` suspends at `await` or returns `[nextState, reply]`, `invariant` holds on the resulting user `State` without runtime fault.
 3. **Counterexamples and certificates.** When Z3 finds a counterexample (`sat`), `tts prove` extracts concrete JSON `(state, msg)` (confirming it against the VM when materializable) and reports it with `<file>:<line>:<col>`, exiting with status 1 (loop bounds or solver timeouts that leave an obligation unproved also exit with status 1). Source and imported module paths in diagnostics and `--cert=<file.md>` are lexically normalized (without `/./` or `..` segments) and rendered relative to the manifest or working directory when inside it. When `--cert=<file.md>` is given, `tts prove` writes a deterministic Markdown proof and capability certificate recording SHA-256 digests, capability grants, taint/sanitizer audits and Z3 obligation verdicts.
+
+## 11. 1.0 stability and compatibility policy
+
+Contract version 9 freezes the `1.0` engine surface across all `1.x` releases:
+
+1. **Line protocol compatibility.** The `tts run` newline-delimited JSON protocol (`spawn`, `send`, `stop`, `stats` and `snapshot` request and reply shapes, key ordering, error codes, `bad_message` places and turn-commit ordering of section 4) is backward-compatible across `1.x`. Existing `1.0` callers require no changes.
+2. **Strict TypeScript subset and Node 24 semantics.** Every TypeScript program accepted by `tts check` and `tts run` under `1.0` (sections 2, 3 and 9) keeps its compile-time acceptance and byte-for-byte Node 24 runtime parity across `1.x`. Any future `1.x` change is strictly additive under a bumped contract version and never alters the behaviour of a valid `1.0` program.
+3. **41-opcode VM ceiling and resource bounds.** The bytecode kernel remains within the 45-opcode formal verification ceiling (frozen at 41 opcodes in `1.0`, including lowered `export async function handle` workflows), and the per-process memory upper bounds and default limits of sections 5 and 6 will not tighten or regress in `1.x`.
+4. **Deterministic `tts sim`, `tts prove` and CLI guarantees.** Deterministic `tts sim` seed schedules and preemptive `--fuel` equivalence (section 10.1), `tts prove` `__label` crossing taint rules, Floyd-Hoare `@invariant` loop obligations, `invariant` turn-rollback semantics and `--cert` certificates (section 10.2), and CLI exit conventions (`0` pass, `1` check/proof/sim failure, `2` usage or refusal; `tts --version` printing only the 40-character commit hash and newline; `tts --help` / `tts -h` exiting `0` on standard output) remain stable across `1.x`.

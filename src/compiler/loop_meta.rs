@@ -298,20 +298,11 @@ impl<'a> Emitter<'a, '_, '_> {
             await_sites: None,
         };
         let emit_res = (|| -> Allowed<bytecode::Function> {
-            let mut inv_em = Emitter {
-                context: &mut tmp_ctx,
-                code: Vec::new(),
-                spans: Vec::new(),
-                current_span: Span::new(at, at),
-                scopes: frozen_scopes,
-                flows: Vec::new(),
-                caps_name: self.caps_name,
-                slots: live_slots,
-                most_slots: live_slots,
-                depth: 0,
-                most_depth: 0,
-                nesting: 0,
-            };
+            let mut inv_em = Emitter::new(&mut tmp_ctx, Span::new(at, at));
+            inv_em.scopes = frozen_scopes;
+            inv_em.caps_name = self.caps_name;
+            inv_em.slots = live_slots;
+            inv_em.most_slots = live_slots;
             inv_em
                 .expression(&expr)
                 .map_err(|r| Refused { at, what: r.what })?;

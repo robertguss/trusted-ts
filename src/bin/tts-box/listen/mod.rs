@@ -61,9 +61,16 @@ pub(crate) struct InboundMcpCall {
     pub(crate) arguments_raw: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AdminRoute {
+    Healthz,
+    Metrics,
+}
+
 pub(crate) enum InboundEvent {
     Http(InboundRequest),
     McpCall(InboundMcpCall),
+    Admin { conn_id: u64, route: AdminRoute },
 }
 
 enum ListenerKind {
@@ -72,6 +79,7 @@ enum ListenerKind {
         parse: ListenParse,
     },
     Mcp(McpEndpoint),
+    Admin,
 }
 
 struct BoundListener {
@@ -125,6 +133,8 @@ pub(crate) struct ListenHub {
     tools_json: String,
     draining: bool,
     log_http: bool,
+    pub(super) http_requests_total: u64,
+    pub(super) http_auth_failures_total: u64,
 }
 
 impl ListenHub {
@@ -158,6 +168,7 @@ impl ListenHub {
                     allowed_origins.clone(),
                     manifest.waiting,
                 )),
+                ListenTarget::Admin => ListenerKind::Admin,
             };
             listeners.push(BoundListener {
                 name: spec.name.clone(),
@@ -182,7 +193,13 @@ impl ListenHub {
             tools_json: tools_json.unwrap_or_else(|| "[]".to_string()),
             draining: false,
             log_http: env::var_os("TTS_BOX_LOG_HTTP").is_some_and(|v| !v.is_empty()),
+            http_requests_total: 0,
+            http_auth_failures_total: 0,
         })
+    }
+
+    pub(crate) fn request_counters(&self) -> (u64, u64) {
+        (self.http_requests_total, self.http_auth_failures_total)
     }
 
     pub(crate) fn stop_accepting(&mut self) {

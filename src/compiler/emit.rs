@@ -62,11 +62,32 @@ pub(super) struct Emitter<'a, 'c, 'n> {
     pub scopes: Vec<Scope<'a>>,
     pub flows: Vec<Flow>,
     pub caps_name: Option<&'a str>,
+    pub cps: Option<super::cps::CpsState<'a, 'c>>,
     pub slots: u32,
     pub most_slots: u32,
     pub depth: u32,
     pub most_depth: u32,
     pub nesting: usize,
+}
+
+impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
+    pub(super) fn new(context: &'c mut Context<'a, 'n>, current_span: Span) -> Self {
+        Self {
+            context,
+            code: Vec::new(),
+            spans: Vec::new(),
+            current_span,
+            scopes: vec![Scope::default()],
+            flows: Vec::new(),
+            caps_name: None,
+            cps: None,
+            slots: 0,
+            most_slots: 0,
+            depth: 0,
+            most_depth: 0,
+            nesting: 0,
+        }
+    }
 }
 
 pub fn function<'a>(
@@ -85,20 +106,7 @@ pub fn function<'a>(
     let Some(body) = &function.body else {
         return refuse(function.span, "a function needs a body");
     };
-    let mut emitter = Emitter {
-        context,
-        code: Vec::new(),
-        spans: Vec::new(),
-        current_span: function.span,
-        scopes: vec![Scope::default()],
-        flows: Vec::new(),
-        caps_name: None,
-        slots: 0,
-        most_slots: 0,
-        depth: 0,
-        most_depth: 0,
-        nesting: 0,
-    };
+    let mut emitter = Emitter::new(context, function.span);
     for name in &params {
         emitter.declare(name, false);
     }
@@ -284,8 +292,23 @@ impl<'a> Emitter<'a, '_, '_> {
 
     fn statement_inner(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
         match statement {
-            Statement::VariableDeclaration(declaration) => self.declaration(declaration)?,
+            Statement::VariableDeclaration(declaration) => {
+                if self.cps.is_some() {
+                    self.cps_declaration(declaration)?;
+                } else {
+                    self.declaration(declaration)?;
+                }
+            }
             Statement::ExpressionStatement(statement) => match &statement.expression {
+                Expression::AwaitExpression(aw) if self.cps.is_some() => {
+                    self.emit_await_suspend(aw)?;
+                }
+                Expression::AssignmentExpression(assignment)
+                    if self.cps.is_some()
+                        && matches!(&assignment.right, Expression::AwaitExpression(_)) =>
+                {
+                    self.await_assignment(assignment)?;
+                }
                 Expression::AssignmentExpression(assignment) => self.assignment(assignment)?,
                 Expression::UpdateExpression(update) => self.update_expression(update, false)?,
                 expression => {
@@ -343,7 +366,12 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             Statement::ForStatement(for_stmt) => self.for_statement(for_stmt)?,
             Statement::ForOfStatement(for_of) => self.for_of(for_of)?,
-            Statement::SwitchStatement(sw) => self.switch_statement(sw)?,
+            Statement::SwitchStatement(sw) => {
+                if self.cps.is_some() {
+                    super::cps::check_switch_await_fallthrough(sw)?;
+                }
+                self.switch_statement(sw)?;
+            }
             Statement::BreakStatement(brk) => {
                 if brk.label.is_some() {
                     return refuse(brk.span, "labelled break is not allowed");
@@ -369,11 +397,15 @@ impl<'a> Emitter<'a, '_, '_> {
                 continues.push(j);
             }
             Statement::ReturnStatement(done) => {
-                match &done.argument {
-                    Some(value) => self.expression(value)?,
-                    None => self.emit(Op::Undefined),
+                if self.cps.is_some() {
+                    self.emit_terminal_return(done.argument.as_ref())?;
+                } else {
+                    match &done.argument {
+                        Some(value) => self.expression(value)?,
+                        None => self.emit(Op::Undefined),
+                    }
+                    self.emit(Op::Return);
                 }
-                self.emit(Op::Return);
             }
             Statement::BlockStatement(block) => self.block(&block.body)?,
             Statement::FunctionDeclaration(function) => {
@@ -948,17 +980,14 @@ impl<'a> Emitter<'a, '_, '_> {
                         format!("the constant {name} may not be assigned to"),
                     );
                 }
-                if !keep_value {
+                if !keep_value || upd.prefix {
                     self.emit(Op::Load(local.slot));
                     self.emit_number(sub_rhs);
                     self.emit(Op::Sub);
                     self.emit(Op::Store(local.slot));
-                } else if upd.prefix {
-                    self.emit(Op::Load(local.slot));
-                    self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
-                    self.emit(Op::Store(local.slot));
-                    self.emit(Op::Load(local.slot));
+                    if keep_value {
+                        self.emit(Op::Load(local.slot));
+                    }
                 } else {
                     let saved = self.slots;
                     let old_slot = self.scratch_slot();
@@ -989,28 +1018,25 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.emit_number(sub_rhs);
                     self.emit(Op::Sub);
                     self.emit(Op::Set(key));
-                } else if upd.prefix {
-                    let res_slot = self.scratch_slot();
-                    self.emit(Op::Load(obj_slot));
-                    self.emit(Op::Get(key));
-                    self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
-                    self.emit(Op::Store(res_slot));
-                    self.emit(Op::Load(obj_slot));
-                    self.emit(Op::Load(res_slot));
-                    self.emit(Op::Set(key));
-                    self.emit(Op::Load(res_slot));
                 } else {
-                    let old_slot = self.scratch_slot();
+                    let val_slot = self.scratch_slot();
                     self.emit(Op::Load(obj_slot));
                     self.emit(Op::Get(key));
-                    self.emit(Op::Store(old_slot));
-                    self.emit(Op::Load(obj_slot));
-                    self.emit(Op::Load(old_slot));
-                    self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
+                    if upd.prefix {
+                        self.emit_number(sub_rhs);
+                        self.emit(Op::Sub);
+                        self.emit(Op::Store(val_slot));
+                        self.emit(Op::Load(obj_slot));
+                        self.emit(Op::Load(val_slot));
+                    } else {
+                        self.emit(Op::Store(val_slot));
+                        self.emit(Op::Load(obj_slot));
+                        self.emit(Op::Load(val_slot));
+                        self.emit_number(sub_rhs);
+                        self.emit(Op::Sub);
+                    }
                     self.emit(Op::Set(key));
-                    self.emit(Op::Load(old_slot));
+                    self.emit(Op::Load(val_slot));
                 }
                 self.slots = saved;
             }
@@ -1031,32 +1057,28 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.emit_number(sub_rhs);
                     self.emit(Op::Sub);
                     self.emit(Op::SetIndex);
-                } else if upd.prefix {
-                    let res_slot = self.scratch_slot();
-                    self.emit(Op::Load(arr_slot));
-                    self.emit(Op::Load(idx_slot));
-                    self.emit(Op::Index);
-                    self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
-                    self.emit(Op::Store(res_slot));
-                    self.emit(Op::Load(arr_slot));
-                    self.emit(Op::Load(idx_slot));
-                    self.emit(Op::Load(res_slot));
-                    self.emit(Op::SetIndex);
-                    self.emit(Op::Load(res_slot));
                 } else {
-                    let old_slot = self.scratch_slot();
+                    let val_slot = self.scratch_slot();
                     self.emit(Op::Load(arr_slot));
                     self.emit(Op::Load(idx_slot));
                     self.emit(Op::Index);
-                    self.emit(Op::Store(old_slot));
-                    self.emit(Op::Load(arr_slot));
-                    self.emit(Op::Load(idx_slot));
-                    self.emit(Op::Load(old_slot));
-                    self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
+                    if upd.prefix {
+                        self.emit_number(sub_rhs);
+                        self.emit(Op::Sub);
+                        self.emit(Op::Store(val_slot));
+                        self.emit(Op::Load(arr_slot));
+                        self.emit(Op::Load(idx_slot));
+                        self.emit(Op::Load(val_slot));
+                    } else {
+                        self.emit(Op::Store(val_slot));
+                        self.emit(Op::Load(arr_slot));
+                        self.emit(Op::Load(idx_slot));
+                        self.emit(Op::Load(val_slot));
+                        self.emit_number(sub_rhs);
+                        self.emit(Op::Sub);
+                    }
                     self.emit(Op::SetIndex);
-                    self.emit(Op::Load(old_slot));
+                    self.emit(Op::Load(val_slot));
                 }
                 self.slots = saved;
             }
