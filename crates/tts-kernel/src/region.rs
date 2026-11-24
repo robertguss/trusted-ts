@@ -51,6 +51,8 @@ fn map(bytes: usize) -> Option<usize> {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
     #[cfg(not(target_os = "linux"))]
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+    // SAFETY: Anonymous private mapping (`fd = -1`, `addr = null`) touches no existing Rust
+    // memory; `MAP_FAILED` is checked before exposing the returned address.
     let base = unsafe {
         libc::mmap(
             ptr::null_mut(),
@@ -66,12 +68,18 @@ fn map(bytes: usize) -> Option<usize> {
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn reserved() -> bool {
-    ARENA.lock().unwrap().bytes > 0
+    ARENA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bytes
+        > 0
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn take(bytes: usize) -> Option<usize> {
-    let mut arena = ARENA.lock().unwrap();
+    let mut arena = ARENA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let at = arena.blocks.take(bytes);
     at.map(|at| arena.base + at).or_else(|| {
         USED_UP.call_once(|| {
@@ -85,17 +93,23 @@ fn take(bytes: usize) -> Option<usize> {
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn give(address: usize, bytes: usize) {
-    let mut arena = ARENA.lock().unwrap();
+    let mut arena = ARENA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if (arena.base..arena.base + arena.bytes).contains(&address) {
         let at = address - arena.base;
         arena.blocks.give(at, bytes);
     } else {
+        // SAFETY: `address` and `bytes` came from a standalone `map(bytes)` allocation outside
+        // `ARENA` and are unmapped exactly once when the owning `Region`/`Release` drops.
         unsafe { libc::munmap(address as *mut libc::c_void, bytes) };
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn clear(address: usize, bytes: usize) {
+    // SAFETY: `address` and `bytes` designate a page-aligned subrange of an owned `Region` being
+    // retired; `MADV_DONTNEED` preserves the virtual mapping as zero-fill-on-demand RW memory.
     let failed = unsafe { libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED) };
     assert_eq!(failed, 0);
 }
@@ -160,24 +174,28 @@ impl Region {
     #[cfg(not(verus_keep_ghost))]
     pub fn get(&self, at: usize) -> u64 {
         debug_assert!(at < self.heap);
+        // SAFETY: Callers uphold `at < self.heap <= self.words` on an 8-byte-aligned mapped region.
         unsafe { *self.base.add(at) }
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub fn set(&mut self, at: usize, word: u64) {
         debug_assert!(at < self.heap);
+        // SAFETY: `&mut self` holds exclusive access and `at < self.heap <= self.words`.
         unsafe { *self.base.add(at) = word }
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub fn slot(&self, at: usize) -> u64 {
         debug_assert!(at < self.stack);
+        // SAFETY: `at < self.stack` and `self.heap + self.stack <= self.words`, so `words - 1 - at` is in bounds.
         unsafe { *self.base.add(self.words - 1 - at) }
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub fn set_slot(&mut self, at: usize, word: u64) {
         debug_assert!(at < self.stack);
+        // SAFETY: `&mut self` holds exclusive access and `words - 1 - at < self.words` is in bounds.
         unsafe { *self.base.add(self.words - 1 - at) = word }
     }
 }
@@ -193,6 +211,7 @@ impl Region {
             p@.addr == (self.base@.addr + 8 * idx) as usize,
             p@.provenance == self.base@.provenance,
     {
+        // SAFETY: Verus precondition bounds `idx` within the mapped `Region` allocation.
         unsafe { self.base.add(idx) }
     }
 
@@ -433,6 +452,7 @@ impl Region {
             p@.provenance == self.base@.provenance,
     {
         debug_assert!(at <= self.heap);
+        // SAFETY: `at <= self.heap <= self.words`, so `self.base.add(at)` is within or one-past the allocation.
         unsafe { self.base.add(at) }
     }
 
@@ -621,6 +641,19 @@ impl Releases {
             self.queue.pop_front();
         }
         self.bytes -= PIECE - budget;
+    }
+}
+
+#[cfg(kani)]
+impl Region {
+    pub(crate) fn kani_from_slice(backing: &mut [u64]) -> ManuallyDrop<Region> {
+        ManuallyDrop::new(Region {
+            base: backing.as_mut_ptr(),
+            words: backing.len(),
+            heap: 0,
+            stack: 0,
+            deepest: 0,
+        })
     }
 }
 

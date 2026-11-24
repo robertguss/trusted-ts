@@ -4,11 +4,15 @@ use std::os::fd::{AsRawFd, OwnedFd};
 const CHUNK: usize = 65536;
 
 pub fn unblock(fd: &OwnedFd) {
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    // SAFETY: `fd` is a live `OwnedFd`; `F_GETFL` and `F_SETFL` take scalar flag arguments.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
 }
 
 pub fn read(fd: &OwnedFd, chunk: &mut [u8]) -> Option<usize> {
+    // SAFETY: `fd` is a live `OwnedFd` and `chunk` is a valid mutable byte slice for `chunk.len()` bytes.
     let count = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
     match usize::try_from(count) {
         Ok(0) => None,
@@ -97,6 +101,7 @@ impl Writer {
     pub fn flush(&mut self) -> bool {
         while self.sent < self.queue.len() {
             let rest = &self.queue[self.sent..];
+            // SAFETY: `self.fd` is a live `OwnedFd` and `rest` is a valid byte slice for `rest.len()` bytes.
             let count =
                 unsafe { libc::write(self.fd.as_raw_fd(), rest.as_ptr().cast(), rest.len()) };
             match usize::try_from(count) {
@@ -127,9 +132,11 @@ mod tests {
     #[test]
     fn a_writer_holds_only_what_it_has_not_sent() {
         let mut ends = [0; 2];
-        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
-        let (reader, writer) =
-            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        // SAFETY: `ends` is a valid 2-element `c_int` array; on `0` return both fds are newly owned.
+        let (reader, writer) = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
+        };
         unblock(&reader);
         unblock(&writer);
         let mut writer = Writer::new(writer);

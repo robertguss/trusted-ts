@@ -22,7 +22,9 @@ pub fn fresh(name: &str) -> PathBuf {
 }
 
 pub fn runtime() -> String {
-    let own = format!("/run/user/{}", unsafe { libc::getuid() });
+    // SAFETY: `getuid()` is an infallible thread-safe read of the real UID.
+    let uid = unsafe { libc::getuid() };
+    let own = format!("/run/user/{uid}");
     std::env::var("XDG_RUNTIME_DIR").unwrap_or(own)
 }
 

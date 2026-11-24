@@ -27,6 +27,7 @@ extern "C" fn on_stop_signal(_sig: libc::c_int) {
     let fd = SIGNAL_WAKE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
         let byte = b's';
+        // SAFETY: `libc::write` on a valid stack byte is async-signal-safe per POSIX `signal-safety(7)`.
         let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
     }
 }
@@ -34,6 +35,8 @@ extern "C" fn on_stop_signal(_sig: libc::c_int) {
 pub(crate) fn install_signal_handlers(wake_fd: RawFd) {
     STOP_SIGNALS.store(0, Ordering::SeqCst);
     SIGNAL_WAKE_FD.store(wake_fd, Ordering::SeqCst);
+    // SAFETY: `sigaction` is all-bits-zero valid on Linux, `sa_mask` is initialized via `sigemptyset`,
+    // and `on_stop_signal` matches `extern "C" fn(c_int)` and invokes only async-signal-safe operations.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = on_stop_signal as *const () as libc::sighandler_t;

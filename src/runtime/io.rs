@@ -5,6 +5,8 @@ use std::os::fd::FromRawFd;
 use std::process::exit;
 
 fn standard(fd: i32) -> ManuallyDrop<File> {
+    // SAFETY: Callers pass process-lifetime standard descriptors (`0` or `1`), and `ManuallyDrop`
+    // prevents closing stdin/stdout if `Input` or `Output` is dropped.
     ManuallyDrop::new(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -92,6 +94,7 @@ impl Input {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `ready` is a valid single-element `pollfd` on the stack for the duration of `poll`.
         if !block && unsafe { libc::poll(&mut ready, 1, 0) } <= 0 {
             return;
         }

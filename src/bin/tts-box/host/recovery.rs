@@ -354,10 +354,13 @@ fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Resu
 
 fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
     let mut ends = [0; 2];
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error().to_string());
-    }
-    let (rx, tx) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    // SAFETY: `ends` is a valid 2-element `c_int` array; on `0` return both fds are freshly opened.
+    let (rx, tx) = unsafe {
+        if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
+    };
     unblock(&rx);
     unblock(&tx);
     Ok((rx, Arc::new(tx)))

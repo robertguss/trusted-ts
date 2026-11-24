@@ -620,6 +620,7 @@ export function handle(state: State, msg: In) {
     );
 
     // 6. Clean SIGTERM shutdown while `listen` is active!
+    // SAFETY: `child` is a live un-waited child process spawned in this test.
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }

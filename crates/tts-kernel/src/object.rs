@@ -300,6 +300,7 @@ impl Region {
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn units(&self, text: Value) -> &[u16] {
         let at = text.index();
+        // SAFETY: `text` is a valid `STR` in `self` with `str_words(len)` initialized 8-byte-aligned words from `at`.
         unsafe { slice::from_raw_parts(self.pointer(at + 1).cast::<u16>(), high(self.get(at))) }
     }
 
@@ -309,9 +310,10 @@ impl Region {
             Part::Held(text) => self.units(text).as_ptr_range(),
             Part::Units(units) => units.as_ptr_range(),
         });
-        let lens = raw
-            .clone()
-            .map(|range| unsafe { range.end.offset_from_unsigned(range.start) });
+        let lens = raw.clone().map(|range| {
+            // SAFETY: Each `range` was constructed by `slice::as_ptr_range()` over a valid `[u16]`.
+            unsafe { range.end.offset_from_unsigned(range.start) }
+        });
         let total = lens[0] + lens[1];
         let words = str_words(total);
         let at = self.alloc(meter, words)?;
@@ -320,6 +322,8 @@ impl Region {
             self.set(at + words - 1, 0);
         }
         let to = self.pointer(at + 1).cast::<u16>();
+        // SAFETY: `self.base` is pinned (bump never moves existing words), so `raw[0]` and `raw[1]`
+        // remain valid and disjoint from the freshly bumped `[to, to + total)` destination.
         unsafe {
             ptr::copy_nonoverlapping(raw[0].start, to, lens[0]);
             ptr::copy_nonoverlapping(raw[1].start, to.add(lens[0]), lens[1]);
@@ -346,9 +350,11 @@ impl Region {
         if words > 1 {
             self.set(at + words - 1, 0);
         }
-        let src = unsafe { self.pointer(text.index() + 1).cast::<u16>().add(from) };
         let dst = self.pointer(at + 1).cast::<u16>();
+        // SAFETY: `text` holds at least `from + count` `u16` units before `at`, and `[src, src + count)`
+        // is disjoint from the newly bumped `[dst, dst + count)` slice.
         unsafe {
+            let src = self.pointer(text.index() + 1).cast::<u16>().add(from);
             ptr::copy_nonoverlapping(src, dst, count);
         }
         Ok(Value::reference(Tag::Str, at))
@@ -629,6 +635,7 @@ impl Region {
             forall|i: int| 0 <= i < words as int ==> s@[i] == self.word_at((at + i) as usize),
     {
         debug_assert!(at + words <= self.heap_words());
+        // SAFETY: `at + words <= self.heap <= self.words` over 8-byte-aligned initialized region memory.
         unsafe { slice::from_raw_parts(self.pointer(at), words) }
     }
 
@@ -656,6 +663,7 @@ impl Region {
             },
     {
         debug_assert!(at + words <= self.heap_words());
+        // SAFETY: `&mut self` grants exclusive access to `words` initialized `u64`s at `at`.
         unsafe { slice::from_raw_parts_mut(self.pointer(at), words) }
     }
 

@@ -12,13 +12,29 @@ use crate::verus_kernel;
 
 const FIRST_ROOM: usize = 4;
 const TOMBSTONE_LOW: usize = u32::MAX as usize;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn units_eq(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn hash_units(units: &[u16]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
-    for &u in units {
-        h ^= u32::from(u);
+    let mut i = 0;
+    while i < units.len() {
+        h ^= u32::from(units[i]);
         h = h.wrapping_mul(0x0100_0193);
+        i += 1;
     }
     h
 }
@@ -337,7 +353,8 @@ impl Region {
         let mask = cap - 1;
         let target = self.units(key);
         let mut slot = (h as usize) & mask;
-        for _ in 0..cap {
+        let mut step = 0;
+        while step < cap {
             *fuel -= 1;
             let b = self.map_bucket(map, slot);
             let lo = low(b);
@@ -350,12 +367,13 @@ impl Region {
                 if cand_key.tag() == Tag::Str {
                     let cand = self.units(cand_key);
                     *fuel -= cand.len().min(target.len()) as i64 / 16;
-                    if cand == target {
+                    if units_eq(cand, target) {
                         return Some((slot, entry_idx));
                     }
                 }
             }
             slot = (slot + 1) & mask;
+            step += 1;
         }
         None
     }
@@ -364,13 +382,15 @@ impl Region {
         let cap = self.map_cap(map);
         let mask = cap - 1;
         let mut slot = (h as usize) & mask;
-        for _ in 0..cap {
+        let mut step = 0;
+        while step < cap {
             let lo = low(self.map_bucket(map, slot));
             if lo == 0 || lo == TOMBSTONE_LOW {
                 self.set_map_bucket(map, slot, pair(entry_idx + 1, h as usize));
                 return;
             }
             slot = (slot + 1) & mask;
+            step += 1;
         }
         unreachable!("map bucket table always maintains < 50% load factor");
     }
@@ -419,16 +439,17 @@ impl Region {
 
         let mut dst = 0usize;
         if old_room > 0 {
-            for idx in 0..old_used {
+            let mut idx = 0usize;
+            while idx < old_used {
                 let k = Value::from_bits(self.get(old_entries + 1 + 2 * idx));
-                if k == Value::UNDEFINED {
-                    continue;
+                if k != Value::UNDEFINED {
+                    let v = Value::from_bits(self.get(old_entries + 2 + 2 * idx));
+                    let h = hash_units(self.units(k));
+                    self.set_map_entry(map, dst, k, v);
+                    self.insert_bucket(map, h, dst);
+                    dst += 1;
                 }
-                let v = Value::from_bits(self.get(old_entries + 2 + 2 * idx));
-                let h = hash_units(self.units(k));
-                self.set_map_entry(map, dst, k, v);
-                self.insert_bucket(map, h, dst);
-                dst += 1;
+                idx += 1;
             }
             *fuel -= old_used as i64 / 2;
         }

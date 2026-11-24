@@ -429,6 +429,7 @@ export function handle(state: number, _msg: In) {
         assert!(r.body.contains("x-sig-b64"), "{}", r.body);
     }
 
+    // SAFETY: `child` is a live un-waited child process spawned in this test.
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
@@ -716,6 +717,7 @@ export function handle(state: State, msg: In) {
         .write_all(slow_wire.as_bytes())
         .unwrap();
     thread::sleep(Duration::from_millis(40));
+    // SAFETY: `child` is a live un-waited child process spawned in this test.
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
@@ -950,6 +952,7 @@ export function handle(state: State, msg: In) {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(entered_flag.exists());
+        // SAFETY: `host1` is a live un-waited child process spawned in this test.
         unsafe { libc::kill(host1.id() as i32, libc::SIGKILL) };
         let _ = host1.wait();
     }

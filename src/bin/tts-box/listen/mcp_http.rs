@@ -45,6 +45,7 @@ fn random_session_id() -> String {
     let mut bytes = [0u8; 16];
     let mut filled = 0usize;
     while filled < 16 {
+        // SAFETY: `bytes[filled..]` is a valid mutable slice of `16 - filled` bytes on the stack.
         let rc = unsafe { libc::getrandom(bytes[filled..].as_mut_ptr().cast(), 16 - filled, 0) };
         if rc > 0 {
             filled += rc as usize;
