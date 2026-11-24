@@ -1,0 +1,90 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            include_box: true
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            include_box: true
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            include_box: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --target ${{ matrix.target }}
+      - name: Build release binaries (Linux)
+        if: matrix.include_box
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin tts --bin tts-box
+      - name: Build release binary (macOS)
+        if: ${{ !matrix.include_box }}
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin tts
+      - name: Verify binary version output
+        run: target/${{ matrix.target }}/release/tts --version
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="trusted-ts-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "stage/${PKG_DIR}/contract" dist
+          cp "target/${{ matrix.target }}/release/tts" "stage/${PKG_DIR}/"
+          if [ "${{ matrix.include_box }}" = "true" ]; then
+            cp "target/${{ matrix.target }}/release/tts-box" "stage/${PKG_DIR}/"
+          fi
+          cp README.md "stage/${PKG_DIR}/"
+          cp contract/contract.md contract/boxes.md "stage/${PKG_DIR}/contract/"
+          tar -czf "dist/${PKG_DIR}.tar.gz" -C stage "${PKG_DIR}"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+          sha256sum trusted-ts-"${TAG}"-*.tar.gz | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" trusted-ts-"${TAG}"-*.tar.gz SHA256SUMS --clobber
+          else
+            gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz SHA256SUMS \
+              --title "trusted-ts ${TAG}" \
+              --generate-notes
+          fi
