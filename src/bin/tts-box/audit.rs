@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::http::{self, HttpResult, HttpSpec};
-use super::install::{Failed, check, optional_adapter, parsed, read_regular};
 use super::json::{DEPTH, Json, Kind, quoted};
+use super::lockfile::{Failed, check, optional_adapter, parsed, read_regular};
 
 const DEFAULT_OSV_URL: &str = "https://api.osv.dev/v1/querybatch";
 

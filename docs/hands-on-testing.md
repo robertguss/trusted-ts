@@ -1,10 +1,10 @@
-# 15-Minute Hands-On v0.10.0 Evaluation Playbook
+# 15-Minute Hands-On v0.11.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.10.0` (Slice 10, pre-1.0) capability in **15 minutes** on a Linux host.
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.11.0` (Slice 11, pre-1.0) capability in **15 minutes** on a Linux host (Steps 1–2 and strict-only `tts-box` commands also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
 
 ## Prerequisites (1 min)
 
-Run from the repository root with Rust (`rust-toolchain.toml`), Node `24.20.0`, Z3 (`z3` on `PATH`), `curl`, `jq`, and Linux Landlock v6+ with user `systemd` cgroup v2 delegation:
+Run from the repository root with Rust (`rust-toolchain.toml`), Node `24.20.0`, Z3 (`z3` on `PATH`), `curl`, `jq`, and (for Steps 3–5) Linux Landlock v6+ with user `systemd` cgroup v2 delegation:
 
 ```sh
 npm ci
@@ -13,9 +13,9 @@ cargo build --release --locked
 
 ---
 
-## Step 1 — Scaffold & Prove (Min 0–2)
+## Step 1 — Scaffold, Unit-Test & Prove (Min 0–2)
 
-Verify CLI `--help` (`exit 0`), 40-char SHA `--version`, host `Landlock` status, and zero-config project scaffolding (`tts-box init`) through `tts check`, `tts sim`, and `tts prove`:
+Verify CLI `--help` (`exit 0`), 40-char SHA `--version`, host `Landlock` status (on Linux), and zero-config 4-file project scaffolding (`tts-box init`) through `tts check`, `tts test --compare-node`, `tts sim`, and `tts prove`:
 
 ```sh
 rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-lab /tmp/tts-state.db*
@@ -25,17 +25,18 @@ target/release/tts --version
 target/release/tts-box --help
 target/release/tts-box status
 
-# Scaffold an async HMAC-authenticated webhook + admin observability project
+# Scaffold an async HMAC-authenticated webhook + admin observability project (actor.ts, actor.test.ts, manifest.json, README.md)
 target/release/tts-box init /tmp/tts-demo --template=webhook
 
-# Type-check, fuzz 20 deterministic simulation seeds, and discharge Z3 proofs + certificate
-target/release/tts check /tmp/tts-demo/actor.ts
+# Type-check, run isolated-region unit tests with Node 24 parity, fuzz 20 seeds, and discharge Z3 proofs + certificate
+target/release/tts check /tmp/tts-demo/actor.ts /tmp/tts-demo/actor.test.ts
+target/release/tts test --compare-node /tmp/tts-demo/actor.test.ts
 target/release/tts sim --seeds=1..20 /tmp/tts-demo/manifest.json
 target/release/tts prove --cert=/tmp/tts-cert.md /tmp/tts-demo/manifest.json
 head -n 20 /tmp/tts-cert.md
 ```
 
-**Expected**: `tts sim: PASS (20 seeds, 500 turns, …)`, `tts prove: VERIFIED (1 actors, 3 obligations proved …)`, and `/tmp/tts-cert.md` records SHA-256 source/manifest digests and obligation verdicts.
+**Expected**: `tts test: 1 passed, 0 failed`, `tts sim: PASS (20 seeds, 500 turns, …)`, `tts prove: VERIFIED (1 actors, 3 obligations proved …)`, and `/tmp/tts-cert.md` records SHA-256 source/manifest digests and obligation verdicts.
 
 ---
 
@@ -225,13 +226,13 @@ rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-lab /tmp/tts-state.db*
 
 ---
 
-## `v0.10.0` Hands-On Verification Checklist
+## `v0.11.0` Hands-On Verification Checklist
 
-Verify that every item below passes for `v0.10.0` (Slice 10):
+Verify that every item below passes for `v0.11.0` (Slice 11):
 
-- [ ] **CLI & Scaffolding**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box status` (`landlock >= 6`), and `tts-box init` (`basic`, `webhook`, `mcp`) pass `tts check` + `tts sim` + `tts prove`.
+- [ ] **CLI, 4-File Scaffolding & `tts test`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), and `tts-box init` (`basic`, `webhook`, `mcp`) create `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md` passing `tts check` + `tts test --compare-node` + `tts sim` + `tts prove`.
 - [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)` and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics.
 - [ ] **Supply-Chain & Box Sandbox**: `tts-box add`, `tts-box audit` (blocking `MAL-*` with `exit 1`), and `tts-box install` succeed under Landlock + seccomp.
 - [ ] **Live Daemon, Auth, MCP & Admin**: `tts-box serve --db=...` enforces `401` on bad auth, `200` on valid HMAC/Bearer calls, Streamable HTTP MCP `2025-03-26`, and accurate `/healthz` + 9-metric `/metrics`.
 - [ ] **Crash Durability & Replay**: `kill -9` + restart loses zero committed turns; `wal status`, `wal compact`, and `replay` agree byte-for-byte on actor state.
-- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml`), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`12/12`), and external `trusted-ts-checks` `slices/10/conformance.mjs` (`8/8`) are 100% green.
+- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`12/12`), and external `trusted-ts-checks` `slices/11/conformance.mjs` (`10/10`) are 100% green.

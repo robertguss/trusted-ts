@@ -1,8 +1,6 @@
 //! Streamable HTTP MCP (`2025-03-26`) endpoint, `Origin` guard, and bounded sessions (`contract/boxes.md` §7.2).
 
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::Read;
 
 use super::super::json::{Json, Kind, quoted};
 
@@ -41,19 +39,82 @@ pub(crate) fn mcp_tool_result_json(rpc_id: &str, text_payload: &str, is_error: b
     )
 }
 
-fn random_session_id() -> String {
-    let mut bytes = [0u8; 16];
-    let mut filled = 0usize;
-    while filled < 16 {
-        // SAFETY: `bytes[filled..]` is a valid mutable slice of `16 - filled` bytes on the stack.
-        let rc = unsafe { libc::getrandom(bytes[filled..].as_mut_ptr().cast(), 16 - filled, 0) };
-        if rc > 0 {
-            filled += rc as usize;
-        } else if let Ok(mut f) = File::open("/dev/urandom") {
-            let _ = f.read_exact(&mut bytes[filled..]);
-            break;
+#[cfg_attr(
+    any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ),
+    allow(dead_code)
+)]
+fn fill_urandom(dest: &mut [u8]) -> Result<(), String> {
+    use std::fs::File;
+    use std::io::Read;
+    let mut f = File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
+    f.read_exact(dest).map_err(|e| format!("/dev/urandom: {e}"))
+}
+
+pub(crate) fn fill_random_16() -> Result<[u8; 16], String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut bytes = [0u8; 16];
+        let mut filled = 0usize;
+        while filled < bytes.len() {
+            // SAFETY: `bytes[filled..]` is a valid mutable stack slice of `bytes.len() - filled` bytes.
+            let rc = unsafe {
+                libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
+            };
+            if rc > 0 {
+                filled += rc as usize;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                fill_urandom(&mut bytes[filled..])?;
+                break;
+            }
         }
+        Ok(bytes)
     }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let mut bytes = [0u8; 16];
+        // SAFETY: `bytes` is a valid 16-byte mutable stack buffer; `arc4random_buf` fills
+        // `bytes.len()` cryptographically random bytes in place and never fails.
+        unsafe {
+            libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len());
+        }
+        Ok(bytes)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let mut bytes = [0u8; 16];
+        fill_urandom(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+fn random_session_id() -> String {
+    let bytes = fill_random_16().unwrap_or_else(|err| {
+        eprintln!("tts-box: entropy source unavailable: {err}");
+        std::process::exit(1);
+    });
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -432,5 +493,21 @@ impl super::ListenHub {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fill_random_16, fill_urandom};
+
+    #[test]
+    fn fill_random_16_and_urandom_produce_distinct_non_zero_nonces() {
+        let a = fill_random_16().unwrap();
+        let b = fill_random_16().unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 16]);
+        let mut fallback = [0u8; 16];
+        fill_urandom(&mut fallback).unwrap();
+        assert_ne!(fallback, [0u8; 16]);
     }
 }

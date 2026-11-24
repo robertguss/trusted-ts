@@ -1,8 +1,23 @@
 # Changelog
 
-All notable changes to `trusted-ts` (`tts`, `tts-box`, and `tts-kernel`) are documented in this file.
+All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`, and `tts-kernel`) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
+
+## [0.11.0] - 2026-11-24
+
+**Slice 11 — Engine Contract v10 & Box Contract v13 (Pre-1.0)**
+
+### Added
+
+- **Native unit-test runner (`tts test`)**: Added `tts test [--cap] [--alloc] [--depth] [--fuel] [--filter] [--no-typecheck] [--compare-node] [--json] <file.ts | dir>...` (Engine Contract v10 §10.3) with recursive `.test.ts` discovery, isolated region-per-test VM execution, deterministic `--json` summaries, and `--compare-node` Node 24 differential parity (`#43`).
+- **Higher-order array callbacks & daily-driver built-ins (Engine Contract v10)**: Added inline array `.map`, `.filter`, `.reduce` (2-arg), `.find`, `.findIndex`, `.some`, and `.every` callbacks (lowered to inline loops over the existing 41-opcode VM with read-only outer lexical capture), plus `Object.values`, `Object.entries`, `typeof`, and `JSON.parse` (`#43`).
+- **Cross-platform POSIX `tts-box` (Linux & macOS, Box Contract v13)**: Enabled `tts-box init`, `audit`, `replay`, `wal status`, `wal compact`, `--help`/`-h`, `--version`, and Node-free strict-actor-only (`boxes: []`) `host`, `serve`, and `mcp` on macOS (`x86_64` and `aarch64`) alongside Linux, shipping `tts-box` in `aarch64-apple-darwin` release archives while refusing Linux-only sandbox operations (`run`, `add`, `install`, `status`, and non-empty `boxes`) off Linux with `exit 2` (`requires Linux (Landlock + seccomp)`).
+- **4-file `tts-box init` with `actor.test.ts`**: Updated `tts-box init` (`basic`, `webhook`, `mcp`) to scaffold a ready-to-run `actor.test.ts` alongside `actor.ts`, `manifest.json`, and `README.md` passing `tts check`, `tts test --compare-node`, `tts sim`, and `tts prove` out of the box (Box Contract v13 §3.7).
+
+### Changed
+
+- **4-crate Cargo workspace split**: Extracted `crates/tts-engine` (compiler, VM, runtime, simulator, test runner; zero SQLite/TLS/Landlock deps) and `crates/tts-prove` (Z3 SMT verifier, taint analyzer, `--cert` certificates) between `crates/tts-kernel` and root `tts` (`tts` + `tts-box`), enforced by `cargo atlas` (`#42`).
 
 ## [0.10.0] - 2026-11-24
 

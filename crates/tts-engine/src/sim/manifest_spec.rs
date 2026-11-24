@@ -332,10 +332,12 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     }
 
     let mut boxes = BTreeMap::new();
-    let boxes_arr = root
-        .get("boxes")
-        .and_then(JsonVal::as_arr)
-        .ok_or_else(|| format!("{}: missing boxes array", path.display()))?;
+    let boxes_arr: &[JsonVal] = match root.get("boxes") {
+        None => &[],
+        Some(v) => v
+            .as_arr()
+            .ok_or_else(|| format!("{}: boxes must be an array", path.display()))?,
+    };
     for b in boxes_arr {
         let name = b
             .get("name")

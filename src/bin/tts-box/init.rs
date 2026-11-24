@@ -58,21 +58,21 @@ fn parse_args(args: &[OsString]) -> Result<(PathBuf, Template), String> {
     Ok((target, template.unwrap_or(Template::Basic)))
 }
 
-const BASIC_ACTOR: &str = r#"interface State {
+const BASIC_ACTOR: &str = r#"export interface State {
   count: number;
 }
 
-type Msg =
+export type Msg =
   | { readonly op: "inc" }
   | { readonly op: "reset" }
   | { readonly op: "status" };
 
-interface CallerIn {
+export interface CallerIn {
   readonly from: "caller";
   readonly msg: Msg;
 }
 
-interface Reply {
+export interface Reply {
   readonly ok: boolean;
   readonly count: number;
 }
@@ -98,6 +98,30 @@ export function handle(state: State, envelope: CallerIn): [State, { readonly rep
 }
 "#;
 
+const BASIC_ACTOR_TEST: &str = r#"import { type CallerIn, type Msg, type State, handle, invariant } from "./actor.ts";
+
+export function test_counter_transitions_and_invariant(): boolean {
+  const s0: State = { count: 0 };
+  const ops: Msg[] = [{ op: "inc" }, { op: "inc" }, { op: "status" }];
+  const counts = ops.map((op: Msg): number => {
+    const env: CallerIn = { from: "caller", msg: op };
+    const [nextState, out] = handle(s0, env);
+    return invariant(nextState) ? out.reply.count : -1;
+  });
+  const [s1] = handle(s0, { from: "caller", msg: { op: "inc" } });
+  const [s2] = handle(s1, { from: "caller", msg: { op: "reset" } });
+  return (
+    invariant(s0) &&
+    invariant(s1) &&
+    invariant(s2) &&
+    s1.count === 1 &&
+    s2.count === 0 &&
+    counts.every((n: number): boolean => n >= 0) &&
+    typeof s1.count === "number"
+  );
+}
+"#;
+
 const BASIC_MANIFEST: &str = r#"{
   "processes": [
     {
@@ -116,12 +140,12 @@ interface Caps {
   timer(afterMs: number): Promise<TimerAns>;
 }
 
-interface WebhookPayload {
+export interface WebhookPayload {
   readonly event: string;
   readonly delayMs?: number;
 }
 
-interface ListenIn {
+export interface ListenIn {
   readonly from: "listen";
   readonly listener: string;
   readonly method: string;
@@ -130,12 +154,12 @@ interface ListenIn {
   readonly body: WebhookPayload | null;
 }
 
-interface State {
+export interface State {
   accepted: number;
   lastEvent: string;
 }
 
-interface HttpOut {
+export interface HttpOut {
   readonly reply: {
     readonly status: number;
     readonly json: {
@@ -156,6 +180,29 @@ export function invariant(state: State): boolean {
   );
 }
 
+export function clampDelayMs(rawDelay: number | undefined): number {
+  return rawDelay !== undefined &&
+    Number.isInteger(rawDelay) &&
+    rawDelay >= 1 &&
+    rawDelay <= 1000
+    ? rawDelay
+    : 0;
+}
+
+export function recordWebhook(state: State, event: string): [State, HttpOut] {
+  const nextAccepted = state.accepted < 1000000000 ? state.accepted + 1 : 1000000000;
+  const next: State = { accepted: nextAccepted, lastEvent: event };
+  return [
+    next,
+    {
+      reply: {
+        status: 200,
+        json: { ok: true, accepted: next.accepted, lastEvent: next.lastEvent },
+      },
+    },
+  ];
+}
+
 /** Verify and record inbound HMAC-authenticated JSON webhooks with optional timer pacing. */
 export async function handle(
   state: State,
@@ -173,28 +220,31 @@ export async function handle(
       },
     ];
   }
-  const rawDelay = msg.body.delayMs;
-  const waitMs =
-    rawDelay !== undefined &&
-    Number.isInteger(rawDelay) &&
-    rawDelay >= 1 &&
-    rawDelay <= 1000
-      ? rawDelay
-      : 0;
+  const waitMs = clampDelayMs(msg.body.delayMs);
   if (waitMs > 0) {
     await caps.timer(waitMs);
   }
-  const nextAccepted = state.accepted < 1000000000 ? state.accepted + 1 : 1000000000;
-  const next: State = { accepted: nextAccepted, lastEvent: msg.body.event };
-  return [
-    next,
-    {
-      reply: {
-        status: 200,
-        json: { ok: true, accepted: next.accepted, lastEvent: next.lastEvent },
-      },
-    },
-  ];
+  return recordWebhook(state, msg.body.event);
+}
+"#;
+
+const WEBHOOK_ACTOR_TEST: &str = r#"import { type State, clampDelayMs, invariant, recordWebhook } from "./actor.ts";
+
+export function test_clamp_delay_and_record_webhook(): boolean {
+  const samples: number[] = [-5, 0, 25, 1500];
+  const clamped = samples.map((ms: number): number => clampDelayMs(ms));
+  const totalWait = clamped.reduce((acc: number, ms: number): number => acc + ms, 0);
+  const initial: State = { accepted: 0, lastEvent: "none" };
+  const [next, out] = recordWebhook(initial, "deploy");
+  return (
+    totalWait === 25 &&
+    clampDelayMs(undefined) === 0 &&
+    invariant(initial) &&
+    invariant(next) &&
+    out.reply.status === 200 &&
+    next.accepted === 1 &&
+    typeof next.lastEvent === "string"
+  );
 }
 "#;
 
@@ -233,26 +283,26 @@ const WEBHOOK_MANIFEST: &str = r#"{
 }
 "#;
 
-const MCP_ACTOR: &str = r#"interface NoteItem {
+const MCP_ACTOR: &str = r#"export interface NoteItem {
   readonly id: number;
   readonly title: string;
 }
 
-type ToolCall =
+export type ToolCall =
   | { readonly op: "add"; readonly title: string }
   | { readonly op: "list" };
 
-interface CallerIn {
+export interface CallerIn {
   readonly from: "caller";
   readonly msg: ToolCall;
 }
 
-interface State {
+export interface State {
   total: number;
   notes: NoteItem[];
 }
 
-interface ToolReply {
+export interface ToolReply {
   readonly ok: boolean;
   readonly total: number;
   readonly notes: NoteItem[];
@@ -283,6 +333,26 @@ export function handle(
     return [next, { reply: { ok: true, total: next.total, notes: next.notes } }];
   }
   return [state, { reply: { ok: true, total: state.total, notes: state.notes } }];
+}
+"#;
+
+const MCP_ACTOR_TEST: &str = r#"import { type CallerIn, type NoteItem, type State, handle, invariant } from "./actor.ts";
+
+export function test_add_and_list_notes(): boolean {
+  const s0: State = { total: 0, notes: [] };
+  const addAlpha: CallerIn = { from: "caller", msg: { op: "add", title: "alpha" } };
+  const [s1] = handle(s0, addAlpha);
+  const [s2, listed] = handle(s1, { from: "caller", msg: { op: "list" } });
+  const titles = listed.reply.notes.map((n: NoteItem): string => n.title);
+  return (
+    invariant(s0) &&
+    invariant(s1) &&
+    invariant(s2) &&
+    s2.total === 1 &&
+    titles.length === 1 &&
+    titles[0] === "alpha" &&
+    typeof s2.total === "number"
+  );
 }
 "#;
 
@@ -334,11 +404,13 @@ fn render_readme(dir_display: &str, template: Template) -> String {
         "# trusted-ts ({tpl} template)\n\n\
          Generated files:\n\
          - `actor.ts`: strict TypeScript actor (`start`, `invariant`, `handle`)\n\
+         - `actor.test.ts`: strict TypeScript unit tests (`test_*`)\n\
          - `manifest.json`: capability and listener manifest\n\
          - `README.md`: verification and runtime commands\n\n\
          ## Verify\n\n\
          ```sh\n\
-         tts check {dir_display}/actor.ts\n\
+         tts check {dir_display}/actor.ts {dir_display}/actor.test.ts\n\
+         tts test {dir_display}/actor.test.ts\n\
          tts sim --seeds=1..20 {dir_display}/manifest.json\n\
          tts prove {dir_display}/manifest.json\n\
          ```\n\n\
@@ -368,13 +440,14 @@ pub(super) fn run_cli(args: &[OsString]) -> Result<String, String> {
         ));
     }
 
-    let (actor_src, manifest_src) = match template {
-        Template::Basic => (BASIC_ACTOR, BASIC_MANIFEST),
-        Template::Webhook => (WEBHOOK_ACTOR, WEBHOOK_MANIFEST),
-        Template::Mcp => (MCP_ACTOR, MCP_MANIFEST),
+    let (actor_src, actor_test_src, manifest_src) = match template {
+        Template::Basic => (BASIC_ACTOR, BASIC_ACTOR_TEST, BASIC_MANIFEST),
+        Template::Webhook => (WEBHOOK_ACTOR, WEBHOOK_ACTOR_TEST, WEBHOOK_MANIFEST),
+        Template::Mcp => (MCP_ACTOR, MCP_ACTOR_TEST, MCP_MANIFEST),
     };
     let disp = dir.display().to_string();
     let actor_path = dir.join("actor.ts");
+    let actor_test_path = dir.join("actor.test.ts");
     let manifest_path = dir.join("manifest.json");
     let readme_path = dir.join("README.md");
     let readme_src = render_readme(&disp, template);
@@ -382,6 +455,7 @@ pub(super) fn run_cli(args: &[OsString]) -> Result<String, String> {
     fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (path, body) in [
         (&actor_path, actor_src),
+        (&actor_test_path, actor_test_src),
         (&manifest_path, manifest_src),
         (&readme_path, readme_src.as_str()),
     ] {
@@ -405,15 +479,18 @@ pub(super) fn run_cli(args: &[OsString]) -> Result<String, String> {
     Ok(format!(
         "Created {tpl} project in {disp}:\n\
          \x20 {actor}\n\
+         \x20 {actor_test}\n\
          \x20 {manifest}\n\
          \x20 {readme}\n\n\
          Next steps:\n\
-         \x20 tts check {actor}\n\
+         \x20 tts check {actor} {actor_test}\n\
+         \x20 tts test {actor_test}\n\
          \x20 tts sim --seeds=1..20 {manifest}\n\
          \x20 tts prove {manifest}\n\
          {run_step}",
         tpl = template.as_str(),
         actor = actor_path.display(),
+        actor_test = actor_test_path.display(),
         manifest = manifest_path.display(),
         readme = readme_path.display(),
     ))

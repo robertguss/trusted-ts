@@ -1,6 +1,5 @@
 #[cfg(target_os = "linux")]
 mod add;
-#[cfg(target_os = "linux")]
 mod audit;
 #[cfg(target_os = "linux")]
 mod filter;
@@ -8,37 +7,24 @@ mod filter;
 mod grant;
 #[cfg(target_os = "linux")]
 mod group;
-#[cfg(target_os = "linux")]
 mod host;
-#[cfg(target_os = "linux")]
 mod http;
-#[cfg(target_os = "linux")]
 mod init;
 #[cfg(target_os = "linux")]
 mod install;
-#[cfg(target_os = "linux")]
 mod json;
-#[cfg(target_os = "linux")]
 mod listen;
 #[cfg(target_os = "linux")]
 mod lock;
-#[cfg(target_os = "linux")]
+mod lockfile;
 mod manifest;
-#[cfg(target_os = "linux")]
 mod mcp;
-#[cfg(target_os = "linux")]
 mod path;
-#[cfg(target_os = "linux")]
 mod peer;
-#[cfg(target_os = "linux")]
 mod replay;
-#[cfg(target_os = "linux")]
 mod router;
-#[cfg(target_os = "linux")]
 mod supervise;
-#[cfg(target_os = "linux")]
 mod timer;
-#[cfg(target_os = "linux")]
 mod wal;
 
 #[cfg(target_os = "linux")]
@@ -48,13 +34,14 @@ use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::io::{Write, stderr};
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::exit;
 
 #[cfg(target_os = "linux")]
 use grant::Grant;
 #[cfg(target_os = "linux")]
-use install::Failed;
+use lockfile::Failed;
 
 const HELP: &str = "\
 usage: tts-box <command> [flags] [args]
@@ -75,10 +62,8 @@ Commands:
   tts-box --help | -h                                Print this subcommand help summary
   tts-box --version                                  Print the 40-character build commit hash";
 
-#[cfg(target_os = "linux")]
 const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp] | tts-box host [--db=<file>] <manifest> | tts-box serve [--db=<file>] <manifest> | tts-box mcp [--db=<file>] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box status | tts-box --help | tts-box --version";
 
-#[cfg(target_os = "linux")]
 fn parse_host_args(args: &[OsString]) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
     let mut db: Option<PathBuf> = None;
     let mut manifest: Option<PathBuf> = None;
@@ -109,29 +94,10 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     lock::enter(&grant, Path::new(program), rest)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    let arguments: Vec<OsString> = env::args_os().skip(1).collect();
-    match arguments.first().and_then(|command| command.to_str()) {
-        Some("--help" | "-h") if arguments.len() == 1 => {
-            println!("{HELP}");
-            exit(0);
-        }
-        Some("--version") => {
-            println!("{}", env!("TTS_COMMIT"));
-            exit(0);
-        }
-        _ => {
-            eprintln!("tts-box requires Linux (Landlock + seccomp)");
-            exit(2);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn main() {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let status = match arguments.first().and_then(|command| command.to_str()) {
+        #[cfg(target_os = "linux")]
         Some("run") => {
             let Err(message) = run(&arguments[1..]);
             eprintln!("tts-box: {message}");
@@ -184,6 +150,7 @@ fn main() {
                 2
             }
         },
+        #[cfg(target_os = "linux")]
         Some("add") => match add::add(&arguments[1..], USAGE) {
             Ok(stamp) => {
                 println!("{stamp}");
@@ -198,6 +165,7 @@ fn main() {
                 1
             }
         },
+        #[cfg(target_os = "linux")]
         Some("install") if arguments.len() == 3 => {
             match install::install(Path::new(&arguments[1]), Path::new(&arguments[2])) {
                 Ok(()) => 0,
@@ -230,12 +198,18 @@ fn main() {
             println!("{}", env!("TTS_COMMIT"));
             0
         }
+        #[cfg(target_os = "linux")]
         Some("status") => {
             println!("landlock {}", lock::abi());
             for path in lock::always() {
                 println!("read {}", path.display());
             }
             0
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(cmd @ ("run" | "add" | "install" | "status")) => {
+            eprintln!("tts-box: {}", lockfile::linux_only_refusal(cmd));
+            2
         }
         _ => {
             eprintln!("{USAGE}");

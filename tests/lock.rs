@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::{TcpListener, UdpSocket};

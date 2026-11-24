@@ -1,6 +1,6 @@
 # Security Policy
 
-This document describes supported release lines, how to privately report security vulnerabilities in `trusted-ts` (`tts`, `tts-box`, and `tts-kernel`), platform requirements for security enforcement, and the trust boundaries of the `trusted-ts` security model.
+This document describes supported release lines, how to privately report security vulnerabilities in `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`, and `tts-kernel`), platform requirements for security enforcement, and the trust boundaries of the `trusted-ts` security model.
 
 For the full defense-in-depth architecture, `unsafe` audit inventory, and formal proof mapping, see [docs/security-model.md](docs/security-model.md).
 
@@ -8,8 +8,8 @@ For the full defense-in-depth architecture, `unsafe` audit inventory, and formal
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.10.x` | Yes | Current pre-1.0 release line (Slice 10: Engine Contract v9 / Box Contract v12). Receives all security fixes. |
-| `< 0.10.0` (`0.1.0`–`0.9.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.10.x`. |
+| `0.11.x` | Yes | Current pre-1.0 release line (Slice 11: Engine Contract v10 / Box Contract v13). Receives all security fixes. |
+| `< 0.11.0` (`0.1.0`–`0.10.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.11.x`. |
 
 ## Reporting a Vulnerability
 
@@ -21,7 +21,7 @@ Please report security issues privately through **GitHub Security Advisories** o
 
 Include in your report:
 
-1. Affected binary/crate (`tts`, `tts-box`, or `tts-kernel`) and exact build commit (`tts --version` / `tts-box --version`).
+1. Affected binary/crate (`tts`, `tts-box`, `tts-prove`, `tts-engine`, or `tts-kernel`) and exact build commit (`tts --version` / `tts-box --version`).
 2. Operating system, CPU architecture, Linux kernel version, `tts-box status` output (if applicable), and Node.js version.
 3. Minimal reproduction (`actor.ts`, `manifest.json`, CLI invocation, or wire payload) demonstrating the invariant, sandbox, crossing, or parser bypass.
 4. Impact assessment (which guarantee below is violated).
@@ -34,8 +34,8 @@ Include in your report:
 
 ## Platform Requirements for Security Enforcement
 
-- **`tts` (`run`, `check`, `sim`, `prove`)**: Supported on **Linux and macOS** (`x86_64` and `aarch64`) with pinned `rustc` (`rust-toolchain.toml`), Node.js `24.20.0`, and Z3 (`4.x`, for `tts prove`).
-- **`tts-box` (`run`, `add`, `install`, `audit`, `init`, `host`, `serve`, `mcp`, `replay`, `wal`, `status`)**: Requires **Linux** (`x86_64` or `aarch64`) on a kernel supporting **Landlock ABI v6 or newer** (`tts-box status` must print `landlock 6` or higher), 64-bit `seccomp-BPF`, and (for per-box memory/task/CPU isolation without an explicit `addressSpace` override) **cgroup v2** with a reachable user `systemd` session (`systemd-run --user`) delegating `memory`, `pids`, and `cpu` controllers. `tts-box run` refuses to start if invoked as `root` (`uid == 0` / `euid == 0`), while holding Linux capabilities, with a TTY on file descriptors `0`–`2`, or on a kernel whose Landlock ABI is below `v6`.
+- **POSIX cross-platform (`tts` & strict-actor `tts-box` on Linux and macOS, `x86_64` and `aarch64`)**: `tts` (`run`, `check`, `test`, `sim`, `prove`) and strict-actor-only `tts-box` (`init`, `audit`, `replay`, `wal status`/`compact`, `--help`/`-h`, `--version`, and `host`/`serve`/`mcp` manifests with `boxes: []` or omitted `boxes`) are supported on **Linux and macOS** (`x86_64` and `aarch64` / Apple Silicon) with pinned `rustc` (`rust-toolchain.toml`), Node.js `24.20.0` (optional at runtime for strict-only `host`/`serve`/`mcp`), and Z3 (`4.x`, for `tts prove`).
+- **Linux-only sandboxed npm boxes (`tts-box run`, `add`, `install`, `status`, and non-empty `boxes`)**: Executing or installing npm boxes requires **Linux** (`x86_64` or `aarch64`) on a kernel supporting **Landlock ABI v6 or newer** (`tts-box status` must print `landlock 6` or higher), 64-bit `seccomp-BPF`, and (for per-box memory/task/CPU isolation without an explicit `addressSpace` override) **cgroup v2** with a reachable user `systemd` session (`systemd-run --user`) delegating `memory`, `pids`, and `cpu` controllers. **macOS never runs an unsandboxed npm box**: off Linux, `tts-box run`, `add`, `install`, `status`, and any manifest with non-empty `boxes` refuse immediately before starting any process with `tts-box: … requires Linux (Landlock + seccomp)` (`exit 2`). `tts-box run` also refuses to start if invoked as `root` (`uid == 0` / `euid == 0`), while holding Linux capabilities, with a TTY on file descriptors `0`–`2`, or on a kernel whose Landlock ABI is below `v6`.
 
 ## Threat-Model Boundaries
 
