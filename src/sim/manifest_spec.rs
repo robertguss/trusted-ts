@@ -522,11 +522,16 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                 .and_then(JsonVal::as_str)
                 .ok_or("listen missing bind")?
                 .to_string();
-            let to = l
-                .get("to")
-                .and_then(JsonVal::as_str)
-                .ok_or("listen missing to")?
-                .to_string();
+            let mode = l.get("mode").and_then(JsonVal::as_str).unwrap_or("http");
+            let to = match mode {
+                "http" => l
+                    .get("to")
+                    .and_then(JsonVal::as_str)
+                    .ok_or("listen missing to")?
+                    .to_string(),
+                "mcp" if l.get("to").is_none() => String::new(),
+                _ => return Err("invalid listen mode or mcp to".to_string()),
+            };
             listen.push(ListenGrantSpec { name, bind, to });
         }
     }

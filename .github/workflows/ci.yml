@@ -59,11 +59,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo llvm-cov --workspace --fail-under-lines 85
+      - run: rm -rf target/llvm-cov-target
       - run: cargo build --release
+      - run: target/release/tts --version
       - run: target/release/tts-box status
-      - run: target/release/tts check corpus/*.ts
+      - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
+      - run: target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
+      - run: target/release/tts sim --seeds=1..100 examples/webhook-relay/manifest.json
       - run: target/release/tts prove --cert=/tmp/escrow-cert.md corpus/verified_escrow.ts
+      - run: target/release/tts prove --cert=/tmp/loop-cert.md corpus/loop_invariant.ts
+      - run: target/release/tts prove --cert=/tmp/ops-desk-cert.md examples/ops-desk/manifest.json
+      - run: target/release/tts prove --cert=/tmp/relay-cert.md examples/webhook-relay/manifest.json
       - run: node contract/smoke/run.mjs "target/release/tts run"
       - run: node contract/compare.mjs corpus "target/release/tts run"
       - run: cargo build
@@ -79,3 +86,24 @@ jobs:
         with:
           kani-version: 0.68.0
           args: -p tts-kernel
+
+  macos-tts:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.20.0
+      - run: npm ci
+      - run: command -v z3 >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install z3
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --bin tts --lib -- -D warnings
+      - run: cargo build --release --bin tts
+      - run: target/release/tts --version
+      - run: cargo test --lib
+      - run: cargo test --test slice8_daily_driver
+      - run: cargo test --test slice9_webhook_relay_e2e

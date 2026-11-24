@@ -1,0 +1,71 @@
+{
+  "flags": ["--cap=1048576"],
+  "processes": [
+    {
+      "name": "relay",
+      "program": "relay.ts",
+      "description": "Query relayed webhook alerts and gateway telemetry over MCP.",
+      "boxes": ["formatter"],
+      "http": ["notify"]
+    }
+  ],
+  "listen": [
+    {
+      "name": "webhook",
+      "bind": "127.0.0.1:8788",
+      "mode": "http",
+      "to": "relay",
+      "parse": "json",
+      "auth": {
+        "type": "hmac-sha256",
+        "header": "X-Hub-Signature-256",
+        "env": "WEBHOOK_SECRET",
+        "prefix": "sha256=",
+        "encoding": "hex",
+        "stripHeader": true
+      }
+    },
+    {
+      "name": "mcp",
+      "bind": "127.0.0.1:8789",
+      "mode": "mcp",
+      "path": "/mcp",
+      "auth": {
+        "type": "bearer",
+        "env": "MCP_TOKEN",
+        "stripHeader": true
+      }
+    }
+  ],
+  "boxes": [
+    {
+      "name": "formatter",
+      "folder": "boxes/formatter/installed",
+      "lockfile": "013ffc1d7a10f05f0021192c6b97154f4b98a23a62d2b7366d366d17a539ed63",
+      "grant": {
+        "read": [],
+        "write": [],
+        "env": [],
+        "net": false
+      }
+    }
+  ],
+  "http": [
+    {
+      "name": "notify",
+      "origin": "https://notify.example.com",
+      "headers": {
+        "Authorization": {
+          "env": "NOTIFY_TOKEN",
+          "prefix": "Bearer "
+        }
+      },
+      "allowPrivate": false
+    }
+  ],
+  "limits": {
+    "deadline": 5000,
+    "waiting": 64,
+    "snapshotEvery": 2
+  }
+}
