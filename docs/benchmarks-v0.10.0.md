@@ -1,6 +1,6 @@
-# `trusted-ts` `v1.0.0-rc.1` Reproducible Benchmarks & Formal Verification Report
+# `trusted-ts` `v0.10.0` Reproducible Benchmarks & Formal Verification Report
 
-Measured against locked `--release` binaries (`target/release/tts` and `target/release/tts-box`) on the `feat/rc1-safety-proofs-redteam` branch (`v1.0.0-rc.1`, Engine Contract v9 / Box Contract v12).
+Measured against locked `--release` binaries (`target/release/tts` and `target/release/tts-box`) for `v0.10.0` (Slice 10: Engine Contract v9 / Box Contract v12).
 
 ## 1. Host & Toolchain Environment
 
@@ -29,7 +29,7 @@ target/release/tts-box status
 
 Workload: single OS thread (`target/release/tts run --cap=65536 --total=268435456 --names=2048`), spawning `1,000` live stateful TypeScript actors (`{ count: number }`) and executing `1,000` committed state-transition turns (`1` turn per actor), reading resident memory directly from `/proc/<pid>/status` (`VmRSS`).
 
-| Metric | Measured Value | `v1.0.0-rc.1` Target |
+| Metric | Measured Value | `v0.10.0` Target |
 | :--- | ---: | ---: |
 | Baseline `tts run` process `VmRSS` (`0` actors) | `3,664 KiB` (`3.58 MiB`) | — |
 | `VmRSS` after spawning `1,000` live actors | `8,240 KiB` (`8.05 MiB`) | — |
@@ -42,7 +42,7 @@ Workload: single OS thread (`target/release/tts run --cap=65536 --total=26843545
 Reproducible regression gate:
 
 ```sh
-cargo test --release --test v1_redteam_and_soak thousand_live_actors_rss_density_and_hostile_preemption_fairness -- --nocapture
+cargo test --release --test slice10_redteam_and_soak thousand_live_actors_rss_density_and_hostile_preemption_fairness -- --nocapture
 ```
 
 ---
@@ -54,7 +54,7 @@ Workload: one honest stateful counter actor executing `500` sequential request/r
 1. `spin`: infinite tight arithmetic loop (`while (true) { acc = acc + 1; }`).
 2. `churn`: infinite array-allocation churn (`while (true) { const junk = [...]; junk.push(...); }`) under `--cap=524288`.
 
-| Metric (`500` honest turns under `--fuel=2000`) | Measured Latency | `v1.0.0-rc.1` Target |
+| Metric (`500` honest turns under `--fuel=2000`) | Measured Latency | `v0.10.0` Target |
 | :--- | ---: | ---: |
 | Minimum (`min`) | `0.029 ms` | — |
 | Median (`p50`) | **`0.049 ms`** | — |
@@ -125,7 +125,7 @@ WEBHOOK_SECRET=dummy MCP_TOKEN=dummy NOTIFY_TOKEN=dummy \
 
 ---
 
-## 7. Formal Proof & Safety Audit Summary (`v1.0.0-rc.1`)
+## 7. Formal Proof & Safety Audit Summary (`v0.10.0`)
 
 | Verification Layer | Scope | Result |
 | :--- | :--- | :--- |

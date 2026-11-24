@@ -1,16 +1,15 @@
 # Security Policy
 
-This document describes supported release lines, how to privately report security vulnerabilities in `trusted-ts` (`tts`, `tts-box`, and `tts-kernel`), platform requirements for security enforcement, and the trust boundaries of the `1.0` security model.
+This document describes supported release lines, how to privately report security vulnerabilities in `trusted-ts` (`tts`, `tts-box`, and `tts-kernel`), platform requirements for security enforcement, and the trust boundaries of the `trusted-ts` security model.
 
-For the full defense-in-depth architecture, `unsafe` audit inventory, and formal proof mapping, see [docs/security-model.md](docs/security-model.md). For `1.x` compatibility guarantees, see [docs/stability.md](docs/stability.md).
+For the full defense-in-depth architecture, `unsafe` audit inventory, and formal proof mapping, see [docs/security-model.md](docs/security-model.md).
 
 ## Supported Versions
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `1.0.x` / `1.0.0-rc.1` | Yes | Active `1.0` contract line (Engine Contract v9 / Box Contract v12). Receives all security fixes. |
-| `0.9.x` | Security fixes until `1.0.0` GA | Final pre-`1.0` checkpoint; reaches end-of-life upon `1.0.0` General Availability. |
-| `< 0.9.0` (`0.1.0`–`0.8.0`) | No | Pre-release development checkpoints; end-of-life at `1.0.0` GA. Upgrade to `1.0.0-rc.1` / `1.0.x`. |
+| `0.10.x` | Yes | Current pre-1.0 release line (Slice 10: Engine Contract v9 / Box Contract v12). Receives all security fixes. |
+| `< 0.10.0` (`0.1.0`–`0.9.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.10.x`. |
 
 ## Reporting a Vulnerability
 

@@ -2,21 +2,20 @@
 
 All notable changes to `trusted-ts` (`tts`, `tts-box`, and `tts-kernel`) are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `1.0.0` this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) under the `1.0` contract freeze documented in [docs/stability.md](docs/stability.md).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
-## [1.0.0-rc.1] - 2026-11-24
+## [0.10.0] - 2026-11-24
 
-**Slice 10 — Engine Contract v9 (`1.0` Freeze) & Box Contract v12**
+**Slice 10 — Engine Contract v9 & Box Contract v12 (Pre-1.0)**
 
 ### Added
 
-- **Dual open-source licensing (`MIT OR Apache-2.0`)**: Added `LICENSE-MIT` and `LICENSE-APACHE`, declared `license = "MIT OR Apache-2.0"` across workspace crates, and bumped `tts` and `tts-kernel` to `1.0.0-rc.1`.
-- **Engine Contract v9 (`1.0` compatibility freeze)**: Added Section 11 formalizing `1.x` backward compatibility across the `tts run` line protocol, strict TypeScript subset and Node 24 parity, 41-opcode VM ceiling (within the 45-opcode verification bound), `tts sim` / `tts prove` semantics, and CLI exit conventions.
-- **CLI `--help` / `-h` support**: Added human-readable subcommand summaries on standard output (`exit 0`) for both `tts` and `tts-box` while preserving exact 40-character commit hash output on `--version` (`#38`).
+- **Dual open-source licensing (`MIT OR Apache-2.0`)**: Added `LICENSE-MIT` and `LICENSE-APACHE`, declared `license = "MIT OR Apache-2.0"` across workspace crates, and bumped `tts` and `tts-kernel` to `0.10.0`.
+- **CLI `--help` / `-h` support (Engine Contract v9 & Box Contract v12)**: Added human-readable subcommand summaries on standard output (`exit 0`) for both `tts` and `tts-box` while preserving exact 40-character commit hash output on `--version` (`#38`).
 - **Project scaffolder (`tts-box init`)**: Added `tts-box init <dir> [--template=basic|webhook|mcp]` (Box Contract v12 §3.7) generating ready-to-run `actor.ts`, `manifest.json`, and `README.md` templates that pass `tts check`, `tts sim`, and `tts prove` out of the box (`#38`).
 - **Admin observability listener (`listen[].mode: "admin"`)**: Added read-only HTTP/1.1 `keep-alive` operational endpoints `GET /healthz` (JSON actor/box/workflow/WAL/uptime summary) and `GET /metrics` (Prometheus `0.0.4` text exposition of 9 `# TYPE`-typed `tts_box_*` counters and gauges) with optional constant-time `bearer` or `hmac-sha256` edge `auth` (Box Contract v12 §7.3, `#38`).
 - **Expanded Kani & Lean 4 formal proofs**: Added 4 Kani bounded model-checking harnesses in `crates/tts-kernel/src/kani_proofs.rs` (`12/12` total across `tts-kernel`) covering `Map` insertion order/prototype keys/resize, `Array` push bounds, and multi-chunk `Object` consistency, plus Lean 4 Theorem 5 (`cps_frame_isolation_sound` in `lean/TtsProofs/Verify.lean`, `0 sorryAx`) proving lowered `async` CPS continuation frame isolation and rollback (`#39`).
-- **Live red-team gauntlet, 1,000-actor soak suite & RC documentation**: Added `tests/v1_rc1_ux_observability.rs`, `tests/v1_redteam_and_soak.rs`, reproducible `v1.0.0-rc.1` benchmarks (`docs/benchmarks-v1.0.0-rc1.md`), `SECURITY.md`, `docs/stability.md`, `docs/security-model.md`, and `docs/hands-on-rc-testing.md` (`#39`).
+- **Live red-team gauntlet, 1,000-actor soak suite & Slice 10 documentation**: Added `tests/slice10_ux_observability.rs`, `tests/slice10_redteam_and_soak.rs`, reproducible `v0.10.0` benchmarks (`docs/benchmarks-v0.10.0.md`), `SECURITY.md`, `docs/security-model.md`, and `docs/hands-on-testing.md` (`#39`, `#40`).
 
 ### Changed
 

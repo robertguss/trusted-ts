@@ -87,7 +87,7 @@ Milestone 0 fixes the defects uncovered in the audit, splits out the pure memory
 
 ---
 
-## 5. Milestone 3 (Slice 4): Zero-Trust Supply Chain, Brokered HTTP & v1.0 MCP Ship (Horizon 1 Part B)
+## 5. Milestone 3 (Slice 4): Zero-Trust Supply Chain, Brokered HTTP & v0.4.0 MCP Ship (Horizon 1 Part B)
 
 *Requires Contract PR first: Box Contract v5 in `trusted-ts-checks`.*
 
@@ -103,7 +103,7 @@ Milestone 0 fixes the defects uncovered in the audit, splits out the pure memory
 - Replace boolean `"net"` with Landlock TCP port lists, add `-p TasksMax=64` and `-p CPUWeight=...` in `group.rs`, and refuse write grants covering workspace roots, `$HOME`, `.git`, or agent/CI configs (`CLAUDE.md`, `.github`).
 - Build the host-mediated HTTPS capability in `tts-box` that restricts requests to manifest-approved origins, blocks private/loopback/IMDS IPs post-DNS, and injects secret headers at the host edge so neither `.ts` actors nor npm boxes ever hold raw API keys.
 
-### PR 3.4 — `tts-box mcp` Mode & Live Shai-Hulud Red-Team Suite (Ship v1.0)
+### PR 3.4 — `tts-box mcp` Mode & Live Shai-Hulud Red-Team Suite (Ship v0.4.0)
 - Add `tts-box mcp <manifest>` (~150 lines) exposing strict processes over stdio as MCP tools with JSON Schemas auto-derived from Slice 3 `Msg` types.
 - Add an automated CI red-team suite planting a simulated Shai-Hulud payload inside a boxed dependency and proving install-script execution, `~/.npmrc`/`~/.ssh`/`env` reads, IMDS `169.254.169.254` probes, localhost scans, malformed return payloads, and unauthorized domain exfiltration all fail while honest neighbours stay <=5 ms p99.
 

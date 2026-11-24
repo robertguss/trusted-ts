@@ -1,6 +1,6 @@
-# 15-Minute Hands-On `v1.0.0-rc.1` Evaluation Playbook
+# 15-Minute Hands-On v0.10.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v1.0.0-rc.1` capability in **15 minutes** on a Linux host before promoting `v1.0.0-rc.1` to `v1.0.0` General Availability.
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.10.0` (Slice 10, pre-1.0) capability in **15 minutes** on a Linux host.
 
 ## Prerequisites (1 min)
 
@@ -18,7 +18,7 @@ cargo build --release --locked
 Verify CLI `--help` (`exit 0`), 40-char SHA `--version`, host `Landlock` status, and zero-config project scaffolding (`tts-box init`) through `tts check`, `tts sim`, and `tts prove`:
 
 ```sh
-rm -rf /tmp/rc1-demo /tmp/rc1-cert.md /tmp/rc1-lab /tmp/rc1-state.db*
+rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-lab /tmp/tts-state.db*
 
 target/release/tts --help
 target/release/tts --version
@@ -26,16 +26,16 @@ target/release/tts-box --help
 target/release/tts-box status
 
 # Scaffold an async HMAC-authenticated webhook + admin observability project
-target/release/tts-box init /tmp/rc1-demo --template=webhook
+target/release/tts-box init /tmp/tts-demo --template=webhook
 
 # Type-check, fuzz 20 deterministic simulation seeds, and discharge Z3 proofs + certificate
-target/release/tts check /tmp/rc1-demo/actor.ts
-target/release/tts sim --seeds=1..20 /tmp/rc1-demo/manifest.json
-target/release/tts prove --cert=/tmp/rc1-cert.md /tmp/rc1-demo/manifest.json
-head -n 20 /tmp/rc1-cert.md
+target/release/tts check /tmp/tts-demo/actor.ts
+target/release/tts sim --seeds=1..20 /tmp/tts-demo/manifest.json
+target/release/tts prove --cert=/tmp/tts-cert.md /tmp/tts-demo/manifest.json
+head -n 20 /tmp/tts-cert.md
 ```
 
-**Expected**: `tts sim: PASS (20 seeds, 500 turns, …)`, `tts prove: VERIFIED (1 actors, 3 obligations proved …)`, and `/tmp/rc1-cert.md` records SHA-256 source/manifest digests and obligation verdicts.
+**Expected**: `tts sim: PASS (20 seeds, 500 turns, …)`, `tts prove: VERIFIED (1 actors, 3 obligations proved …)`, and `/tmp/tts-cert.md` records SHA-256 source/manifest digests and obligation verdicts.
 
 ---
 
@@ -44,10 +44,10 @@ head -n 20 /tmp/rc1-cert.md
 Plant a real state-invariant bug and a real `__label` secret taint leak, and watch `tts prove` catch both (`exit 1`) with concrete counterexamples and `<file>:<line>:<col>` spans:
 
 ```sh
-mkdir -p /tmp/rc1-lab
+mkdir -p /tmp/tts-lab
 
 # 2a. Broken invariant: withdrawal forgets `msg.amount <= state.balance`
-cat > /tmp/rc1-lab/broken_invariant.ts <<'EOF'
+cat > /tmp/tts-lab/broken_invariant.ts <<'EOF'
 interface State { balance: number }
 interface Msg { op: "withdraw"; amount: number }
 export const start: State = { balance: 100 };
@@ -63,14 +63,14 @@ export function handle(state: State, msg: Msg): [State, number] {
 }
 EOF
 
-target/release/tts prove /tmp/rc1-lab/broken_invariant.ts ; echo "exit=$?"
+target/release/tts prove /tmp/tts-lab/broken_invariant.ts ; echo "exit=$?"
 ```
 
-**Expected (`exit=1`)**: `FALSIFIED obligation inductive_invariant` at `/tmp/rc1-lab/broken_invariant.ts:5:10` with a VM-confirmed counterexample (e.g., `state: {"balance":1}`, `msg: {"op":"withdraw","amount":2}`, `vm confirm: {"id":2,"error":"invariant_violated"}`).
+**Expected (`exit=1`)**: `FALSIFIED obligation inductive_invariant` at `/tmp/tts-lab/broken_invariant.ts:5:10` with a VM-confirmed counterexample (e.g., `state: {"balance":1}`, `msg: {"op":"withdraw","amount":2}`, `vm confirm: {"id":2,"error":"invariant_violated"}`).
 
 ```sh
 # 2b. Crossing taint leak: unredacted `__label: "secret"` reaches caller reply
-cat > /tmp/rc1-lab/broken_taint.ts <<'EOF'
+cat > /tmp/tts-lab/broken_taint.ts <<'EOF'
 type SecretToken = string & { readonly __label?: "secret" };
 interface State { calls: number }
 interface Msg { token: SecretToken; user: string }
@@ -80,10 +80,10 @@ export function handle(state: State, msg: Msg): [State, string] {
 }
 EOF
 
-target/release/tts prove /tmp/rc1-lab/broken_taint.ts ; echo "exit=$?"
+target/release/tts prove /tmp/tts-lab/broken_taint.ts ; echo "exit=$?"
 ```
 
-**Expected (`exit=1`)**: `TAINT VIOLATION on broken_taint at /tmp/rc1-lab/broken_taint.ts:6:10: label "secret" reaches unapproved crossing sink reply`.
+**Expected (`exit=1`)**: `TAINT VIOLATION on broken_taint at /tmp/tts-lab/broken_taint.ts:6:10: label "secret" reaches unapproved crossing sink reply`.
 
 ---
 
@@ -92,24 +92,24 @@ target/release/tts prove /tmp/rc1-lab/broken_taint.ts ; echo "exit=$?"
 Resolve a package under the install lock (`tts-box add`), validate clean offline lockfile auditing, verify that a simulated `MAL-*` OSV advisory blocks deployment (`exit 1`), and build the locked box (`tts-box install`):
 
 ```sh
-mkdir -p /tmp/rc1-lab/fmt-src
-cp examples/webhook-relay/boxes/formatter/box/formatter-1.0.0.tgz /tmp/rc1-lab/fmt-src/
+mkdir -p /tmp/tts-lab/fmt-src
+cp examples/webhook-relay/boxes/formatter/box/formatter-1.0.0.tgz /tmp/tts-lab/fmt-src/
 
 # Stamp package.json, package-lock.json, and adapter.mjs inside the install lock
-STAMP=$(target/release/tts-box add /tmp/rc1-lab/fmt-src file:formatter-1.0.0.tgz \
+STAMP=$(target/release/tts-box add /tmp/tts-lab/fmt-src file:formatter-1.0.0.tgz \
   --adapter=examples/webhook-relay/boxes/formatter/box/adapter.mjs)
 echo "Box stamp: $STAMP"
 
 # Structural + SHA-512 integrity audit (clean -> exit 0)
-target/release/tts-box audit --offline /tmp/rc1-lab/fmt-src
+target/release/tts-box audit --offline /tmp/tts-lab/fmt-src
 
 # Simulate an OSV malicious-package advisory (blocked -> exit 1)
 printf '%s\n' '{"results":[{"vulns":[{"id":"MAL-2026-9999","summary":"Simulated credential exfiltrator"}]}]}' \
-  > /tmp/rc1-lab/mal-osv.json
-target/release/tts-box audit /tmp/rc1-lab/fmt-src --osv-file=/tmp/rc1-lab/mal-osv.json ; echo "exit=$?"
+  > /tmp/tts-lab/mal-osv.json
+target/release/tts-box audit /tmp/tts-lab/fmt-src --osv-file=/tmp/tts-lab/mal-osv.json ; echo "exit=$?"
 
 # Install into a Landlock/seccomp-ready box folder (--ignore-scripts enforced)
-target/release/tts-box install /tmp/rc1-lab/fmt-src /tmp/rc1-lab/fmt-installed
+target/release/tts-box install /tmp/tts-lab/fmt-src /tmp/tts-lab/fmt-installed
 ```
 
 ---
@@ -119,21 +119,21 @@ target/release/tts-box install /tmp/rc1-lab/fmt-src /tmp/rc1-lab/fmt-installed
 Wire the installed `formatter` box, a local downstream webhook receiver (`127.0.0.1:8791`), and a read-only `"mode": "admin"` listener (`127.0.0.1:8790`) onto `examples/webhook-relay`, then exercise `/healthz`, HMAC webhooks (`401` vs `200`), Streamable HTTP MCP (`2025-03-26`), and `/metrics`:
 
 ```sh
-cp -r examples/webhook-relay /tmp/rc1-lab/relay
-jq --arg folder "/tmp/rc1-lab/fmt-installed" --arg lock "$STAMP" \
+cp -r examples/webhook-relay /tmp/tts-lab/relay
+jq --arg folder "/tmp/tts-lab/fmt-installed" --arg lock "$STAMP" \
   '.boxes[0].folder = $folder
    | .boxes[0].lockfile = $lock
    | .http[0].origin = "http://127.0.0.1:8791"
    | .http[0].allowPrivate = true
    | .listen += [{"name":"admin","bind":"127.0.0.1:8790","mode":"admin"}]' \
-  /tmp/rc1-lab/relay/manifest.json > /tmp/rc1-lab/relay/manifest.rc1.json
+  /tmp/tts-lab/relay/manifest.json > /tmp/tts-lab/relay/manifest.local.json
 
 # Start local mock downstream alert sink + durable tts-box serve
 node -e 'require("node:http").createServer((_,res)=>{res.writeHead(200,{"Content-Type":"application/json"});res.end("{\"accepted\":true,\"deliveryId\":\"d-1\"}")}).listen(8791,"127.0.0.1")' &
 MOCK_PID=$!
 
-WEBHOOK_SECRET="rc1-webhook-secret" MCP_TOKEN="rc1-mcp-token" NOTIFY_TOKEN="rc1-notify-token" \
-  target/release/tts-box serve --db=/tmp/rc1-state.db /tmp/rc1-lab/relay/manifest.rc1.json &
+WEBHOOK_SECRET="demo-webhook-secret" MCP_TOKEN="demo-mcp-token" NOTIFY_TOKEN="demo-notify-token" \
+  target/release/tts-box serve --db=/tmp/tts-state.db /tmp/tts-lab/relay/manifest.local.json &
 SRV_PID=$!
 sleep 0.5
 
@@ -142,28 +142,28 @@ curl -fsS http://127.0.0.1:8790/healthz && echo ""
 
 # 4b. Unsigned webhook rejected at host edge (401) vs HMAC-SHA256 webhook accepted (200)
 curl -s -o /dev/null -w "unsigned HTTP %{http_code}\n" -X POST http://127.0.0.1:8788/webhook \
-  -H "Content-Type: application/json" -d '{"event":"deploy","title":"rc1","labels":["p0"]}'
+  -H "Content-Type: application/json" -d '{"event":"deploy","title":"demo","labels":["p0"]}'
 
-BODY='{"event":"deploy","title":"v1.0.0-rc.1","labels":["security","p0"],"internalPayload":"tok_live_abc123"}'
+BODY='{"event":"deploy","title":"v0.10.0","labels":["security","p0"],"internalPayload":"tok_live_abc123"}'
 SIG=$(node -e 'const c=require("node:crypto");process.stdout.write(c.createHmac("sha256",process.argv[1]).update(process.argv[2]).digest("hex"))' \
-  "rc1-webhook-secret" "$BODY")
+  "demo-webhook-secret" "$BODY")
 curl -fsS -X POST http://127.0.0.1:8788/webhook \
   -H "Content-Type: application/json" \
   -H "X-Hub-Signature-256: sha256=$SIG" \
   -d "$BODY" && echo ""
 
 # 4c. Streamable HTTP MCP 2025-03-26: initialize -> tools/list -> tools/call
-curl -fsS -D /tmp/rc1-lab/mcp.hdr -X POST http://127.0.0.1:8789/mcp \
-  -H "Authorization: Bearer rc1-mcp-token" -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"rc-eval","version":"1.0.0"}}}' && echo ""
-SID=$(awk 'tolower($1)=="mcp-session-id:" {gsub(/\r/,"",$2); print $2}' /tmp/rc1-lab/mcp.hdr)
+curl -fsS -D /tmp/tts-lab/mcp.hdr -X POST http://127.0.0.1:8789/mcp \
+  -H "Authorization: Bearer demo-mcp-token" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"tts-eval","version":"0.10.0"}}}' && echo ""
+SID=$(awk 'tolower($1)=="mcp-session-id:" {gsub(/\r/,"",$2); print $2}' /tmp/tts-lab/mcp.hdr)
 
 curl -fsS -X POST http://127.0.0.1:8789/mcp \
-  -H "Authorization: Bearer rc1-mcp-token" -H "Mcp-Session-Id: $SID" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer demo-mcp-token" -H "Mcp-Session-Id: $SID" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' && echo ""
 
 curl -fsS -X POST http://127.0.0.1:8789/mcp \
-  -H "Authorization: Bearer rc1-mcp-token" -H "Mcp-Session-Id: $SID" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer demo-mcp-token" -H "Mcp-Session-Id: $SID" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"relay","arguments":{"op":"history"}}}' && echo ""
 
 # 4d. Prometheus telemetry (all 9 tts_box_* counters and gauges)
@@ -199,9 +199,9 @@ Hard-kill the running daemon (`kill -9`), verify zero-loss SQLite WAL state reco
 # Abrupt power-loss simulation (SIGKILL)
 kill -9 "$SRV_PID" && wait "$SRV_PID" 2>/dev/null || true
 
-# Restart against the same --db=/tmp/rc1-state.db and verify walTurns=4 recovered
-WEBHOOK_SECRET="rc1-webhook-secret" MCP_TOKEN="rc1-mcp-token" NOTIFY_TOKEN="rc1-notify-token" \
-  target/release/tts-box serve --db=/tmp/rc1-state.db /tmp/rc1-lab/relay/manifest.rc1.json &
+# Restart against the same --db=/tmp/tts-state.db and verify walTurns=4 recovered
+WEBHOOK_SECRET="demo-webhook-secret" MCP_TOKEN="demo-mcp-token" NOTIFY_TOKEN="demo-notify-token" \
+  target/release/tts-box serve --db=/tmp/tts-state.db /tmp/tts-lab/relay/manifest.local.json &
 SRV_PID=$!
 sleep 0.5
 curl -fsS http://127.0.0.1:8790/healthz && echo ""
@@ -211,23 +211,23 @@ kill -TERM "$SRV_PID" && wait "$SRV_PID"
 kill "$MOCK_PID" 2>/dev/null || true
 
 # Offline WAL inspection, snapshot compaction, and zero-box/zero-network state replay
-target/release/tts-box wal status /tmp/rc1-state.db
+target/release/tts-box wal status /tmp/tts-state.db
 WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
-  target/release/tts-box wal compact /tmp/rc1-lab/relay/manifest.rc1.json /tmp/rc1-state.db
+  target/release/tts-box wal compact /tmp/tts-lab/relay/manifest.local.json /tmp/tts-state.db
 WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
-  target/release/tts-box replay /tmp/rc1-lab/relay/manifest.rc1.json /tmp/rc1-state.db
+  target/release/tts-box replay /tmp/tts-lab/relay/manifest.local.json /tmp/tts-state.db
 
 # Clean scratch files
-rm -rf /tmp/rc1-demo /tmp/rc1-cert.md /tmp/rc1-lab /tmp/rc1-state.db*
+rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-lab /tmp/tts-state.db*
 ```
 
 **Expected**: `wal compact` prunes superseded turns (`retainedSnapshots: 1`, `retainedTurns: 0`) and `replay` prints the exact post-crash state (`"totalRelayed":1`, `"priorityTotal":2`, `"redactedPayload":"redacted:15c"`).
 
 ---
 
-## `v1.0.0` Go / No-Go Sign-Off Checklist
+## `v0.10.0` Hands-On Verification Checklist
 
-Promote `v1.0.0-rc.1` to `v1.0.0` GA only when every item below is checked:
+Verify that every item below passes for `v0.10.0` (Slice 10):
 
 - [ ] **CLI & Scaffolding**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box status` (`landlock >= 6`), and `tts-box init` (`basic`, `webhook`, `mcp`) pass `tts check` + `tts sim` + `tts prove`.
 - [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)` and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics.
