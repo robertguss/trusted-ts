@@ -8,7 +8,8 @@ use std::time::Instant;
 use super::super::http::HttpResult;
 use super::super::json::{Json, Kind, clipped, quoted};
 use super::super::listen::{
-    self, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json, mcp_tool_result_json,
+    self, AdminRoute, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json,
+    mcp_tool_result_json,
 };
 use super::super::peer::{Lines, read};
 use super::super::router::{ActorId, ActorState, FrameId, Origin};
@@ -392,6 +393,7 @@ impl Host {
     }
 
     fn dispatch_mcp_http(&mut self, call: InboundMcpCall) {
+        self.mcp_calls_total += 1;
         let Some(actor_id) = self.router.lookup_static(&call.tool_name) else {
             let body = mcp_error_json(&call.rpc_id, -32602, "Unknown tool");
             return self
@@ -418,6 +420,50 @@ impl Host {
         );
         let envelope = format!(r#"{{"from":"caller","msg":{}}}"#, call.arguments_raw);
         self.deliver(frame, &envelope);
+    }
+
+    fn dispatch_admin(&mut self, conn_id: u64, route: AdminRoute) {
+        let (live_actors, ended_actors) = self.router.actor_counts();
+        let pending_workflows = self.router.pending_workflows();
+        let (wal_turns, wal_snapshots) = self.wal.as_ref().map_or((0, 0), |w| w.counts());
+        match route {
+            AdminRoute::Healthz => {
+                let live_boxes = self.boxes.iter().filter(|b| b.alive).count();
+                let uptime = self.started_at.elapsed().as_secs();
+                let body = format!(
+                    r#"{{"ok":true,"liveActors":{live_actors},"endedActors":{ended_actors},"boxes":{live_boxes},"pendingWorkflows":{pending_workflows},"walTurns":{wal_turns},"uptimeSeconds":{uptime}}}"#
+                );
+                self.listen
+                    .respond_admin(conn_id, "application/json", body.as_bytes());
+            }
+            AdminRoute::Metrics => {
+                let (http_reqs, http_auth_fails) = self.listen.request_counters();
+                let body = format!(
+                    "# TYPE tts_box_http_requests_total counter\n\
+                     tts_box_http_requests_total {http_reqs}\n\
+                     # TYPE tts_box_http_auth_failures_total counter\n\
+                     tts_box_http_auth_failures_total {http_auth_fails}\n\
+                     # TYPE tts_box_mcp_calls_total counter\n\
+                     tts_box_mcp_calls_total {mcp_calls}\n\
+                     # TYPE tts_box_actors_live gauge\n\
+                     tts_box_actors_live {live_actors}\n\
+                     # TYPE tts_box_actors_ended gauge\n\
+                     tts_box_actors_ended {ended_actors}\n\
+                     # TYPE tts_box_box_restarts_total counter\n\
+                     tts_box_box_restarts_total {box_restarts}\n\
+                     # TYPE tts_box_pending_workflows gauge\n\
+                     tts_box_pending_workflows {pending_workflows}\n\
+                     # TYPE tts_box_wal_turns gauge\n\
+                     tts_box_wal_turns {wal_turns}\n\
+                     # TYPE tts_box_wal_snapshots gauge\n\
+                     tts_box_wal_snapshots {wal_snapshots}\n",
+                    mcp_calls = self.mcp_calls_total,
+                    box_restarts = self.box_restarts_total,
+                );
+                self.listen
+                    .respond_admin(conn_id, "text/plain; version=0.0.4", body.as_bytes());
+            }
+        }
     }
 
     fn dispatch_caller(&mut self, caller: u64, to: &str, msg_raw: &str) {
@@ -508,6 +554,7 @@ impl Host {
                 ));
             }
             "tools/call" => {
+                self.mcp_calls_total += 1;
                 let Some(params) = json
                     .get("params")
                     .filter(|p| matches!(p.kind, Kind::Object(_)))
@@ -641,13 +688,18 @@ impl Host {
             } else {
                 wait
             };
+            // SAFETY: `fds` is a valid mutable slice of `pollfd` structs for the duration of `poll`.
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
             self.check_stop(&mut drain_until);
             let ready = |index: usize| fds[index].revents != 0;
             if ready(HTTP_WAKE) {
                 while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}
-                let completed: Vec<(u64, HttpResult)> =
-                    self.http_done.lock().unwrap().drain(..).collect();
+                let completed: Vec<(u64, HttpResult)> = self
+                    .http_done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain(..)
+                    .collect();
                 for (call_id, result) in completed {
                     self.http_answered(call_id, result);
                 }
@@ -694,6 +746,7 @@ impl Host {
                 match ev {
                     InboundEvent::Http(req) => self.dispatch_listen(req),
                     InboundEvent::McpCall(call) => self.dispatch_mcp_http(call),
+                    InboundEvent::Admin { conn_id, route } => self.dispatch_admin(conn_id, route),
                 }
             }
             if ready(ENGINE) {

@@ -165,6 +165,9 @@ pub(super) struct Host {
     pub(super) chains: HashMap<u64, EngineOp>,
     pub(super) conform: Option<ConformLog>,
     pub(super) durability_conform: Option<DurabilityConformLog>,
+    pub(super) started_at: Instant,
+    pub(super) mcp_calls_total: u64,
+    pub(super) box_restarts_total: u64,
     pub(super) next: u64,
 }
 

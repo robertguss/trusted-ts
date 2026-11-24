@@ -530,7 +530,15 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                     .ok_or("listen missing to")?
                     .to_string(),
                 "mcp" if l.get("to").is_none() => String::new(),
-                _ => return Err("invalid listen mode or mcp to".to_string()),
+                "admin"
+                    if l.get("to").is_none()
+                        && l.get("parse").is_none()
+                        && l.get("path").is_none()
+                        && l.get("allowedOrigins").is_none() =>
+                {
+                    String::new()
+                }
+                _ => return Err("invalid listen mode or listener field".to_string()),
             };
             listen.push(ListenGrantSpec { name, bind, to });
         }

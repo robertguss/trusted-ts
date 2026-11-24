@@ -69,9 +69,24 @@ fn check(files: &[OsString]) -> bool {
     typed && refused == 0
 }
 
+const HELP: &str = "\
+usage: tts <command> [flags] [args]
+
+Commands:
+  tts run [--flag=value]... <file.ts>...       Run strict TypeScript actors over JSON lines
+  tts check <file.ts>...                       Type-check and validate strict TypeScript files
+  tts sim [flags] <file.ts | manifest.json>    Run deterministic simulation and fault schedules
+  tts prove [flags] <file.ts | manifest.json>  Verify state/loop invariants and taint flows in Z3
+  tts --help | -h                              Print this subcommand help summary
+  tts --version                                Print the 40-character build commit hash";
+
 fn main() {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let status = match arguments.first().and_then(|command| command.to_str()) {
+        Some("--help" | "-h") if arguments.len() == 1 => {
+            println!("{HELP}");
+            0
+        }
         Some("--version") => {
             println!("{}", env!("TTS_COMMIT"));
             0
@@ -86,7 +101,7 @@ fn main() {
         Some("prove") => prove::cli(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts --version"
+                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts --help | tts --version"
             );
             2
         }

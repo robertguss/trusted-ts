@@ -8,6 +8,7 @@ use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio, id};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::super::group;
 use super::super::http;
@@ -396,7 +397,7 @@ pub(super) fn start_with_mode(
         StartMode::Line => Mode::Line,
         StartMode::Serve => Mode::Serve,
         StartMode::Mcp => Mode::Mcp {
-            tools_json: tools_json.unwrap(),
+            tools_json: tools_json.expect("invariant: MCP mode builds tools_json"),
             calls: HashMap::new(),
             next_caller: 1,
         },
@@ -443,6 +444,9 @@ pub(super) fn start_with_mode(
         chains: HashMap::new(),
         conform: ConformLog::from_env(),
         durability_conform,
+        started_at: Instant::now(),
+        mcp_calls_total: 0,
+        box_restarts_total: 0,
         next: 1,
     };
     host.redrive_pending(pending);

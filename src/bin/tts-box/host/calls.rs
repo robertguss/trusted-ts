@@ -266,6 +266,7 @@ impl Host {
                     held.output = Some(output);
                     held.error = Some(error);
                     held.alive = true;
+                    self.box_restarts_total += 1;
                     if let Some(log) = self.conform.as_mut() {
                         log.write(r#"{"instance":"Host","key":"restart"}"#);
                     }

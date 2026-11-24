@@ -84,6 +84,13 @@ pub struct Pool {
     pub reply_labels: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenMode {
+    Http,
+    Mcp,
+    Admin,
+}
+
 pub(crate) enum ListenTarget {
     Http {
         to: usize,
@@ -93,6 +100,7 @@ pub(crate) enum ListenTarget {
         path: String,
         allowed_origins: Vec<String>,
     },
+    Admin,
 }
 
 pub struct Listener {
@@ -823,58 +831,79 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 .parse()
                 .map_err(|_| format!("listen {name}: invalid bind address {bind_raw:?}"))?;
             let mode = match found.get("mode") {
-                None => "http",
+                None => ListenMode::Http,
                 Some(v) => match v.text() {
-                    Some("http") => "http",
-                    Some("mcp") => "mcp",
-                    _ => return Err(format!("listen {name}: mode must be \"http\" or \"mcp\"")),
+                    Some("http") => ListenMode::Http,
+                    Some("mcp") => ListenMode::Mcp,
+                    Some("admin") => ListenMode::Admin,
+                    _ => {
+                        return Err(format!(
+                            "listen {name}: mode must be \"http\", \"mcp\" or \"admin\""
+                        ));
+                    }
                 },
             };
-            let target = if mode == "http" {
-                if found.get("path").is_some() || found.get("allowedOrigins").is_some() {
-                    return Err(format!(
-                        "listen {name}: path and allowedOrigins are refused in \"http\" mode"
-                    ));
+            let target = match mode {
+                ListenMode::Http => {
+                    if found.get("path").is_some() || found.get("allowedOrigins").is_some() {
+                        return Err(format!(
+                            "listen {name}: path and allowedOrigins are refused in \"http\" mode"
+                        ));
+                    }
+                    let to_val = found
+                        .get("to")
+                        .ok_or_else(|| format!("listen {name} has no to"))?;
+                    let to_name = text(to_val, "a listen entry's to")?;
+                    let to = processes
+                        .iter()
+                        .position(|p| p.name == to_name)
+                        .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
+                    let parse = parse_listen_mode(found.get("parse"), &name)?;
+                    ListenTarget::Http { to, parse }
                 }
-                let to_val = found
-                    .get("to")
-                    .ok_or_else(|| format!("listen {name} has no to"))?;
-                let to_name = text(to_val, "a listen entry's to")?;
-                let to = processes
-                    .iter()
-                    .position(|p| p.name == to_name)
-                    .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
-                let parse = parse_listen_mode(found.get("parse"), &name)?;
-                ListenTarget::Http { to, parse }
-            } else {
-                if found.get("to").is_some() || found.get("parse").is_some() {
-                    return Err(format!(
-                        "listen {name}: to and parse are refused in \"mcp\" mode"
-                    ));
-                }
-                let path = match found.get("path") {
-                    None => "/mcp".to_string(),
-                    Some(v) => text(v, &format!("listen {name} path"))?,
-                };
-                if !path.starts_with('/')
-                    || path
-                        .bytes()
-                        .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
-                    || path.chars().any(char::is_whitespace)
-                {
-                    return Err(format!("listen {name}: invalid mcp path {path:?}"));
-                }
-                let mut allowed_origins = Vec::new();
-                if let Some(origins_val) = found.get("allowedOrigins") {
-                    for orig in texts(origins_val, &format!("listen {name} allowedOrigins"))? {
-                        parse_origin_url(&orig, true)
-                            .map_err(|reason| format!("listen {name} allowedOrigins: {reason}"))?;
-                        allowed_origins.push(orig);
+                ListenMode::Mcp => {
+                    if found.get("to").is_some() || found.get("parse").is_some() {
+                        return Err(format!(
+                            "listen {name}: to and parse are refused in \"mcp\" mode"
+                        ));
+                    }
+                    let path = match found.get("path") {
+                        None => "/mcp".to_string(),
+                        Some(v) => text(v, &format!("listen {name} path"))?,
+                    };
+                    if !path.starts_with('/')
+                        || path
+                            .bytes()
+                            .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
+                        || path.chars().any(char::is_whitespace)
+                    {
+                        return Err(format!("listen {name}: invalid mcp path {path:?}"));
+                    }
+                    let mut allowed_origins = Vec::new();
+                    if let Some(origins_val) = found.get("allowedOrigins") {
+                        for orig in texts(origins_val, &format!("listen {name} allowedOrigins"))? {
+                            parse_origin_url(&orig, true).map_err(|reason| {
+                                format!("listen {name} allowedOrigins: {reason}")
+                            })?;
+                            allowed_origins.push(orig);
+                        }
+                    }
+                    ListenTarget::Mcp {
+                        path,
+                        allowed_origins,
                     }
                 }
-                ListenTarget::Mcp {
-                    path,
-                    allowed_origins,
+                ListenMode::Admin => {
+                    if found.get("to").is_some()
+                        || found.get("parse").is_some()
+                        || found.get("path").is_some()
+                        || found.get("allowedOrigins").is_some()
+                    {
+                        return Err(format!(
+                            "listen {name}: to, parse, path and allowedOrigins are refused in \"admin\" mode"
+                        ));
+                    }
+                    ListenTarget::Admin
                 }
             };
             let auth = parse_listen_auth(found.get("auth"), &name)?;

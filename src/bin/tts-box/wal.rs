@@ -109,6 +109,18 @@ impl WalStore {
         id
     }
 
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        let turns: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))
+            .unwrap_or(0);
+        let snapshots: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
+            .unwrap_or(0);
+        (turns.max(0) as u64, snapshots.max(0) as u64)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_turn(
         &mut self,

@@ -325,6 +325,30 @@ impl Router {
         self.frames.len()
     }
 
+    pub(crate) fn actor_counts(&self) -> (usize, usize) {
+        let mut live = 0;
+        let mut ended = 0;
+        for actor in &self.actors {
+            if !actor.occupied {
+                continue;
+            }
+            match actor.state {
+                ActorState::Live => live += 1,
+                ActorState::Ended => ended += 1,
+                ActorState::Spawning { .. } | ActorState::Stopped => {}
+            }
+        }
+        (live, ended)
+    }
+
+    pub(crate) fn pending_workflows(&self) -> usize {
+        let mut seen = std::collections::HashSet::with_capacity(self.frames.len());
+        for frame in self.frames.values() {
+            seen.insert(frame.workflow_id);
+        }
+        seen.len()
+    }
+
     pub fn take_frame(&mut self, id: FrameId) -> Option<Frame> {
         let frame = self.frames.remove(&id)?;
         if matches!(frame.origin, Origin::Peer { .. }) && self.actors[frame.actor].open_peers > 0 {

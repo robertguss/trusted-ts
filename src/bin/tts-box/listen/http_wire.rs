@@ -649,6 +649,40 @@ impl super::ListenHub {
         }
     }
 
+    pub(crate) fn respond_admin(&mut self, conn_id: u64, content_type: &str, body: &[u8]) {
+        let Some((_, want_ka, leftover)) = self.take_waiting(conn_id) else {
+            return;
+        };
+        let ka = want_ka && !self.draining;
+        let bytes = build_http_response(200, &[("Content-Type", content_type)], body, ka, false);
+        self.start_response(
+            conn_id,
+            200,
+            bytes,
+            ka,
+            leftover,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+    }
+
+    fn fail_parse(&mut self, conn_id: u64, status: u16, now: std::time::Instant) {
+        if let Some(conn) = self.conns.get_mut(&conn_id)
+            && let super::ConnPhase::Reading { buf } = &conn.phase
+            && let Some((m, p)) = peek_request_line(buf)
+        {
+            conn.method = Some(m);
+            conn.path = Some(p);
+        }
+        self.start_response(
+            conn_id,
+            status,
+            plain_response(status, false),
+            false,
+            Vec::new(),
+            now + std::time::Duration::from_secs(1),
+        );
+    }
+
     pub(super) fn take_waiting(&mut self, conn_id: u64) -> Option<(bool, bool, Vec<u8>)> {
         let conn = self.conns.get_mut(&conn_id)?;
         match &mut conn.phase {
@@ -820,33 +854,11 @@ impl super::ListenHub {
                         return None;
                     }
                     ParseOutcome::BadRequest => {
-                        if let Some((m, p)) = peek_request_line(buf) {
-                            conn.method = Some(m);
-                            conn.path = Some(p);
-                        }
-                        self.start_response(
-                            conn_id,
-                            400,
-                            plain_response(400, false),
-                            false,
-                            Vec::new(),
-                            now + Duration::from_secs(1),
-                        );
+                        self.fail_parse(conn_id, 400, now);
                         return None;
                     }
                     ParseOutcome::TooLarge => {
-                        if let Some((m, p)) = peek_request_line(buf) {
-                            conn.method = Some(m);
-                            conn.path = Some(p);
-                        }
-                        self.start_response(
-                            conn_id,
-                            413,
-                            plain_response(413, false),
-                            false,
-                            Vec::new(),
-                            now + Duration::from_secs(1),
-                        );
+                        self.fail_parse(conn_id, 413, now);
                         return None;
                     }
                     ParseOutcome::Ready(r) => r,
@@ -856,10 +868,12 @@ impl super::ListenHub {
                 conn.deadline = now + self.deadline;
                 conn.method = Some(req.method.clone());
                 conn.path = Some(req.path.clone());
+                self.http_requests_total += 1;
                 let allow_ka =
                     req.keep_alive && conn.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
                 if let Some(auth) = &self.listeners[idx].auth {
                     if !auth.verify_request(&req.headers, req.body.as_bytes()) {
+                        self.http_auth_failures_total += 1;
                         let extra: Vec<(&str, &str)> =
                             auth.www_authenticate().into_iter().collect();
                         let wire =
@@ -906,12 +920,14 @@ impl super::ListenHub {
                                     &req.headers,
                                     &body_json,
                                 );
-                                self.conns.get_mut(&conn_id).unwrap().phase =
-                                    ConnPhase::WaitingActor {
-                                        is_head: req.method == "HEAD",
-                                        keep_alive: allow_ka,
-                                        leftover,
-                                    };
+                                self.conns
+                                    .get_mut(&conn_id)
+                                    .expect("invariant: active conn")
+                                    .phase = ConnPhase::WaitingActor {
+                                    is_head: req.method == "HEAD",
+                                    keep_alive: allow_ka,
+                                    leftover,
+                                };
                                 Some(InboundEvent::Http(InboundRequest {
                                     conn_id,
                                     to_process: to,
@@ -922,6 +938,58 @@ impl super::ListenHub {
                     }
                     ListenerKind::Mcp(_) => {
                         self.dispatch_mcp_request(conn_id, idx, &req, allow_ka, leftover, now)
+                    }
+                    ListenerKind::Admin => {
+                        let route_path = req.path.split('?').next().unwrap_or(&req.path);
+                        let route = match route_path {
+                            "/healthz" => super::AdminRoute::Healthz,
+                            "/metrics" => super::AdminRoute::Metrics,
+                            _ => {
+                                let wire = build_http_response(
+                                    404,
+                                    &[],
+                                    &[],
+                                    allow_ka,
+                                    req.method == "HEAD",
+                                );
+                                self.start_response(
+                                    conn_id,
+                                    404,
+                                    wire,
+                                    allow_ka,
+                                    leftover,
+                                    now + Duration::from_secs(1),
+                                );
+                                return None;
+                            }
+                        };
+                        if req.method != "GET" {
+                            let wire = build_http_response(
+                                405,
+                                &[("Allow", "GET")],
+                                &[],
+                                allow_ka,
+                                req.method == "HEAD",
+                            );
+                            self.start_response(
+                                conn_id,
+                                405,
+                                wire,
+                                allow_ka,
+                                leftover,
+                                now + Duration::from_secs(1),
+                            );
+                            return None;
+                        }
+                        self.conns
+                            .get_mut(&conn_id)
+                            .expect("invariant: active conn")
+                            .phase = ConnPhase::WaitingActor {
+                            is_head: false,
+                            keep_alive: allow_ka,
+                            leftover,
+                        };
+                        Some(InboundEvent::Admin { conn_id, route })
                     }
                 }
             }

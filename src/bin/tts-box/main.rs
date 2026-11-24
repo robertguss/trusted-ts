@@ -13,6 +13,8 @@ mod host;
 #[cfg(target_os = "linux")]
 mod http;
 #[cfg(target_os = "linux")]
+mod init;
+#[cfg(target_os = "linux")]
 mod install;
 #[cfg(target_os = "linux")]
 mod json;
@@ -41,9 +43,7 @@ mod wal;
 
 #[cfg(target_os = "linux")]
 use std::convert::Infallible;
-#[cfg(target_os = "linux")]
 use std::env;
-#[cfg(target_os = "linux")]
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::io::{Write, stderr};
@@ -56,8 +56,27 @@ use grant::Grant;
 #[cfg(target_os = "linux")]
 use install::Failed;
 
+const HELP: &str = "\
+usage: tts-box <command> [flags] [args]
+
+Commands:
+  tts-box init <dir> [--template=basic|webhook|mcp]  Scaffold a strict TypeScript project
+  tts-box add <source> <spec> [flags]                Resolve a npm package under the install lock
+  tts-box install <source> <folder>                  Build a locked box folder from a lockfile
+  tts-box audit <source> [flags]                     Audit lockfile packages against OSV advisories
+  tts-box host [--db=<file>] <manifest>              Run strict actors and boxes over JSON lines
+  tts-box serve [--db=<file>] <manifest>             Serve inbound HTTP/MCP/admin listeners
+  tts-box mcp [--db=<file>] <manifest>               Serve stdio JSON-RPC 2.0 MCP tools
+  tts-box replay <manifest> <db> [flags]             Reconstruct actor state offline from WAL
+  tts-box wal status <db>                            Inspect WAL turns, snapshots, and pending workflows
+  tts-box wal compact <manifest> <db> [flags]        Snapshot live actors and compact WAL
+  tts-box run <parent pid> <folder> [grants] -- ...  Enter Landlock + seccomp box sandbox
+  tts-box status                                     Report Landlock ABI and system read paths
+  tts-box --help | -h                                Print this subcommand help summary
+  tts-box --version                                  Print the 40-character build commit hash";
+
 #[cfg(target_os = "linux")]
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box host [--db=<file>] <manifest> | tts-box serve [--db=<file>] <manifest> | tts-box mcp [--db=<file>] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box status | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp] | tts-box host [--db=<file>] <manifest> | tts-box serve [--db=<file>] <manifest> | tts-box mcp [--db=<file>] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box status | tts-box --help | tts-box --version";
 
 #[cfg(target_os = "linux")]
 fn parse_host_args(args: &[OsString]) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
@@ -92,8 +111,21 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("tts-box requires Linux (Landlock + seccomp)");
-    exit(2);
+    let arguments: Vec<OsString> = env::args_os().skip(1).collect();
+    match arguments.first().and_then(|command| command.to_str()) {
+        Some("--help" | "-h") if arguments.len() == 1 => {
+            println!("{HELP}");
+            exit(0);
+        }
+        Some("--version") => {
+            println!("{}", env!("TTS_COMMIT"));
+            exit(0);
+        }
+        _ => {
+            eprintln!("tts-box requires Linux (Landlock + seccomp)");
+            exit(2);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -162,7 +194,7 @@ fn main() {
                 2
             }
             Err(Failed::Npm(error)) => {
-                stderr().write_all(&error).unwrap();
+                let _ = stderr().write_all(&error);
                 1
             }
         },
@@ -174,12 +206,26 @@ fn main() {
                     2
                 }
                 Err(Failed::Npm(error)) => {
-                    stderr().write_all(&error).unwrap();
+                    let _ = stderr().write_all(&error);
                     1
                 }
             }
         }
         Some("audit") => audit::cli(&arguments[1..], USAGE),
+        Some("init") => match init::run_cli(&arguments[1..]) {
+            Ok(summary) => {
+                println!("{summary}");
+                0
+            }
+            Err(message) => {
+                eprintln!("tts-box: {message}");
+                2
+            }
+        },
+        Some("--help" | "-h") if arguments.len() == 1 => {
+            println!("{HELP}");
+            0
+        }
         Some("--version") => {
             println!("{}", env!("TTS_COMMIT"));
             0
