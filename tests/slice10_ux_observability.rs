@@ -1,4 +1,4 @@
-//! Integration tests for `v1.0.0-rc.1` operational polish (`tts`/`tts-box` `--help`, `tts-box init`, and `listen[].mode: "admin"` `/healthz` + `/metrics`).
+//! Integration tests for `v0.10.0` (Slice 10) operational polish (`tts`/`tts-box` `--help`, `tts-box init`, and `listen[].mode: "admin"` `/healthz` + `/metrics`).
 
 use std::fs;
 #[cfg(target_os = "linux")]
@@ -25,7 +25,7 @@ impl TempDir {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("tts-rc1-ux-obs-{tag}-{}-{id}", std::process::id()));
+            std::env::temp_dir().join(format!("tts-s10-ux-obs-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
@@ -475,9 +475,9 @@ export function handle(state: State, msg: In) {
 
     let db_path = root.join("state.db");
     let listen_file = root.join("listen.json");
-    let hook_secret = "rc1-hook-secret";
-    let mcp_secret = "rc1-mcp-secret";
-    let admin_secret = "rc1-admin-secret";
+    let hook_secret = "s10-hook-secret";
+    let mcp_secret = "s10-mcp-secret";
+    let admin_secret = "s10-admin-secret";
 
     let child = Command::new(TTS_BOX)
         .current_dir(root)

@@ -111,5 +111,5 @@ jobs:
       - run: cargo test --lib
       - run: cargo test --test slice8_daily_driver
       - run: cargo test --test slice9_webhook_relay_e2e
-      - run: cargo test --test v1_rc1_ux_observability
-      - run: cargo test --test v1_redteam_and_soak
+      - run: cargo test --test slice10_ux_observability
+      - run: cargo test --test slice10_redteam_and_soak
