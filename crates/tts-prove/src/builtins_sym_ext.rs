@@ -12,7 +12,7 @@ use super::domain::{
 };
 use super::interp_sym::{FaultPath, PathState, format_loc};
 use super::smt::{smt_real_literal, smt_string_literal};
-use crate::compiler::meta::{ShapeKind, ShapeSchema};
+use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 
 fn parse_const_num(s: &str) -> Option<f64> {
     if let Some(neg) = s

@@ -18,7 +18,7 @@ use super::smt::{
     CheckResult, SmtVal, check_disjuncts, run_z3_batch_statuses, run_z3_query, smt_real_literal,
 };
 use super::symexec::ObligationStatus;
-use crate::compiler::loop_meta::{LoopKindMeta, LoopMeta};
+use tts_engine::compiler::loop_meta::{LoopKindMeta, LoopMeta};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LoopCertEntry {

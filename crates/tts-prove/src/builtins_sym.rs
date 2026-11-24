@@ -13,7 +13,7 @@ use super::domain::{
 };
 use super::interp_sym::{FaultPath, PathState, UnwindPath, format_loc};
 use super::smt::smt_string_literal;
-use crate::compiler::meta::{ShapeKind, ShapeSchema};
+use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_new_map(

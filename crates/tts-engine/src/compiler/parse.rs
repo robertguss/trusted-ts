@@ -1,19 +1,4 @@
-mod allow;
-pub(crate) mod bundle;
-mod cps;
-mod cps_caps;
-mod emit;
-mod emit_ops;
-pub(crate) mod loop_meta;
-pub mod message;
-pub mod meta;
-mod meta_taint;
-
 use std::collections::{HashMap, HashSet};
-use std::env;
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -28,89 +13,15 @@ use tts_kernel::image::Image;
 use tts_kernel::names::Names;
 use tts_kernel::value::Value;
 
-use self::allow::{Allowed, Refused, refuse};
-use self::bundle::{Module, format_refused, line_col, load_graph};
-use self::emit::Context;
-use self::message::{AliasEntry, AliasTarget};
+use super::allow::{self, Allowed, Refused, refuse};
+use super::bundle::{Module, format_refused};
+use super::cps;
+use super::cps_caps;
+use super::emit::{self, Context};
+use super::message::{self, AliasEntry, AliasTarget};
+use super::meta;
 
-#[derive(Debug)]
-pub struct Refusal {
-    pub line: usize,
-    pub column: usize,
-    pub message: String,
-}
-
-pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
-    parse_in_memory(source, names).map_err(|refused| {
-        let (line, col) = line_col(source, refused.at);
-        Refusal {
-            line: line as usize,
-            column: col as usize,
-            message: refused.what,
-        }
-    })
-}
-
-pub const TSC_FLAGS: [&str; 12] = [
-    "--noEmit",
-    "--strict",
-    "--noUncheckedIndexedAccess",
-    "--exactOptionalPropertyTypes",
-    "--erasableSyntaxOnly",
-    "--allowImportingTsExtensions",
-    "--types",
-    "",
-    "--target",
-    "esnext",
-    "--module",
-    "nodenext",
-];
-
-pub fn find_tsc() -> PathBuf {
-    let beside = env::current_exe().ok();
-    let starts = [env::current_dir().ok(), beside];
-    let found = starts
-        .iter()
-        .flatten()
-        .flat_map(|start| start.ancestors())
-        .map(|folder| folder.join("node_modules/.bin/tsc"));
-    found
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from("tsc"))
-}
-
-pub fn typecheck_files<P: AsRef<OsStr>>(files: &[P]) -> bool {
-    match Command::new(find_tsc())
-        .args(TSC_FLAGS)
-        .args(files)
-        .status()
-    {
-        Ok(status) => status.success(),
-        Err(error) => {
-            eprintln!("tsc could not be run: {error}");
-            false
-        }
-    }
-}
-
-pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
-    let allocator = Allocator::default();
-    let modules = load_graph(path, &allocator)?;
-    translate_modules(&modules, names)
-}
-
-pub fn compile_file_with_meta(
-    path: &Path,
-    names: &mut Names,
-) -> Result<(Program, meta::ProgramMeta), String> {
-    let allocator = Allocator::default();
-    let modules = load_graph(path, &allocator)?;
-    let mut ignored = None;
-    translate_modules_full(&modules, names, &mut ignored, true).map(|(p, m)| (p, m.unwrap()))
-}
-
-fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
+pub(super) fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
     allow::nesting(source)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
@@ -179,7 +90,10 @@ fn top_interface<'a>(
     }
 }
 
-fn translate_modules<'a>(modules: &'a [Module<'a>], names: &mut Names) -> Result<Program, String> {
+pub(super) fn translate_modules<'a>(
+    modules: &'a [Module<'a>],
+    names: &mut Names,
+) -> Result<Program, String> {
     let mut ignored = None;
     translate_modules_full(modules, names, &mut ignored, false).map(|(p, _)| p)
 }
@@ -192,7 +106,7 @@ fn translate_modules_with_err<'a>(
     translate_modules_full(modules, names, raw_out, false).map(|(p, _)| p)
 }
 
-fn translate_modules_full<'a>(
+pub(super) fn translate_modules_full<'a>(
     modules: &'a [Module<'a>],
     names: &mut Names,
     raw_out: &mut Option<Refused>,

@@ -904,15 +904,25 @@ version = "0.10.0"
 dependencies = [
  "landlock",
  "libc",
+ "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "tts-engine",
+ "tts-kernel",
+ "tts-prove",
+]
+
+[[package]]
+name = "tts-engine"
+version = "0.10.0"
+dependencies = [
+ "libc",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
  "oxc_span",
  "oxc_syntax",
- "rusqlite",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
  "ryu-js",
  "tts-kernel",
 ]
@@ -922,6 +932,14 @@ name = "tts-kernel"
 version = "0.10.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "tts-prove"
+version = "0.10.0"
+dependencies = [
+ "tts-engine",
+ "tts-kernel",
 ]
 
 [[package]]

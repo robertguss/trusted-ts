@@ -1,0 +1,20 @@
+[package]
+name = "tts-engine"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tts-kernel = { path = "../tts-kernel" }
+libc = "=0.2.191"
+oxc_allocator = "=0.158.0"
+oxc_ast = "=0.158.0"
+oxc_parser = "=0.158.0"
+oxc_span = "=0.158.0"
+oxc_syntax = "=0.158.0"
+ryu-js = "=1.0.3"

@@ -1,5 +1,4 @@
-pub mod compiler;
-pub mod engine;
-pub mod prove;
-pub mod runtime;
-pub mod sim;
+//! Workspace facade re-exporting `tts-engine` and `tts-prove` (`contract/contract.md` §1).
+
+pub use tts_engine::{compiler, engine, runtime, sim};
+pub use tts_prove as prove;

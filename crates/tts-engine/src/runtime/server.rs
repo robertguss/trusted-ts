@@ -1,170 +1,18 @@
-mod check;
-mod commit;
-mod encode;
-mod io;
-pub mod json;
-mod mailbox;
-mod protocol;
-mod sched;
-
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 
-use self::io::{Input, Line, Output};
-use self::mailbox::{Mailbox, Message};
-use self::protocol::{Field, Request, done, ended, failure, is, valid_id};
-use self::sched::{Phase, Process};
 use crate::engine::interp::{Machine, Step};
-use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 use tts_kernel::region::{Region, Releases};
 use tts_kernel::value::Value;
 use tts_kernel::{End, Meter};
 
-const OVERHEAD: usize = 512;
-
-#[derive(Clone, Debug)]
-pub struct Config {
-    pub cap: usize,
-    pub total: usize,
-    pub mailbox: usize,
-    pub line: usize,
-    pub poll_lines: usize,
-    pub poll_bytes: usize,
-    pub alloc: usize,
-    pub depth: u32,
-    pub json_depth: usize,
-    pub names: usize,
-    pub fuel: i64,
-}
-
-impl Default for Config {
-    fn default() -> Config {
-        Config {
-            cap: 4194304,
-            total: 1073741824,
-            mailbox: 64,
-            line: 65536,
-            poll_lines: 64,
-            poll_bytes: 262144,
-            alloc: 1048576,
-            depth: 10000,
-            json_depth: 64,
-            names: 100000,
-            fuel: 10000,
-        }
-    }
-}
-
-impl Config {
-    pub fn set(&mut self, flag: &str) -> Option<()> {
-        let (name, value) = flag.strip_prefix("--")?.split_once('=')?;
-        let value: u64 = value.parse().ok()?;
-        let size = usize::try_from(value).ok();
-        let some = size.filter(|&size| size > 0);
-        match name {
-            "cap" => self.cap = size?,
-            "total" => self.total = size?,
-            "mailbox" => self.mailbox = size?,
-            "line" => self.line = size?,
-            "poll-lines" => self.poll_lines = some?,
-            "poll-bytes" => self.poll_bytes = some?,
-            "alloc" => self.alloc = size?,
-            "depth" => self.depth = u32::try_from(value).ok()?,
-            "json-depth" => self.json_depth = size?,
-            "names" => self.names = size?,
-            "fuel" => self.fuel = i64::try_from(value).ok().filter(|&fuel| fuel > 0)?,
-            _ => return None,
-        }
-        Some(())
-    }
-}
-
-pub struct Kind {
-    pub name: Vec<u16>,
-    pub program: Program,
-}
-
-enum Slot {
-    Free {
-        generation: u64,
-    },
-    Live {
-        generation: u64,
-        process: Box<Process>,
-    },
-    Ended {
-        generation: u64,
-        reason: End,
-        cap: usize,
-        handled: u64,
-    },
-}
-
-pub struct Runtime {
-    config: Config,
-    names: Names,
-    kinds: Vec<Kind>,
-    table: HashMap<Vec<u16>, usize>,
-    slots: Vec<Slot>,
-    free: Vec<usize>,
-    ready: VecDeque<(usize, u64)>,
-    releases: Releases,
-    output: Output,
-    live: usize,
-    reserved: usize,
-}
-
-pub fn serve(config: Config, kinds: Vec<Kind>, names: Names) -> ! {
-    // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`1, 0, 0, 0`) and mutates only
-    // the current process's transparent-hugepage attribute.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
-    }
-    let mut input = Input::new(config.line, config.poll_bytes);
-    let mut runtime = Runtime {
-        config,
-        names,
-        kinds,
-        table: HashMap::new(),
-        slots: Vec::new(),
-        free: Vec::new(),
-        ready: VecDeque::new(),
-        releases: Releases::default(),
-        output: Output::default(),
-        live: 0,
-        reserved: 0,
-    };
-    loop {
-        input.fill(runtime.ready.is_empty() && runtime.releases.is_empty());
-        for _ in 0..runtime.config.poll_lines {
-            let reply = match input.next() {
-                Some(Line::Request(line)) => runtime.request(line),
-                Some(Line::TooLong) => Some(failure(None, "too_large")),
-                None => break,
-            };
-            runtime.output.extend(reply);
-        }
-        runtime.releases.step();
-        if let Some((id, generation)) = runtime.ready.pop_front() {
-            runtime.turn(id, generation);
-        }
-    }
-}
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        for slot in &mut self.slots {
-            if let Slot::Live { process, .. } = mem::replace(slot, Slot::Free { generation: 0 }) {
-                process.release_all(&mut self.releases);
-            }
-        }
-        while !self.releases.is_empty() {
-            self.releases.step();
-        }
-    }
-}
+use super::encode;
+use super::io::Output;
+use super::mailbox::{Mailbox, Message};
+use super::protocol::{self, Field, Request, done, ended, failure, is, valid_id};
+use super::sched::{self, Phase, Process};
+use super::{Config, Kind, OVERHEAD, Runtime, Slot};
 
 impl Runtime {
     pub fn headless(config: Config, kinds: Vec<Kind>, names: Names) -> Runtime {
@@ -212,7 +60,7 @@ impl Runtime {
             .collect())
     }
 
-    fn request(&mut self, line: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn request(&mut self, line: &[u8]) -> Option<Vec<u8>> {
         let Ok(request) = protocol::read(line, self.config.json_depth, &self.names) else {
             return Some(failure(None, "bad_request"));
         };

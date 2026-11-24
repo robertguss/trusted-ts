@@ -123,7 +123,7 @@ fn is_leaf_type(mt: &MessageType, ty_id: u32) -> bool {
     )
 }
 
-pub(crate) fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bool {
+pub fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bool {
     let Some(Type::Object(obj)) = mt.types.get(ty_id as usize) else {
         return false;
     };

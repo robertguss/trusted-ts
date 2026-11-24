@@ -5,9 +5,9 @@ use std::path::Path;
 
 use super::symexec::ActorProofReport;
 use super::taint::ActorTaintAudit;
-use crate::compiler::bundle::display_path_from;
-use crate::sim::SimSummary;
-use crate::sim::manifest_spec::ManifestSpec;
+use tts_engine::compiler::bundle::display_path_from;
+use tts_engine::sim::SimSummary;
+use tts_engine::sim::manifest_spec::ManifestSpec;
 
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

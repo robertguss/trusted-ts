@@ -9,7 +9,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 
 use super::allow::{self, Refused};
 
-pub struct ImportBinding<'a> {
+pub(crate) struct ImportBinding<'a> {
     pub target_module: usize,
     pub imported: &'a str,
     pub local: &'a str,
@@ -17,7 +17,7 @@ pub struct ImportBinding<'a> {
     pub type_only: bool,
 }
 
-pub struct Module<'a> {
+pub(crate) struct Module<'a> {
     pub shown: String,
     pub source: &'a str,
     pub program: ast::Program<'a>,
@@ -25,7 +25,7 @@ pub struct Module<'a> {
     pub is_entry: bool,
 }
 
-pub fn line_col(source: &str, byte_offset: u32) -> (u32, u32) {
+pub(crate) fn line_col(source: &str, byte_offset: u32) -> (u32, u32) {
     let mut end = (byte_offset as usize).min(source.len());
     while end > 0 && !source.is_char_boundary(end) {
         end -= 1;
@@ -37,12 +37,12 @@ pub fn line_col(source: &str, byte_offset: u32) -> (u32, u32) {
     (line, col)
 }
 
-pub fn format_refused(shown: &str, source: &str, refused: Refused) -> String {
+pub(crate) fn format_refused(shown: &str, source: &str, refused: Refused) -> String {
     let (line, col) = line_col(source, refused.at);
     format!("{shown}:{line}:{col}: {}", refused.what)
 }
 
-pub fn parse_single<'a>(
+pub(crate) fn parse_single<'a>(
     shown: String,
     source: &'a str,
     allocator: &'a Allocator,
@@ -73,7 +73,7 @@ fn export_name<'a>(name: &ModuleExportName<'a>, allocator: &'a Allocator) -> Opt
     }
 }
 
-pub fn lexical_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -128,7 +128,10 @@ pub fn display_path_from(path: &Path, anchor_dir: Option<&Path>) -> String {
     abs.to_string_lossy().into_owned()
 }
 
-pub fn load_graph<'a>(entry: &Path, allocator: &'a Allocator) -> Result<Vec<Module<'a>>, String> {
+pub(crate) fn load_graph<'a>(
+    entry: &Path,
+    allocator: &'a Allocator,
+) -> Result<Vec<Module<'a>>, String> {
     let entry_logical = lexical_normalize(entry);
     let entry_shown = entry_logical.to_string_lossy().into_owned();
     let entry_canon = fs::canonicalize(entry).map_err(|e| format!("{entry_shown}: {e}"))?;

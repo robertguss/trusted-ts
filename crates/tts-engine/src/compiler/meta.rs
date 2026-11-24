@@ -265,9 +265,9 @@ pub struct ProgramMeta {
     pub sanitizers: Vec<SanitizerInfo>,
     pub sanitizer_calls: Vec<SanitizerCallSite>,
     pub handle_returns: Vec<HandleReturnSite>,
-    pub(crate) loops: Vec<super::loop_meta::LoopMeta>,
-    pub(crate) await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
-    pub(crate) caps_ans_schemas: HashMap<String, ShapeSchema>,
+    pub loops: Vec<super::loop_meta::LoopMeta>,
+    pub await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
+    pub caps_ans_schemas: HashMap<String, ShapeSchema>,
 }
 
 struct SchemaBuilder<'a, 's, 'n> {

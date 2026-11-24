@@ -114,7 +114,7 @@ const Machine = defineActor({
     },
     engineReads: {
       description: "The engine reads a line into a mailbox.",
-      sources: ["src/runtime/mod.rs#serve", "src/runtime/mod.rs#Runtime::send"],
+      sources: ["crates/tts-engine/src/runtime/mod.rs#serve", "crates/tts-engine/src/runtime/server.rs#Runtime::send"],
       when: (s) => s.writing === null && s.input.length > 0 && s.mailbox.length < MAILBOX,
       run(state): void {
         state.mailbox.push(state.input.shift()!);
@@ -122,7 +122,7 @@ const Machine = defineActor({
     },
     engineReplies: {
       description: "A strict process takes a turn and ends the request with a reply.",
-      sources: ["src/runtime/sched.rs#Process::advance"],
+      sources: ["crates/tts-engine/src/runtime/sched.rs#Process::advance"],
       when: (s) => s.writing === null && s.mailbox.length > 0,
       run(state): void {
         state.mailbox.shift();
@@ -132,7 +132,7 @@ const Machine = defineActor({
     engineAsks: {
       fair: false,
       description: "A strict process takes a turn on a caller's message and asks its box.",
-      sources: ["src/runtime/sched.rs#Process::advance"],
+      sources: ["crates/tts-engine/src/runtime/sched.rs#Process::advance"],
       when: (s) => s.writing === null && s.mailbox[0] === "message",
       run(state): void {
         state.mailbox.shift();
@@ -141,7 +141,7 @@ const Machine = defineActor({
     },
     engineWrites: {
       description: "The host's pipe has room again, and the engine's write returns.",
-      sources: ["src/runtime/mod.rs#serve"],
+      sources: ["crates/tts-engine/src/runtime/mod.rs#serve"],
       when: (s) => s.writing !== null && s.output.length < PIPE,
       run(state): void {
         state.output.push(state.writing!);

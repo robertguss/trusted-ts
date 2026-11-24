@@ -14,9 +14,9 @@ use super::domain::{
 use super::interp_sym::{explore_fn, format_loc};
 use super::loop_inv::{LoopCertEntry, LoopFailure};
 use super::smt::{CheckResult, run_z3_query};
-use crate::compiler::meta::ProgramMeta;
-use crate::runtime::{Config, Kind, Runtime};
-use crate::sim::synth::{is_async_answer_member, quote_utf16};
+use tts_engine::compiler::meta::ProgramMeta;
+use tts_engine::runtime::{Config, Kind, Runtime};
+use tts_engine::sim::synth::{is_async_answer_member, quote_utf16};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObligationStatus {

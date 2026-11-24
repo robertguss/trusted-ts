@@ -1,7 +1,7 @@
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, CallExpression, ChainElement,
-    ChainExpression, ComputedMemberExpression, Expression, ObjectExpression, ObjectPropertyKind,
-    StaticMemberExpression,
+    ChainExpression, ComputedMemberExpression, Expression, IdentifierReference, ObjectExpression,
+    ObjectPropertyKind, StaticMemberExpression, TemplateLiteral,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
@@ -706,6 +706,74 @@ impl<'a> Emitter<'a, '_, '_> {
                 );
             }
             other => return refuse_kind(other),
+        }
+        Ok(())
+    }
+
+    pub(super) fn member(&mut self, member: &'a StaticMemberExpression<'a>) -> Allowed<u32> {
+        if member.optional {
+            return refuse(member.span, "optional chaining is not allowed");
+        }
+        self.expression(&member.object)?;
+        allow::property(member.property.span, &member.property.name)?;
+        Ok(self.context.names.intern_str(&member.property.name))
+    }
+
+    pub(super) fn load(&mut self, name: &IdentifierReference<'a>) -> Allowed<()> {
+        let text = name.name.as_str();
+        if self.caps_name == Some(text) {
+            return refuse(
+                name.span,
+                format!("the caps parameter {text} may appear only in await {text}.<op>(...)"),
+            );
+        }
+        match self.resolve(text, name.span)? {
+            Some(local) => self.emit(Op::Load(local.slot)),
+            None if text == "undefined" => self.emit(Op::Undefined),
+            None if text == "start" => {
+                return refuse(name.span, "a function may not refer to start");
+            }
+            None if self.context.functions.contains_key(text) => {
+                return refuse(name.span, format!("the function {text} is used as a value"));
+            }
+            None => {
+                return refuse(
+                    name.span,
+                    format!("{text} is not declared (globals are not allowed)"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn template_literal(&mut self, tpl: &'a TemplateLiteral<'a>) -> Allowed<()> {
+        for quasi in &tpl.quasis {
+            if quasi.value.cooked.is_none() {
+                return refuse(quasi.span, "invalid escape sequence in template literal");
+            }
+        }
+        let first: Box<[u16]> = tpl.quasis[0]
+            .value
+            .cooked
+            .as_ref()
+            .unwrap()
+            .encode_utf16()
+            .collect();
+        self.emit_text_units(first);
+        for (idx, expr) in tpl.expressions.iter().enumerate() {
+            self.expression(expr)?;
+            self.emit(Op::Add);
+            let next_units: Box<[u16]> = tpl.quasis[idx + 1]
+                .value
+                .cooked
+                .as_ref()
+                .unwrap()
+                .encode_utf16()
+                .collect();
+            if !next_units.is_empty() {
+                self.emit_text_units(next_units);
+                self.emit(Op::Add);
+            }
         }
         Ok(())
     }
