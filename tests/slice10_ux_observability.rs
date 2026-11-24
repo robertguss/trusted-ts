@@ -1,18 +1,12 @@
 //! Integration tests for `v0.10.0` (Slice 10) operational polish (`tts`/`tts-box` `--help`, `tts-box init`, and `listen[].mode: "admin"` `/healthz` + `/metrics`).
 
 use std::fs;
-#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(target_os = "linux")]
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Command;
-#[cfg(target_os = "linux")]
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(target_os = "linux")]
 use std::thread;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 const TTS: &str = env!("CARGO_BIN_EXE_tts");
@@ -38,10 +32,8 @@ impl Drop for TempDir {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct ChildGuard(Option<Child>);
 
-#[cfg(target_os = "linux")]
 impl ChildGuard {
     fn new(child: Child) -> Self {
         Self(Some(child))
@@ -66,7 +58,6 @@ impl ChildGuard {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -76,14 +67,12 @@ impl Drop for ChildGuard {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct HttpResp {
     status: u16,
     headers: Vec<(String, String)>,
     body: String,
 }
 
-#[cfg(target_os = "linux")]
 impl HttpResp {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -93,12 +82,10 @@ impl HttpResp {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct KeepAliveConn {
     reader: BufReader<TcpStream>,
 }
 
-#[cfg(target_os = "linux")]
 impl KeepAliveConn {
     fn connect(addr: &str) -> Self {
         let stream = TcpStream::connect(addr).expect("connect listener");
@@ -206,7 +193,6 @@ fn cli_help_version_and_invalid_usage_work_cleanly() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn tts_box_init_templates_check_sim_prove_and_refusals() {
     let dir = TempDir::new("init");
@@ -227,6 +213,7 @@ fn tts_box_init_templates_check_sim_prove_and_refusals() {
         String::from_utf8_lossy(&rel_out.stderr)
     );
     assert!(cwd_sub.join("rel-basic/actor.ts").is_file());
+    assert!(cwd_sub.join("rel-basic/actor.test.ts").is_file());
 
     // Negative controls: missing dir, existing dir, existing file, broken symlink, missing parent,
     // invalid template, duplicate --template, unknown flag, and extra positional argument.
@@ -284,7 +271,7 @@ fn tts_box_init_templates_check_sim_prove_and_refusals() {
         );
     }
 
-    // Positive controls: basic, webhook, and mcp templates pass check + sim + prove out of the box.
+    // Positive controls: basic, webhook, and mcp templates pass check + test + sim + prove out of the box.
     for (tpl, extra_flag) in [
         ("basic", Some("--template=basic")),
         ("webhook", Some("--template=webhook")),
@@ -299,12 +286,26 @@ fn tts_box_init_templates_check_sim_prove_and_refusals() {
         let (code, stdout, stderr) = run_bin(TTS_BOX, &init_args);
         assert_eq!(code, Some(0), "init {tpl} failed: {stderr}");
         assert!(stderr.is_empty());
-        assert!(stdout.contains("actor.ts") && stdout.contains("manifest.json"));
+        assert!(
+            stdout.contains("actor.ts")
+                && stdout.contains("actor.test.ts")
+                && stdout.contains("manifest.json")
+                && stdout.contains("tts test")
+        );
 
         let actor_path = proj.join("actor.ts");
+        let actor_test_path = proj.join("actor.test.ts");
         let manifest_path = proj.join("manifest.json");
         let readme_path = proj.join("README.md");
-        assert!(actor_path.is_file() && manifest_path.is_file() && readme_path.is_file());
+        assert!(
+            actor_path.is_file()
+                && actor_test_path.is_file()
+                && manifest_path.is_file()
+                && readme_path.is_file()
+        );
+
+        let readme_raw = fs::read_to_string(&readme_path).expect("read README");
+        assert!(readme_raw.contains("actor.test.ts") && readme_raw.contains("tts test"));
 
         let manifest_raw = fs::read_to_string(&manifest_path).expect("read manifest");
         if tpl == "webhook" || tpl == "mcp" {
@@ -314,9 +315,19 @@ fn tts_box_init_templates_check_sim_prove_and_refusals() {
             );
         }
 
-        let (chk_code, chk_out, chk_err) =
-            run_bin(TTS, &["check", actor_path.to_str().expect("utf8")]);
+        let (chk_code, chk_out, chk_err) = run_bin(
+            TTS,
+            &[
+                "check",
+                actor_path.to_str().expect("utf8"),
+                actor_test_path.to_str().expect("utf8"),
+            ],
+        );
         assert_eq!(chk_code, Some(0), "tts check ({tpl}): {chk_out}\n{chk_err}");
+
+        let (tst_code, tst_out, tst_err) =
+            run_bin(TTS, &["test", actor_test_path.to_str().expect("utf8")]);
+        assert_eq!(tst_code, Some(0), "tts test ({tpl}): {tst_out}\n{tst_err}");
 
         let (sim_code, sim_out, sim_err) = run_bin(
             TTS,
@@ -335,7 +346,6 @@ fn tts_box_init_templates_check_sim_prove_and_refusals() {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn hmac_sha256_hex(secret: &str, body: &str) -> String {
     let out = Command::new("node")
         .args([
@@ -350,7 +360,6 @@ fn hmac_sha256_hex(secret: &str, body: &str) -> String {
     String::from_utf8(out.stdout).expect("hex utf8")
 }
 
-#[cfg(target_os = "linux")]
 fn parse_listen_addr(raw: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":\"");
     let rest = raw.split_once(&needle)?.1;
@@ -358,7 +367,6 @@ fn parse_listen_addr(raw: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn admin_observability_healthz_metrics_keep_alive_and_manifest_refusals() {
     let dir = TempDir::new("admin-obs");

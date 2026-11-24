@@ -258,7 +258,11 @@ impl Host {
                 self.boxes[index].supervisor.trip_permanent();
                 continue;
             }
-            match spawn_box(&self.own, &self.node, &self.manifest, index) {
+            let Some(node_path) = self.node.as_deref() else {
+                self.boxes[index].supervisor.trip_permanent();
+                continue;
+            };
+            match spawn_box(&self.own, node_path, &self.manifest, index) {
                 Ok((child, input, output, error)) => {
                     let held = &mut self.boxes[index];
                     held.child = Some(child);

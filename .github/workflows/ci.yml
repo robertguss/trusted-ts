@@ -62,11 +62,18 @@ jobs:
       - run: cargo test --doc
       - run: cargo llvm-cov --workspace --fail-under-lines 85
       - run: rm -rf target/llvm-cov-target
-      - run: cargo build --release
+      - run: cargo build --release --locked
       - run: target/release/tts --version
+      - run: target/release/tts-box --version
       - run: target/release/tts --help
       - run: target/release/tts-box --help
       - run: target/release/tts-box status
+      - run: |
+          rm -rf /tmp/ci-init-demo
+          target/release/tts-box init /tmp/ci-init-demo --template=basic
+          target/release/tts check /tmp/ci-init-demo/actor.ts /tmp/ci-init-demo/actor.test.ts
+          target/release/tts test --compare-node /tmp/ci-init-demo/actor.test.ts
+          rm -rf /tmp/ci-init-demo
       - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
       - run: target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
@@ -91,9 +98,9 @@ jobs:
           kani-version: 0.68.0
           args: -p tts-kernel
 
-  macos-tts:
+  macos-tts-and-box:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -105,11 +112,39 @@ jobs:
       - run: command -v z3 >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install z3
       - run: rustup toolchain install
       - run: cargo fmt --check
-      - run: cargo clippy --bin tts --lib -- -D warnings
-      - run: cargo build --release --bin tts
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build --release --locked --bin tts --bin tts-box
       - run: target/release/tts --version
-      - run: cargo test --lib
+      - run: target/release/tts-box --version
+      - run: target/release/tts --help
+      - run: target/release/tts-box --help
+      - name: Verify macOS init, tts test, audit, and Linux-only sandbox refusals
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/macos-init
+          target/release/tts-box init /tmp/macos-init --template=webhook
+          target/release/tts check /tmp/macos-init/actor.ts /tmp/macos-init/actor.test.ts
+          target/release/tts test --compare-node /tmp/macos-init/actor.test.ts
+          target/release/tts sim --seeds=1..20 /tmp/macos-init/manifest.json
+          target/release/tts prove /tmp/macos-init/manifest.json
+          target/release/tts-box audit --offline examples/webhook-relay/boxes/formatter/box
+          for sub in status "run 1 /tmp -- node"; do
+            set +e
+            # shellcheck disable=SC2086
+            ERR=$(target/release/tts-box $sub 2>&1 1>/tmp/macos-refusal.out)
+            RC=$?
+            set -e
+            test "$RC" -eq 2
+            test ! -s /tmp/macos-refusal.out
+            printf '%s\n' "$ERR" | grep -Fq "requires Linux (Landlock + seccomp)"
+          done
+          rm -rf /tmp/macos-init /tmp/macos-refusal.out
+      - run: cargo test --workspace --lib
+      - run: cargo test --bin tts-box
       - run: cargo test --test slice8_daily_driver
       - run: cargo test --test slice9_webhook_relay_e2e
       - run: cargo test --test slice10_ux_observability
       - run: cargo test --test slice10_redteam_and_soak
+      - run: cargo test --test slice11_engine_and_test_runner
+      - run: cargo test --test slice11_cross_platform_box

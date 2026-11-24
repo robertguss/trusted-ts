@@ -463,7 +463,7 @@ fn slice8_daily_driver_ops_desk_end_to_end() {
         assert_eq!(non_linux.status.code(), Some(2));
         assert!(
             String::from_utf8_lossy(&non_linux.stderr)
-                .contains("tts-box requires Linux (Landlock + seccomp)")
+                .contains("tts-box: status requires Linux (Landlock + seccomp)")
         );
     }
 

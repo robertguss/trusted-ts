@@ -4,18 +4,24 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::env;
 use std::io::{self, stdin};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::path::Path;
-use std::process::{Child, Command, Stdio, id};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::id;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use super::super::group;
 use super::super::http;
-use super::super::install::node;
 use super::super::json::{Json, Kind, quoted};
 use super::super::listen::ListenHub;
-use super::super::manifest::{self, Bound, Manifest};
+#[cfg(target_os = "linux")]
+use super::super::lockfile::node;
+#[cfg(target_os = "linux")]
+use super::super::manifest::Bound;
+use super::super::manifest::{self, Manifest};
 use super::super::mcp;
 use super::super::peer::{Lines, Writer, unblock};
 use super::super::replay::sync_call;
@@ -270,6 +276,7 @@ fn engine_with_recovery(
     Ok((engine, input, output, pending, had_prior_history))
 }
 
+#[cfg(target_os = "linux")]
 fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
     let mut command = match manifest.bound {
         Bound::Group {
@@ -299,6 +306,7 @@ fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
     command
 }
 
+#[cfg(target_os = "linux")]
 fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
     let mut command = launcher(own, manifest, 0);
     command.arg("--").arg(node).args(["-e", "0"]);
@@ -311,6 +319,7 @@ fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
     Err(format!("no box starts in a memory group: {said}"))
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn spawn_box(
     own: &Path,
     node: &Path,
@@ -324,9 +333,18 @@ pub(super) fn spawn_box(
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    let input: OwnedFd = child.stdin.take().unwrap().into();
-    let output: OwnedFd = child.stdout.take().unwrap().into();
-    let error: OwnedFd = child.stderr.take().unwrap().into();
+    let Some(stdin_pipe) = child.stdin.take() else {
+        return Err(io::Error::other("missing box stdin pipe"));
+    };
+    let Some(stdout_pipe) = child.stdout.take() else {
+        return Err(io::Error::other("missing box stdout pipe"));
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        return Err(io::Error::other("missing box stderr pipe"));
+    };
+    let input: OwnedFd = stdin_pipe.into();
+    let output: OwnedFd = stdout_pipe.into();
+    let error: OwnedFd = stderr_pipe.into();
     for fd in [&input, &output, &error] {
         unblock(fd);
     }
@@ -335,6 +353,23 @@ pub(super) fn spawn_box(
         Writer::new(input),
         Lines::new(output, manifest.line),
         error,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn spawn_box(
+    _own: &Path,
+    _node: &Path,
+    manifest: &Manifest,
+    index: usize,
+) -> io::Result<(Child, Writer, Lines, OwnedFd)> {
+    let _ = (
+        &manifest.bound,
+        manifest.descriptors,
+        &manifest.boxes[index].flags,
+    );
+    Err(io::Error::other(
+        super::super::lockfile::linux_only_refusal("boxes"),
     ))
 }
 
@@ -352,15 +387,57 @@ fn boxed(own: &Path, node: &Path, manifest: &Manifest, index: usize) -> io::Resu
     })
 }
 
-fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn pipe_cloexec_posix() -> Result<(OwnedFd, OwnedFd), String> {
     let mut ends = [0; 2];
-    // SAFETY: `ends` is a valid 2-element `c_int` array; on `0` return both fds are freshly opened.
+    // SAFETY: `ends` is a valid 2-element `c_int` buffer; on `0` return `pipe(2)` has opened
+    // two fresh descriptors whose ownership transfers immediately to `OwnedFd`, guaranteeing both
+    // descriptors are closed via `Drop` if a subsequent `fcntl` call fails.
     let (rx, tx) = unsafe {
-        if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+        if libc::pipe(ends.as_mut_ptr()) != 0 {
             return Err(io::Error::last_os_error().to_string());
         }
         (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
     };
+    for fd in [&rx, &tx] {
+        // SAFETY: `fd` is a live file descriptor owned by `OwnedFd`; `F_GETFD` and `F_SETFD`
+        // take scalar integer flag arguments (`FD_CLOEXEC`) and dereference no pointers.
+        let rc = unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
+            if flags < 0 {
+                -1
+            } else {
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC)
+            }
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+    }
+    Ok((rx, tx))
+}
+
+pub(crate) fn pipe_cloexec() -> Result<(OwnedFd, OwnedFd), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ends = [0; 2];
+        // SAFETY: `ends` is a valid 2-element `c_int` array; on `0` return `pipe2(2)` has freshly
+        // opened two `O_CLOEXEC` file descriptors whose ownership transfers to `OwnedFd`.
+        unsafe {
+            if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+            Ok((OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        pipe_cloexec_posix()
+    }
+}
+
+fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
+    let (rx, tx) = pipe_cloexec()?;
     unblock(&rx);
     unblock(&tx);
     Ok((rx, Arc::new(tx)))
@@ -385,7 +462,14 @@ pub(super) fn start_with_mode(
     } else {
         None
     };
-    let node = node()?;
+    #[cfg(target_os = "linux")]
+    let node: Option<PathBuf> = if manifest.boxes.is_empty() {
+        None
+    } else {
+        Some(node()?)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let node: Option<PathBuf> = None;
     let own = env::current_exe().map_err(failed)?;
     let tools_json = if matches!(start_mode, StartMode::Mcp) || manifest.has_mcp_listen() {
         Some(mcp::build_tools_json(&manifest)?)
@@ -393,14 +477,17 @@ pub(super) fn start_with_mode(
         None
     };
     let listen = ListenHub::bind(&manifest, tools_json.clone())?;
-    if matches!(manifest.bound, Bound::Group { .. }) && !manifest.boxes.is_empty() {
-        trial(&own, &node, &manifest)?;
+    #[cfg(target_os = "linux")]
+    if matches!(manifest.bound, Bound::Group { .. })
+        && let Some(node_path) = node.as_deref()
+    {
+        trial(&own, node_path, &manifest)?;
     }
     let mode = match start_mode {
         StartMode::Line => Mode::Line,
         StartMode::Serve => Mode::Serve,
         StartMode::Mcp => Mode::Mcp {
-            tools_json: tools_json.expect("invariant: MCP mode builds tools_json"),
+            tools_json: tools_json.ok_or_else(|| "missing MCP tools schema".to_string())?,
             calls: HashMap::new(),
             next_caller: 1,
         },
@@ -409,8 +496,13 @@ pub(super) fn start_with_mode(
     let (engine, input, output, pending, had_prior_history) =
         engine_with_recovery(&manifest, &mut router, wal.as_mut())?;
     let mut boxes = Vec::new();
-    for index in 0..manifest.boxes.len() {
-        boxes.push(boxed(&own, &node, &manifest, index).map_err(failed)?);
+    if !manifest.boxes.is_empty() {
+        let node_path = node
+            .as_deref()
+            .ok_or_else(|| super::super::lockfile::linux_only_refusal("boxes"))?;
+        for index in 0..manifest.boxes.len() {
+            boxes.push(boxed(&own, node_path, &manifest, index).map_err(failed)?);
+        }
     }
     let (http_rx, http_tx) = wake_pipe()?;
     let http_counts = vec![0; manifest.http.len()];
@@ -454,4 +546,42 @@ pub(super) fn start_with_mode(
     };
     host.redrive_pending(pending);
     host.serve(caller)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::{pipe_cloexec, pipe_cloexec_posix};
+
+    #[test]
+    fn pipe_cloexec_and_posix_fallback_set_fd_cloexec_and_transfer_bytes() {
+        for (label, pair) in [("native", pipe_cloexec()), ("posix", pipe_cloexec_posix())] {
+            let (rx, tx) = pair.unwrap();
+            for fd in [&rx, &tx] {
+                // SAFETY: `fd` is a live `OwnedFd` created above; `F_GETFD` reads descriptor flags.
+                let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+                assert!(flags >= 0, "{label}: F_GETFD failed");
+                assert_ne!(
+                    flags & libc::FD_CLOEXEC,
+                    0,
+                    "{label}: expected FD_CLOEXEC set"
+                );
+            }
+            let msg = b"ping";
+            // SAFETY: `tx` and `rx` are live pipe endpoints and buffers are valid 4-byte stack arrays.
+            unsafe {
+                assert_eq!(
+                    libc::write(tx.as_raw_fd(), msg.as_ptr().cast(), msg.len()),
+                    4
+                );
+                let mut got = [0u8; 4];
+                assert_eq!(
+                    libc::read(rx.as_raw_fd(), got.as_mut_ptr().cast(), got.len()),
+                    4
+                );
+                assert_eq!(&got, msg);
+            }
+        }
+    }
 }

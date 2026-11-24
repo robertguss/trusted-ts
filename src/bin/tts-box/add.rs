@@ -6,9 +6,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::install::{
-    Failed, check, clear, io, node, npm, optional_adapter, parsed, place, read_regular, refused,
-    regular_tarball_name, run_npm, stamp,
+use super::install::{clear, npm, place, run_npm, stamp};
+use super::lockfile::{
+    Failed, check, io, node, optional_adapter, parsed, read_regular, refused, regular_tarball_name,
 };
 use super::path::beside;
 

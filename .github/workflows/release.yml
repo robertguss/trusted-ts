@@ -25,21 +25,25 @@ jobs:
             include_box: true
           - target: aarch64-apple-darwin
             runner: macos-latest
-            include_box: false
+            include_box: true
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --target ${{ matrix.target }}
-      - name: Build release binaries (Linux)
+      - name: Build release binaries
         if: matrix.include_box
         run: cargo build --locked --release --target ${{ matrix.target }} --bin tts --bin tts-box
-      - name: Build release binary (macOS)
+      - name: Build release binary (tts only)
         if: ${{ !matrix.include_box }}
         run: cargo build --locked --release --target ${{ matrix.target }} --bin tts
       - name: Verify binary version output
-        run: target/${{ matrix.target }}/release/tts --version
+        run: |
+          target/${{ matrix.target }}/release/tts --version
+          if [ "${{ matrix.include_box }}" = "true" ]; then
+            target/${{ matrix.target }}/release/tts-box --version
+          fi
       - name: Package release archive
         shell: bash
         run: |
@@ -86,5 +90,6 @@ jobs:
           else
             gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz SHA256SUMS \
               --title "trusted-ts ${TAG}" \
+              --notes "Platform note: Linux and macOS archives ship both \`tts\` and \`tts-box\` (strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`audit\`, \`wal\`, and \`replay\`); sandboxed npm box execution (\`tts-box run\`, \`add\`, \`install\`, \`status\`, and manifests with non-empty \`boxes\`) requires Linux Landlock v6+ and 64-bit seccomp-BPF." \
               --generate-notes
           fi

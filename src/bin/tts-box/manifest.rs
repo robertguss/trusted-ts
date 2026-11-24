@@ -6,13 +6,14 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use super::group;
 use super::http::{
     HttpOrigin, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
 };
-use super::install::programs;
 use super::json::{DEPTH, Json, Kind};
 use super::listen::auth::{InboundAuth, parse_listen_auth};
+use super::lockfile::{check_boxes_supported, programs};
 use super::path::{beside, flag, links, real, settled};
 use super::supervise::RestartPolicy;
 use tts::runtime::Config;
@@ -120,6 +121,7 @@ pub struct Boxed {
     pub allow_labels: Vec<String>,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum Bound {
     Group {
         memory: u64,
@@ -543,12 +545,11 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let content =
         fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
-    let keys = ["processes", "boxes"];
     let json = object(
         &json,
         "the manifest",
-        &keys,
-        &["flags", "pools", "listen", "http", "limits"],
+        &["processes"],
+        &["boxes", "flags", "pools", "listen", "http", "limits"],
     )?;
 
     let flags = json
@@ -624,10 +625,15 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             guarded.push(settled(&candidate));
         }
     }
-    let listed = list(json.get("boxes").unwrap(), "boxes")?;
+    let listed = match json.get("boxes") {
+        Some(boxes_val) => list(boxes_val, "boxes")?,
+        None => &[],
+    };
+    check_boxes_supported(!listed.is_empty(), cfg!(target_os = "linux"))?;
     if !listed.is_empty() {
         guarded.extend(programs()?);
         guarded.extend(home_and_workspace(&file)?);
+        #[cfg(target_os = "linux")]
         if matches!(bound, Bound::Group { .. }) {
             guarded.extend(group::guarded()?);
         }
