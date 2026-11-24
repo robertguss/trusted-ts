@@ -21,3 +21,5 @@ import TtsProofs
 #print axioms TtsProofs.Verify.rollback_preserves_invariant
 #print axioms TtsProofs.Verify.inductive_vc_sound
 #print axioms TtsProofs.Verify.taint_crossing_noninterference
+#print axioms TtsProofs.Verify.hoare_iter_preserves_inv
+#print axioms TtsProofs.Verify.hoare_loop_sound

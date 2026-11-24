@@ -482,7 +482,7 @@ function redact(v: Secret): string {
   return v.length > 0 ? "[redacted]" : "";
 }
 export const start: number = 0;
-export function invariant(s: number): boolean { return s >= 0 && s <= 1000000; }
+export function invariant(s: number): boolean { return Number.isInteger(s) && s >= 0 && s <= 1000000; }
 export async function handle(
   state: number,
   msg: { readonly from: "caller"; readonly msg: string },

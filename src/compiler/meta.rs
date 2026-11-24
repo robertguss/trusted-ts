@@ -265,6 +265,9 @@ pub struct ProgramMeta {
     pub sanitizers: Vec<SanitizerInfo>,
     pub sanitizer_calls: Vec<SanitizerCallSite>,
     pub handle_returns: Vec<HandleReturnSite>,
+    pub(crate) loops: Vec<super::loop_meta::LoopMeta>,
+    pub(crate) await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
+    pub(crate) caps_ans_schemas: HashMap<String, ShapeSchema>,
 }
 
 struct SchemaBuilder<'a, 's, 'n> {
@@ -505,11 +508,13 @@ pub(super) struct FnAst<'a> {
     pub sanitizer: Option<SanitizerInfo>,
 }
 
-pub fn extract_meta<'a>(
+pub(crate) fn extract_meta<'a>(
     modules: &'a [Module<'a>],
     alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     local_fns: &[HashMap<&'a str, (u32, u32)>],
     handle_fn_id: u32,
+    loops: Vec<super::loop_meta::LoopMeta>,
+    await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
     names: &mut Names,
 ) -> ProgramMeta {
     let entry_idx = modules.len() - 1;
@@ -608,6 +613,7 @@ pub fn extract_meta<'a>(
 
     let mut caps_name: Option<String> = None;
     let mut caps_ans_taint: HashMap<String, TaintVal> = HashMap::new();
+    let mut caps_ans_schemas: HashMap<String, ShapeSchema> = HashMap::new();
     if let Some(h) = handle_ast
         && h.r#async
         && let Some(cp) = h.params.items.get(2)
@@ -623,6 +629,7 @@ pub fn extract_meta<'a>(
                 names,
                 &mut declared_labels,
                 &mut caps_ans_taint,
+                &mut caps_ans_schemas,
             );
         }
     }
@@ -690,6 +697,9 @@ pub fn extract_meta<'a>(
         sanitizers,
         sanitizer_calls: analyzer.sanitizer_calls,
         handle_returns: analyzer.handle_returns,
+        loops,
+        await_sites,
+        caps_ans_schemas,
     }
 }
 
@@ -700,6 +710,7 @@ fn extract_caps_taint<'a>(
     names: &mut Names,
     declared_labels: &mut BTreeSet<String>,
     out: &mut HashMap<String, TaintVal>,
+    schemas_out: &mut HashMap<String, ShapeSchema>,
 ) {
     let mut seen = HashSet::new();
     let sigs: &'a [TSSignature<'a>] = loop {
@@ -780,6 +791,7 @@ fn extract_caps_taint<'a>(
             };
             schema.reachable_labels(aid, &mut HashSet::new(), declared_labels);
             out.insert(op_name.to_string(), schema_to_taint(&schema, aid, 0));
+            schemas_out.insert(op_name.to_string(), schema);
         }
     }
 }

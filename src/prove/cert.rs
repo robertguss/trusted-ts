@@ -259,6 +259,27 @@ pub fn render_certificate(
     }
     let _ = writeln!(md);
 
+    if proof_reports.iter().any(|r| !r.loop_invariants.is_empty()) {
+        let _ = writeln!(md, "### Inductive Loop Invariants (Floyd-Hoare)");
+        let _ = writeln!(md);
+        let _ = writeln!(md, "| Actor | Location | Kind | Invariant | Status |");
+        let _ = writeln!(md, "|---|---|---|---|---|");
+        for rep in proof_reports {
+            for li in &rep.loop_invariants {
+                let norm_loc = normalize_loc_path(&li.location, anchor_dir);
+                let escaped = li.formula.replace('|', "\\|");
+                let _ = writeln!(
+                    md,
+                    "| `{}` | `{norm_loc}` | {} | `{escaped}` | **{}** |",
+                    rep.actor,
+                    li.kind,
+                    li.status.label()
+                );
+            }
+        }
+        let _ = writeln!(md);
+    }
+
     if let Some(sim) = sim_summary {
         let _ = writeln!(md, "## 5. Bounded Adversarial Simulation (`tts sim`)");
         let _ = writeln!(md);
@@ -270,4 +291,15 @@ pub fn render_certificate(
     }
 
     md
+}
+
+fn normalize_loc_path(loc: &str, anchor_dir: Option<&Path>) -> String {
+    let mut rsplit = loc.rsplitn(3, ':');
+    let (Some(col), Some(line), Some(file)) = (rsplit.next(), rsplit.next(), rsplit.next()) else {
+        return loc.to_string();
+    };
+    format!(
+        "{}:{line}:{col}",
+        display_path_from(Path::new(file), anchor_dir)
+    )
 }

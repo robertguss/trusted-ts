@@ -3,11 +3,14 @@
 use std::collections::HashSet;
 
 use tts_kernel::End;
-use tts_kernel::bytecode::Builtin;
+use tts_kernel::bytecode::{Builtin, Program};
+use tts_kernel::names::{LENGTH, SIZE};
 
 use super::builtins_sym::check_optional_num_arg;
-use super::domain::{ElemOrigin, SymArr, SymCtx, SymHeap, SymVal, flatten_choices, push_conds};
-use super::interp_sym::{FaultPath, PathState};
+use super::domain::{
+    ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymMap, SymVal, flatten_choices, push_conds,
+};
+use super::interp_sym::{FaultPath, PathState, format_loc};
 use super::smt::{smt_real_literal, smt_string_literal};
 use crate::compiler::meta::{ShapeKind, ShapeSchema};
 
@@ -85,7 +88,9 @@ fn sym_val_can_hold_map(
                         ElemOrigin::StateSchema(ty) => {
                             schema_can_hold_map(&ctx.meta.state_schema, *ty, &mut HashSet::new())
                         }
-                        ElemOrigin::MsgType(_) | ElemOrigin::FreshString => false,
+                        ElemOrigin::MsgType(_)
+                        | ElemOrigin::FreshString
+                        | ElemOrigin::FreshNumber => false,
                     };
                     base_has
                         || pushed
@@ -470,4 +475,113 @@ pub(super) fn step_map_builtin(
             _ => unreachable!(),
         }
     }
+}
+
+pub(super) fn step_length(
+    program: &Program,
+    mut state: PathState,
+    f_idx: usize,
+    cur_fn: u32,
+    cur_pc: u32,
+    worklist: &mut Vec<PathState>,
+    faults: &mut Vec<FaultPath>,
+) {
+    let target = state.frames[f_idx].stack.pop().unwrap();
+    for (cs, leaf) in flatten_choices(&target) {
+        let mut st = state.clone();
+        if !push_conds(&mut st.conds, &cs) {
+            continue;
+        }
+        match leaf {
+            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
+                conds: st.conds,
+                reason: End::Error,
+                location: format_loc(program, cur_fn, cur_pc),
+            }),
+            SymVal::Obj(oid) => {
+                let v = st.heap.objs[oid]
+                    .get(&LENGTH)
+                    .map_or(SymVal::Undefined, SymField::get_val);
+                st.frames[f_idx].stack.push(v);
+                worklist.push(st);
+            }
+            SymVal::Arr(aid) => {
+                let n_expr = match &st.heap.arrays[aid] {
+                    SymArr::Exact(items) => smt_real_literal(items.len() as f64),
+                    SymArr::Symbolic {
+                        len_var, pushed, ..
+                    } => {
+                        if pushed.is_empty() {
+                            format!("(num-finite (to_real {len_var}))")
+                        } else {
+                            format!("(num-finite (+ (to_real {len_var}) {}.0))", pushed.len())
+                        }
+                    }
+                };
+                st.frames[f_idx].stack.push(SymVal::Num(n_expr));
+                worklist.push(st);
+            }
+            SymVal::Str(s) => {
+                st.frames[f_idx]
+                    .stack
+                    .push(SymVal::Num(format!("(num-finite (to_real (str.len {s})))")));
+                worklist.push(st);
+            }
+            _ => {
+                st.frames[f_idx].stack.push(SymVal::Undefined);
+                worklist.push(st);
+            }
+        }
+    }
+}
+
+pub(super) fn step_size(
+    ctx: &mut SymCtx<'_>,
+    mut state: PathState,
+    f_idx: usize,
+    cur_fn: u32,
+    cur_pc: u32,
+    worklist: &mut Vec<PathState>,
+    faults: &mut Vec<FaultPath>,
+) {
+    let target = state.frames[f_idx].stack.pop().unwrap();
+    for (cs, leaf) in flatten_choices(&target) {
+        let mut st = state.clone();
+        if !push_conds(&mut st.conds, &cs) {
+            continue;
+        }
+        match leaf {
+            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
+                conds: st.conds,
+                reason: End::Error,
+                location: format_loc(ctx.program, cur_fn, cur_pc),
+            }),
+            SymVal::Obj(oid) => {
+                let v = st.heap.objs[oid]
+                    .get(&SIZE)
+                    .map_or(SymVal::Undefined, SymField::get_val);
+                st.frames[f_idx].stack.push(v);
+                worklist.push(st);
+            }
+            SymVal::Map(mid) => {
+                let sz = sym_map_size(ctx, &st.heap.maps[mid]);
+                st.frames[f_idx].stack.push(SymVal::Num(sz));
+                worklist.push(st);
+            }
+            _ => {
+                st.frames[f_idx].stack.push(SymVal::Undefined);
+                worklist.push(st);
+            }
+        }
+    }
+}
+
+fn sym_map_size(ctx: &mut SymCtx<'_>, m: &SymMap) -> String {
+    if m.entries.is_empty() && m.val_schema.is_none() {
+        return "(num-finite 0.0)".to_string();
+    }
+    let sz = ctx.fresh("map_sz");
+    ctx.decl_const(&sz, "Int", false);
+    ctx.assert_global(&format!("(>= {sz} 0)"));
+    format!("(num-finite (to_real {sz}))")
 }

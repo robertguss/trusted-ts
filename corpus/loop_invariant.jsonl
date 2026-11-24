@@ -1,0 +1,8 @@
+{"id":1,"op":"spawn","kind":"loop_invariant","name":"li"}
+{"id":2,"op":"send","to":"li","msg":{"op":"sum_for","nums":[10,25,-3,1.5,40,0,2000000]}}
+{"id":3,"op":"send","to":"li","msg":{"op":"scan_while","limit":25,"step":4}}
+{"id":4,"op":"send","to":"li","msg":{"op":"tally_of","items":[5,15,-2,0,30,999999]}}
+{"id":5,"op":"send","to":"li","msg":{"op":"auto_count","scores":[1,9,12,4,15,20,8,11,19,22,3,99],"threshold":10}}
+{"id":6,"op":"send","to":"li","msg":{"op":"sum_for","nums":"bad"}}
+{"id":7,"op":"snapshot","name":"li"}
+{"id":8,"op":"stop","name":"li"}
