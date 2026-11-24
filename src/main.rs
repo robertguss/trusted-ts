@@ -4,10 +4,11 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::exit;
 
-use tts::compiler::{compile_file, typecheck_files};
+use tts::compiler::{compile_file, compile_test_file, typecheck_files};
 use tts::prove;
 use tts::runtime::{Config, Kind, serve};
 use tts::sim;
+use tts::test_runner;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 use tts_kernel::region::{self, RESERVE};
@@ -63,7 +64,18 @@ fn check(files: &[OsString]) -> bool {
     let typed = typecheck_files(files);
     let refused = files
         .iter()
-        .filter_map(|file| load(file, &mut Names::default()).err())
+        .filter_map(|file| {
+            let path = Path::new(file);
+            let is_test = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".test.ts"));
+            if is_test {
+                compile_test_file(path, &mut Names::default()).err()
+            } else {
+                load(file, &mut Names::default()).err()
+            }
+        })
         .inspect(|message| eprintln!("{message}"))
         .count();
     typed && refused == 0
@@ -75,6 +87,7 @@ usage: tts <command> [flags] [args]
 Commands:
   tts run [--flag=value]... <file.ts>...       Run strict TypeScript actors over JSON lines
   tts check <file.ts>...                       Type-check and validate strict TypeScript files
+  tts test [flags] <file.ts | dir>...          Run native unit tests in isolated VM regions
   tts sim [flags] <file.ts | manifest.json>    Run deterministic simulation and fault schedules
   tts prove [flags] <file.ts | manifest.json>  Verify state/loop invariants and taint flows in Z3
   tts --help | -h                              Print this subcommand help summary
@@ -97,11 +110,12 @@ fn main() {
             2
         }
         Some("check") if arguments.len() > 1 => i32::from(!check(&arguments[1..])),
+        Some("test") => test_runner::cli(&arguments[1..]),
         Some("sim") => sim::cli(&arguments[1..]),
         Some("prove") => prove::cli(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts --help | tts --version"
+                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts test [flags] <file.ts | dir>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts --help | tts --version"
             );
             2
         }

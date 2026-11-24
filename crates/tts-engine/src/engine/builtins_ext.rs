@@ -522,6 +522,79 @@ impl Machine {
         }
     }
 
+    pub(super) fn builtin_obj_values(
+        &mut self,
+        program: &Program,
+        obj: Value,
+        fuel: &mut i64,
+    ) -> Result<Value, End> {
+        match obj.tag() {
+            Tag::Null | Tag::Undefined => Err(End::Error),
+            Tag::Obj => {
+                let mut vals = Vec::new();
+                let mut at = obj.index();
+                loop {
+                    let (used, next) = self.region.chunk(at);
+                    *fuel -= used as i64;
+                    for idx in 0..used {
+                        vals.push(self.region.entry(at, idx).1);
+                    }
+                    if next == 0 {
+                        break;
+                    }
+                    at = next;
+                }
+                let out = self.region.new_array(&mut self.meter, vals.len())?;
+                for (i, v) in vals.into_iter().enumerate() {
+                    self.region.set_item(out, i, v);
+                }
+                Ok(out)
+            }
+            _ => Err(self.unsupported(program, 10)),
+        }
+    }
+
+    pub(super) fn builtin_obj_entries(
+        &mut self,
+        program: &Program,
+        names: &Names,
+        obj: Value,
+        fuel: &mut i64,
+    ) -> Result<Value, End> {
+        match obj.tag() {
+            Tag::Null | Tag::Undefined => Err(End::Error),
+            Tag::Obj => {
+                let mut raw = Vec::new();
+                let mut at = obj.index();
+                loop {
+                    let (used, next) = self.region.chunk(at);
+                    *fuel -= used as i64;
+                    for idx in 0..used {
+                        raw.push(self.region.entry(at, idx));
+                    }
+                    if next == 0 {
+                        break;
+                    }
+                    at = next;
+                }
+                let out = self.region.new_array(&mut self.meter, raw.len())?;
+                for (i, (ek, ev)) in raw.into_iter().enumerate() {
+                    *fuel -= 1;
+                    let k_str = match u32::try_from(ek) {
+                        Ok(id) => self.region.new_string(&mut self.meter, names.units(id))?,
+                        Err(_) => Value::from_bits(ek),
+                    };
+                    let pair = self.region.new_array(&mut self.meter, 2)?;
+                    self.region.set_item(pair, 0, k_str);
+                    self.region.set_item(pair, 1, ev);
+                    self.region.set_item(out, i, pair);
+                }
+                Ok(out)
+            }
+            _ => Err(self.unsupported(program, 10)),
+        }
+    }
+
     pub(super) fn builtin_obj_assign(
         &mut self,
         program: &Program,

@@ -9,12 +9,12 @@ use super::builtins_sym::{step_builtin, step_new_map};
 use super::builtins_sym_ext::{step_length, step_size};
 use super::domain::{
     SymArr, SymCtx, SymField, SymHeap, SymVal, flatten_choices, num_to_smt_str, push_conds,
-    smt_not, sym_equal, sym_rem, sym_truthy,
+    smt_and_all, smt_not, smt_or_all, sym_add, sym_equal, sym_mul, sym_rem, sym_sub, sym_truthy,
 };
 use super::loop_inv::{InductOutcome, maybe_resume_await, try_induct_loop};
 use super::smt::{smt_real_literal, smt_string_literal};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Frame {
     pub fn_id: u32,
     pub pc: u32,
@@ -132,6 +132,50 @@ pub(super) fn explore_fn(
     run_states(ctx, vec![init], RunMode::Normal, unwind)
 }
 
+fn pop_merged_state(worklist: &mut Vec<PathState>) -> Option<PathState> {
+    let best = (0..worklist.len()).min_by_key(|&i| {
+        let s = &worklist[i];
+        let be: usize = s.back_edges.values().sum();
+        (s.frames.len(), be, s.frames.last().map_or(0, |f| f.pc))
+    })?;
+    let mut st = worklist.swap_remove(best);
+    let mut extra: Vec<Vec<String>> = Vec::new();
+    for i in (0..worklist.len()).rev() {
+        let o = &worklist[i];
+        if o.frames == st.frames
+            && o.heap == st.heap
+            && o.back_edges == st.back_edges
+            && o.inducted_pcs == st.inducted_pcs
+        {
+            extra.push(worklist.swap_remove(i).conds);
+        }
+    }
+    if !extra.is_empty() {
+        let mut pfx = st.conds.len();
+        for c in &extra {
+            pfx = pfx.min(c.len()).min(
+                st.conds[..pfx.min(c.len())]
+                    .iter()
+                    .zip(c)
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            );
+        }
+        if st.conds.len() == pfx || extra.iter().any(|c| c.len() == pfx) {
+            st.conds.truncate(pfx);
+        } else {
+            let mut disj = Vec::with_capacity(1 + extra.len());
+            disj.push(smt_and_all(&st.conds[pfx..]));
+            for c in &extra {
+                disj.push(smt_and_all(&c[pfx..]));
+            }
+            st.conds.truncate(pfx);
+            st.conds.push(smt_or_all(&disj));
+        }
+    }
+    Some(st)
+}
+
 pub(super) fn run_states(
     ctx: &mut SymCtx<'_>,
     mut worklist: Vec<PathState>,
@@ -160,7 +204,7 @@ pub(super) fn run_states(
         _ => 4096,
     };
 
-    while let Some(mut state) = worklist.pop() {
+    while let Some(mut state) = pop_merged_state(&mut worklist) {
         let total_done = paths_checked + back_edges.len() + exits.len();
         if total_done > path_cap {
             let top = state.frames.last().unwrap();
@@ -716,7 +760,12 @@ fn step_short_circuit(
         if jump_cond != "false" {
             let mut j_st = base_st.clone();
             if push_conds(&mut j_st.conds, &[jump_cond]) {
-                *j_st.frames[f_idx].stack.last_mut().unwrap() = leaf.clone();
+                if let Some(top) = j_st.frames[f_idx].stack.last_mut() {
+                    *top = match &leaf {
+                        SymVal::Bool(_) => SymVal::Bool(is_or.to_string()),
+                        _ => leaf.clone(),
+                    };
+                }
                 if to <= cur_pc {
                     let hits = j_st.back_edges.entry((cur_fn, to)).or_insert(0);
                     *hits += 1;
@@ -777,10 +826,7 @@ fn step_binary(
                 }
                 Op::Add => match (&a, &b) {
                     (SymVal::Num(x), SymVal::Num(y)) => {
-                        let expr = match (parse_const_finite(x), parse_const_finite(y)) {
-                            (Some(fx), Some(fy)) => smt_real_literal(fx + fy),
-                            _ => format!("(num-add {x} {y})"),
-                        };
+                        let expr = sym_add(ctx, x, y);
                         st.frames[f_idx].stack.push(SymVal::Num(expr));
                         worklist.push(st);
                     }
@@ -813,12 +859,10 @@ fn step_binary(
                 Op::Sub | Op::Mul | Op::Div | Op::Rem => match (&a, &b) {
                     (SymVal::Num(x), SymVal::Num(y)) => {
                         let expr = match (op, parse_const_finite(x), parse_const_finite(y)) {
-                            (Op::Sub, Some(fx), Some(fy)) => smt_real_literal(fx - fy),
-                            (Op::Mul, Some(fx), Some(fy)) => smt_real_literal(fx * fy),
                             (Op::Div, Some(fx), Some(fy)) => smt_real_literal(fx / fy),
                             (Op::Rem, Some(fx), Some(fy)) => smt_real_literal(fx % fy),
-                            (Op::Sub, _, _) => format!("(num-sub {x} {y})"),
-                            (Op::Mul, _, _) => format!("(num-mul {x} {y})"),
+                            (Op::Sub, _, _) => sym_sub(ctx, x, y),
+                            (Op::Mul, _, _) => sym_mul(ctx, x, y),
                             (Op::Div, _, _) => format!("(num-div {x} {y})"),
                             (Op::Rem, _, _) => sym_rem(ctx, x, y),
                             _ => unreachable!(),
@@ -834,15 +878,32 @@ fn step_binary(
                 },
                 Op::Lt | Op::Le | Op::Gt | Op::Ge => match (&a, &b) {
                     (SymVal::Num(x), SymVal::Num(y)) => {
-                        let expr = match (op, parse_const_finite(x), parse_const_finite(y)) {
-                            (Op::Lt, Some(fx), Some(fy)) => (fx < fy).to_string(),
-                            (Op::Le, Some(fx), Some(fy)) => (fx <= fy).to_string(),
-                            (Op::Gt, Some(fx), Some(fy)) => (fx > fy).to_string(),
-                            (Op::Ge, Some(fx), Some(fy)) => (fx >= fy).to_string(),
-                            (Op::Lt, _, _) => format!("(num-lt {x} {y})"),
-                            (Op::Le, _, _) => format!("(num-le {x} {y})"),
-                            (Op::Gt, _, _) => format!("(num-gt {x} {y})"),
-                            (Op::Ge, _, _) => format!("(num-ge {x} {y})"),
+                        let max_y = y
+                            .strip_prefix("(num-finite (to_real ")
+                            .and_then(|r| r.strip_suffix("))"))
+                            .and_then(|v| ctx.max_int_bounds.get(v))
+                            .copied();
+                        let expr = match (op, parse_const_finite(x), parse_const_finite(y), max_y) {
+                            (Op::Lt, Some(fx), Some(fy), _) => (fx < fy).to_string(),
+                            (Op::Le, Some(fx), Some(fy), _) => (fx <= fy).to_string(),
+                            (Op::Gt, Some(fx), Some(fy), _) => (fx > fy).to_string(),
+                            (Op::Ge, Some(fx), Some(fy), _) => (fx >= fy).to_string(),
+                            (Op::Lt, Some(fx), None, Some(my)) if fx >= my as f64 => {
+                                "false".to_string()
+                            }
+                            (Op::Le, Some(fx), None, Some(my)) if fx > my as f64 => {
+                                "false".to_string()
+                            }
+                            (Op::Ge, Some(fx), None, Some(my)) if fx >= my as f64 => {
+                                "true".to_string()
+                            }
+                            (Op::Gt, Some(fx), None, Some(my)) if fx > my as f64 => {
+                                "true".to_string()
+                            }
+                            (Op::Lt, _, _, _) => format!("(num-lt {x} {y})"),
+                            (Op::Le, _, _, _) => format!("(num-le {x} {y})"),
+                            (Op::Gt, _, _, _) => format!("(num-gt {x} {y})"),
+                            (Op::Ge, _, _, _) => format!("(num-ge {x} {y})"),
                             _ => unreachable!(),
                         };
                         st.frames[f_idx].stack.push(SymVal::Bool(expr));

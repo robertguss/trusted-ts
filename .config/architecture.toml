@@ -34,11 +34,12 @@ rule = [
 
 [[stage_order]]
 crate = "tts-engine"
-stages = ["compiler", "engine", "runtime", "sim"]
+stages = ["compiler", "engine", "runtime", "sim", "test_runner"]
 
 [stage_reads.tts-engine]
 runtime = { reads = ["engine"] }
 sim = { reads = ["compiler", "engine", "runtime"] }
+test_runner = { reads = ["compiler", "engine", "runtime"] }
 
 [[stage_order]]
 crate = "tts"

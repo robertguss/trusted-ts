@@ -304,6 +304,32 @@ pub fn annotation(
     annotation_at(annotation, aliases, 0)
 }
 
+pub fn return_annotation(
+    annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
+    aliases: &HashSet<&str>,
+) -> Allowed<()> {
+    annotation.as_ref().map_or(Ok(()), |annotation| {
+        return_type_at(&annotation.type_annotation, aliases, 0)
+    })
+}
+
+fn return_type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
+    if depth > MAX_NESTING {
+        return too_deep(ty.span().start as usize);
+    }
+    match ty {
+        TSType::TSVoidKeyword(_) => Ok(()),
+        TSType::TSParenthesizedType(inner) => {
+            return_type_at(&inner.type_annotation, aliases, depth + 1)
+        }
+        TSType::TSUnionType(union) => union
+            .types
+            .iter()
+            .try_for_each(|member| return_type_at(member, aliases, depth + 1)),
+        other => type_at(other, aliases, depth),
+    }
+}
+
 fn annotation_at(
     annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
     aliases: &HashSet<&str>,
@@ -640,7 +666,7 @@ pub fn signature<'a>(
     if let Some(rest) = &function.params.rest {
         return refuse(rest.span, "a rest parameter is not allowed");
     }
-    annotation(&function.return_type, aliases)?;
+    return_annotation(&function.return_type, aliases)?;
     Ok(names)
 }
 

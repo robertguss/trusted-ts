@@ -99,8 +99,12 @@ export function handle(
             "the property name toString is not allowed",
         ),
         (
-            r#"const x = JSON.parse("{}");"#,
-            "JSON.parse is not an allowed built-in call",
+            r#"const x = JSON.parse("{}", 1);"#,
+            "JSON.parse takes between 1 and 1 arguments",
+        ),
+        (
+            r#"const x = JSON.rawJSON("1");"#,
+            "JSON.rawJSON is not an allowed built-in call",
         ),
         (
             "const Math = 1; const y = Math.abs(-1);",

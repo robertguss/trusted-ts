@@ -39,6 +39,16 @@ impl<'a> Emitter<'a, '_, '_> {
                         format!("the constant {name} may not be assigned to"),
                     );
                 }
+                if let Some(cb) = &self.callback
+                    && local.slot < cb.min_mutable_slot
+                {
+                    return refuse(
+                        target.span,
+                        format!(
+                            "outer binding {name} may not be mutated inside an inline callback"
+                        ),
+                    );
+                }
                 if let Some(op) = compound_op {
                     self.emit(Op::Load(local.slot));
                     self.expression(&assignment.right)?;
@@ -132,6 +142,16 @@ impl<'a> Emitter<'a, '_, '_> {
                     return refuse(
                         target.span,
                         format!("the constant {name} may not be assigned to"),
+                    );
+                }
+                if let Some(cb) = &self.callback
+                    && local.slot < cb.min_mutable_slot
+                {
+                    return refuse(
+                        target.span,
+                        format!(
+                            "outer binding {name} may not be mutated inside an inline callback"
+                        ),
                     );
                 }
                 if !keep_value || upd.prefix {

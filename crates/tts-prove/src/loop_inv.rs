@@ -203,6 +203,9 @@ fn discover_mod_set(ctx: &mut SymCtx<'_>, entry: &PathState, lm: &LoopMeta) -> M
         }
     }
 
+    let saved_decls = ctx.decls.len();
+    let saved_mvs = ctx.model_vars.len();
+    let saved_fracs = ctx.num_frac_vars.len();
     let mut dry = entry.clone();
     dry.conds.clear();
     dry.frames[f_idx].pc = lm.body_pc;
@@ -223,6 +226,11 @@ fn discover_mod_set(ctx: &mut SymCtx<'_>, entry: &PathState, lm: &LoopMeta) -> M
         },
         2,
     );
+    ctx.decls.truncate(saved_decls);
+    ctx.model_vars.truncate(saved_mvs);
+    if ctx.num_frac_vars.len() > saved_fracs {
+        ctx.num_frac_vars.retain(|k, _| !k.contains("dry_"));
+    }
 
     let mut obj_fields = BTreeSet::new();
     let mut arrays = BTreeSet::new();
@@ -431,7 +439,11 @@ enum PredKind {
 struct AuxPred(PredTarget, PredKind);
 
 impl AuxPred {
-    fn eval(&self, st: &PathState) -> Option<String> {
+    fn eval(
+        &self,
+        st: &PathState,
+        fracs: &HashMap<String, super::domain::FracInfo>,
+    ) -> Option<String> {
         let f = st.frames.last()?;
         let n = match self.0 {
             PredTarget::Slot(s) => match f.slots.get(s as usize)? {
@@ -447,7 +459,10 @@ impl AuxPred {
             }
         };
         Some(match &self.1 {
-            PredKind::Int => format!("(num-is-int {n})"),
+            PredKind::Int => match fracs.get(n) {
+                Some(fi) => fi.is_int_smt(),
+                None => format!("(num-is-int {n})"),
+            },
             PredKind::Ge(b) => format!("(num-ge {n} {b})"),
             PredKind::Le(b) => format!("(num-le {n} {b})"),
             PredKind::Lt(b) => format!("(num-lt {n} {b})"),
@@ -583,6 +598,26 @@ fn detect_auto_counter(
         return None;
     };
 
+    let thresh = if is_le {
+        (unwind as f64) - 1.0
+    } else {
+        unwind as f64
+    };
+    if let Some(bf) = parse_const_finite(bound_smt)
+        && bf - init_f <= thresh
+    {
+        return None;
+    }
+    if let Some(max_b) = bound_smt
+        .strip_prefix("(num-finite (to_real ")
+        .and_then(|r| r.strip_suffix("))"))
+        .and_then(|v| ctx.max_int_bounds.get(v))
+        .copied()
+        && (max_b as f64) - init_f <= thresh
+    {
+        return None;
+    }
+
     let min_b = if is_le { init_f - 1.0 } else { init_f };
     let valid_b = format!(
         "(and (num-is-finite {bound_smt}) (>= (nval {bound_smt}) (nval {})))",
@@ -597,11 +632,6 @@ fn detect_auto_counter(
     {
         return None;
     }
-    let thresh = if is_le {
-        (unwind as f64) - 1.0
-    } else {
-        unwind as f64
-    };
     let mut ex_cs = entry.conds.clone();
     let span_gt = format!(
         "(> (- (nval {bound_smt}) (nval {init_smt})) (nval {}))",
@@ -874,10 +904,11 @@ pub(super) fn try_induct_loop(
         }
     }
 
+    let fracs = ctx.num_frac_vars.clone();
     let mut active = candidate_aux_preds(&entry, &lm, &mod_set, auto_bound.as_ref());
     while !active.is_empty() {
         let (next, ok) = prune_step(ctx, z3_bin, timeout_ms, active, |p| {
-            let Some(pe) = p.eval(&entry) else {
+            let Some(pe) = p.eval(&entry, &fracs) else {
                 return vec!["true".to_string()];
             };
             let mut cs = entry.conds.clone();
@@ -897,7 +928,10 @@ pub(super) fn try_induct_loop(
     let mut iter_out;
     loop {
         let mut h_try = havoc_base.clone();
-        let aux_exprs: Vec<String> = active.iter().filter_map(|p| p.eval(&h_try)).collect();
+        let aux_exprs: Vec<String> = active
+            .iter()
+            .filter_map(|p| p.eval(&h_try, &fracs))
+            .collect();
         let _ = push_conds(&mut h_try.conds, &aux_exprs);
         iter_out = run_states(
             ctx,
@@ -914,10 +948,11 @@ pub(super) fn try_induct_loop(
         if active.is_empty() || iter_out.back_edges.is_empty() {
             break;
         }
+        let fracs_step = ctx.num_frac_vars.clone();
         let (next, ok) = prune_step(ctx, z3_bin, timeout_ms, active, |p| {
             let mut bv = Vec::new();
             for b in &iter_out.back_edges {
-                let Some(pe) = p.eval(b) else {
+                let Some(pe) = p.eval(b, &fracs_step) else {
                     return vec!["true".to_string()];
                 };
                 let mut vcs = b.conds.clone();

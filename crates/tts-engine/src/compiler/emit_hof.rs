@@ -1,0 +1,372 @@
+//! Zero-opcode lowering of inline pure array higher-order methods (`contract/contract.md` §2.3, §3.3).
+
+use std::collections::{HashMap, HashSet};
+
+use oxc_ast::ast::{Argument, ArrowFunctionExpression, BindingPattern, Expression, Statement};
+use oxc_span::{GetSpan, Span};
+use tts_kernel::bytecode::{Builtin, Op};
+
+use super::allow::{self, Allowed, refuse, refuse_kind};
+use super::emit::{CallbackCtx, Emitter, Scope, declared_in};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HofKind {
+    Map,
+    Filter,
+    Reduce,
+    Find,
+    FindIndex,
+    Some,
+    Every,
+}
+
+impl HofKind {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "map" => Self::Map,
+            "filter" => Self::Filter,
+            "reduce" => Self::Reduce,
+            "find" => Self::Find,
+            "findIndex" => Self::FindIndex,
+            "some" => Self::Some,
+            "every" => Self::Every,
+            _ => return None,
+        })
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Map => "map",
+            Self::Filter => "filter",
+            Self::Reduce => "reduce",
+            Self::Find => "find",
+            Self::FindIndex => "findIndex",
+            Self::Some => "some",
+            Self::Every => "every",
+        }
+    }
+}
+
+impl<'a> Emitter<'a, '_, '_> {
+    fn validate_hof_arrow(
+        &self,
+        kind: HofKind,
+        arrow: &'a ArrowFunctionExpression<'a>,
+    ) -> Allowed<Vec<&'a str>> {
+        if arrow.r#async {
+            return refuse(arrow.span, "async arrow callbacks are not allowed");
+        }
+        if arrow.type_parameters.is_some() {
+            return refuse(
+                arrow.span,
+                "generic type parameters on callbacks are not allowed",
+            );
+        }
+        if let Some(rest) = &arrow.params.rest {
+            return refuse(rest.span, "a rest parameter is not allowed");
+        }
+        let max_params = if kind == HofKind::Reduce { 3 } else { 2 };
+        if arrow.params.items.len() > max_params {
+            return refuse(
+                arrow.params.span,
+                format!(
+                    "{} callback takes at most {max_params} parameters",
+                    kind.as_str()
+                ),
+            );
+        }
+        let mut param_names = Vec::with_capacity(arrow.params.items.len());
+        for param in &arrow.params.items {
+            let modified = param.accessibility.is_some() || param.readonly || param.r#override;
+            let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                return refuse(
+                    param.span,
+                    "a parameter must be a plain name (destructuring, defaults and modifiers are not allowed)",
+                );
+            };
+            if param.initializer.is_some() || !param.decorators.is_empty() || modified {
+                return refuse(
+                    param.span,
+                    "a parameter must be a plain name (destructuring, defaults and modifiers are not allowed)",
+                );
+            }
+            let name = id.name.as_str();
+            if self.caps_name == Some(name) {
+                return refuse(
+                    id.span,
+                    format!("the caps parameter {name} may not be shadowed"),
+                );
+            }
+            allow::local(name, id.span, &self.context.functions)?;
+            if param_names.contains(&name) {
+                return refuse(id.span, format!("the parameter {name} is declared twice"));
+            }
+            self.check_annotation(&param.type_annotation)?;
+            param_names.push(name);
+        }
+        allow::return_annotation(&arrow.return_type, &self.context.aliases)?;
+        if let Some(ret) = &arrow.return_type {
+            allow::check_no_disallowed_alias(
+                &ret.type_annotation,
+                &self.context.disallowed_aliases,
+                0,
+            )?;
+        }
+        Ok(param_names)
+    }
+
+    pub(super) fn emit_array_hof(
+        &mut self,
+        call_span: Span,
+        kind: HofKind,
+        arguments: &'a [Argument<'a>],
+    ) -> Allowed<()> {
+        for arg in arguments {
+            if arg.as_expression().is_none() {
+                return refuse_kind(arg);
+            }
+        }
+        let expected_argc = if kind == HofKind::Reduce { 2 } else { 1 };
+        if arguments.len() != expected_argc {
+            return refuse(
+                call_span,
+                format!(
+                    "{} requires exactly {expected_argc} argument(s)",
+                    kind.as_str()
+                ),
+            );
+        }
+        let Some(Expression::ArrowFunctionExpression(arrow)) = arguments[0].as_expression() else {
+            return refuse(
+                arguments[0].span(),
+                format!(
+                    "{} requires an inline arrow function callback",
+                    kind.as_str()
+                ),
+            );
+        };
+        let param_names = self.validate_hof_arrow(kind, arrow)?;
+
+        let saved_slots = self.slots;
+        self.emit(Op::Receiver);
+        let arr_slot = self.scratch_slot();
+        self.emit(Op::Store(arr_slot));
+
+        let res_slot = self.scratch_slot();
+        if kind == HofKind::Reduce {
+            let Some(init_expr) = arguments[1].as_expression() else {
+                return refuse_kind(&arguments[1]);
+            };
+            self.expression(init_expr)?;
+            self.emit(Op::Store(res_slot));
+        }
+
+        // Verify `arr_slot` holds a genuine `Tag::Arr` (ending with `End::Error` on strings,
+        // plain objects, Maps, numbers, booleans, null, or undefined) in O(1) without mutating it.
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Builtin(Builtin::Typeof, 0));
+        self.emit_text_units("object".encode_utf16().collect());
+        self.emit(Op::Ne);
+        let is_obj_tag = self.jump(Op::JumpIfNot);
+        self.emit(Op::Null);
+        self.emit(Op::Length);
+        self.emit(Op::Pop);
+        self.land(is_obj_tag);
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Undefined);
+        self.emit_number(f64::NEG_INFINITY);
+        self.emit(Op::Builtin(Builtin::LastIndexOf, 2));
+        self.emit(Op::Pop);
+
+        match kind {
+            HofKind::Map | HofKind::Filter => {
+                self.emit(Op::Array(0));
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::Reduce => {}
+            HofKind::Find => {
+                self.emit(Op::Undefined);
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::FindIndex => {
+                self.emit_number(-1.0);
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::Some => {
+                self.emit(Op::False);
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::Every => {
+                self.emit(Op::True);
+                self.emit(Op::Store(res_slot));
+            }
+        }
+
+        let len_slot = self.scratch_slot();
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Length);
+        self.emit(Op::Store(len_slot));
+
+        let idx_slot = self.scratch_slot();
+        self.emit_number(0.0);
+        self.emit(Op::Store(idx_slot));
+
+        let elem_slot = self.scratch_slot();
+        let cb_res_slot = self.scratch_slot();
+
+        let head_pc = self.code.len() as u32;
+        let live_slots = self.slots;
+        self.emit(Op::Load(idx_slot));
+        self.emit(Op::Load(len_slot));
+        self.emit(Op::Lt);
+        let exit_jump = self.jump(Op::JumpIfNot);
+        let body_pc = self.code.len() as u32;
+
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Load(idx_slot));
+        self.emit(Op::Index);
+        self.emit(Op::Store(elem_slot));
+
+        let cb_min_slot = self.slots;
+        let body_stmts: &[Statement<'a>] = arrow
+            .body
+            .as_function_body()
+            .map_or(&[], |fb| fb.statements.as_slice());
+        self.scopes.push(Scope {
+            declared: HashMap::new(),
+            later: declared_in(body_stmts),
+        });
+        let arg_sources: [u32; 3] = if kind == HofKind::Reduce {
+            [res_slot, elem_slot, idx_slot]
+        } else {
+            [elem_slot, idx_slot, idx_slot]
+        };
+        for (idx, &pname) in param_names.iter().enumerate() {
+            let p_slot = self.declare(pname, false);
+            self.emit(Op::Load(arg_sources[idx]));
+            self.emit(Op::Store(p_slot));
+        }
+
+        let saved_cps = self.cps.take();
+        let saved_flows = std::mem::take(&mut self.flows);
+        let saved_cb = self.callback.replace(CallbackCtx {
+            min_mutable_slot: cb_min_slot,
+            res_slot: cb_res_slot,
+            return_jumps: Vec::new(),
+        });
+
+        let expr_direct = kind != HofKind::Map && arrow.body.as_expression().is_some();
+        let body_res = if let Some(expr) = arrow.body.as_expression() {
+            self.expression(expr).map(|()| {
+                if !expr_direct {
+                    self.emit(Op::Store(cb_res_slot));
+                }
+            })
+        } else if let Some(fb) = arrow.body.as_function_body() {
+            let mut st_res = Ok(());
+            for stmt in &fb.statements {
+                if let Err(e) = self.statement(stmt) {
+                    st_res = Err(e);
+                    break;
+                }
+            }
+            st_res.map(|()| {
+                self.emit(Op::Undefined);
+                self.emit(Op::Store(cb_res_slot));
+            })
+        } else {
+            refuse(arrow.span, "expected callback body")
+        };
+
+        let finished_cb = self.callback.take();
+        self.callback = saved_cb;
+        self.flows = saved_flows;
+        self.cps = saved_cps;
+        self.scopes.pop();
+        self.slots = cb_min_slot;
+        body_res?;
+
+        if let Some(cb) = finished_cb {
+            for rj in cb.return_jumps {
+                self.land(rj);
+            }
+        }
+
+        let mut short_jump: Option<usize> = None;
+        if !expr_direct && kind != HofKind::Map {
+            self.emit(Op::Load(cb_res_slot));
+        }
+        match kind {
+            HofKind::Map => {
+                self.emit(Op::Load(res_slot));
+                self.emit(Op::Load(cb_res_slot));
+                self.emit(Op::Push);
+                self.emit(Op::Pop);
+            }
+            HofKind::Filter => {
+                let skip = self.jump(Op::JumpIfNot);
+                self.emit(Op::Load(res_slot));
+                self.emit(Op::Load(elem_slot));
+                self.emit(Op::Push);
+                self.emit(Op::Pop);
+                self.land(skip);
+            }
+            HofKind::Reduce => {
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::Find => {
+                let next = self.jump(Op::JumpIfNot);
+                self.emit(Op::Load(elem_slot));
+                self.emit(Op::Store(res_slot));
+                short_jump = Some(self.jump(Op::Jump));
+                self.land(next);
+            }
+            HofKind::FindIndex => {
+                let next = self.jump(Op::JumpIfNot);
+                self.emit(Op::Load(idx_slot));
+                self.emit(Op::Store(res_slot));
+                short_jump = Some(self.jump(Op::Jump));
+                self.land(next);
+            }
+            HofKind::Some => {
+                let next = self.jump(Op::JumpIfNot);
+                self.emit(Op::True);
+                self.emit(Op::Store(res_slot));
+                short_jump = Some(self.jump(Op::Jump));
+                self.land(next);
+            }
+            HofKind::Every => {
+                self.emit(Op::Not);
+                let next = self.jump(Op::JumpIfNot);
+                self.emit(Op::False);
+                self.emit(Op::Store(res_slot));
+                short_jump = Some(self.jump(Op::Jump));
+                self.land(next);
+            }
+        }
+
+        self.emit(Op::Load(idx_slot));
+        self.emit_number(1.0);
+        self.emit(Op::Add);
+        self.emit(Op::Store(idx_slot));
+        self.emit(Op::Jump(head_pc));
+
+        self.land(exit_jump);
+        if let Some(sj) = short_jump {
+            self.land(sj);
+        }
+        self.finish_loop_meta(
+            head_pc,
+            Some(exit_jump as u32),
+            body_pc,
+            live_slots,
+            super::loop_meta::LoopKindMeta::Hof,
+            call_span.start,
+            None,
+        );
+        self.emit(Op::Load(res_slot));
+        self.slots = saved_slots;
+        let _ = HashSet::<()>::new();
+        Ok(())
+    }
+}

@@ -6,6 +6,7 @@ mod cps;
 mod cps_caps;
 mod emit;
 mod emit_expr;
+mod emit_hof;
 mod emit_ops;
 pub mod loop_meta;
 pub mod message;
@@ -89,6 +90,15 @@ pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
     let allocator = Allocator::default();
     let modules = load_graph(path, &allocator)?;
     parse::translate_modules(&modules, names)
+}
+
+pub fn compile_test_file(
+    path: &Path,
+    names: &mut Names,
+) -> Result<(Program, Vec<(String, u32)>), String> {
+    let allocator = Allocator::default();
+    let modules = load_graph(path, &allocator)?;
+    parse::translate_test_modules(&modules, names)
 }
 
 pub fn compile_file_with_meta(

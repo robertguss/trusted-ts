@@ -136,6 +136,7 @@ impl Runtime {
                 return Err("no_memory");
             };
             let mut check_machine = Machine::new(check_region, check_meter, self.config.depth);
+            check_machine.set_json_depth(self.config.json_depth);
             let outcome = match check_machine.start_fn(program, inv_fn, &[check_state]) {
                 Err(end) => Step::Ended(end),
                 Ok(()) => loop {
@@ -159,8 +160,10 @@ impl Runtime {
                 }
             }
         }
+        let mut machine = Machine::new(region, meter, self.config.depth);
+        machine.set_json_depth(self.config.json_depth);
         let process = Process {
-            machine: Machine::new(region, meter, self.config.depth),
+            machine,
             kind,
             state,
             backup: None,

@@ -6,7 +6,7 @@ use tts_kernel::End;
 use tts_kernel::bytecode::Builtin;
 use tts_kernel::message::{MessageType, Type};
 
-use super::builtins_sym_ext::{step_global_or_ns_builtin, step_map_builtin};
+use super::builtins_sym_ext::{step_arr_slice, step_global_or_ns_builtin, step_map_builtin};
 use super::domain::{
     ElemOrigin, SymArr, SymCtx, SymField, SymMap, SymVal, flatten_choices, push_conds, smt_and_all,
     smt_not, smt_or_all,
@@ -284,7 +284,10 @@ pub(super) fn step_builtin(
             | Builtin::ParseInt
             | Builtin::ParseFloat
             | Builtin::ObjKeys
+            | Builtin::ObjValues
+            | Builtin::ObjEntries
             | Builtin::JsonStringify
+            | Builtin::JsonParse
     ) {
         step_global_or_ns_builtin(ctx, state, f_idx, builtin, &args, &loc, worklist, faults);
         return;
@@ -330,28 +333,18 @@ pub(super) fn step_builtin(
                 step_search_builtin(ctx, st, f_idx, builtin, recv, &args, &loc, worklist, faults);
             }
             Builtin::Slice => match recv {
-                SymVal::Str(_) | SymVal::Arr(_) => {
-                    for arg in &args {
-                        for (cs_a, av) in flatten_choices(arg) {
-                            let mut bad = st.clone();
-                            if !matches!(av, SymVal::Undefined | SymVal::Num(_))
-                                && push_conds(&mut bad.conds, &cs_a)
-                            {
-                                faults.push(FaultPath {
-                                    conds: bad.conds,
-                                    reason: End::Unsupported,
-                                    location: loc.clone(),
-                                });
-                            }
+                SymVal::Str(_) => {
+                    for st_ok in check_optional_num_arg(&st, args.first(), &loc, faults) {
+                        for mut st_ok2 in check_optional_num_arg(&st_ok, args.get(1), &loc, faults)
+                        {
+                            let out = ctx.fresh_str("slice", false).0;
+                            st_ok2.frames[f_idx].stack.push(out);
+                            worklist.push(st_ok2);
                         }
                     }
-                    let out = if matches!(recv, SymVal::Str(_)) {
-                        ctx.fresh_str("slice", false).0
-                    } else {
-                        SymVal::Arr(st.heap.alloc_arr(SymArr::Exact(Vec::new())))
-                    };
-                    st.frames[f_idx].stack.push(out);
-                    worklist.push(st);
+                }
+                SymVal::Arr(src_aid) => {
+                    step_arr_slice(ctx, st, f_idx, src_aid, &args, &loc, worklist, faults);
                 }
                 _ => faults.push(FaultPath {
                     conds: st.conds,
@@ -359,6 +352,20 @@ pub(super) fn step_builtin(
                     location: loc.clone(),
                 }),
             },
+            Builtin::Typeof => {
+                let tag_str = match recv {
+                    SymVal::Undefined => "\"undefined\"",
+                    SymVal::Bool(_) => "\"boolean\"",
+                    SymVal::Num(_) => "\"number\"",
+                    SymVal::Str(_) => "\"string\"",
+                    SymVal::Null | SymVal::Obj(_) | SymVal::Arr(_) | SymVal::Map(_) => "\"object\"",
+                    SymVal::Choice { .. } => unreachable!(),
+                };
+                st.frames[f_idx]
+                    .stack
+                    .push(SymVal::Str(tag_str.to_string()));
+                worklist.push(st);
+            }
             Builtin::CharCodeAt => {
                 let SymVal::Str(_) = recv else {
                     faults.push(FaultPath {

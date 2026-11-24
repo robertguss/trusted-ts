@@ -285,25 +285,41 @@ pub fn verify_actor_program(
             }
         }
 
-        if panic_status == ObligationStatus::Proved {
-            for u in &handle_sum.unwinds {
-                let cond = smt_and_all(&u.conds);
-                if !matches!(
-                    check_assertion(z3_bin, timeout_ms, &ctx, &cond)?,
-                    CheckResult::Unsat
-                ) {
-                    panic_status = ObligationStatus::Unproved;
-                    panic_detail = format!(
-                        "loop/recursion bound (--unwind={unwind}) exceeded at {}",
-                        u.location
-                    );
-                    panic_cex = Some(Counterexample {
-                        location: u.location.clone(),
-                        state_json: None,
-                        msg_json: None,
-                        vm_confirmation: None,
-                    });
-                    break;
+        if panic_status == ObligationStatus::Proved && !handle_sum.unwinds.is_empty() {
+            let unwind_exprs: Vec<String> = handle_sum
+                .unwinds
+                .iter()
+                .map(|u| smt_and_all(&u.conds))
+                .collect();
+            match super::smt::check_disjuncts(
+                z3_bin,
+                timeout_ms,
+                &ctx.decls,
+                &ctx.model_vars,
+                &unwind_exprs,
+            )? {
+                CheckResult::Unsat => {}
+                _ => {
+                    for u in &handle_sum.unwinds {
+                        let cond = smt_and_all(&u.conds);
+                        if !matches!(
+                            check_assertion(z3_bin, timeout_ms, &ctx, &cond)?,
+                            CheckResult::Unsat
+                        ) {
+                            panic_status = ObligationStatus::Unproved;
+                            panic_detail = format!(
+                                "loop/recursion bound (--unwind={unwind}) exceeded at {}",
+                                u.location
+                            );
+                            panic_cex = Some(Counterexample {
+                                location: u.location.clone(),
+                                state_json: None,
+                                msg_json: None,
+                                vm_confirmation: None,
+                            });
+                            break;
+                        }
+                    }
                 }
             }
         }

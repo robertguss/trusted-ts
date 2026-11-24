@@ -81,7 +81,7 @@ fn refused_constructs_are_named_with_their_position() {
         ("continue;", "continue is only allowed inside a loop"),
         ("let x = 1; x **= 2;", "the operator **="),
         ("const x = msg == 1;", "the operator =="),
-        ("const x = typeof msg;", "the operator typeof"),
+        ("const x = void msg;", "the operator void"),
         ("const x = String.raw`a`;", "TaggedTemplateExpression"),
         ("const x = Math.max(...[1, 2]);", "SpreadElement"),
         ("const x = [1, , 2];", "Elision"),
@@ -189,8 +189,8 @@ fn top_level_rules_are_enforced() {
             "TSTypeAliasDeclaration",
         ),
         (
-            format!("export const start = 0;\nexport function other() {{}}\n{handle}"),
-            "only handle and invariant may be exported",
+            format!("export const start = 0;\nexport function start() {{}}\n{handle}"),
+            "a function may not be named start here",
         ),
         (
             format!("export const start = 0;\nexport const more = 1;\n{handle}"),

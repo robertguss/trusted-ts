@@ -243,15 +243,12 @@ pub(crate) fn clone_in_region(
                 c
             }
             _ => {
-                let mut keys = Vec::new();
-                for (ch, used) in chunks(region, at) {
-                    for i in 0..used {
-                        keys.push(region.entry(ch, i).0 as u32);
-                    }
-                }
-                *fuel -= object_words(keys.len()) as i64 / 2;
-                let c = region.new_object(meter, &keys)?;
-                if !keys.is_empty() {
+                let n: usize = chunks(region, at).map(|(_, used)| used).sum();
+                *fuel -= object_words(n) as i64 / 2;
+                let dst_at = region.alloc(meter, object_words(n))?;
+                write_object(region.words_mut(dst_at, 2), n);
+                let c = Value::reference(Tag::Obj, dst_at);
+                if n > 0 {
                     work.push((val, c));
                 }
                 c
@@ -287,16 +284,30 @@ pub(crate) fn clone_in_region(
                 }
             }
             _ => {
-                let mut vals = Vec::new();
+                let mut entries = Vec::new();
                 for (ch, used) in chunks(region, src.index()) {
                     for i in 0..used {
-                        vals.push(region.entry(ch, i).1);
+                        entries.push(region.entry(ch, i));
                     }
                 }
-                for (idx, v) in vals.into_iter().enumerate() {
+                let dst_at = dst.index();
+                for (idx, (ek, ev)) in entries.into_iter().enumerate() {
                     *fuel -= 1;
-                    let cv = shallow(region, meter, fuel, &mut seen, &mut work, v)?;
-                    region.set_field(dst, idx, cv);
+                    let ck = match u32::try_from(ek) {
+                        Ok(_) => ek,
+                        Err(_) => shallow(
+                            region,
+                            meter,
+                            fuel,
+                            &mut seen,
+                            &mut work,
+                            Value::from_bits(ek),
+                        )?
+                        .bits(),
+                    };
+                    let cv = shallow(region, meter, fuel, &mut seen, &mut work, ev)?;
+                    region.set(dst_at + 2 + 2 * idx, ck);
+                    region.set(dst_at + 3 + 2 * idx, cv.bits());
                 }
             }
         }

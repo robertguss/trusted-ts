@@ -1,8 +1,8 @@
 # The slice 1 contract
 
-Contract version: 9
+Contract version: 10
 
-This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line (through `slices/10/pass-line.md`). The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
+This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line (through `slices/11/pass-line.md`). The checks are written from this file alone. Where this file and any other document differ, this file wins. A change to it needs a new version number and the owner's approval.
 
 The reference for what a program means is `node-driver.mjs` in this folder, run on Node 24. `fits.mjs` beside it makes the reference's test of a message (section 3.7). The reference has no limits and no memory accounting. For those, this file is the only source.
 
@@ -14,6 +14,7 @@ The engine is one program named `tts`.
 |---|---|
 | `tts run [flags] <file.ts>…` | Compiles every file, then serves the line protocol of section 4 on standard input and output. |
 | `tts check <file.ts>…` | Type-checks the files with the settings of section 9, then applies the language rules of section 2. Exits 0 when both pass and 1 when either fails. |
+| `tts test [flags] <file.ts \| dir>…` | Discovers target files (`*.test.ts` recursively under each `<dir>`, skipping `.git` and `node_modules`), type-checks with section 9 settings unless `--no-typecheck` is given, and executes every matched zero-argument `export function test_<name>(): boolean \| string \| null \| void` inside an isolated capped `tts` VM region (`--cap`, `--fuel`, `--depth`, `--alloc`, `--filter=<substr>`, `--json`, `--compare-node`, section 10.3). Exits 0 when all matched tests pass, 1 when any test or type-check fails (or no tests match when `--filter` is unset), and 2 on bad usage or a refused file. |
 | `tts sim [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, then runs deterministic type-directed message, fuel-preemption and (for a manifest) capability-fault schedules checking crash freedom, preemption equivalence and `invariant` (section 10). Exits 0 when all seeds pass, 1 when a seed fails, and 2 on bad usage or a refused file. |
 | `tts prove [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, checks `__label` crossing taint flows, and discharges `invariant` and crash-freedom obligations in Z3, writing an optional Markdown proof and capability certificate with `--cert=<file>` (section 10). Exits 0 when proved, 1 when falsified, unproved or taint-refused, and 2 on bad usage, missing Z3 or a refused file. |
 | `tts --help` / `tts -h` | Prints a human-readable subcommand usage summary on standard output and exits 0. |
@@ -37,17 +38,19 @@ A program is an entry TypeScript file, together with any local `.ts` module file
 
 ### 2.1 Top level
 
-An entry file holds, in any order:
+An actor entry file holds, in any order:
 
 - Named relative imports `import { f, g as h, type T } from "./path.ts";` and `import type { T } from "./path.ts";`, where the specifier starts with `"./"` or `"../"` and ends with `".ts"`. Cyclic imports, default imports, namespace imports (`* as …`), bare/URL specifiers and missing files are refused.
-- `type` aliases without type parameters (`export type` is allowed in imported module files).
-- `interface` declarations `interface Name { … }` without type parameters or `extends`, made of plain property signatures (or capability signatures when declaring `Caps` for an `async` entry `handle`, section 2.9; `export interface` is allowed in imported module files). An `interface` is erased at runtime just as a `type` alias for an object type is, and declaring two `type` or `interface` declarations with the same name in one module is refused (no declaration merging).
-- `function` declarations: named, not `async` (except entry `handle`, section 2.9), not generators, without type parameters (`export function` is allowed in imported module files). Each parameter is a plain name with an optional `?` and an optional type. A return type is optional.
+- `type` and `export type` aliases without type parameters.
+- `interface` and `export interface` declarations `interface Name { … }` without type parameters or `extends`, made of plain property signatures (or capability signatures when declaring `Caps` for an `async` entry `handle`, section 2.9). An `interface` is erased at runtime just as a `type` alias for an object type is, and declaring two `type` or `interface` declarations with the same name in one module is refused (no declaration merging).
+- `function` and `export function` declarations: named, not `async` (except entry `handle`, section 2.9), not generators, without type parameters. Each parameter is a plain name with an optional `?` and an optional type. A return type is optional.
 - Exactly one `export const start: T = <constant data>;` in the entry file. The type is optional.
 - Exactly one `export function handle(state, msg)` or `export async function handle(state, msg, caps)` (section 2.9) in the entry file, which follows the rules for function declarations. Its second parameter must have a type, which is the entry message type (sections 2.8 and 2.9).
 - At most one `export function invariant(state)` in the entry file, which follows the rules for non-`async` function declarations, takes exactly one parameter, and (when a return type is written) has the return type `boolean`.
 
-Imported `.ts` module files hold only relative `import` declarations, `type` / `export type` aliases, `interface` / `export interface` declarations, and non-`async` `function` / `export function` declarations. Functions exist only at the top level.
+A test file (`*.test.ts`, or any `.ts` file passed to `tts test`; also accepted by `tts check` when named `*.test.ts`) holds relative `import` declarations, `type` / `export type` aliases, `interface` / `export interface` declarations, and non-`async` `function` / `export function` declarations (including zero-parameter `export function test_<name>()` functions, section 10.3), without requiring `start` or `handle` (`tts run`, `tts sim` and `tts prove` require actor entry files and refuse a file missing `start` or `handle` with status 2).
+
+Imported `.ts` module files hold relative `import` declarations, `type` / `export type` aliases, `interface` / `export interface` declarations, and non-`async` `function` / `export function` declarations; when an actor entry file is imported as a dependency (for example `./actor.ts` imported by `./actor.test.ts`), its `export const start` and any `export async function handle` declaration may remain in the file and are ignored unless imported (importing `start` or importing an `async` function is refused). Named functions exist only at the top level (inline arrow callbacks are allowed only in the array calls of section 2.3).
 
 Constant data is: a number, string, boolean or `null` literal; `undefined`; a minus sign on a number literal; `new Map()` (with optional `<string, V>` type arguments and either no argument or an array literal of `[<string literal>, <constant data>]` two-element pairs); or an object or array literal made of constant data.
 
@@ -92,13 +95,17 @@ Inside a function:
   - `s.replace(search, replacement)` and `s.replaceAll(search, replacement)` (2 arguments, on a string).
   - `s.repeat(count)` (1 argument, on a string).
   - `m.get(key)` (1 argument), `m.set(key, value)` (2 arguments), `m.has(key)` (1 argument) and `m.delete(key)` (1 argument), on a `Map`.
+  - Inline pure array higher-order methods (lowered at compile time to bounded loops over the existing 41-opcode VM with zero escaping closures and zero new VM opcodes), on an array:
+    - `a.map((x, i?) => …)`, `a.filter((x, i?) => …)`, `a.find((x, i?) => …)`, `a.findIndex((x, i?) => …)`, `a.some((x, i?) => …)` and `a.every((x, i?) => …)` (1 argument: a syntactic arrow function written directly inline as the callback argument, with 0, 1 or 2 plain identifier parameters).
+    - `a.reduce((acc, x, i?) => …, init)` (2 arguments: a syntactic arrow function written directly inline as the first argument with 0, 1, 2 or 3 plain identifier parameters, and a required `init` second argument; 1-argument `reduce` is refused).
+    - Callback rules: the callback arrow function may not be `async`, may not have type parameters, and must use simple identifier parameters only (with optional `?` and optional type annotations; rest, default values, destructuring and modifiers are refused, and parameter names follow section 2.5). Its body is either an expression or a block `{ … }` of section 2.2 statements (inside `{ … }`, `return` returns from that callback invocation, `break` and `continue` may target only loops or `switch` statements inside that callback body, and `await` is refused). Reading outer-scope parameters, `const` bindings and `let` bindings is allowed; assigning (`=`, `+=`, `-=`, `*=`, `/=`, `%=`) or updating (`++`, `--`) any local or parameter declared outside that callback is refused at compile time.
 - Pure global and namespace calls, allowed only when the root identifier (`Math`, `Number`, `Object`, `JSON`, `parseInt` or `parseFloat`) is not shadowed by a local, parameter or declared/imported function:
   - `Math.floor(x)`, `Math.ceil(x)`, `Math.round(x)`, `Math.trunc(x)` and `Math.abs(x)` (1 argument), and `Math.min(a, b)` and `Math.max(a, b)` (2 arguments).
   - `Number.isFinite(x)`, `Number.isNaN(x)`, `Number.isInteger(x)` and `Number.isSafeInteger(x)` (1 argument).
   - `parseInt(s, radix?)` (1 or 2 arguments) and `parseFloat(s)` (1 argument).
-  - `Object.keys(obj)` (1 argument).
-  - `JSON.stringify(v)` (1 argument).
-- Unary `-` and `!`.
+  - `Object.keys(obj)`, `Object.values(obj)` and `Object.entries(obj)` (1 argument).
+  - `JSON.stringify(v)` (1 argument) and `JSON.parse(s)` (1 argument; a second reviver argument is refused).
+- Unary `-`, `!` and `typeof`.
 - `+ - * / %`.
 - `=== !== < <= > >=` and `k in obj` (a string literal written on the left-hand side of `in` may not be on the refused list of section 2.6).
 - `&&`, `||` and `??`.
@@ -107,7 +114,7 @@ Inside a function:
 
 ### 2.4 Types
 
-Type syntax is erased at runtime, with one exception: the message type (with phantom `__label` brands erased, and augmented from `Caps` on an `async` entry `handle` as section 2.9 specifies) is kept, and every message is tested against it (sections 2.8, 2.9 and 3.7). Static crossing taint analysis in `tts prove` also reads phantom `__label` brands (section 10). No other type changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, literal types, the name of a declared or imported `type` or `interface`, `Map<K, V>` (outside the message type), `Promise<T>` (only as the return type of an `async` entry `handle` or of capability signatures in `Caps`, section 2.9), unions, object types made of plain properties (a property may be `readonly` and/or optional; `readonly __label` is reserved for phantom brand types; capability signatures are allowed in `Caps`, section 2.9), phantom label brand object types `{ readonly __label?: "<tag>" }` (where `<tag>` is a non-empty string literal) on the right-hand side of a phantom brand intersection `<T> & <Brand>` (where `<Brand>` is `{ readonly __label?: "<tag>" }` or a `type` alias standing for one), array types `T[]`, tuple types and parentheses.
+Type syntax is erased at runtime, with one exception: the message type (with phantom `__label` brands erased, and augmented from `Caps` on an `async` entry `handle` as section 2.9 specifies) is kept, and every message is tested against it (sections 2.8, 2.9 and 3.7). Static crossing taint analysis in `tts prove` also reads phantom `__label` brands (section 10). No other type changes what a program does. Allowed in a type position: `number`, `string`, `boolean`, `null`, `undefined`, `void` (as a function or inline-callback return type, or a union member thereof, outside the message type), literal types, the name of a declared or imported `type` or `interface`, `Map<K, V>` (outside the message type), `Promise<T>` (only as the return type of an `async` entry `handle` or of capability signatures in `Caps`, section 2.9), unions, object types made of plain properties (a property may be `readonly` and/or optional; `readonly __label` is reserved for phantom brand types; capability signatures are allowed in `Caps`, section 2.9), phantom label brand object types `{ readonly __label?: "<tag>" }` (where `<tag>` is a non-empty string literal) on the right-hand side of a phantom brand intersection `<T> & <Brand>` (where `<Brand>` is `{ readonly __label?: "<tag>" }` or a `type` alias standing for one), array types `T[]`, tuple types and parentheses.
 
 ### 2.5 Names
 
@@ -123,11 +130,11 @@ These names may not be written after a dot, as a key in an object literal, or as
 
 `__defineGetter__` `__defineSetter__` `__lookupGetter__` `__lookupSetter__` `__proto__` `anchor` `at` `big` `blink` `bold` `charAt` `charCodeAt` `codePointAt` `concat` `constructor` `copyWithin` `endsWith` `entries` `every` `fill` `filter` `find` `findIndex` `findLast` `findLastIndex` `fixed` `flat` `flatMap` `fontcolor` `fontsize` `forEach` `hasOwnProperty` `includes` `indexOf` `isPrototypeOf` `isWellFormed` `italics` `join` `keys` `lastIndexOf` `link` `localeCompare` `map` `match` `matchAll` `normalize` `padEnd` `padStart` `pop` `propertyIsEnumerable` `push` `reduce` `reduceRight` `repeat` `replace` `replaceAll` `reverse` `search` `shift` `slice` `small` `some` `sort` `splice` `split` `startsWith` `strike` `sub` `substr` `substring` `sup` `toExponential` `toFixed` `toLocaleLowerCase` `toLocaleString` `toLocaleUpperCase` `toLowerCase` `toPrecision` `toReversed` `toSorted` `toSpliced` `toString` `toUpperCase` `toWellFormed` `trim` `trimEnd` `trimLeft` `trimRight` `trimStart` `unshift` `valueOf` `values` `with`
 
-`push`, `pop`, `join`, `concat`, `slice`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `charCodeAt`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `split`, `replace`, `replaceAll`, `padStart`, `padEnd` and `repeat` are on the list (`keys` is allowed only in `Object.keys(…)`) and are allowed only in the call forms of section 2.3. A message type may declare a key with one of these names, and a message may then carry it. The program cannot read that key, and it still travels inside the state and into a reply.
+`push`, `pop`, `join`, `concat`, `slice`, `indexOf`, `lastIndexOf`, `includes`, `map`, `filter`, `reduce`, `find`, `findIndex`, `some`, `every`, `startsWith`, `endsWith`, `charCodeAt`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `split`, `replace`, `replaceAll`, `padStart`, `padEnd` and `repeat` are on the list (`keys`, `values` and `entries` are allowed only in `Object.keys(…)`, `Object.values(…)` and `Object.entries(…)`) and are allowed only in the call forms of section 2.3. A message type may declare a key with one of these names, and a message may then carry it. The program cannot read that key, and it still travels inside the state and into a reply.
 
 ### 2.7 Some things that are therefore refused
 
-`for … in`, `do … while`, labelled `break`/`continue`, `**` and bitwise/shift operators, `==`, `!=`, `typeof`, `instanceof`, `delete`, `void`, `as`, `satisfies`, a `!` after an expression, optional call syntax (`f?.()`, `a.m?.()`), `async` on any function other than entry `handle`, `await` outside the forms of section 2.9, tagged templates, regular expressions, call spread `f(...args)`, rest/default destructuring, computed object keys `{ [k]: v }`, closures, arrow functions, function expressions, a function used as a value, user-defined classes, `throw`, `try`, `interface` with `extends` or non-property members (other than `Caps` signatures of section 2.9), `enum`, generics, hexadecimal and other non-decimal numbers, `let` without an initialiser, two declarations in one statement, an empty statement, `JSON.parse`, any global or namespace other than `new Map(…)` and the pure calls of section 2.3, and any method not listed in section 2.3 or section 2.9.
+`for … in`, `do … while`, labelled `break`/`continue`, `**` and bitwise/shift operators, `==`, `!=`, type-level `typeof`, `instanceof`, `delete`, unary `void`, `as`, `satisfies`, a `!` after an expression, optional call syntax (`f?.()`, `a.m?.()`), `async` on any function other than entry `handle`, `await` outside the forms of section 2.9, tagged templates, regular expressions, call spread `f(...args)`, rest/default destructuring, computed object keys `{ [k]: v }`, closures, arrow functions (outside the inline array callbacks of section 2.3), function expressions, a function used as a value, user-defined classes, `throw`, `try`, `interface` with `extends` or non-property members (other than `Caps` signatures of section 2.9), `enum`, generics, hexadecimal and other non-decimal numbers, `let` without an initialiser, two declarations in one statement, an empty statement, `JSON.parse` with a reviver (`2+` arguments), any global or namespace other than `new Map(…)` and the pure calls of section 2.3, and any method not listed in section 2.3 or section 2.9.
 
 ### 2.8 The message type
 
@@ -220,6 +227,7 @@ Operands are evaluated left to right.
 | `===` and `!==`, any values | JavaScript's strict equality: `NaN` equals nothing, zero equals negative zero, strings are equal by content, and objects, arrays and `Map`s are equal only to themselves. |
 | `k in obj` | Evaluates `k`, then `obj`. If `obj` is `null`, `undefined`, a number, a string or a boolean, ends with `error` (`TypeError` in JavaScript). If `obj` is an object and `k` is a string, gives `true` when `obj` holds own key `k` (never walking prototypes) and `false` otherwise. Any non-string `k`, or `obj` that is an array or a `Map`, ends with `unsupported`. |
 | `!a`, `a && b`, `a \|\| b`, `test ? a : b`, and the test of `if`, `while` and `for (;;)` | JavaScript's truthiness: `false`, zero, negative zero, `NaN`, the empty string, `null` and `undefined` are false, and everything else is true. `&&`, `\|\|` and `? :` skip the unchosen operand. |
+| `typeof a` | Evaluates `a` and gives `"undefined"` for `undefined`, `"boolean"` for a boolean, `"number"` for a number, `"string"` for a string, and `"object"` for `null`, an object, an array or a `Map`. |
 | `a ?? b` | Evaluates `a` once; if `a` is `null` or `undefined`, evaluates and gives `b`, and otherwise gives `a` without evaluating `b`. |
 | `a?.b`, `a?.length`, `a?.size`, `a?.[i]`, `a?.<method>(…)` | Evaluates `a` once; if `a` is `null` or `undefined`, skips the rest of the optional chain (including `i` and any call arguments) and gives `undefined`, and otherwise behaves as `a.b`, `a.length`, `a.size`, `a[i]` or `a.<method>(…)`. |
 
@@ -235,7 +243,7 @@ Any other mix of operand kinds for `+ - * / %`, `++` / `--`, unary `-`, `< <= > 
 | `a.b = v` | ends with `error` | sets the key | ends with `unsupported` | ends with `unsupported` | ends with `error` | ends with `error` |
 | `a[i]` read | ends with `error` | ends with `unsupported` | see below | ends with `unsupported` | ends with `unsupported` | ends with `unsupported` |
 | `a[i] = v` | ends with `error` | ends with `unsupported` | see below | ends with `unsupported` | ends with `error` | ends with `error` |
-| `a.push(v)` / `a.pop()` / `a.join(sep?)` | ends with `error` | ends with `error` | JS `Array.prototype.*` | ends with `error` | ends with `error` | ends with `error` |
+| `a.push(v)` / `a.pop()` / `a.join(sep?)` / `a.map` / `a.filter` / `a.reduce` / `a.find` / `a.findIndex` / `a.some` / `a.every` | ends with `error` | ends with `error` | JS `Array.prototype.*` | ends with `error` | ends with `error` | ends with `error` |
 | `a.concat(other)` | ends with `error` | ends with `error` | JS `Array.prototype.concat` (array `other`) | ends with `error` | ends with `unsupported` | ends with `error` |
 | `x.slice(s?, e?)` | ends with `error` | ends with `error` | JS `Array.prototype.slice` | ends with `error` | JS `String.prototype.slice` | ends with `error` |
 | `x.indexOf` / `lastIndexOf` / `includes` | ends with `error` | ends with `error` | JS `Array.prototype.*` | ends with `error` | JS `String.prototype.*` | ends with `error` |
@@ -252,11 +260,13 @@ Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) and updates (`++`, `--`) on 
 Every built-in method and pure namespace/global call matches Node 24 / ECMA-262 UTF-16 semantics (and charges fuel proportional to linear work while enforcing `--alloc` and `--cap`):
 
 - String `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `includes`, `lastIndexOf`, `split`, `replace`, `replaceAll` (including `$` replacement patterns `$$`, `$&`, `` $` ``, `$'`), `padStart`, `padEnd` and `repeat`, and array `join` (formatting primitive, `null` and `undefined` elements per ECMA-262), `includes` (`SameValueZero`, so `NaN` matches `NaN`), `lastIndexOf` (`===`) and `concat`.
+- Inline array higher-order methods `a.map`, `a.filter`, `a.reduce`, `a.find`, `a.findIndex`, `a.some` and `a.every`: evaluate `a` (and `init` on `reduce`), end with `error` if `a` is not an array, snapshot `len = a.length` before iterating `i = 0, 1, …, len - 1`, pass `(a[i], i)` (or `(acc, a[i], i)` on `reduce`, starting from `acc = init`), and return the exact Node 24 / ECMA-262 result (`map` new mapped array; `filter` new array of elements with truthy callback results; `reduce` final accumulator, or `init` when `len === 0`; `find` first matching element or `undefined`; `findIndex` first matching index or `-1`; `some` `true` at first truthy result else `false`; `every` `false` at first falsy result else `true`, with `find`, `findIndex`, `some` and `every` short-circuiting immediately upon match/mismatch).
 - `Math.floor(x)`, `Math.ceil(x)`, `Math.round(x)`, `Math.trunc(x)`, `Math.abs(x)`, `Math.min(a, b)` and `Math.max(a, b)` on numbers (preserving `-0` and `NaN` as in ECMA-262).
 - `Number.isFinite(x)`, `Number.isNaN(x)`, `Number.isInteger(x)` and `Number.isSafeInteger(x)` on any value (`false` for every non-number).
 - `parseInt(s, radix?)` and `parseFloat(s)` on string `s` (and optional number `radix`, following ECMA-262 `ToInt32` and `0x`/`0X` prefix rules).
-- `Object.keys(obj)`: on `null` or `undefined`, ends with `error`; on a plain object, returns a `string[]` of own keys in the JavaScript key order of section 3.1; on any other value, ends with `unsupported`.
+- `Object.keys(obj)`, `Object.values(obj)` and `Object.entries(obj)`: on `null` or `undefined`, end with `error`; on a plain object, return a new array of own keys (`string[]`), own values (`value[]`), or two-element `[key, value]` pairs in the JavaScript key order of section 3.1; on any other value (array, `Map`, string, number or boolean), end with `unsupported`.
 - `JSON.stringify(v)`: returns `undefined` when `v` is `undefined`, and otherwise returns the exact JSON string of JavaScript's `JSON.stringify(v)`; a cyclic object or array ends with `error`, and a `Map` at or inside `v` ends with `unsupported`.
+- `JSON.parse(s)`: when `s` is not a string, is not valid JSON syntax per ECMA-262 / RFC 8259 (a leading byte-order mark is not valid JSON), or has JSON nesting depth greater than `--json-depth` (counting the outermost object or array in `s` as `1` and adding `1` for each nested object or array, section 6), ends with `error`; otherwise allocates and returns the parsed JSON value matching Node 24's `JSON.parse(s)` (number rounding and `-0` as in section 4.1, duplicate object keys keeping first position and last value in the key order of section 3.1, and prototype-free own-property storage for keys on the list of section 2.6 such as `"__proto__"` and `"constructor"` without prototype mutation, metered against `--fuel`, `--alloc` and `--cap`).
 
 A call passes its arguments in order. A missing argument arrives as `undefined`, and an extra argument is evaluated and dropped. A function that ends without `return`, or with a bare `return`, gives `undefined`.
 
@@ -276,7 +286,7 @@ A process that ends on its own handles no more messages, and its name stays take
 
 | Reason | When |
 |---|---|
-| `error` | One of these, where JavaScript throws: a property read or write, an index or a built-in method call (section 2.3) on `null` or `undefined`; a property write or an index write on a string, number or boolean; a built-in method call on a receiver kind marked `error` in section 3.3; array spread `[...x]` or `Object.keys(x)` on `null` or `undefined`; `k in obj` when `obj` is `null`, `undefined`, a number, a string or a boolean; `JSON.stringify(v)` on a value holding a cycle; a result of `handle` that is not an array. |
+| `error` | One of these, where JavaScript throws (or `JSON.parse` fails): a property read or write, an index or a built-in method call (section 2.3) on `null` or `undefined`; a property write or an index write on a string, number or boolean; a built-in method call (including inline array callbacks) on a receiver kind marked `error` in section 3.3; array spread `[...x]`, `Object.keys(x)`, `Object.values(x)` or `Object.entries(x)` on `null` or `undefined`; `k in obj` when `obj` is `null`, `undefined`, a number, a string or a boolean; `JSON.stringify(v)` on a value holding a cycle; `JSON.parse(s)` when `s` is not a string, is not valid JSON syntax, or exceeds `--json-depth` (section 6); a result of `handle` that is not an array. |
 | `stack` | A call would make more calls active at once than the call-depth limit allows. The call of `handle` counts as one. |
 | `memory` | The process would hold more bytes than its cap, or one allocation would pass the single-allocation limit (section 6). |
 | `unsupported` | One of the situations of section 3.6. |
@@ -298,7 +308,7 @@ The engine does not run these as JavaScript would, so it stops the process. This
 7. `a.b = v` where `a` is an array or a `Map`.
 8. Non-string key passed to `new Map(…)`, `m.get`, `m.set`, `m.has` or `m.delete`; non-array or malformed pair passed to `new Map(…)`; `for … of` on a value that is neither an array nor a `Map`; non-string search/separator/replacement/fill argument to string `startsWith`, `endsWith`, `indexOf`, `lastIndexOf`, `includes`, `split` (`sep`), `replace`, `replaceAll`, and (when not `undefined`) `padStart` or `padEnd`; non-number (when not `undefined` where optional) index/position/length/limit argument to `slice`, `startsWith`, `endsWith`, `indexOf`, `lastIndexOf`, `includes`, `charCodeAt`, `split`, `padStart` or `padEnd`; or non-number, negative or `+Infinity` count argument to `repeat`.
 9. Calling `a.concat(other)` on a string receiver or with a non-array `other`; calling `a.join(sep?)` with a `sep` that is neither `undefined` nor a string, or on an array holding an element that is an object, an array or a `Map`; object spread `{ ...x }` where `x` is neither an object, `null` nor `undefined`; array spread `[...x]` where `x` is an object, a `Map`, a string, a number or a boolean; or `k in obj` where `k` is not a string or `obj` is an array or a `Map`.
-10. Non-number argument to `Math.floor`, `Math.ceil`, `Math.round`, `Math.trunc`, `Math.abs`, `Math.min` or `Math.max`; non-string first argument to `parseInt` or `parseFloat`, or a second argument to `parseInt` that is neither `undefined` nor a number; `Object.keys(x)` where `x` is an array, a `Map`, a string, a number or a boolean; or `JSON.stringify(v)` when `v` is or holds a `Map`.
+10. Non-number argument to `Math.floor`, `Math.ceil`, `Math.round`, `Math.trunc`, `Math.abs`, `Math.min` or `Math.max`; non-string first argument to `parseInt` or `parseFloat`, or a second argument to `parseInt` that is neither `undefined` nor a number; `Object.keys(x)`, `Object.values(x)` or `Object.entries(x)` where `x` is an array, a `Map`, a string, a number or a boolean; or `JSON.stringify(v)` when `v` is or holds a `Map`.
 
 The `error` cases of section 3.5 come first: `null[1.5]` and `"abc"[1.5] = 0` end with `error`.
 
@@ -494,7 +504,7 @@ Each limit is a flag of `tts run`. The defaults are part of this contract.
 `compare.mjs` runs a program and a script of requests through a command and through the reference driver, and compares the reply to each request byte for byte. Programs and scripts written for it follow these rules, so that a difference always means a fault:
 
 - They stay inside every default limit of section 6, sized by the bounds of section 5.
-- They avoid every situation of section 3.6, and do not pass a string from the refused list of section 2.6 as the left-hand side of `in`. An `unsupported` reply is a difference.
+- They avoid every situation of section 3.6, do not pass a string from the refused list of section 2.6 as the left-hand side of `in`, and pass only strings (whose JSON nesting stays within `--json-depth`) to `JSON.parse`. An `unsupported` reply is a difference.
 - A script may send a message that does not fit the message type. Its `bad_message` reply is compared like any other.
 - The message type and the aliases it reaches are written without escape sequences in names, and each string literal type is a JavaScript string literal in strict mode.
 - A recursion either stays under 5,000 calls deep or never stops. (Node's own stack ends near 10,000 calls.)
@@ -519,7 +529,7 @@ Programs are type-checked by the standard `tsc` from the npm package `typescript
 
 `tsc` refuses a project file together with file arguments, so `tts check` passes these settings as flags. Type-checking never changes what `tts run` does. The test of section 3.7 reads the message type from the program's text and needs no type checker.
 
-## 10. Simulation (`tts sim`) and formal verification (`tts prove`)
+## 10. Simulation (`tts sim`), formal verification (`tts prove`) and unit testing (`tts test`)
 
 ### 10.1 `tts sim`
 
@@ -541,3 +551,23 @@ Programs are type-checked by the standard `tsc` from the npm package `typescript
    - `handle_no_panic`: for every state satisfying the declared `State` shape (and `invariant(state) === true` when exported) and every message fitting `MessageType`, `handle` never ends with `error` or `unsupported`, and every unannotated non-inducted loop satisfies the unwinding bound `k`.
    - `inductive_invariant` (when `invariant` is exported): whenever `handle` suspends at `await` or returns `[nextState, reply]`, `invariant` holds on the resulting user `State` without runtime fault.
 3. **Counterexamples and certificates.** When Z3 finds a counterexample (`sat`), `tts prove` extracts concrete JSON `(state, msg)` (confirming it against the VM when materializable) and reports it with `<file>:<line>:<col>`, exiting with status 1 (loop bounds or solver timeouts that leave an obligation unproved also exit with status 1). Source and imported module paths in diagnostics and `--cert=<file.md>` are lexically normalized (without `/./` or `..` segments) and rendered relative to the manifest or working directory when inside it. When `--cert=<file.md>` is given, `tts prove` writes a deterministic Markdown proof and capability certificate recording SHA-256 digests, capability grants, taint/sanitizer audits and Z3 obligation verdicts.
+
+### 10.3 `tts test`
+
+`tts test [--cap=<bytes>] [--alloc=<bytes>] [--depth=<n>] [--fuel=<n>] [--filter=<substr>] [--no-typecheck] [--compare-node] [--json] <file.ts | dir>…` discovers, type-checks, compiles and executes native unit tests inside isolated `tts` VM regions:
+
+1. **Discovery and refusals (status 2).**
+   - Missing targets, unknown flags, invalid flag values (`--cap`, `--alloc`, `--depth` or `--fuel` not a positive whole number), non-existent paths, or non-directory targets not ending in `.ts` write a diagnostic on standard error and exit with status `2`.
+   - Each `<file.ts>` target is included directly; each `<dir>` target is walked recursively in deterministic lexicographic path order, collecting every file ending with `.test.ts` while skipping `.git` and `node_modules` directories (deduplicating resolved files while preserving first-seen order).
+   - Unless `--no-typecheck` is given, `tts test` runs `tsc` once across all discovered `.ts` files with the exact flags of section 9; if type-checking fails, `tts test` exits with status `1`.
+   - Every discovered `.ts` file is compiled under section 2. Any file that violates section 2, or exports a function whose name starts with `test_` that is `async` or declares one or more parameters, is refused on standard error (`<file>:<line>:<col>: …`) with exit status `2`.
+2. **Test functions, filtering and isolated VM execution.**
+   - Every zero-parameter `export function test_<name>(): boolean | string | null | void` in each discovered file (in source declaration order) is a test case. When `--filter=<substr>` is given, only tests whose exported function name `test_<name>` contains `<substr>` are selected.
+   - If zero tests exist across the discovered files (or zero tests match when `--filter` is unset), `tts test` exits with status `1` (with `--filter=<substr>` set on valid compiled files containing at least one `test_*` export, zero matches exit with status `0`).
+   - Each selected `test_<name>()` executes in a fresh, isolated `tts` VM region bounded by `--cap` (default `4194304`), `--alloc` (default `1048576`), `--depth` (default `10000`) and `--fuel` (total VM instructions per test, default `100000000`):
+     - Returning `true`, `null` or `undefined` (including falling off the end or bare `return;`) passes (`ok: true`).
+     - Returning `false` fails (`ok: false`) with a failure message; returning any `string` fails (`ok: false`) with that string as the failure message; returning any other value fails (`ok: false`).
+     - Ending on a VM fault (`error`, `memory`, `stack` or `unsupported`) or exceeding `--fuel` fails (`ok: false`) with an error message naming the fault reason and source `<file>:<line>:<col>`.
+3. **Differential Node 24 parity (`--compare-node`) and `--json` output.**
+   - With `--compare-node`, each selected `test_<name>()` is also invoked in Node 24 (`node` on `PATH`), verifying that Node 24 produces the same outcome (`true` / `null` / `undefined` return value, `false`, identical failure `string`, or thrown exception matching VM `error`/`stack`); any divergence marks the test failed (`ok: false`) with a parity mismatch message.
+   - With `--json`, `tts test` writes one deterministic JSON summary line on standard output: `{"passed":<n>,"failed":<m>,"results":[{"file":"<path>","name":"test_<name>","ok":true|false,"durationMs":<ms>,"error":"<msg>"}]}` (where `"file"` is lexically normalized as in section 10.2, `"durationMs"` is a non-negative number, and `"error"` is omitted when `ok` is `true` and is a non-empty string when `ok` is `false`). Without `--json`, `tts test` prints human-readable per-test verdicts and a summary. `tts test` exits `0` when all selected tests pass (and at least one ran, or `--filter` matched zero) and `1` when any test fails.
