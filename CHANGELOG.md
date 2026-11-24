@@ -1,0 +1,108 @@
+# Changelog
+
+All notable changes to `trusted-ts` (`tts`, `tts-box`, and `tts-kernel`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `1.0.0` this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) under the `1.0` contract freeze documented in [docs/stability.md](docs/stability.md).
+
+## [1.0.0-rc.1] - 2026-11-24
+
+**Slice 10 — Engine Contract v9 (`1.0` Freeze) & Box Contract v12**
+
+### Added
+
+- **Dual open-source licensing (`MIT OR Apache-2.0`)**: Added `LICENSE-MIT` and `LICENSE-APACHE`, declared `license = "MIT OR Apache-2.0"` across workspace crates, and bumped `tts` and `tts-kernel` to `1.0.0-rc.1`.
+- **Engine Contract v9 (`1.0` compatibility freeze)**: Added Section 11 formalizing `1.x` backward compatibility across the `tts run` line protocol, strict TypeScript subset and Node 24 parity, 41-opcode VM ceiling (within the 45-opcode verification bound), `tts sim` / `tts prove` semantics, and CLI exit conventions.
+- **CLI `--help` / `-h` support**: Added human-readable subcommand summaries on standard output (`exit 0`) for both `tts` and `tts-box` while preserving exact 40-character commit hash output on `--version` (`#38`).
+- **Project scaffolder (`tts-box init`)**: Added `tts-box init <dir> [--template=basic|webhook|mcp]` (Box Contract v12 §3.7) generating ready-to-run `actor.ts`, `manifest.json`, and `README.md` templates that pass `tts check`, `tts sim`, and `tts prove` out of the box (`#38`).
+- **Admin observability listener (`listen[].mode: "admin"`)**: Added read-only HTTP/1.1 `keep-alive` operational endpoints `GET /healthz` (JSON actor/box/workflow/WAL/uptime summary) and `GET /metrics` (Prometheus `0.0.4` text exposition of 9 `# TYPE`-typed `tts_box_*` counters and gauges) with optional constant-time `bearer` or `hmac-sha256` edge `auth` (Box Contract v12 §7.3, `#38`).
+- **Expanded Kani & Lean 4 formal proofs**: Added 4 Kani bounded model-checking harnesses in `crates/tts-kernel/src/kani_proofs.rs` (`12/12` total across `tts-kernel`) covering `Map` insertion order/prototype keys/resize, `Array` push bounds, and multi-chunk `Object` consistency, plus Lean 4 Theorem 5 (`cps_frame_isolation_sound` in `lean/TtsProofs/Verify.lean`, `0 sorryAx`) proving lowered `async` CPS continuation frame isolation and rollback (`#39`).
+- **Live red-team gauntlet, 1,000-actor soak suite & RC documentation**: Added `tests/v1_rc1_ux_observability.rs`, `tests/v1_redteam_and_soak.rs`, reproducible `v1.0.0-rc.1` benchmarks (`docs/benchmarks-v1.0.0-rc1.md`), `SECURITY.md`, `docs/stability.md`, `docs/security-model.md`, and `docs/hands-on-rc-testing.md` (`#39`).
+
+### Changed
+
+- **Workspace-wide `unsafe` lint enforcement**: Enabled `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"` across `tts-kernel`, `tts`, and `tests/` (`100%` documented `// SAFETY:` invariants, `#39`).
+- **CI rustdoc & macOS release gates**: Added `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`, `cargo test --doc`, CLI `--help` smoke checks, and macOS UX/soak test runs in `.github/workflows/ci.yml`.
+
+## [0.9.0] - 2026-11-24
+
+**Slice 9 — Engine Contract v8 & Box Contract v11**
+
+### Added
+
+- **Zero-opcode `async`/`await` actor workflows**: Lowered `export async function handle(state, msg, caps)` (`caps.ask`, `caps.peer`, `caps.http`, `caps.timer`) via deterministic CPS transformation onto the existing 41-opcode VM with transactional `invariant(state)` checks at every suspension and completion (`#34`).
+- **Streamable HTTP MCP (`2025-03-26`)**: Added `listen[].mode: "mcp"` over persistent HTTP/1.1 `keep-alive` with `Mcp-Session-Id` session management, `DELETE` session teardown, and loopback/`allowedOrigins` DNS-rebinding guards (`#35`).
+- **Host-edge authentication & secret header injection**: Added constant-time `bearer` and `hmac-sha256` listener `auth` (`stripHeader: true`) and edge-injected outbound `http` secret headers so credentials never enter `tts`, npm boxes, or the SQLite WAL (`#35`).
+- **SQLite WAL inspection & offline compaction**: Added `tts-box wal status <db>` and `tts-box wal compact <manifest> <db> [--keep-snapshots=<n>]` with pending-workflow retention watermarks, `wal_checkpoint(TRUNCATE)`, and `VACUUM` (`#35`).
+- **Floyd-Hoare loop induction (`@invariant`) & Lean 4 proof**: Added `/** @invariant <expr> */` JSDoc loop obligations and automatic bounded-counter induction in `tts prove` (`src/prove/loop_inv.rs`), backed by Lean 4 `hoare_loop_sound` (`#36`).
+- **Supply-chain auditor (`tts-box audit`) & parser fuzzing**: Added `tts-box audit` checking lockfile integrity and OSV `MAL-*`/`GHSA-*`/`CVE-*` advisories (`--offline`, `--osv-file`, `--osv-url`) plus deterministic wire/WAL fuzzing (`tests/fuzz_parsers.rs`) and the `examples/webhook-relay` dogfood app (`#36`, `#37`).
+
+## [0.8.0] - 2026-11-23
+
+**Slice 8 — Engine Contract v7 & Box Contract v10**
+
+### Added
+
+- **Daily-driver TypeScript subset & pure stdlib**: Added `interface`, C-style `for (;;)`, `switch`, optional chaining `?.`, array/object spread `...`, `in`, `++`/`--`, compound assignments, `JSON.stringify`, `Object.keys`, `Math.*`, `Number.*`, `parseInt`, `parseFloat`, and 26 pure string/array/map methods within the 41-opcode VM (`#31`).
+- **Standalone HTTP daemon (`tts-box serve`)**: Added `tts-box serve [--db=<file>] <manifest>` with graceful `SIGTERM`/`SIGINT` drain, `Transfer-Encoding: chunked`, `parse: "json"`, and `TTS_BOX_LOG_HTTP` access logging (`#32`).
+- **MCP `2025-03-26` tool schemas & macOS `tts` support**: Added root `"type": "object"` closed union schemas, JSDoc tool descriptions, modular `tts-box` host/listen architecture, cross-platform macOS `tts` build gating, and the `examples/ops-desk` daily-driver dogfood app (`#30`, `#32`, `#33`).
+
+## [0.7.0] - 2026-11-23
+
+**Slice 7 — Engine Contract v6 & Box Contract v9**
+
+### Added
+
+- **Transactional state invariants & phantom taint labels**: Added `export function invariant(state)` with pre-turn rollback (`invariant_violated`) and zero-cost `& { readonly __label?: "<tag>" }` phantom brands (`#27`).
+- **First-class simulator (`tts sim`)**: Added `tts sim` with type-directed `MessageType` synthesis, malformed-input injection, preemptive `--fuel` equivalence checking, and manifest capability fault fuzzing (`#28`).
+- **Z3 SMT verifier (`tts prove`) & Lean 4 `Verify.lean`**: Added push-button Z3 proofs (`init_invariant`, `handle_no_panic`, `inductive_invariant`), crossing taint & explicit sanitizer verification, portable `--cert` Markdown certificates, and Lean 4 `rollback_preserves_invariant`, `inductive_vc_sound`, and `taint_crossing_noninterference` proofs (`#29`).
+
+## [0.6.0] - 2026-11-22
+
+**Slice 6 — Engine Contract v5 & Box Contract v8**
+
+### Added
+
+- **Inbound HTTP/1.1 `listen`, monotonic `timer` & `snapshot`**: Added non-blocking host HTTP/1.1 listeners, deterministic host-scheduled `timer` wakeups (keeping clocks out of `tts`), and the `tts run` `snapshot` command (`#25`).
+- **Write-before-effect SQLite WAL durability & `replay`**: Added `--db=<file>` synchronous SQLite WAL turn/snapshot persistence, `@tsmodel` crash-recovery spec (`specs/durability.ts`), and offline time-travel `tts-box replay` (`#26`).
+
+## [0.5.0] - 2026-11-22
+
+**Slices 5A & 5B — Engine Contract v3–v4 & Box Contract v6–v7**
+
+### Added
+
+- **Actor lifecycle, `pools`, `peers` & supervision**: Added `tts run` `stop` with generational `--names` reclamation (`#21`), multi-hop `peer` calls, on-demand `<pool>:<key>` actor pools (100k scale), and bounded-backoff box supervision (`#22`).
+- **`Map<string, V>`, TypeScript ergonomics, module bundler & `aarch64`**: Added `Tag::Map` with Verus/Lean proofs and UTF-16 built-ins (41 opcodes, `#23`), templates, destructuring, `for … of`, `??`, `?:`, relative `.ts` module bundling, `<file>:<line>:<col>` diagnostics, and 64-bit `aarch64` seccomp-BPF (`#24`).
+
+## [0.4.0] - 2026-11-21
+
+**Horizon 1 / Slice 4 — Engine Contract v2 & Box Contract v5**
+
+### Added
+
+- **Verified `tts-kernel` & multi-prover foundation**: Extracted `crates/tts-kernel` with `cargo-atlas` stage ratchets, `@tsmodel` specs, Kani harnesses (`#15`), Verus unbounded allocator/region/object proofs (`#16`), and Lean 4 `NanBox`, `Crossing`, `StackSafety`, and `Preemption` proofs (`0 sorryAx`, `#17`).
+- **Armored `add`, port-scoped Landlock, brokered HTTPS, `mcp` & Shai-Hulud red-team**: Added `tts-box add` (7-day release-age cooldown, `adapter.mjs`), URL-pinned `install` stamps (`#18`), Landlock v6 `connectTcp`/`bindTcp`, workspace/`$HOME`/`.git` write guards, post-DNS SSRF/IMDS-checked outbound HTTPS (`#19`), stdio `tts-box mcp`, and the Shai-Hulud npm worm red-team suite (`#20`).
+
+## [0.3.0] - 2026-11-19
+
+**Slice 3 — Engine Contract v2 & Box Contract v4**
+
+### Added
+
+- **Preemptible crossing type validator**: Added fuel-metered structural `MessageType` checking (`src/runtime/check.rs`, matching `contract/fits.mjs`) rejecting malformed caller and box payloads with `bad_message` before user code runs, plus Slice 3 R12–R14 benchmarks (`#12`).
+
+## [0.2.0] - 2026-11-18
+
+**Slice 2 — Engine Contract v1 & Box Contract v1–v3**
+
+### Added
+
+- **Locked npm capability boxes (`tts-box`)**: Added `tts-box run`, `install`, `host`, and `status` with Landlock v6+, 64-bit `x86_64` seccomp-BPF, descriptor/core-dump limits, `OOMScoreAdj=1000`, per-box user `systemd` cgroup v2 memory/task/CPU scopes, symlink-aware binary/unit write guards, and the `--host` adversarial box simulator (`#6`–`#10`).
+
+## [0.1.0] - 2026-11-16
+
+**Slice 1 — Engine Contract v1**
+
+### Added
+
+- **Strict TypeScript engine (`tts`)**: Added `tts run`, `tts check`, and `tts --version`, compiling deterministic prototype-free TypeScript to a bytecode VM with buddy-allocated capped process regions, `MADV_DONTNEED` reuse clearing, instruction-fuel preemption fairness, Node 24 differential `corpus/` + `contract/smoke` suites, and the 100-seed adversarial simulator (`#1`–`#5`).

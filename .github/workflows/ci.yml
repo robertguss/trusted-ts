@@ -57,11 +57,15 @@ jobs:
           ~/.elan/bin/elan toolchain install leanprover/lean4:v4.36.0
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - run: cargo test --workspace
+      - run: cargo test --doc
       - run: cargo llvm-cov --workspace --fail-under-lines 85
       - run: rm -rf target/llvm-cov-target
       - run: cargo build --release
       - run: target/release/tts --version
+      - run: target/release/tts --help
+      - run: target/release/tts-box --help
       - run: target/release/tts-box status
       - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
@@ -107,3 +111,5 @@ jobs:
       - run: cargo test --lib
       - run: cargo test --test slice8_daily_driver
       - run: cargo test --test slice9_webhook_relay_e2e
+      - run: cargo test --test v1_rc1_ux_observability
+      - run: cargo test --test v1_redteam_and_soak
