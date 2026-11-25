@@ -75,6 +75,7 @@ jobs:
           target/release/tts check /tmp/ci-init-demo/actor.ts /tmp/ci-init-demo/actor.test.ts
           target/release/tts check --json /tmp/ci-init-demo/actor.ts /tmp/ci-init-demo/actor.test.ts | jq -e '.ok == true and (.diagnostics | length == 0)'
           target/release/tts test --compare-node /tmp/ci-init-demo/actor.test.ts
+          target/release/tts test --jobs=2 --json --compare-node /tmp/ci-init-demo/actor.test.ts | jq -e '.failed == 0 and .passed >= 1'
           node -e 'const {spawn}=require("node:child_process");const p=spawn("target/release/tts-box",["host","--db=/tmp/ci-init-demo/wal.db","/tmp/ci-init-demo/manifest.json"],{stdio:["pipe","pipe","inherit"]});let n=0,b="";p.stdout.on("data",c=>{b+=c;const ls=b.split("\n");b=ls.pop();for(const l of ls)if(l){if(++n===2)p.stdin.end();else p.stdin.write("{\"id\":2,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"status\"}}\n");}});p.on("exit",code=>process.exit(code??1));p.stdin.write("{\"id\":1,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"inc\"}}\n");'
           target/release/tts-box wal verify --json /tmp/ci-init-demo/manifest.json /tmp/ci-init-demo/wal.db | jq -e '.ok == true and .integrity == "ok" and .turns == 2'
           rm -rf /tmp/ci-init-demo
@@ -131,7 +132,7 @@ jobs:
       - run: target/release/tts-box --help
       - run: |
           target/release/tts-box doctor --json | node -e 'const d=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!d.ok) process.exit(1);'
-      - name: Verify macOS init, check --json, tts test, prove cache/SARIF, wal verify, audit, and Linux-only sandbox refusals
+      - name: Verify macOS init, check --json, tts test --jobs, prove cache/SARIF, wal verify, audit, and Linux-only sandbox refusals
         shell: bash
         run: |
           set -euo pipefail
@@ -140,6 +141,7 @@ jobs:
           target/release/tts check /tmp/macos-init/actor.ts /tmp/macos-init/actor.test.ts
           target/release/tts check --json /tmp/macos-init/actor.ts /tmp/macos-init/actor.test.ts | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.diagnostics.length!==0) process.exit(1);'
           target/release/tts test --compare-node /tmp/macos-init/actor.test.ts
+          target/release/tts test --jobs=2 --json --compare-node /tmp/macos-init/actor.test.ts | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(r.failed!==0 || r.passed<1) process.exit(1);'
           target/release/tts sim --seeds=1..20 /tmp/macos-init/manifest.json
           target/release/tts prove --json --sarif=/tmp/macos-prove.sarif --cache=/tmp/macos-prove-cache /tmp/macos-init/manifest.json | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.cached!==0) process.exit(1);'
           node -e 'const s=JSON.parse(require("node:fs").readFileSync("/tmp/macos-prove.sarif","utf8")); if(s.version!=="2.1.0" || s.runs[0].results.length!==0) process.exit(1);'
@@ -174,3 +176,5 @@ jobs:
       - run: cargo test --test slice13_prove_and_jobs
       - run: cargo test --test slice14_engine_and_tooling
       - run: cargo test --test slice14_box_v15
+      - run: cargo test --test slice15_engine_and_test_jobs
+      - run: cargo test --test slice15_box_v16
