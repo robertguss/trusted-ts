@@ -89,7 +89,7 @@ Commands:
   tts check <file.ts>...                       Type-check and validate strict TypeScript files
   tts test [flags] <file.ts | dir>...          Run native unit tests in isolated VM regions
   tts sim [flags] <file.ts | manifest.json>    Run deterministic simulation and fault schedules
-  tts prove [flags] <file.ts | manifest.json>  Verify state/loop invariants and taint flows in Z3
+  tts prove [--jobs=<n>] [flags] <file.ts | manifest.json>  Verify invariants and taint flows in Z3
   tts --help | -h                              Print this subcommand help summary
   tts --version                                Print the 40-character build commit hash";
 

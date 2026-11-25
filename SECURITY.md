@@ -8,8 +8,8 @@ For the full defense-in-depth architecture, `unsafe` audit inventory, and formal
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.12.x` | Yes | Current pre-1.0 release line (Slice 12: Engine Contract v11 / Box Contract v14). Receives all security fixes. |
-| `< 0.12.0` (`0.1.0`–`0.11.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.12.x`. |
+| `0.13.x` | Yes | Current pre-1.0 release line (Slice 13: Engine Contract v12 / Box Contract v14). Receives all security fixes. |
+| `< 0.13.0` (`0.1.0`–`0.12.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.13.x`. |
 
 ## Reporting a Vulnerability
 

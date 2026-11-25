@@ -85,8 +85,8 @@ jobs:
       - run: target/release/tts prove --cert=/tmp/relay-cert.md examples/webhook-relay/manifest.json
       - run: |
           rm -rf /tmp/ci-prove-cache
-          target/release/tts prove --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 0'
-          target/release/tts prove --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 2'
+          target/release/tts prove --jobs=2 --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 0'
+          target/release/tts prove --jobs=2 --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 2'
           rm -rf /tmp/ci-prove-cache
       - run: node contract/smoke/run.mjs "target/release/tts run"
       - run: node contract/compare.mjs corpus "target/release/tts run"
@@ -160,3 +160,5 @@ jobs:
       - run: cargo test --test slice11_cross_platform_box
       - run: cargo test --test slice12_prove_and_stdlib
       - run: cargo test --test slice12_ops_tls_and_doctor
+      - run: cargo test --test slice13_exceptions
+      - run: cargo test --test slice13_prove_and_jobs

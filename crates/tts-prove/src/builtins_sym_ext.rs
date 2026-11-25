@@ -13,8 +13,9 @@ use super::domain::{
     ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymMap, SymVal, flatten_choices, push_conds,
     smt_not,
 };
-use super::interp_sym::{FaultPath, PathState, format_loc};
+use super::interp_sym::{FaultPath, PathState};
 use super::smt::{smt_real_literal, smt_string_literal};
+use super::unwind_sym::{StepQueues, fresh_json_val, sym_val_has_cycle};
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 use tts_engine::engine::interp::{Machine, Step};
 
@@ -110,16 +111,13 @@ fn sym_val_can_hold_map(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn step_global_or_ns_builtin(
     ctx: &mut SymCtx<'_>,
     state: PathState,
     f_idx: usize,
     builtin: Builtin,
     args: &[SymVal],
-    loc: &str,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
     match builtin {
@@ -149,7 +147,7 @@ pub(super) fn step_global_or_ns_builtin(
                     "false".to_string()
                 };
                 st0.frames[f_idx].stack.push(SymVal::Bool(b_expr));
-                worklist.push(st0);
+                q.worklist.push(st0);
             }
         }
         Builtin::MathFloor
@@ -163,11 +161,7 @@ pub(super) fn step_global_or_ns_builtin(
                     continue;
                 }
                 let SymVal::Num(n) = v0 else {
-                    faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Unsupported,
-                        location: loc.to_string(),
-                    });
+                    q.unsupported(ctx.program, st0);
                     continue;
                 };
                 if let Some(f) = parse_const_num(&n) {
@@ -182,7 +176,7 @@ pub(super) fn step_global_or_ns_builtin(
                     st0.frames[f_idx]
                         .stack
                         .push(SymVal::Num(smt_real_literal(c)));
-                    worklist.push(st0);
+                    q.worklist.push(st0);
                     continue;
                 }
                 let expr = match builtin {
@@ -224,7 +218,7 @@ pub(super) fn step_global_or_ns_builtin(
                     _ => unreachable!(),
                 };
                 st0.frames[f_idx].stack.push(SymVal::Num(expr));
-                worklist.push(st0);
+                q.worklist.push(st0);
             }
         }
         Builtin::MathMin | Builtin::MathMax => {
@@ -235,11 +229,7 @@ pub(super) fn step_global_or_ns_builtin(
                     continue;
                 }
                 let SymVal::Num(a) = v0 else {
-                    faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Unsupported,
-                        location: loc.to_string(),
-                    });
+                    q.unsupported(ctx.program, st0);
                     continue;
                 };
                 for (cs_1, v1) in flatten_choices(&arg1) {
@@ -248,11 +238,7 @@ pub(super) fn step_global_or_ns_builtin(
                         continue;
                     }
                     let SymVal::Num(b) = v1 else {
-                        faults.push(FaultPath {
-                            conds: st1.conds,
-                            reason: End::Unsupported,
-                            location: loc.to_string(),
-                        });
+                        q.unsupported(ctx.program, st1);
                         continue;
                     };
                     let raw = if builtin == Builtin::MathMin {
@@ -264,7 +250,7 @@ pub(super) fn step_global_or_ns_builtin(
                     ctx.decl_const(&res, "SymNum", false);
                     ctx.assert_global(&format!("(= {res} {raw})"));
                     st1.frames[f_idx].stack.push(SymVal::Num(res));
-                    worklist.push(st1);
+                    q.worklist.push(st1);
                 }
             }
         }
@@ -275,15 +261,11 @@ pub(super) fn step_global_or_ns_builtin(
                     continue;
                 }
                 if !matches!(v0, SymVal::Str(_)) {
-                    faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Unsupported,
-                        location: loc.to_string(),
-                    });
+                    q.unsupported(ctx.program, st0);
                     continue;
                 }
                 let cont_states = if builtin == Builtin::ParseInt {
-                    check_optional_num_arg(&st0, args.get(1), loc, faults)
+                    check_optional_num_arg(ctx.program, &st0, args.get(1), q)
                 } else {
                     vec![st0]
                 };
@@ -303,7 +285,7 @@ pub(super) fn step_global_or_ns_builtin(
                         ctx.fresh_num("pflt", true, false).0
                     };
                     st1.frames[f_idx].stack.push(res);
-                    worklist.push(st1);
+                    q.worklist.push(st1);
                 }
             }
         }
@@ -314,11 +296,7 @@ pub(super) fn step_global_or_ns_builtin(
                     continue;
                 }
                 match v0 {
-                    SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Error,
-                        location: loc.to_string(),
-                    }),
+                    SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st0),
                     SymVal::Obj(oid) => {
                         let fields = &st0.heap.objs[oid];
                         let sorted_keys = sort_obj_keys(ctx.names, fields.keys().copied());
@@ -342,13 +320,9 @@ pub(super) fn step_global_or_ns_builtin(
                             });
                             st0.frames[f_idx].stack.push(SymVal::Arr(aid));
                         }
-                        worklist.push(st0);
+                        q.worklist.push(st0);
                     }
-                    _ => faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Unsupported,
-                        location: loc.to_string(),
-                    }),
+                    _ => q.unsupported(ctx.program, st0),
                 }
             }
         }
@@ -360,26 +334,16 @@ pub(super) fn step_global_or_ns_builtin(
                     continue;
                 }
                 match v0 {
-                    SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Error,
-                        location: loc.to_string(),
-                    }),
+                    SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st0),
                     SymVal::Obj(oid) => {
-                        emit_obj_values_or_entries(ctx, st0, f_idx, oid, as_entries, worklist);
+                        emit_obj_values_or_entries(ctx, st0, f_idx, oid, as_entries, q.worklist);
                     }
-                    _ => faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Unsupported,
-                        location: loc.to_string(),
-                    }),
+                    _ => q.unsupported(ctx.program, st0),
                 }
             }
         }
         Builtin::ObjFromEntries => {
-            super::builtins_sym_s12::step_obj_from_entries(
-                ctx, state, f_idx, &arg0, loc, worklist, faults,
-            );
+            super::builtins_sym_s12::step_obj_from_entries(ctx, state, f_idx, &arg0, q);
         }
         Builtin::JsonParse => {
             for (cs_0, v0) in flatten_choices(&arg0) {
@@ -388,14 +352,10 @@ pub(super) fn step_global_or_ns_builtin(
                     continue;
                 }
                 let SymVal::Str(s) = v0 else {
-                    faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Error,
-                        location: loc.to_string(),
-                    });
+                    q.catchable_error(ctx, st0);
                     continue;
                 };
-                step_json_parse_str(ctx, st0, f_idx, &s, loc, worklist, faults);
+                step_json_parse_str(ctx, st0, f_idx, &s, q);
             }
         }
         Builtin::JsonStringify => {
@@ -406,7 +366,7 @@ pub(super) fn step_global_or_ns_builtin(
                 }
                 if matches!(v0, SymVal::Undefined) {
                     st0.frames[f_idx].stack.push(SymVal::Undefined);
-                    worklist.push(st0);
+                    q.worklist.push(st0);
                 } else if sym_val_can_hold_map(
                     ctx,
                     &st0.heap,
@@ -414,15 +374,18 @@ pub(super) fn step_global_or_ns_builtin(
                     &mut HashSet::new(),
                     &mut HashSet::new(),
                 ) {
-                    faults.push(FaultPath {
-                        conds: st0.conds,
-                        reason: End::Unsupported,
-                        location: loc.to_string(),
-                    });
+                    q.unsupported(ctx.program, st0);
+                } else if sym_val_has_cycle(
+                    &st0.heap,
+                    &v0,
+                    &mut HashSet::new(),
+                    &mut HashSet::new(),
+                ) {
+                    q.catchable_error(ctx, st0);
                 } else {
                     let out = ctx.fresh_str("json_s", false).0;
                     st0.frames[f_idx].stack.push(out);
-                    worklist.push(st0);
+                    q.worklist.push(st0);
                 }
             }
         }
@@ -430,7 +393,6 @@ pub(super) fn step_global_or_ns_builtin(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn step_map_builtin(
     ctx: &mut SymCtx<'_>,
     st: PathState,
@@ -438,16 +400,10 @@ pub(super) fn step_map_builtin(
     builtin: Builtin,
     recv: SymVal,
     args: &[SymVal],
-    loc: &str,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     let SymVal::Map(mid) = recv else {
-        faults.push(FaultPath {
-            conds: st.conds,
-            reason: End::Error,
-            location: loc.to_string(),
-        });
+        q.catchable_error(ctx, st);
         return;
     };
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
@@ -457,11 +413,7 @@ pub(super) fn step_map_builtin(
             continue;
         }
         let SymVal::Str(ks) = kv else {
-            faults.push(FaultPath {
-                conds: stk.conds,
-                reason: End::Unsupported,
-                location: loc.to_string(),
-            });
+            q.unsupported(ctx.program, stk);
             continue;
         };
         match builtin {
@@ -470,13 +422,13 @@ pub(super) fn step_map_builtin(
                 stk.heap.maps[mid].deleted.retain(|d| d != &ks);
                 stk.heap.maps[mid].entries.push((ks, val));
                 stk.frames[f_idx].stack.push(SymVal::Map(mid));
-                worklist.push(stk);
+                q.worklist.push(stk);
             }
             Builtin::MapDelete => {
                 stk.heap.maps[mid].deleted.push(ks);
                 let res = ctx.fresh_bool("mdel", false).0;
                 stk.frames[f_idx].stack.push(res);
-                worklist.push(stk);
+                q.worklist.push(stk);
             }
             Builtin::MapHas => {
                 let map_snapshot = stk.heap.maps[mid].clone();
@@ -494,7 +446,7 @@ pub(super) fn step_map_builtin(
                     acc = format!("(ite (= {ks} {ek}) true {acc})");
                 }
                 stk.frames[f_idx].stack.push(SymVal::Bool(acc));
-                worklist.push(stk);
+                q.worklist.push(stk);
             }
             Builtin::MapGet => {
                 let map_snapshot = stk.heap.maps[mid].clone();
@@ -526,7 +478,7 @@ pub(super) fn step_map_builtin(
                     };
                 }
                 stk.frames[f_idx].stack.push(acc);
-                worklist.push(stk);
+                q.worklist.push(stk);
             }
             _ => unreachable!(),
         }
@@ -534,13 +486,10 @@ pub(super) fn step_map_builtin(
 }
 
 pub(super) fn step_length(
-    program: &Program,
+    ctx: &SymCtx<'_>,
     mut state: PathState,
     f_idx: usize,
-    cur_fn: u32,
-    cur_pc: u32,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     let target = state.frames[f_idx].stack.pop().unwrap();
     for (cs, leaf) in flatten_choices(&target) {
@@ -549,17 +498,13 @@ pub(super) fn step_length(
             continue;
         }
         match leaf {
-            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                conds: st.conds,
-                reason: End::Error,
-                location: format_loc(program, cur_fn, cur_pc),
-            }),
+            SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
             SymVal::Obj(oid) => {
                 let v = st.heap.objs[oid]
                     .get(&LENGTH)
                     .map_or(SymVal::Undefined, SymField::get_val);
                 st.frames[f_idx].stack.push(v);
-                worklist.push(st);
+                q.worklist.push(st);
             }
             SymVal::Arr(aid) => {
                 let n_expr = match &st.heap.arrays[aid] {
@@ -575,17 +520,17 @@ pub(super) fn step_length(
                     }
                 };
                 st.frames[f_idx].stack.push(SymVal::Num(n_expr));
-                worklist.push(st);
+                q.worklist.push(st);
             }
             SymVal::Str(s) => {
                 st.frames[f_idx]
                     .stack
                     .push(SymVal::Num(format!("(num-finite (to_real (str.len {s})))")));
-                worklist.push(st);
+                q.worklist.push(st);
             }
             _ => {
                 st.frames[f_idx].stack.push(SymVal::Undefined);
-                worklist.push(st);
+                q.worklist.push(st);
             }
         }
     }
@@ -595,10 +540,7 @@ pub(super) fn step_size(
     ctx: &mut SymCtx<'_>,
     mut state: PathState,
     f_idx: usize,
-    cur_fn: u32,
-    cur_pc: u32,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     let target = state.frames[f_idx].stack.pop().unwrap();
     for (cs, leaf) in flatten_choices(&target) {
@@ -607,26 +549,22 @@ pub(super) fn step_size(
             continue;
         }
         match leaf {
-            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                conds: st.conds,
-                reason: End::Error,
-                location: format_loc(ctx.program, cur_fn, cur_pc),
-            }),
+            SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
             SymVal::Obj(oid) => {
                 let v = st.heap.objs[oid]
                     .get(&SIZE)
                     .map_or(SymVal::Undefined, SymField::get_val);
                 st.frames[f_idx].stack.push(v);
-                worklist.push(st);
+                q.worklist.push(st);
             }
             SymVal::Map(mid) => {
                 let sz = sym_map_size(ctx, &st.heap.maps[mid]);
                 st.frames[f_idx].stack.push(SymVal::Num(sz));
-                worklist.push(st);
+                q.worklist.push(st);
             }
             _ => {
                 st.frames[f_idx].stack.push(SymVal::Undefined);
-                worklist.push(st);
+                q.worklist.push(st);
             }
         }
     }
@@ -749,16 +687,13 @@ fn parse_const_slice_bound(s: &str) -> Option<i64> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn step_arr_slice(
     ctx: &mut SymCtx<'_>,
     st: PathState,
     f_idx: usize,
     src_aid: usize,
     args: &[SymVal],
-    loc: &str,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     let a0 = args.first().cloned().unwrap_or(SymVal::Undefined);
     let a1 = args.get(1).cloned().unwrap_or(SymVal::Undefined);
@@ -771,11 +706,7 @@ pub(super) fn step_arr_slice(
             SymVal::Undefined => Some(0),
             SymVal::Num(n) => parse_const_slice_bound(n),
             _ => {
-                faults.push(FaultPath {
-                    conds: st0.conds,
-                    reason: End::Unsupported,
-                    location: loc.to_string(),
-                });
+                q.unsupported(ctx.program, st0);
                 continue;
             }
         };
@@ -788,11 +719,7 @@ pub(super) fn step_arr_slice(
                 SymVal::Undefined => Some(None),
                 SymVal::Num(n) => parse_const_slice_bound(n).map(Some),
                 _ => {
-                    faults.push(FaultPath {
-                        conds: st1.conds,
-                        reason: End::Unsupported,
-                        location: loc.to_string(),
-                    });
+                    q.unsupported(ctx.program, st1);
                     continue;
                 }
             };
@@ -828,7 +755,7 @@ pub(super) fn step_arr_slice(
                         });
                         st1.frames[f_idx].stack.push(SymVal::Arr(dst));
                     }
-                    worklist.push(st1);
+                    q.worklist.push(st1);
                 }
                 SymArr::Symbolic {
                     len_var,
@@ -874,7 +801,7 @@ pub(super) fn step_arr_slice(
                         ctx.alias_slice_elems(src_aid, dst, &origin, cnt);
                     }
                     st1.frames[f_idx].stack.push(SymVal::Arr(dst));
-                    worklist.push(st1);
+                    q.worklist.push(st1);
                 }
             }
         }
@@ -994,9 +921,7 @@ fn step_json_parse_str(
     mut st0: PathState,
     f_idx: usize,
     s: &str,
-    loc: &str,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     if let Some(units) = resolve_concrete_smt_str(s, &st0.conds) {
         let _ = tts_kernel::region::reserved();
@@ -1026,22 +951,19 @@ fn step_json_parse_str(
                     Step::Returned(v) => {
                         let sv = vm_value_to_sym(&machine.region, v, &mut st0.heap, 0);
                         st0.frames[f_idx].stack.push(sv);
-                        worklist.push(st0);
+                        q.worklist.push(st0);
+                        return;
+                    }
+                    Step::Ended(End::Error) | Step::Paused => {
+                        q.catchable_error(ctx, st0);
                         return;
                     }
                     Step::Ended(reason) => {
-                        faults.push(FaultPath {
+                        let loc = q.loc(ctx.program);
+                        q.faults.push(FaultPath {
                             conds: st0.conds,
                             reason,
-                            location: loc.to_string(),
-                        });
-                        return;
-                    }
-                    Step::Paused => {
-                        faults.push(FaultPath {
-                            conds: st0.conds,
-                            reason: End::Error,
-                            location: loc.to_string(),
+                            location: loc,
                         });
                         return;
                     }
@@ -1049,18 +971,19 @@ fn step_json_parse_str(
             }
         }
     }
-    let bad_json = format!("(= {s} \"{{\")");
+    let jp_err = ctx.fresh("jp_err");
+    ctx.decl_const(&jp_err, "Bool", false);
+    ctx.assert_global(&format!("(=> (= {s} \"\") {jp_err})"));
+    ctx.assert_global(&format!(
+        "(=> {jp_err} (not (or (= {s} \"null\") (= {s} \"true\") (= {s} \"false\") (= {s} \"0\") (= {s} \"[]\") (= {s} \"{{}}\"))))"
+    ));
     let mut bad_st = st0.clone();
-    if push_conds(&mut bad_st.conds, std::slice::from_ref(&bad_json)) {
-        faults.push(FaultPath {
-            conds: bad_st.conds,
-            reason: End::Error,
-            location: loc.to_string(),
-        });
+    if push_conds(&mut bad_st.conds, std::slice::from_ref(&jp_err)) {
+        q.catchable_error(ctx, bad_st);
     }
-    if push_conds(&mut st0.conds, &[smt_not(&bad_json)]) {
-        let out = ctx.fresh_str("jparse", false).0;
+    if push_conds(&mut st0.conds, &[smt_not(&jp_err)]) {
+        let out = fresh_json_val(ctx, &mut st0.heap);
         st0.frames[f_idx].stack.push(out);
-        worklist.push(st0);
+        q.worklist.push(st0);
     }
 }

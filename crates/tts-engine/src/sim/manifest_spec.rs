@@ -405,19 +405,30 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     }
 
     let mut actors = Vec::new();
-    let procs_arr = root
-        .get("processes")
-        .and_then(JsonVal::as_arr)
-        .ok_or_else(|| format!("{}: missing processes array", path.display()))?;
-    if procs_arr.is_empty() {
+    let procs_entries: Vec<(String, &JsonVal)> = match root.get("processes") {
+        Some(JsonVal::Arr(procs_arr)) => {
+            let mut out = Vec::with_capacity(procs_arr.len());
+            for p in procs_arr {
+                let name = p
+                    .get("name")
+                    .and_then(JsonVal::as_str)
+                    .ok_or("a process is missing name")?
+                    .to_string();
+                out.push((name, p));
+            }
+            out
+        }
+        Some(JsonVal::Obj(procs_map)) => procs_map.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        _ => return Err(format!("{}: missing processes array", path.display())),
+    };
+    if procs_entries.is_empty() {
         return Err(format!("{}: processes must not be empty", path.display()));
     }
-    for p in procs_arr {
-        let name = p
-            .get("name")
-            .and_then(JsonVal::as_str)
-            .ok_or("a process is missing name")?
-            .to_string();
+    let mut seen_proc_names = HashSet::new();
+    for (name, p) in procs_entries {
+        if !seen_proc_names.insert(name.clone()) {
+            return Err(format!("two processes are named {name}"));
+        }
         let prog_rel = p
             .get("program")
             .and_then(JsonVal::as_str)
