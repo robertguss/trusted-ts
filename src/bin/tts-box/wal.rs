@@ -6,7 +6,8 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use super::path::beside;
+use super::json::quoted;
+use super::path::{beside, settled};
 
 #[derive(Clone, Debug)]
 pub struct SnapshotRow {
@@ -481,5 +482,89 @@ pub(crate) fn wal_status(path: &Path) -> Result<String, String> {
     let bytes = main_bytes + wal_bytes + shm_bytes;
     Ok(format!(
         r#"{{"turns":{turns},"snapshots":{snapshots},"pendingWorkflows":{pending},"latestSeq":{latest_seq},"bytes":{bytes}}}"#
+    ))
+}
+
+pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String> {
+    let db_path = Path::new(db_raw);
+    let dest_path = Path::new(dest_raw);
+    if !db_path.is_file() {
+        return Err(format!(
+            "{}: database file does not exist",
+            db_path.display()
+        ));
+    }
+    if fs::symlink_metadata(dest_path).is_ok() {
+        return Err(format!(
+            "{}: destination already exists",
+            dest_path.display()
+        ));
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let abs_db = cwd.join(db_path);
+    let abs_dest = cwd.join(dest_path);
+    if settled(&abs_db) == settled(&abs_dest) {
+        return Err(format!(
+            "{}: destination resolves to source database",
+            dest_path.display()
+        ));
+    }
+    let Some(parent) = abs_dest.parent() else {
+        return Err(format!(
+            "{}: destination has no parent folder",
+            dest_path.display()
+        ));
+    };
+    if !parent.is_dir() {
+        return Err(format!(
+            "{}: parent folder does not exist",
+            dest_path.display()
+        ));
+    }
+    let dest_sql = abs_dest.to_str().ok_or_else(|| {
+        format!(
+            "{}: destination path is not valid UTF-8",
+            dest_path.display()
+        )
+    })?;
+
+    let src_conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .or_else(|_| {
+        Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    })
+    .map_err(|e| format!("{}: {e}", db_path.display()))?;
+    src_conn
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| format!("{}: {e}", db_path.display()))?;
+    validate_wal_schema(&src_conn, db_path)?;
+
+    if let Err(e) = src_conn.execute("VACUUM INTO ?1", params![dest_sql]) {
+        let _ = fs::remove_file(dest_path);
+        return Err(format!("{}: {e}", dest_path.display()));
+    }
+    drop(src_conn);
+
+    let verify = ReadOnlyWal::open(dest_path)?;
+    let turns: i64 = verify
+        .conn
+        .query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))
+        .map_err(|e| format!("{}: {e}", dest_path.display()))?;
+    let snapshots: i64 = verify
+        .conn
+        .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
+        .map_err(|e| format!("{}: {e}", dest_path.display()))?;
+    let bytes = fs::metadata(dest_path)
+        .map_err(|e| format!("{}: {e}", dest_path.display()))?
+        .len();
+    Ok(format!(
+        r#"{{"source":{},"dest":{},"bytes":{bytes},"turns":{turns},"snapshots":{snapshots}}}"#,
+        quoted(db_raw),
+        quoted(dest_raw),
     ))
 }

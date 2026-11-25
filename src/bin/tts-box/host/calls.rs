@@ -219,6 +219,7 @@ impl Host {
         }
         let buffered = held.stderr.take_bytes();
         if !buffered.is_empty()
+            && self.log_format == super::super::listen::log::LogFormat::Plain
             && env::var_os("TTS_BOX_LOG_STDERR").is_some_and(|val| !val.is_empty())
         {
             let text = String::from_utf8_lossy(&buffered);
@@ -271,6 +272,10 @@ impl Host {
                     held.error = Some(error);
                     held.alive = true;
                     self.box_restarts_total += 1;
+                    super::super::listen::log::log_box_restart(
+                        self.log_format,
+                        &self.manifest.boxes[index].name,
+                    );
                     if let Some(log) = self.conform.as_mut() {
                         log.write(r#"{"instance":"Host","key":"restart"}"#);
                     }

@@ -262,10 +262,17 @@ pub struct HttpGrantSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct ListenTlsSpec {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+#[derive(Clone, Debug)]
 pub struct ListenGrantSpec {
     pub name: String,
     pub bind: String,
     pub to: String,
+    pub tls: Option<ListenTlsSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -542,7 +549,43 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                 }
                 _ => return Err("invalid listen mode or listener field".to_string()),
             };
-            listen.push(ListenGrantSpec { name, bind, to });
+            let tls = match l.get("tls") {
+                None => None,
+                Some(tls_val) => {
+                    let JsonVal::Obj(entries) = tls_val else {
+                        return Err(format!("listen {name}: tls must be an object"));
+                    };
+                    if let Some((unknown, _)) =
+                        entries.iter().find(|(k, _)| k != "cert" && k != "key")
+                    {
+                        return Err(format!("listen {name}: tls has unknown key {unknown}"));
+                    }
+                    let cert = tls_val
+                        .get("cert")
+                        .and_then(JsonVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("listen {name}: tls.cert must be a non-empty string")
+                        })?;
+                    let key = tls_val
+                        .get("key")
+                        .and_then(JsonVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("listen {name}: tls.key must be a non-empty string")
+                        })?;
+                    Some(ListenTlsSpec {
+                        cert: base.join(cert),
+                        key: base.join(key),
+                    })
+                }
+            };
+            listen.push(ListenGrantSpec {
+                name,
+                bind,
+                to,
+                tls,
+            });
         }
     }
 

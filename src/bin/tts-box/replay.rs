@@ -14,7 +14,7 @@ use super::manifest::{self, Manifest};
 use super::peer::{Lines, Writer};
 use super::wal::{
     ReadOnlyWal, SnapshotRow, TurnRow, compute_pending_workflows, query_all_turns,
-    validate_wal_schema, wal_status,
+    validate_wal_schema, wal_backup, wal_status,
 };
 
 pub fn sync_call(
@@ -378,6 +378,23 @@ pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<(), Str
                 return Err(usage.to_string());
             }
             let summary = compact_wal(&positional[0], &positional[1], keep_snapshots.unwrap_or(1))?;
+            println!("{summary}");
+            Ok(())
+        }
+        Some("backup") => {
+            if rest.len() != 2 {
+                return Err(usage.to_string());
+            }
+            let db_raw = rest[0].to_str().ok_or(usage)?;
+            let dest_raw = rest[1].to_str().ok_or(usage)?;
+            if db_raw.is_empty()
+                || dest_raw.is_empty()
+                || db_raw.starts_with('-')
+                || dest_raw.starts_with('-')
+            {
+                return Err(usage.to_string());
+            }
+            let summary = wal_backup(db_raw, dest_raw)?;
             println!("{summary}");
             Ok(())
         }
