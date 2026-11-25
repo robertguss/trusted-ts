@@ -68,6 +68,7 @@ jobs:
       - run: target/release/tts --help
       - run: target/release/tts-box --help
       - run: target/release/tts-box status
+      - run: target/release/tts-box doctor --json | jq -e '.ok == true'
       - run: |
           rm -rf /tmp/ci-init-demo
           target/release/tts-box init /tmp/ci-init-demo --template=basic
@@ -82,6 +83,11 @@ jobs:
       - run: target/release/tts prove --cert=/tmp/loop-cert.md corpus/loop_invariant.ts
       - run: target/release/tts prove --cert=/tmp/ops-desk-cert.md examples/ops-desk/manifest.json
       - run: target/release/tts prove --cert=/tmp/relay-cert.md examples/webhook-relay/manifest.json
+      - run: |
+          rm -rf /tmp/ci-prove-cache
+          target/release/tts prove --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 0'
+          target/release/tts prove --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 2'
+          rm -rf /tmp/ci-prove-cache
       - run: node contract/smoke/run.mjs "target/release/tts run"
       - run: node contract/compare.mjs corpus "target/release/tts run"
       - run: cargo build
@@ -118,16 +124,20 @@ jobs:
       - run: target/release/tts-box --version
       - run: target/release/tts --help
       - run: target/release/tts-box --help
-      - name: Verify macOS init, tts test, audit, and Linux-only sandbox refusals
+      - run: |
+          target/release/tts-box doctor --json | node -e 'const d=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!d.ok) process.exit(1);'
+      - name: Verify macOS init, tts test, prove cache, audit, and Linux-only sandbox refusals
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf /tmp/macos-init
+          rm -rf /tmp/macos-init /tmp/macos-prove-cache
           target/release/tts-box init /tmp/macos-init --template=webhook
           target/release/tts check /tmp/macos-init/actor.ts /tmp/macos-init/actor.test.ts
           target/release/tts test --compare-node /tmp/macos-init/actor.test.ts
           target/release/tts sim --seeds=1..20 /tmp/macos-init/manifest.json
-          target/release/tts prove /tmp/macos-init/manifest.json
+          target/release/tts prove --json --cache=/tmp/macos-prove-cache /tmp/macos-init/manifest.json | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.cached!==0) process.exit(1);'
+          target/release/tts prove --json --cache=/tmp/macos-prove-cache /tmp/macos-init/manifest.json | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.cached<1) process.exit(1);'
+          rm -rf /tmp/macos-prove-cache
           target/release/tts-box audit --offline examples/webhook-relay/boxes/formatter/box
           for sub in status "run 1 /tmp -- node"; do
             set +e
@@ -148,3 +158,5 @@ jobs:
       - run: cargo test --test slice10_redteam_and_soak
       - run: cargo test --test slice11_engine_and_test_runner
       - run: cargo test --test slice11_cross_platform_box
+      - run: cargo test --test slice12_prove_and_stdlib
+      - run: cargo test --test slice12_ops_tls_and_doctor
