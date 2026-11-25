@@ -99,6 +99,8 @@ impl Host {
     }
 
     fn finish(&mut self, status: i32) -> ! {
+        self.listen.close_all();
+        listen::log::log_shutdown(self.log_format, status);
         let boxes = self.boxes.iter_mut().filter_map(|held| held.child.as_mut());
         for child in boxes.chain([&mut self.engine]) {
             let _ = child.kill();
@@ -394,6 +396,7 @@ impl Host {
 
     fn dispatch_mcp_http(&mut self, call: InboundMcpCall) {
         self.mcp_calls_total += 1;
+        listen::log::log_mcp_call(self.log_format, &call.tool_name);
         let Some(actor_id) = self.router.lookup_static(&call.tool_name) else {
             let body = mcp_error_json(&call.rpc_id, -32602, "Unknown tool");
             return self
@@ -434,7 +437,19 @@ impl Host {
                     r#"{{"ok":true,"liveActors":{live_actors},"endedActors":{ended_actors},"boxes":{live_boxes},"pendingWorkflows":{pending_workflows},"walTurns":{wal_turns},"uptimeSeconds":{uptime}}}"#
                 );
                 self.listen
-                    .respond_admin(conn_id, "application/json", body.as_bytes());
+                    .respond_admin(conn_id, 200, "application/json", body.as_bytes());
+            }
+            AdminRoute::Readyz => {
+                let live_boxes = self.boxes.iter().filter(|b| b.alive).count();
+                let expected_boxes = self.manifest.boxes.len();
+                let draining = self.listen.is_draining();
+                let ready = !draining && live_boxes == expected_boxes;
+                let status = if ready { 200 } else { 503 };
+                let body = format!(
+                    r#"{{"ready":{ready},"draining":{draining},"liveActors":{live_actors},"liveBoxes":{live_boxes},"expectedBoxes":{expected_boxes}}}"#
+                );
+                self.listen
+                    .respond_admin(conn_id, status, "application/json", body.as_bytes());
             }
             AdminRoute::Metrics => {
                 let (http_reqs, http_auth_fails) = self.listen.request_counters();
@@ -456,12 +471,22 @@ impl Host {
                      # TYPE tts_box_wal_turns gauge\n\
                      tts_box_wal_turns {wal_turns}\n\
                      # TYPE tts_box_wal_snapshots gauge\n\
-                     tts_box_wal_snapshots {wal_snapshots}\n",
+                     tts_box_wal_snapshots {wal_snapshots}\n\
+                     # TYPE tts_box_reloads_total counter\n\
+                     tts_box_reloads_total {reloads}\n\
+                     # TYPE tts_box_reload_failures_total counter\n\
+                     tts_box_reload_failures_total {reload_failures}\n",
                     mcp_calls = self.mcp_calls_total,
                     box_restarts = self.box_restarts_total,
+                    reloads = self.reloads_total,
+                    reload_failures = self.reload_failures_total,
                 );
-                self.listen
-                    .respond_admin(conn_id, "text/plain; version=0.0.4", body.as_bytes());
+                self.listen.respond_admin(
+                    conn_id,
+                    200,
+                    "text/plain; version=0.0.4",
+                    body.as_bytes(),
+                );
             }
         }
     }
@@ -564,6 +589,7 @@ impl Host {
                 let Some(name) = params.get("name").and_then(Json::text) else {
                     return mcp_error(rpc_id, -32602, "Invalid params");
                 };
+                listen::log::log_mcp_call(self.log_format, name);
                 if self.router.lookup_static(name).is_none() {
                     return mcp_error(rpc_id, -32602, "Unknown tool");
                 }
@@ -585,6 +611,22 @@ impl Host {
         }
     }
 
+    fn check_reload(&mut self) {
+        if listen::take_reload_signals() == 0 {
+            return;
+        }
+        match self.listen.reload_tls() {
+            Ok(count) => {
+                self.reloads_total += 1;
+                listen::log::log_reload(self.log_format, count);
+            }
+            Err(err) => {
+                self.reload_failures_total += 1;
+                listen::log::log_reload_error(self.log_format, &err);
+            }
+        }
+    }
+
     fn check_stop(&mut self, drain_until: &mut Option<Instant>) {
         let stops = listen::stop_count();
         if stops == 0 {
@@ -596,9 +638,12 @@ impl Host {
         let now = Instant::now();
         let deadline = *drain_until.get_or_insert_with(|| {
             self.listen.stop_accepting();
+            listen::log::log_drain(self.log_format);
             now + self.manifest.deadline
         });
-        if (self.listen.active_conns() == 0 && self.router.open_frames() == 0) || now >= deadline {
+        if (self.listen.active_traffic_conns() == 0 && self.router.open_frames() == 0)
+            || now >= deadline
+        {
             self.finish(0);
         }
     }
@@ -609,6 +654,7 @@ impl Host {
         let mut scratch = vec![0; 4096];
         loop {
             self.check_stop(&mut drain_until);
+            self.check_reload();
             if !self.input.flush() {
                 self.gone();
             }
@@ -691,6 +737,7 @@ impl Host {
             // SAFETY: `fds` is a valid mutable slice of `pollfd` structs for the duration of `poll`.
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
             self.check_stop(&mut drain_until);
+            self.check_reload();
             let ready = |index: usize| fds[index].revents != 0;
             if ready(HTTP_WAKE) {
                 while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}

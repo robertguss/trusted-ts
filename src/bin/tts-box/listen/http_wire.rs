@@ -533,31 +533,58 @@ impl super::ListenHub {
             {
                 let fd: OwnedFd = stream.into();
                 unblock(&fd);
+                let tls = match &self.listeners[idx].tls {
+                    Some(cfg) => match super::tls::new_server_conn(cfg) {
+                        Some(c) => Some(c),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let conn_id = self.next_conn;
                 self.next_conn += 1;
+                let request_id = self.logger.fresh_request_id();
                 if self.listeners[idx].open >= self.max_waiting {
-                    if self.log_http {
-                        eprintln!("listen {} - - -> 503 0ms", self.listeners[idx].name);
-                    }
+                    self.logger.log_http_request(
+                        &self.listeners[idx].name,
+                        "-",
+                        "-",
+                        503,
+                        0,
+                        request_id,
+                    );
                     let resp = plain_response(503, false);
-                    let written = try_write_bytes(&fd, &resp).unwrap_or(resp.len());
-                    let phase = if written < resp.len() {
+                    let phase = if tls.is_some() {
                         ConnPhase::Writing {
                             buf: resp,
-                            pos: written,
+                            pos: 0,
                             keep_alive: false,
+                            close_notified: false,
                             leftover: Vec::new(),
                         }
                     } else {
-                        // SAFETY: `fd` is a live accepted socket descriptor owned by `OwnedFd`.
-                        unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR) };
-                        ConnPhase::Draining
+                        let written = try_write_bytes(&fd, &resp).unwrap_or(resp.len());
+                        if written < resp.len() {
+                            ConnPhase::Writing {
+                                buf: resp,
+                                pos: written,
+                                keep_alive: false,
+                                close_notified: false,
+                                leftover: Vec::new(),
+                            }
+                        } else {
+                            // SAFETY: `fd` is a live accepted socket descriptor owned by `OwnedFd`.
+                            unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR) };
+                            ConnPhase::Draining
+                        }
                     };
+                    let needs_step = tls.is_some();
                     self.conns.insert(
                         conn_id,
                         Conn {
                             listener_idx: idx,
                             fd,
+                            tls,
+                            request_id,
                             req_started_at: now,
                             deadline: now + Duration::from_millis(200),
                             counted: false,
@@ -569,6 +596,9 @@ impl super::ListenHub {
                             phase,
                         },
                     );
+                    if needs_step {
+                        let _ = self.advance_conn(conn_id, now);
+                    }
                     continue;
                 }
                 self.listeners[idx].open += 1;
@@ -577,6 +607,8 @@ impl super::ListenHub {
                     Conn {
                         listener_idx: idx,
                         fd,
+                        tls,
+                        request_id,
                         req_started_at: now,
                         deadline: now + self.deadline,
                         counted: true,
@@ -655,15 +687,21 @@ impl super::ListenHub {
         }
     }
 
-    pub(crate) fn respond_admin(&mut self, conn_id: u64, content_type: &str, body: &[u8]) {
+    pub(crate) fn respond_admin(
+        &mut self,
+        conn_id: u64,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+    ) {
         let Some((_, want_ka, leftover)) = self.take_waiting(conn_id) else {
             return;
         };
-        let ka = want_ka && !self.draining;
-        let bytes = build_http_response(200, &[("Content-Type", content_type)], body, ka, false);
+        let ka = want_ka && !self.draining && !status_forces_close(status);
+        let bytes = build_http_response(status, &[("Content-Type", content_type)], body, ka, false);
         self.start_response(
             conn_id,
-            200,
+            status,
             bytes,
             ka,
             leftover,
@@ -710,22 +748,36 @@ impl super::ListenHub {
         leftover: Vec<u8>,
         write_deadline: std::time::Instant,
     ) {
-        if self.log_http
-            && let Some(conn) = self.conns.get_mut(&conn_id)
+        if let Some(conn) = self.conns.get_mut(&conn_id)
             && !conn.logged
         {
             conn.logged = true;
-            eprintln!(
-                "listen {} {} {} -> {status} {}ms",
-                self.listeners[conn.listener_idx].name,
+            let dur_ms =
+                u64::try_from(conn.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.logger.log_http_request(
+                &self.listeners[conn.listener_idx].name,
                 conn.method.as_deref().unwrap_or("-"),
                 conn.path.as_deref().unwrap_or("-"),
-                conn.req_started_at.elapsed().as_millis()
+                status,
+                dur_ms,
+                conn.request_id,
             );
         }
         let Some(conn) = self.conns.get_mut(&conn_id) else {
             return;
         };
+        if conn.tls.is_some() {
+            conn.deadline = write_deadline;
+            conn.phase = super::ConnPhase::Writing {
+                buf: bytes,
+                pos: 0,
+                keep_alive,
+                close_notified: false,
+                leftover,
+            };
+            let _ = self.advance_conn(conn_id, std::time::Instant::now());
+            return;
+        }
         match try_write_bytes(&conn.fd, &bytes) {
             Ok(written) if written < bytes.len() => {
                 conn.deadline = write_deadline;
@@ -733,6 +785,7 @@ impl super::ListenHub {
                     buf: bytes,
                     pos: written,
                     keep_alive,
+                    close_notified: false,
                     leftover,
                 };
             }
@@ -742,19 +795,24 @@ impl super::ListenHub {
     }
 
     fn finish_response(&mut self, conn_id: u64, keep_alive: bool, leftover: Vec<u8>) {
-        if keep_alive
-            && !self.draining
-            && let Some(conn) = self.conns.get_mut(&conn_id)
-        {
-            let now = std::time::Instant::now();
-            conn.req_started_at = now;
-            conn.deadline = now + self.deadline;
-            conn.logged = false;
-            conn.method = None;
-            conn.path = None;
-            conn.ready_buffered = !leftover.is_empty();
-            conn.phase = super::ConnPhase::Reading { buf: leftover };
-            return;
+        if keep_alive && !self.draining {
+            let next_req_id = self.logger.fresh_request_id();
+            if let Some(conn) = self.conns.get_mut(&conn_id) {
+                let now = std::time::Instant::now();
+                conn.request_id = next_req_id;
+                conn.req_started_at = now;
+                conn.deadline = now + self.deadline;
+                conn.logged = false;
+                conn.method = None;
+                conn.path = None;
+                let tls_buf = conn
+                    .tls
+                    .as_mut()
+                    .is_some_and(super::tls::has_buffered_plaintext);
+                conn.ready_buffered = !leftover.is_empty() || tls_buf;
+                conn.phase = super::ConnPhase::Reading { buf: leftover };
+                return;
+            }
         }
         self.begin_drain(conn_id);
     }
@@ -804,21 +862,42 @@ impl super::ListenHub {
                 buf,
                 pos,
                 keep_alive,
+                close_notified,
                 leftover,
-            } => match try_write_bytes(&conn.fd, &buf[*pos..]) {
-                Ok(n) => {
-                    *pos += n;
-                    if *pos >= buf.len() {
-                        let (ka, rem) = (*keep_alive, std::mem::take(leftover));
-                        self.finish_response(conn_id, ka, rem);
+            } => {
+                if let Some(tls_conn) = conn.tls.as_mut() {
+                    match super::tls::advance_tls_write(
+                        tls_conn,
+                        &conn.fd,
+                        buf,
+                        pos,
+                        !*keep_alive,
+                        close_notified,
+                    ) {
+                        Ok(true) => {
+                            let (ka, rem) = (*keep_alive, std::mem::take(leftover));
+                            self.finish_response(conn_id, ka, rem);
+                        }
+                        Ok(false) => {}
+                        Err(()) => self.close_conn(conn_id),
                     }
-                    None
+                    return None;
                 }
-                Err(()) => {
-                    self.close_conn(conn_id);
-                    None
+                match try_write_bytes(&conn.fd, &buf[*pos..]) {
+                    Ok(n) => {
+                        *pos += n;
+                        if *pos >= buf.len() {
+                            let (ka, rem) = (*keep_alive, std::mem::take(leftover));
+                            self.finish_response(conn_id, ka, rem);
+                        }
+                        None
+                    }
+                    Err(()) => {
+                        self.close_conn(conn_id);
+                        None
+                    }
                 }
-            },
+            }
             ConnPhase::Draining => {
                 let mut scratch = [0u8; 4096];
                 while let Some(n) = read(&conn.fd, &mut scratch) {
@@ -832,23 +911,34 @@ impl super::ListenHub {
             ConnPhase::WaitingActor { .. } => None,
             ConnPhase::Reading { buf } => {
                 let was_empty = buf.is_empty();
-                let mut scratch = [0u8; 4096];
-                let mut saw_eof = false;
-                loop {
-                    match read(&conn.fd, &mut scratch) {
-                        Some(0) => break,
-                        Some(n) => {
-                            buf.extend_from_slice(&scratch[..n]);
-                            if buf.len() > self.max_line {
+                let saw_eof = if let Some(tls_conn) = conn.tls.as_mut() {
+                    match super::tls::pump_tls_read(tls_conn, &conn.fd, buf, self.max_line) {
+                        super::tls::TlsReadStep::Ok { saw_eof } => saw_eof,
+                        super::tls::TlsReadStep::Fatal => {
+                            self.close_conn(conn_id);
+                            return None;
+                        }
+                    }
+                } else {
+                    let mut scratch = [0u8; 4096];
+                    let mut eof = false;
+                    loop {
+                        match read(&conn.fd, &mut scratch) {
+                            Some(0) => break,
+                            Some(n) => {
+                                buf.extend_from_slice(&scratch[..n]);
+                                if buf.len() > self.max_line {
+                                    break;
+                                }
+                            }
+                            None => {
+                                eof = true;
                                 break;
                             }
                         }
-                        None => {
-                            saw_eof = true;
-                            break;
-                        }
                     }
-                }
+                    eof
+                };
                 if was_empty && !buf.is_empty() {
                     conn.req_started_at = now;
                     conn.deadline = now + self.deadline;
@@ -927,14 +1017,13 @@ impl super::ListenHub {
                                     &req.headers,
                                     &body_json,
                                 );
-                                self.conns
-                                    .get_mut(&conn_id)
-                                    .expect("invariant: active conn")
-                                    .phase = ConnPhase::WaitingActor {
-                                    is_head: req.method == "HEAD",
-                                    keep_alive: allow_ka,
-                                    leftover,
-                                };
+                                if let Some(c) = self.conns.get_mut(&conn_id) {
+                                    c.phase = ConnPhase::WaitingActor {
+                                        is_head: req.method == "HEAD",
+                                        keep_alive: allow_ka,
+                                        leftover,
+                                    };
+                                }
                                 Some(InboundEvent::Http(InboundRequest {
                                     conn_id,
                                     to_process: to,
@@ -950,6 +1039,7 @@ impl super::ListenHub {
                         let route_path = req.path.split('?').next().unwrap_or(&req.path);
                         let route = match route_path {
                             "/healthz" => super::AdminRoute::Healthz,
+                            "/readyz" => super::AdminRoute::Readyz,
                             "/metrics" => super::AdminRoute::Metrics,
                             _ => {
                                 let wire = build_http_response(
@@ -988,14 +1078,13 @@ impl super::ListenHub {
                             );
                             return None;
                         }
-                        self.conns
-                            .get_mut(&conn_id)
-                            .expect("invariant: active conn")
-                            .phase = ConnPhase::WaitingActor {
-                            is_head: false,
-                            keep_alive: allow_ka,
-                            leftover,
-                        };
+                        if let Some(c) = self.conns.get_mut(&conn_id) {
+                            c.phase = ConnPhase::WaitingActor {
+                                is_head: false,
+                                keep_alive: allow_ka,
+                                leftover,
+                            };
+                        }
                         Some(InboundEvent::Admin { conn_id, route })
                     }
                 }

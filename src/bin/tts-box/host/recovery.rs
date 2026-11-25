@@ -17,6 +17,7 @@ use super::super::group;
 use super::super::http;
 use super::super::json::{Json, Kind, quoted};
 use super::super::listen::ListenHub;
+use super::super::listen::log::LogFormat;
 #[cfg(target_os = "linux")]
 use super::super::lockfile::node;
 #[cfg(target_os = "linux")]
@@ -447,6 +448,7 @@ pub(super) fn start_with_mode(
     file: &Path,
     db_file: Option<&Path>,
     start_mode: StartMode,
+    log_format: LogFormat,
 ) -> Result<Infallible, String> {
     let failed = |error: io::Error| error.to_string();
     let manifest = manifest::read_with_db(file, db_file)?;
@@ -476,7 +478,7 @@ pub(super) fn start_with_mode(
     } else {
         None
     };
-    let listen = ListenHub::bind(&manifest, tools_json.clone())?;
+    let listen = ListenHub::bind(&manifest, tools_json.clone(), log_format)?;
     #[cfg(target_os = "linux")]
     if matches!(manifest.bound, Bound::Group { .. })
         && let Some(node_path) = node.as_deref()
@@ -540,8 +542,11 @@ pub(super) fn start_with_mode(
         conform: ConformLog::from_env(),
         durability_conform,
         started_at: Instant::now(),
+        log_format,
         mcp_calls_total: 0,
         box_restarts_total: 0,
+        reloads_total: 0,
+        reload_failures_total: 0,
         next: 1,
     };
     host.redrive_pending(pending);

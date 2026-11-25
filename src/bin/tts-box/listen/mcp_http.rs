@@ -131,7 +131,10 @@ fn valid_port_suffix(rest: &str) -> bool {
 }
 
 pub(super) fn is_loopback_origin(origin: &str) -> bool {
-    let Some(after_scheme) = origin.strip_prefix("http://") else {
+    let Some(after_scheme) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
         return false;
     };
     if let Some(rest) = after_scheme.strip_prefix("127.0.0.1") {

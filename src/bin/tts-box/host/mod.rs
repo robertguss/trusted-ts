@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use super::http::HttpResult;
 use super::listen::ListenHub;
+use super::listen::log::LogFormat;
 use super::manifest::Manifest;
 use super::peer::{Lines, Writer};
 use super::router::{ActorId, FrameId, Router};
@@ -166,19 +167,34 @@ pub(super) struct Host {
     pub(super) conform: Option<ConformLog>,
     pub(super) durability_conform: Option<DurabilityConformLog>,
     pub(super) started_at: Instant,
+    pub(super) log_format: LogFormat,
     pub(super) mcp_calls_total: u64,
     pub(super) box_restarts_total: u64,
+    pub(super) reloads_total: u64,
+    pub(super) reload_failures_total: u64,
     pub(super) next: u64,
 }
 
-pub fn run(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
-    recovery::start_with_mode(file, db_file, StartMode::Line)
+pub(crate) fn run(
+    file: &Path,
+    db_file: Option<&Path>,
+    log_format: LogFormat,
+) -> Result<Infallible, String> {
+    recovery::start_with_mode(file, db_file, StartMode::Line, log_format)
 }
 
-pub fn run_serve(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
-    recovery::start_with_mode(file, db_file, StartMode::Serve)
+pub(crate) fn run_serve(
+    file: &Path,
+    db_file: Option<&Path>,
+    log_format: LogFormat,
+) -> Result<Infallible, String> {
+    recovery::start_with_mode(file, db_file, StartMode::Serve, log_format)
 }
 
-pub fn run_mcp(file: &Path, db_file: Option<&Path>) -> Result<Infallible, String> {
-    recovery::start_with_mode(file, db_file, StartMode::Mcp)
+pub(crate) fn run_mcp(
+    file: &Path,
+    db_file: Option<&Path>,
+    log_format: LogFormat,
+) -> Result<Infallible, String> {
+    recovery::start_with_mode(file, db_file, StartMode::Mcp, log_format)
 }

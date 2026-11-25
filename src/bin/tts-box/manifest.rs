@@ -13,6 +13,7 @@ use super::http::{
 };
 use super::json::{DEPTH, Json, Kind};
 use super::listen::auth::{InboundAuth, parse_listen_auth};
+use super::listen::tls::{LoadedTls, TlsSpec, load_server_config};
 use super::lockfile::{check_boxes_supported, programs};
 use super::path::{beside, flag, links, real, settled};
 use super::supervise::RestartPolicy;
@@ -109,6 +110,7 @@ pub struct Listener {
     pub bind: SocketAddr,
     pub(crate) target: ListenTarget,
     pub(crate) auth: Option<InboundAuth>,
+    pub(crate) tls: Option<LoadedTls>,
 }
 
 pub struct Boxed {
@@ -534,6 +536,36 @@ fn parse_listen_mode(val: Option<&Json>, name: &str) -> Result<ListenParse, Stri
     }
 }
 
+fn parse_listen_tls(
+    val: Option<&Json>,
+    base: &Path,
+    name: &str,
+) -> Result<Option<LoadedTls>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    let tls_obj = object(val, &format!("listen {name} tls"), &["cert", "key"], &[])?;
+    let cert_raw = text(
+        tls_obj.get("cert").ok_or("missing tls.cert")?,
+        &format!("listen {name} tls.cert"),
+    )?;
+    let key_raw = text(
+        tls_obj.get("key").ok_or("missing tls.key")?,
+        &format!("listen {name} tls.key"),
+    )?;
+    if cert_raw.is_empty() || key_raw.is_empty() {
+        return Err(format!(
+            "listen {name}: tls.cert and tls.key must not be empty"
+        ));
+    }
+    let spec = TlsSpec {
+        cert: base.join(&cert_raw),
+        key: base.join(&key_raw),
+    };
+    let config = load_server_config(&spec, name)?;
+    Ok(Some(LoadedTls { spec, config }))
+}
+
 #[allow(dead_code)]
 pub fn read(file: &Path) -> Result<Manifest, String> {
     read_with_db(file, None)
@@ -826,7 +858,15 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 found,
                 "a listen entry",
                 &["name", "bind"],
-                &["mode", "to", "parse", "path", "allowedOrigins", "auth"],
+                &[
+                    "mode",
+                    "to",
+                    "parse",
+                    "path",
+                    "allowedOrigins",
+                    "auth",
+                    "tls",
+                ],
             )?;
             let name = text(found.get("name").unwrap(), "a listen entry's name")?;
             if name.is_empty() {
@@ -913,11 +953,19 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 }
             };
             let auth = parse_listen_auth(found.get("auth"), &name)?;
+            let tls = parse_listen_tls(found.get("tls"), base, &name)?;
+            if let Some(ref loaded) = tls {
+                for p in [&loaded.spec.cert, &loaded.spec.key] {
+                    links(p, &mut guarded);
+                    guarded.push(settled(p));
+                }
+            }
             listen.push(Listener {
                 name,
                 bind,
                 target,
                 auth,
+                tls,
             });
         }
     }
