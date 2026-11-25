@@ -227,7 +227,12 @@ fn discover_mod_set(ctx: &mut SymCtx<'_>, entry: &PathState, lm: &LoopMeta) -> M
     let mut obj_fields = BTreeSet::new();
     let mut arrays = BTreeSet::new();
     let mut maps = BTreeSet::new();
-    for post in dry_out.back_edges.iter().chain(&dry_out.exits) {
+    for post in dry_out
+        .back_edges
+        .iter()
+        .chain(&dry_out.exits)
+        .chain(&dry_out.caller_returns)
+    {
         if let Some(pf) = post.frames.get(f_idx) {
             for (&s, tags) in &mut slots {
                 collect_val_tags(&pf.slots[s as usize], tags);

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tts_engine::compiler::bundle::display_path_from;
 use tts_engine::compiler::compile_file_with_meta;
@@ -20,7 +20,8 @@ use super::symexec::{
 use super::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
 use super::z3_session::Z3Session;
 
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v1";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v2";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],
@@ -192,7 +193,10 @@ pub(crate) fn compute_actor_cache_key(
     }
 
     let mut material = String::with_capacity(1024);
-    let _ = writeln!(material, "format:{CACHE_FORMAT_TAG}");
+    let _ = writeln!(
+        material,
+        "format:{CACHE_FORMAT_TAG}:v{CACHE_SCHEMA_VERSION}"
+    );
     let _ = writeln!(material, "commit:{}", env!("TTS_COMMIT"));
     let _ = writeln!(material, "z3:{z3_version}");
     let _ = writeln!(material, "unwind:{unwind}");
@@ -428,4 +432,120 @@ pub(crate) fn prove_one_actor(
         store_verified_report(dir, key, &proof_rep);
     }
     Ok((taint_audit, proof_rep, false))
+}
+
+type ActorOutcome = (
+    ActorTaintAudit,
+    ActorProofReport,
+    bool,
+    BTreeMap<String, String>,
+);
+type WorkerItem = (usize, Result<ActorOutcome, String>);
+
+pub(crate) struct ManifestProveOut {
+    pub module_digests: BTreeMap<String, String>,
+    pub actor_files: Vec<(String, bool)>,
+    pub taint_audits: Vec<ActorTaintAudit>,
+    pub proof_reports: Vec<ActorProofReport>,
+}
+
+pub(crate) fn prove_manifest_actors(
+    spec: &ManifestSpec,
+    z3_bin: &Path,
+    z3_version: &str,
+    opts: &ProveOptions,
+) -> Result<ManifestProveOut, String> {
+    let mut module_digests = BTreeMap::new();
+    let mut actor_files = Vec::with_capacity(spec.actors.len());
+    let mut taint_audits = Vec::with_capacity(spec.actors.len());
+    let mut proof_reports = Vec::with_capacity(spec.actors.len());
+    let anchor = spec.path.parent();
+    let actor_count = spec.actors.len();
+    let workers = opts.jobs.clamp(1, 64).min(actor_count);
+    if workers <= 1 {
+        let mut session = Z3Session::new(z3_bin.to_path_buf());
+        for actor in &spec.actors {
+            let (ta, pr, hit) = prove_one_actor(
+                &actor.name,
+                &actor.kind,
+                &actor.program,
+                Some((actor, spec)),
+                z3_version,
+                opts,
+                &mut session,
+                &mut module_digests,
+            )?;
+            actor_files.push((display_path_from(&actor.program, anchor), hit));
+            taint_audits.push(ta);
+            proof_reports.push(pr);
+        }
+        return Ok(ManifestProveOut {
+            module_digests,
+            actor_files,
+            taint_audits,
+            proof_reports,
+        });
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let mut ordered: Vec<Option<Result<ActorOutcome, String>>> =
+        (0..actor_count).map(|_| None).collect();
+    let batch_batches: Result<Vec<Vec<WorkerItem>>, String> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let z3_path = z3_bin.to_path_buf();
+            let next_ref = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut worker_sess = Z3Session::new(z3_path);
+                let mut local_out = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= actor_count {
+                        break;
+                    }
+                    let actor = &spec.actors[idx];
+                    let mut digests = BTreeMap::new();
+                    let res = prove_one_actor(
+                        &actor.name,
+                        &actor.kind,
+                        &actor.program,
+                        Some((actor, spec)),
+                        z3_version,
+                        opts,
+                        &mut worker_sess,
+                        &mut digests,
+                    )
+                    .map(|(ta, pr, hit)| (ta, pr, hit, digests));
+                    local_out.push((idx, res));
+                }
+                local_out
+            }));
+        }
+        let mut joined = Vec::with_capacity(handles.len());
+        for h in handles {
+            joined.push(
+                h.join()
+                    .map_err(|_| "tts prove worker thread panicked".to_string())?,
+            );
+        }
+        Ok(joined)
+    });
+    for worker_vec in batch_batches? {
+        for (idx, res) in worker_vec {
+            ordered[idx] = Some(res);
+        }
+    }
+    for (idx, slot) in ordered.into_iter().enumerate() {
+        let (ta, pr, hit, digests) = slot.ok_or_else(|| "missing worker result".to_string())??;
+        module_digests.extend(digests);
+        actor_files.push((display_path_from(&spec.actors[idx].program, anchor), hit));
+        taint_audits.push(ta);
+        proof_reports.push(pr);
+    }
+    Ok(ManifestProveOut {
+        module_digests,
+        actor_files,
+        taint_audits,
+        proof_reports,
+    })
 }

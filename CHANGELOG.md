@@ -4,6 +4,18 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.13.0] - 2026-11-25
+
+**Slice 13 — Engine Contract v12 & Box Contract v14 (Pre-1.0)**
+
+### Added
+
+- **Engine Contract v12 zero-cost structured exception handling (`try`/`catch`/`finally`, `throw`, `unknown`)**: Added static per-function exception-handler tables (`Function.handlers[]` in `tts-kernel::bytecode`) and a single new VM opcode `Op::Throw` (`40 → 41` opcodes, within the 45-opcode verification ceiling) supporting `try { … } catch [(id)] { … } [finally { … }]`, `try { … } finally { … }`, `throw <expr>`, and local/parameter/return `unknown` type annotations with zero happy-path VM overhead and byte-for-byte Node 24 parity across synchronous handlers, nested calls, loops (`break`/`continue`), `return` (`finally` overrides), inline array callbacks, synchronous `try` blocks inside `export async function handle`, and `tts test` (`#48`, `#49`).
+- **Unbreakable non-catchable sandbox fault boundaries & Kani/Lean 4 unwinding proofs**: Enforced that `End::Memory` (`--cap`/`--alloc`), `End::Stack` (`--depth`), `End::Unsupported`, and fuel preemption bypass every `try`/`catch`/`finally` handler while cross-frame unwinding refunds frame/stack reservations identically to normal `leave`. Expanded `tts-kernel` Kani proof harnesses to `14/14` (verifying `verify_function_stack` handler bounds and operand-stack invariants) and proved `unwindFrames` stack-safe in `lean/TtsProofs/StackSafety.lean` (`0 sorryAx`, `#48`, `#49`).
+- **Z3 symbolic exception unwinding & crossing taint across `throw`/`catch` (`crates/tts-prove`)**: Added `crates/tts-prove/src/unwind_sym.rs` routing `Op::Throw` and catchable `End::Error` sites (including `JSON.parse` on symbolic strings, `null`/`undefined` dereferences, and cyclic `JSON.stringify`) through static handler tables while keeping `End::Unsupported` strictly uncatchable inside `try`, preserving loop-induction soundness across exception exits, and propagating `__label` taint brands across intra- and inter-procedural `throw` → `catch` flows (`#49`).
+- **Parallel multi-actor `tts prove --jobs=<n>` (Engine Contract v12 §10.2)**: Added `--jobs=<n>` (`1..=64`, default `1`; invalid values exit `2`) verifying multi-actor manifests concurrently across isolated `Z3Session` workers (`std::thread::scope`, zero new dependencies), bumped proof cache schema to `tts-prove-cache-v2` with race-safe atomic writes, and preserved byte-for-byte identical human output, `--json` output, and `--cert=<file.md>` Markdown certificates relative to `--jobs=1`.
+- **Reproducible `v0.13.0` benchmarks & CI gates**: Added `docs/benchmarks-v0.13.0.md` measuring zero happy-path `try`/`catch` loop overhead, cross-frame exception unwind latency, and cold/warm multi-actor `tts prove --jobs=<n>` speedups.
+
 ## [0.12.0] - 2026-11-25
 
 **Slice 12 — Engine Contract v11 & Box Contract v14 (Pre-1.0)**

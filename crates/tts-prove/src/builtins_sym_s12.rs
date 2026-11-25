@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use tts_kernel::End;
 use tts_kernel::message::{Literal, MessageType, Type};
 
 use super::builtins_sym_ext::{parse_const_num, resolve_concrete_smt_str};
 use super::domain::{
     ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymVal, flatten_choices, push_conds,
 };
-use super::interp_sym::{FaultPath, PathState};
+use super::interp_sym::PathState;
+use super::unwind_sym::StepQueues;
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 
 fn parse_const_at_idx(s: &str) -> Option<i64> {
@@ -20,23 +20,16 @@ fn parse_const_at_idx(s: &str) -> Option<i64> {
     n.is_finite().then_some(n.trunc() as i64)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn step_at_builtin(
     ctx: &mut SymCtx<'_>,
     st: PathState,
     f_idx: usize,
     recv: SymVal,
     args: &[SymVal],
-    loc: &str,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     if !matches!(recv, SymVal::Str(_) | SymVal::Arr(_)) {
-        faults.push(FaultPath {
-            conds: st.conds,
-            reason: End::Error,
-            location: loc.to_string(),
-        });
+        q.catchable_error(ctx, st);
         return;
     }
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
@@ -52,16 +45,12 @@ pub(super) fn step_at_builtin(
             _ => None,
         };
         let Some(idx_kind) = parsed else {
-            faults.push(FaultPath {
-                conds: st0.conds,
-                reason: End::Unsupported,
-                location: loc.to_string(),
-            });
+            q.unsupported(ctx.program, st0);
             continue;
         };
         if matches!(&v0, SymVal::Num(n) if n == "num-pinf" || n == "num-ninf") {
             st0.frames[f_idx].stack.push(SymVal::Undefined);
-            worklist.push(st0);
+            q.worklist.push(st0);
             continue;
         }
         let out = match &recv {
@@ -163,7 +152,7 @@ pub(super) fn step_at_builtin(
             _ => SymVal::Undefined,
         };
         st0.frames[f_idx].stack.push(out);
-        worklist.push(st0);
+        q.worklist.push(st0);
     }
 }
 
@@ -207,23 +196,16 @@ fn unwrap_array_origin(ctx: &SymCtx<'_>, origin: &ElemOrigin, mut depth: usize) 
     cur
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn step_arr_flat(
     ctx: &mut SymCtx<'_>,
     st: PathState,
     f_idx: usize,
     recv: SymVal,
     args: &[SymVal],
-    loc: &str,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     let SymVal::Arr(aid) = recv else {
-        faults.push(FaultPath {
-            conds: st.conds,
-            reason: End::Error,
-            location: loc.to_string(),
-        });
+        q.catchable_error(ctx, st);
         return;
     };
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
@@ -246,11 +228,7 @@ pub(super) fn step_arr_flat(
             _ => None,
         };
         let Some(depth_known) = depth_opt else {
-            faults.push(FaultPath {
-                conds: st0.conds,
-                reason: End::Unsupported,
-                location: loc.to_string(),
-            });
+            q.unsupported(ctx.program, st0);
             continue;
         };
         let next_arr = match st0.heap.arrays[aid].clone() {
@@ -286,7 +264,7 @@ pub(super) fn step_arr_flat(
         };
         let out_id = st0.heap.alloc_arr(next_arr);
         st0.frames[f_idx].stack.push(SymVal::Arr(out_id));
-        worklist.push(st0);
+        q.worklist.push(st0);
     }
 }
 
@@ -367,9 +345,7 @@ pub(super) fn step_obj_from_entries(
     state: PathState,
     f_idx: usize,
     arg0: &SymVal,
-    loc: &str,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     for (cs_0, v0) in flatten_choices(arg0) {
         let mut st0 = state.clone();
@@ -377,11 +353,7 @@ pub(super) fn step_obj_from_entries(
             continue;
         }
         match v0 {
-            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                conds: st0.conds,
-                reason: End::Error,
-                location: loc.to_string(),
-            }),
+            SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st0),
             SymVal::Arr(aid) => match st0.heap.arrays[aid].clone() {
                 SymArr::Exact(items) => {
                     if items.iter().all(|it| is_valid_sym_pair(&st0.heap, it)) {
@@ -399,13 +371,9 @@ pub(super) fn step_obj_from_entries(
                         }
                         let oid = st0.heap.alloc_obj(fields);
                         st0.frames[f_idx].stack.push(SymVal::Obj(oid));
-                        worklist.push(st0);
+                        q.worklist.push(st0);
                     } else {
-                        faults.push(FaultPath {
-                            conds: st0.conds,
-                            reason: End::Unsupported,
-                            location: loc.to_string(),
-                        });
+                        q.unsupported(ctx.program, st0);
                     }
                 }
                 SymArr::Symbolic {
@@ -419,11 +387,7 @@ pub(super) fn step_obj_from_entries(
                         .chain(writes.iter().map(|(_, v)| v))
                         .all(|it| is_valid_sym_pair(&st0.heap, it));
                     if !extra_ok {
-                        faults.push(FaultPath {
-                            conds: st0.conds,
-                            reason: End::Unsupported,
-                            location: loc.to_string(),
-                        });
+                        q.unsupported(ctx.program, st0);
                         continue;
                     }
                     let origin_ok = match &origin {
@@ -438,29 +402,21 @@ pub(super) fn step_obj_from_entries(
                     if origin_ok {
                         let oid = st0.heap.alloc_obj(BTreeMap::new());
                         st0.frames[f_idx].stack.push(SymVal::Obj(oid));
-                        worklist.push(st0);
+                        q.worklist.push(st0);
                     } else {
                         let mut empty_st = st0.clone();
                         if push_conds(&mut empty_st.conds, &[format!("(= {len_var} 0)")]) {
                             let oid = empty_st.heap.alloc_obj(BTreeMap::new());
                             empty_st.frames[f_idx].stack.push(SymVal::Obj(oid));
-                            worklist.push(empty_st);
+                            q.worklist.push(empty_st);
                         }
                         if push_conds(&mut st0.conds, &[format!("(> {len_var} 0)")]) {
-                            faults.push(FaultPath {
-                                conds: st0.conds,
-                                reason: End::Unsupported,
-                                location: loc.to_string(),
-                            });
+                            q.unsupported(ctx.program, st0);
                         }
                     }
                 }
             },
-            _ => faults.push(FaultPath {
-                conds: st0.conds,
-                reason: End::Unsupported,
-                location: loc.to_string(),
-            }),
+            _ => q.unsupported(ctx.program, st0),
         }
     }
 }

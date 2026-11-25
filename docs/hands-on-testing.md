@@ -1,6 +1,6 @@
-# 15-Minute Hands-On v0.12.0 Evaluation Playbook
+# 15-Minute Hands-On v0.13.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.12.0` (Slice 12, pre-1.0) capability in **15 minutes** on a Linux host (Steps 1–2 and strict-only `tts-box` commands also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.13.0` (Slice 13, pre-1.0) capability in **15 minutes** on a Linux host (Steps 1–2 and strict-only `tts-box` commands also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
 
 ## Prerequisites (1 min)
 
@@ -237,13 +237,13 @@ rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove-cache /tmp/tts-lab /tmp/tts
 
 ---
 
-## `v0.12.0` Hands-On Verification Checklist
+## `v0.13.0` Hands-On Verification Checklist
 
-Verify that every item below passes for `v0.12.0` (Slice 12):
+Verify that every item below passes for `v0.13.0` (Slice 13):
 
-- [ ] **CLI, `doctor`, 4-File Scaffolding, `tts test` & `--cache`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), and `tts-box init` (`basic`, `webhook`, `mcp`) create `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md` passing `tts check` + `tts test --compare-node` + `tts sim` + `tts prove --json --cache=...` (`cached: 0` then `cached > 0`).
-- [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)` and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics (and never caches non-`VERIFIED` results).
+- [ ] **CLI, `doctor`, 4-File Scaffolding, `tts test` & `--cache`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), and `tts-box init` (`basic`, `webhook`, `mcp`) create `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md` passing `tts check` + `tts test --compare-node` + `tts sim` + `tts prove --jobs=2 --json --cache=...` (`cached: 0` then `cached > 0`).
+- [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)`, uncaught `throw` / uncatchable `unsupported`-in-`try`, and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics (and never caches non-`VERIFIED` results).
 - [ ] **Supply-Chain & Box Sandbox**: `tts-box add`, `tts-box audit` (blocking `MAL-*` with `exit 1`), and `tts-box install` succeed under Landlock + seccomp.
 - [ ] **Live Daemon, TLS/`SIGHUP`, Auth, MCP & Admin**: `tts-box serve --db=... --log-format=json` enforces `401` on bad auth, `200` on valid HMAC/Bearer calls, Streamable HTTP MCP `2025-03-26`, fail-closed `SIGHUP` TLS reload, and accurate `/healthz`, `/readyz`, and 11-metric `/metrics`.
 - [ ] **Online Backup, Crash Durability & Replay**: `tts-box wal backup` snapshots live state online (`VACUUM INTO`), `kill -9` + restart loses zero committed turns, and `wal status`, `wal compact`, and `replay` agree byte-for-byte on actor state.
-- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`12/12`), and external `trusted-ts-checks` `slices/12/conformance.mjs` (`14/14`) are 100% green.
+- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`14/14`), and external `trusted-ts-checks` `slices/13/conformance.mjs` (`16/16`) are 100% green.

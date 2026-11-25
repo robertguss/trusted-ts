@@ -55,6 +55,17 @@ impl Z3Session {
         self.proc.as_ref().map(|p| p.child.id())
     }
 
+    /// Resets solver assertions/seeds between independent actors on a warm Z3 process so
+    /// `--jobs=1` and `--jobs=<n>` observe identical solver state without respawning Z3.
+    pub fn reset_context(&mut self) {
+        if self.proc.is_some() {
+            let mut payload = String::with_capacity(SMT_PRELUDE.len() + 16);
+            payload.push_str("(reset)\n");
+            payload.push_str(SMT_PRELUDE);
+            let _ = self.send_and_read_until_sentinel(&payload);
+        }
+    }
+
     fn kill_and_reap(mut proc: Z3Proc) {
         drop(proc.stdin);
         let _ = proc.child.kill();

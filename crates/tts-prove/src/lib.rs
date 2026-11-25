@@ -11,6 +11,7 @@ mod loop_inv;
 pub mod smt;
 pub mod symexec;
 pub mod taint;
+mod unwind_sym;
 pub mod z3_session;
 
 use std::collections::BTreeMap;
@@ -21,7 +22,9 @@ use std::path::{Path, PathBuf};
 
 use tts_kernel::region::{self, RESERVE};
 
-use self::cache::{JsonActorEntry, emit_human_report, format_prove_json, prove_one_actor};
+use self::cache::{
+    JsonActorEntry, emit_human_report, format_prove_json, prove_manifest_actors, prove_one_actor,
+};
 use self::cert::render_certificate;
 use self::smt::find_z3;
 use self::symexec::{ActorProofReport, ObligationStatus};
@@ -36,6 +39,7 @@ use tts_engine::sim::{SimOptions, run_simulation};
 pub struct ProveOptions {
     pub unwind: usize,
     pub timeout_ms: u64,
+    pub jobs: usize,
     pub cert_path: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub json: bool,
@@ -46,6 +50,7 @@ impl Default for ProveOptions {
         ProveOptions {
             unwind: 16,
             timeout_ms: 10_000,
+            jobs: 1,
             cert_path: None,
             cache_dir: None,
             json: false,
@@ -73,6 +78,12 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
                 .ok()
                 .filter(|&ms| ms >= 100)
                 .ok_or_else(|| format!("{s}: --timeout must be >= 100 ms"))?;
+        } else if let Some(j) = s.strip_prefix("--jobs=") {
+            opts.jobs = j
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (1..=64).contains(&n))
+                .ok_or_else(|| format!("{s}: --jobs must be an integer from 1 to 64"))?;
         } else if let Some(c) = s.strip_prefix("--cert=") {
             if c.is_empty() {
                 return Err("--cert=<file.md> requires a non-empty path".to_string());
@@ -102,7 +113,7 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
 
     let Some(target) = target else {
         return Err(
-            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--cert=<file.md>] [--cache=<dir>] [--json] <file.ts | manifest.json>"
+            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--jobs=<n>] [--cert=<file.md>] [--cache=<dir>] [--json] <file.ts | manifest.json>"
                 .to_string(),
         );
     };
@@ -133,7 +144,6 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         ));
     }
     let (z3_bin, z3_version) = find_z3()?;
-    let mut session = Z3Session::new(z3_bin);
 
     let is_json_target = target
         .extension()
@@ -156,22 +166,11 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         if !typecheck_files(&unique_files) {
             return Err("type-checking failed".to_string());
         }
-        let anchor = spec.path.parent();
-        for actor in &spec.actors {
-            let (ta, pr, hit) = prove_one_actor(
-                &actor.name,
-                &actor.kind,
-                &actor.program,
-                Some((actor, &spec)),
-                &z3_version,
-                opts,
-                &mut session,
-                &mut module_digests_map,
-            )?;
-            actor_files.push((display_path_from(&actor.program, anchor), hit));
-            taint_audits.push(ta);
-            proof_reports.push(pr);
-        }
+        let out = prove_manifest_actors(&spec, &z3_bin, &z3_version, opts)?;
+        module_digests_map = out.module_digests;
+        actor_files = out.actor_files;
+        taint_audits = out.taint_audits;
+        proof_reports = out.proof_reports;
         Some(spec)
     } else {
         if !typecheck_files(&[target.to_path_buf()]) {
@@ -182,6 +181,7 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
             .ok_or_else(|| format!("{}: invalid file name", target.display()))?
             .to_string_lossy();
         let kind_name = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
+        let mut session = Z3Session::new(z3_bin);
         let (ta, pr, hit) = prove_one_actor(
             &kind_name,
             &kind_name,

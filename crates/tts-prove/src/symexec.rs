@@ -148,6 +148,7 @@ pub fn verify_actor_program_with_session(
     unwind: usize,
     timeout_ms: u64,
 ) -> Result<ActorProofReport, String> {
+    session.reset_context();
     let mut obligations = Vec::new();
 
     if let Some(inv_fn) = program.invariant {

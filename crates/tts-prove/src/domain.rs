@@ -1035,26 +1035,6 @@ pub(super) fn sym_equal(a: &SymVal, b: &SymVal) -> String {
     }
 }
 
-pub(super) fn num_to_smt_str(ctx: &mut SymCtx<'_>, n: &str) -> String {
-    if let Some(f) = super::interp_sym::parse_const_finite(n)
-        && f.fract() == 0.0
-        && f.abs() <= 9_007_199_254_740_991.0
-    {
-        let units: Vec<u16> = format!("{}", f as i64).encode_utf16().collect();
-        return smt_string_literal(&units);
-    }
-    let fallback = ctx.fresh("n2s");
-    ctx.decl_const(&fallback, "String", false);
-    ctx.assert_global(&format!("(not (= {fallback} \"\"))"));
-    format!(
-        "(ite (= (nkind {n}) 2) \"NaN\" \
-         (ite (= (nkind {n}) 1) \"Infinity\" \
-         (ite (= (nkind {n}) (- 1)) \"-Infinity\" \
-         (ite (and (>= (nval {n}) 0.0) (is_int (nval {n}))) (str.from_int (to_int (nval {n}))) \
-         (ite (is_int (nval {n})) (str.++ \"-\" (str.from_int (to_int (- (nval {n}))))) {fallback})))))"
-    )
-}
-
 pub(super) fn sym_add(ctx: &mut SymCtx<'_>, x: &str, y: &str) -> String {
     match (
         super::interp_sym::parse_const_finite(x),
@@ -1196,25 +1176,4 @@ pub(super) fn sym_mul(ctx: &mut SymCtx<'_>, x: &str, y: &str) -> String {
         }
     }
     format!("(num-mul {x} {y})")
-}
-
-pub(super) fn sym_rem(ctx: &mut SymCtx<'_>, a: &str, b: &str) -> String {
-    if b == "(num-finite 1.0)" || b == "(num-finite (- 1.0))" {
-        return format!("(num-rem1 {a})");
-    }
-    let q = ctx.fresh("rem_q");
-    ctx.decl_const(&q, "Int", false);
-    let r_expr = format!("(- (nval {a}) (* (to_real {q}) (nval {b})))");
-    let abs_b = format!("(ite (>= (nval {b}) 0.0) (nval {b}) (- (nval {b})))");
-    ctx.assert_global(&format!(
-        "(=> (and (= (nkind {a}) 0) (= (nkind {b}) 0) (not (= (nval {b}) 0.0))) \
-             (ite (>= (nval {a}) 0.0) \
-                  (and (>= {r_expr} 0.0) (< {r_expr} {abs_b})) \
-                  (and (<= {r_expr} 0.0) (< (- {r_expr}) {abs_b}))))"
-    ));
-    format!(
-        "(ite (or (= (nkind {a}) 2) (= (nkind {b}) 2) (not (= (nkind {a}) 0))) num-nan \
-         (ite (not (= (nkind {b}) 0)) {a} \
-         (ite (= (nval {b}) 0.0) num-nan (mk-num 0 {r_expr}))))"
-    )
 }

@@ -8,11 +8,12 @@ use tts_kernel::bytecode::{Function as BcFunction, Op, Program};
 use super::builtins_sym::{step_builtin, step_new_map};
 use super::builtins_sym_ext::{step_length, step_size};
 use super::domain::{
-    SymArr, SymCtx, SymField, SymHeap, SymVal, flatten_choices, num_to_smt_str, push_conds,
-    smt_and_all, smt_not, smt_or_all, sym_add, sym_equal, sym_mul, sym_rem, sym_sub, sym_truthy,
+    SymArr, SymCtx, SymField, SymHeap, SymVal, flatten_choices, push_conds, smt_and_all, smt_not,
+    smt_or_all, sym_add, sym_equal, sym_mul, sym_sub, sym_truthy,
 };
 use super::loop_inv::{InductOutcome, maybe_resume_await, try_induct_loop};
-use super::smt::{smt_real_literal, smt_string_literal};
+use super::smt::{num_to_smt_str, smt_real_literal, smt_string_literal, sym_rem};
+use super::unwind_sym::{StepQueues, unwind_sym};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Frame {
@@ -333,19 +334,29 @@ pub(super) fn run_states(
                 worklist.push(state);
             }
             Op::NewMap(argc) => {
-                step_new_map(
-                    ctx,
-                    state,
-                    f_idx,
+                let mut q = StepQueues {
                     cur_fn,
                     cur_pc,
-                    argc,
-                    &mut worklist,
-                    &mut faults,
-                    &mut unwinds,
-                );
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
+                step_new_map(ctx, state, f_idx, argc, &mut q);
             }
             Op::Get(key) => {
+                let mut q = StepQueues {
+                    cur_fn,
+                    cur_pc,
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
                 let target = state.frames[f_idx].stack.pop().unwrap();
                 for (cs, leaf) in flatten_choices(&target) {
                     let mut st = state.clone();
@@ -353,48 +364,58 @@ pub(super) fn run_states(
                         continue;
                     }
                     match leaf {
-                        SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Error,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        }),
+                        SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
                         SymVal::Obj(oid) => {
                             let val = st.heap.objs[oid]
                                 .get(&key)
                                 .map_or(SymVal::Undefined, SymField::get_val);
                             st.frames[f_idx].stack.push(val);
-                            worklist.push(st);
+                            q.worklist.push(st);
                         }
                         _ => {
                             st.frames[f_idx].stack.push(SymVal::Undefined);
-                            worklist.push(st);
+                            q.worklist.push(st);
                         }
                     }
                 }
             }
             Op::Length => {
-                step_length(
-                    ctx.program,
-                    state,
-                    f_idx,
+                let mut q = StepQueues {
                     cur_fn,
                     cur_pc,
-                    &mut worklist,
-                    &mut faults,
-                );
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
+                step_length(ctx, state, f_idx, &mut q);
             }
             Op::Size => {
-                step_size(
-                    ctx,
-                    state,
-                    f_idx,
+                let mut q = StepQueues {
                     cur_fn,
                     cur_pc,
-                    &mut worklist,
-                    &mut faults,
-                );
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
+                step_size(ctx, state, f_idx, &mut q);
             }
             Op::Set(key) => {
+                let mut q = StepQueues {
+                    cur_fn,
+                    cur_pc,
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
                 let val = state.frames[f_idx].stack.pop().unwrap();
                 let target = state.frames[f_idx].stack.pop().unwrap();
                 for (cs, leaf) in flatten_choices(&target) {
@@ -405,53 +426,55 @@ pub(super) fn run_states(
                     match leaf {
                         SymVal::Obj(oid) => {
                             st.heap.objs[oid].insert(key, SymField::definite(val.clone()));
-                            worklist.push(st);
+                            q.worklist.push(st);
                         }
-                        SymVal::Arr(_) | SymVal::Map(_) => faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Unsupported,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        }),
-                        _ => faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Error,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        }),
+                        SymVal::Arr(_) | SymVal::Map(_) => q.unsupported(ctx.program, st),
+                        _ => q.catchable_error(ctx, st),
                     }
                 }
             }
             Op::Index => {
-                let idx_val = state.frames[f_idx].stack.pop().unwrap();
-                let arr_val = state.frames[f_idx].stack.pop().unwrap();
-                step_index(
-                    ctx,
-                    state,
-                    f_idx,
+                let mut q = StepQueues {
                     cur_fn,
                     cur_pc,
-                    &arr_val,
-                    &idx_val,
-                    &mut worklist,
-                    &mut faults,
-                );
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
+                let idx_val = state.frames[f_idx].stack.pop().unwrap();
+                let arr_val = state.frames[f_idx].stack.pop().unwrap();
+                step_index(ctx, state, f_idx, &arr_val, &idx_val, &mut q);
             }
             Op::SetIndex => {
+                let mut q = StepQueues {
+                    cur_fn,
+                    cur_pc,
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
                 let val = state.frames[f_idx].stack.pop().unwrap();
                 let idx_val = state.frames[f_idx].stack.pop().unwrap();
                 let arr_val = state.frames[f_idx].stack.pop().unwrap();
-                step_set_index(
-                    state,
-                    cur_fn,
-                    cur_pc,
-                    ctx.program,
-                    &arr_val,
-                    &idx_val,
-                    val,
-                    &mut worklist,
-                    &mut faults,
-                );
+                step_set_index(ctx, state, &arr_val, &idx_val, val, &mut q);
             }
             Op::Receiver => {
+                let mut q = StepQueues {
+                    cur_fn,
+                    cur_pc,
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
                 let top = state.frames[f_idx].stack.last().unwrap().clone();
                 for (cs, leaf) in flatten_choices(&top) {
                     let mut st = state.clone();
@@ -459,18 +482,24 @@ pub(super) fn run_states(
                         continue;
                     }
                     if matches!(leaf, SymVal::Null | SymVal::Undefined) {
-                        faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Error,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        });
+                        q.catchable_error(ctx, st);
                     } else {
                         *st.frames[f_idx].stack.last_mut().unwrap() = leaf;
-                        worklist.push(st);
+                        q.worklist.push(st);
                     }
                 }
             }
             Op::Push => {
+                let mut q = StepQueues {
+                    cur_fn,
+                    cur_pc,
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
                 let item = state.frames[f_idx].stack.pop().unwrap();
                 let arr_val = state.frames[f_idx].stack.pop().unwrap();
                 for (cs, leaf) in flatten_choices(&arr_val) {
@@ -492,29 +521,24 @@ pub(super) fn run_states(
                             }
                         };
                         st.frames[f_idx].stack.push(SymVal::Num(new_len));
-                        worklist.push(st);
+                        q.worklist.push(st);
                     } else {
-                        faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Error,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        });
+                        q.catchable_error(ctx, st);
                     }
                 }
             }
             Op::Builtin(b, argc) => {
-                step_builtin(
-                    ctx,
-                    state,
-                    f_idx,
+                let mut q = StepQueues {
                     cur_fn,
                     cur_pc,
-                    b,
-                    argc,
-                    &mut worklist,
-                    &mut faults,
-                    &mut unwinds,
-                );
+                    mode,
+                    worklist: &mut worklist,
+                    faults: &mut faults,
+                    unwinds: &mut unwinds,
+                    exits: &mut exits,
+                    caller_returns: &mut caller_returns,
+                };
+                step_builtin(ctx, state, f_idx, b, argc, &mut q);
             }
             Op::Call(callee) => {
                 let params = ctx.program.functions[callee as usize].params as usize;
@@ -556,12 +580,19 @@ pub(super) fn run_states(
                 }
             }
             Op::Throw => {
-                let _ = state.frames[f_idx].stack.pop();
-                faults.push(FaultPath {
-                    conds: state.conds,
-                    reason: End::Error,
-                    location: format_loc(ctx.program, cur_fn, cur_pc),
-                });
+                let thrown = state.frames[f_idx].stack.pop().unwrap();
+                unwind_sym(
+                    ctx,
+                    state,
+                    cur_fn,
+                    cur_pc,
+                    thrown,
+                    mode,
+                    &mut worklist,
+                    &mut exits,
+                    &mut caller_returns,
+                    &mut faults,
+                );
             }
             Op::Jump(to) => {
                 if to <= cur_pc {
@@ -913,17 +944,13 @@ fn step_binary(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn step_index(
     ctx: &mut SymCtx<'_>,
     state: PathState,
     f_idx: usize,
-    cur_fn: u32,
-    cur_pc: u32,
     arr_val: &SymVal,
     idx_val: &SymVal,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
     for (cs_a, a) in flatten_choices(arr_val) {
         let mut st_a = state.clone();
@@ -931,11 +958,7 @@ fn step_index(
             continue;
         }
         match a {
-            SymVal::Null | SymVal::Undefined => faults.push(FaultPath {
-                conds: st_a.conds,
-                reason: End::Error,
-                location: format_loc(ctx.program, cur_fn, cur_pc),
-            }),
+            SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st_a),
             SymVal::Arr(aid) => {
                 for (cs_i, idx) in flatten_choices(idx_val) {
                     let mut st = st_a.clone();
@@ -943,11 +966,7 @@ fn step_index(
                         continue;
                     }
                     let SymVal::Num(n_expr) = idx else {
-                        faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Unsupported,
-                            location: format_loc(ctx.program, cur_fn, cur_pc),
-                        });
+                        q.unsupported(ctx.program, st);
                         continue;
                     };
                     let const_idx = parse_const_index(&n_expr);
@@ -955,11 +974,7 @@ fn step_index(
                         let valid_idx = format!("(is-valid-index {n_expr})");
                         let mut bad_st = st.clone();
                         if push_conds(&mut bad_st.conds, &[smt_not(&valid_idx)]) {
-                            faults.push(FaultPath {
-                                conds: bad_st.conds,
-                                reason: End::Unsupported,
-                                location: format_loc(ctx.program, cur_fn, cur_pc),
-                            });
+                            q.unsupported(ctx.program, bad_st);
                         }
                         if !push_conds(&mut st.conds, &[valid_idx]) {
                             continue;
@@ -1015,30 +1030,23 @@ fn step_index(
                         }
                     };
                     st.frames[f_idx].stack.push(res);
-                    worklist.push(st);
+                    q.worklist.push(st);
                 }
             }
-            _ => faults.push(FaultPath {
-                conds: st_a.conds,
-                reason: End::Unsupported,
-                location: format_loc(ctx.program, cur_fn, cur_pc),
-            }),
+            _ => q.unsupported(ctx.program, st_a),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn step_set_index(
+    ctx: &SymCtx<'_>,
     state: PathState,
-    cur_fn: u32,
-    cur_pc: u32,
-    program: &Program,
     arr_val: &SymVal,
     idx_val: &SymVal,
     val: SymVal,
-    worklist: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
+    q: &mut StepQueues<'_, '_>,
 ) {
+    let program = ctx.program;
     for (cs_a, a) in flatten_choices(arr_val) {
         let mut st_a = state.clone();
         if !push_conds(&mut st_a.conds, &cs_a) {
@@ -1050,11 +1058,7 @@ fn step_set_index(
             | SymVal::Num(_)
             | SymVal::Bool(_)
             | SymVal::Str(_) => {
-                faults.push(FaultPath {
-                    conds: st_a.conds,
-                    reason: End::Error,
-                    location: format_loc(program, cur_fn, cur_pc),
-                });
+                q.catchable_error(ctx, st_a);
             }
             SymVal::Arr(aid) => {
                 for (cs_i, idx) in flatten_choices(idx_val) {
@@ -1063,11 +1067,7 @@ fn step_set_index(
                         continue;
                     }
                     let SymVal::Num(n_expr) = idx else {
-                        faults.push(FaultPath {
-                            conds: st.conds,
-                            reason: End::Unsupported,
-                            location: format_loc(program, cur_fn, cur_pc),
-                        });
+                        q.unsupported(program, st);
                         continue;
                     };
                     let const_idx = parse_const_index(&n_expr);
@@ -1075,11 +1075,7 @@ fn step_set_index(
                         let valid_idx = format!("(is-valid-index {n_expr})");
                         let mut bad_idx = st.clone();
                         if push_conds(&mut bad_idx.conds, &[smt_not(&valid_idx)]) {
-                            faults.push(FaultPath {
-                                conds: bad_idx.conds,
-                                reason: End::Unsupported,
-                                location: format_loc(program, cur_fn, cur_pc),
-                            });
+                            q.unsupported(program, bad_idx);
                         }
                         if !push_conds(&mut st.conds, &[valid_idx]) {
                             continue;
@@ -1091,17 +1087,13 @@ fn step_set_index(
                                 if k < items.len() {
                                     items[k] = val.clone();
                                     st.heap.arrays[aid] = SymArr::Exact(items);
-                                    worklist.push(st);
+                                    q.worklist.push(st);
                                 } else if k == items.len() {
                                     items.push(val.clone());
                                     st.heap.arrays[aid] = SymArr::Exact(items);
-                                    worklist.push(st);
+                                    q.worklist.push(st);
                                 } else {
-                                    faults.push(FaultPath {
-                                        conds: st.conds,
-                                        reason: End::Unsupported,
-                                        location: format_loc(program, cur_fn, cur_pc),
-                                    });
+                                    q.unsupported(program, st);
                                 }
                                 continue;
                             }
@@ -1109,11 +1101,7 @@ fn step_set_index(
                             let gt_len = format!("(> (nval {n_expr}) {len}.0)");
                             let mut oob = st.clone();
                             if push_conds(&mut oob.conds, std::slice::from_ref(&gt_len)) {
-                                faults.push(FaultPath {
-                                    conds: oob.conds,
-                                    reason: End::Unsupported,
-                                    location: format_loc(program, cur_fn, cur_pc),
-                                });
+                                q.unsupported(program, oob);
                             }
                             let mut eq_st = st.clone();
                             if push_conds(
@@ -1123,7 +1111,7 @@ fn step_set_index(
                                 let mut grown = items.clone();
                                 grown.push(val.clone());
                                 eq_st.heap.arrays[aid] = SymArr::Exact(grown);
-                                worklist.push(eq_st);
+                                q.worklist.push(eq_st);
                             }
                             if push_conds(&mut st.conds, &[format!("(< (nval {n_expr}) {len}.0)")])
                             {
@@ -1136,7 +1124,7 @@ fn step_set_index(
                                     };
                                 }
                                 st.heap.arrays[aid] = SymArr::Exact(items);
-                                worklist.push(st);
+                                q.worklist.push(st);
                             }
                         }
                         SymArr::Symbolic {
@@ -1152,11 +1140,7 @@ fn step_set_index(
                             };
                             let mut oob = st.clone();
                             if push_conds(&mut oob.conds, &[format!("(> {idx_int} {total})")]) {
-                                faults.push(FaultPath {
-                                    conds: oob.conds,
-                                    reason: End::Unsupported,
-                                    location: format_loc(program, cur_fn, cur_pc),
-                                });
+                                q.unsupported(program, oob);
                             }
                             let mut eq_st = st.clone();
                             if push_conds(&mut eq_st.conds, &[format!("(= {idx_int} {total})")]) {
@@ -1168,7 +1152,7 @@ fn step_set_index(
                                     writes: writes.clone(),
                                     pushed: p2,
                                 };
-                                worklist.push(eq_st);
+                                q.worklist.push(eq_st);
                             }
                             if push_conds(&mut st.conds, &[format!("(< {idx_int} {len_var})")]) {
                                 writes.push((idx_int, val.clone()));
@@ -1178,17 +1162,13 @@ fn step_set_index(
                                     writes,
                                     pushed: std::mem::take(&mut pushed),
                                 };
-                                worklist.push(st);
+                                q.worklist.push(st);
                             }
                         }
                     }
                 }
             }
-            _ => faults.push(FaultPath {
-                conds: st_a.conds,
-                reason: End::Unsupported,
-                location: format_loc(program, cur_fn, cur_pc),
-            }),
+            _ => q.unsupported(program, st_a),
         }
     }
 }
