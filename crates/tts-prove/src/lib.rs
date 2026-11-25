@@ -2,6 +2,8 @@
 
 mod builtins_sym;
 mod builtins_sym_ext;
+mod builtins_sym_s12;
+mod cache;
 pub mod cert;
 mod domain;
 mod interp_sym;
@@ -9,20 +11,24 @@ mod loop_inv;
 pub mod smt;
 pub mod symexec;
 pub mod taint;
+pub mod z3_session;
 
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tts_kernel::names::Names;
 use tts_kernel::region::{self, RESERVE};
 
-use self::cert::{render_certificate, sha256_hex};
+use self::cache::{JsonActorEntry, emit_human_report, format_prove_json, prove_one_actor};
+use self::cert::render_certificate;
 use self::smt::find_z3;
-use self::symexec::{ActorProofReport, ObligationStatus, verify_actor_program};
-use self::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
-use tts_engine::compiler::{compile_file_with_meta, typecheck_files};
+use self::symexec::{ActorProofReport, ObligationStatus};
+use self::taint::ActorTaintAudit;
+use self::z3_session::Z3Session;
+use tts_engine::compiler::bundle::display_path_from;
+use tts_engine::compiler::typecheck_files;
 use tts_engine::sim::manifest_spec::load_manifest_spec;
 use tts_engine::sim::{SimOptions, run_simulation};
 
@@ -31,6 +37,8 @@ pub struct ProveOptions {
     pub unwind: usize,
     pub timeout_ms: u64,
     pub cert_path: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub json: bool,
 }
 
 impl Default for ProveOptions {
@@ -39,6 +47,8 @@ impl Default for ProveOptions {
             unwind: 16,
             timeout_ms: 10_000,
             cert_path: None,
+            cache_dir: None,
+            json: false,
         }
     }
 }
@@ -68,6 +78,13 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
                 return Err("--cert=<file.md> requires a non-empty path".to_string());
             }
             opts.cert_path = Some(PathBuf::from(c));
+        } else if let Some(c) = s.strip_prefix("--cache=") {
+            if c.is_empty() {
+                return Err("--cache=<dir> requires a non-empty path".to_string());
+            }
+            opts.cache_dir = Some(PathBuf::from(c));
+        } else if s == "--json" {
+            opts.json = true;
         } else if s.starts_with("--") {
             return Err(format!("{s}: not a flag of tts prove"));
         } else if target.is_some() {
@@ -77,9 +94,15 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
         }
     }
 
+    if opts.cache_dir.is_none()
+        && let Some(env_dir) = env::var_os("TTS_PROVE_CACHE").filter(|v| !v.is_empty())
+    {
+        opts.cache_dir = Some(PathBuf::from(env_dir));
+    }
+
     let Some(target) = target else {
         return Err(
-            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--cert=<file.md>] <file.ts | manifest.json>"
+            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--cert=<file.md>] [--cache=<dir>] [--json] <file.ts | manifest.json>"
                 .to_string(),
         );
     };
@@ -110,8 +133,9 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         ));
     }
     let (z3_bin, z3_version) = find_z3()?;
+    let mut session = Z3Session::new(z3_bin);
 
-    let is_json = target
+    let is_json_target = target
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -119,8 +143,9 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
     let mut module_digests_map: BTreeMap<String, String> = BTreeMap::new();
     let mut taint_audits: Vec<ActorTaintAudit> = Vec::new();
     let mut proof_reports: Vec<ActorProofReport> = Vec::new();
+    let mut actor_files: Vec<(String, bool)> = Vec::new();
 
-    let manifest_opt = if is_json {
+    let manifest_opt = if is_json_target {
         let spec = load_manifest_spec(target)?;
         let mut unique_files = Vec::new();
         for actor in &spec.actors {
@@ -131,27 +156,21 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         if !typecheck_files(&unique_files) {
             return Err("type-checking failed".to_string());
         }
+        let anchor = spec.path.parent();
         for actor in &spec.actors {
-            let mut names = Names::default();
-            let (program, meta) = compile_file_with_meta(&actor.program, &mut names)?;
-            for (shown, bytes) in &meta.module_sources {
-                module_digests_map
-                    .entry(shown.clone())
-                    .or_insert_with(|| sha256_hex(bytes));
-            }
-            let taint_audit = check_manifest_actor_taint(actor, &spec, &meta);
-            let proof_rep = verify_actor_program(
+            let (ta, pr, hit) = prove_one_actor(
                 &actor.name,
                 &actor.kind,
-                &program,
-                &names,
-                &meta,
-                &z3_bin,
-                opts.unwind,
-                opts.timeout_ms,
+                &actor.program,
+                Some((actor, &spec)),
+                &z3_version,
+                opts,
+                &mut session,
+                &mut module_digests_map,
             )?;
-            taint_audits.push(taint_audit);
-            proof_reports.push(proof_rep);
+            actor_files.push((display_path_from(&actor.program, anchor), hit));
+            taint_audits.push(ta);
+            proof_reports.push(pr);
         }
         Some(spec)
     } else {
@@ -163,26 +182,19 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
             .ok_or_else(|| format!("{}: invalid file name", target.display()))?
             .to_string_lossy();
         let kind_name = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
-        let mut names = Names::default();
-        let (program, meta) = compile_file_with_meta(target, &mut names)?;
-        for (shown, bytes) in &meta.module_sources {
-            module_digests_map
-                .entry(shown.clone())
-                .or_insert_with(|| sha256_hex(bytes));
-        }
-        let taint_audit = check_standalone_taint(&kind_name, &meta);
-        let proof_rep = verify_actor_program(
+        let (ta, pr, hit) = prove_one_actor(
             &kind_name,
             &kind_name,
-            &program,
-            &names,
-            &meta,
-            &z3_bin,
-            opts.unwind,
-            opts.timeout_ms,
+            target,
+            None,
+            &z3_version,
+            opts,
+            &mut session,
+            &mut module_digests_map,
         )?;
-        taint_audits.push(taint_audit);
-        proof_reports.push(proof_rep);
+        actor_files.push((display_path_from(target, target.parent()), hit));
+        taint_audits.push(ta);
+        proof_reports.push(pr);
         None
     };
 
@@ -194,21 +206,19 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
     });
     let all_passed = taint_ok && proofs_ok;
 
-    let sim_summary = if all_passed {
-        let sim_opts = SimOptions {
-            seed_start: 1,
-            seed_end: 50,
-            steps: 20,
-        };
-        match run_simulation(target, &sim_opts, false) {
-            Ok(Ok(s)) => Some(s),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
     if let Some(cert_file) = &opts.cert_path {
+        let sim_summary = if all_passed {
+            let sim_opts = SimOptions {
+                seed_start: 1,
+                seed_end: 50,
+                steps: 20,
+            };
+            run_simulation(target, &sim_opts, false)
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
         let digests: Vec<(String, String)> = module_digests_map.into_iter().collect();
         let md = render_certificate(
             target,
@@ -225,52 +235,23 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
             .map_err(|e| format!("failed writing certificate {}: {e}", cert_file.display()))?;
     }
 
-    if !taint_ok {
-        for audit in &taint_audits {
-            for v in &audit.violations {
-                eprintln!(
-                    "tts prove: TAINT VIOLATION on {} at {}:{}:{}: label {:?} reaches unapproved crossing sink {}",
-                    v.actor, v.file, v.line, v.col, v.label, v.sink
-                );
-            }
-        }
+    if opts.json {
+        let entries: Vec<JsonActorEntry<'_>> = proof_reports
+            .iter()
+            .zip(&taint_audits)
+            .zip(&actor_files)
+            .map(|((rep, audit), (file, cached))| JsonActorEntry {
+                name: &rep.actor,
+                file: file.clone(),
+                taint_ok: audit.violations.is_empty(),
+                cached: *cached,
+                report: rep,
+            })
+            .collect();
+        println!("{}", format_prove_json(&z3_version, opts.unwind, &entries));
+        return Ok(all_passed);
     }
 
-    for rep in &proof_reports {
-        for ob in &rep.obligations {
-            if ob.status != ObligationStatus::Proved {
-                eprintln!(
-                    "tts prove: {} obligation {} on {}: {}",
-                    ob.status.label(),
-                    ob.name,
-                    rep.actor,
-                    ob.detail
-                );
-                if let Some(cex) = &ob.counterexample {
-                    eprintln!("  location:   {}", cex.location);
-                    if let Some(st) = &cex.state_json {
-                        eprintln!("  state:      {st}");
-                    }
-                    if let Some(m) = &cex.msg_json {
-                        eprintln!("  msg:        {m}");
-                    }
-                    if let Some(conf) = &cex.vm_confirmation {
-                        eprintln!("  vm confirm: {conf}");
-                    }
-                }
-            }
-        }
-    }
-
-    if all_passed {
-        let ob_count: usize = proof_reports.iter().map(|r| r.obligations.len()).sum();
-        println!(
-            "tts prove: VERIFIED ({} actors, {} obligations proved via {}, 0 taint violations)",
-            proof_reports.len(),
-            ob_count,
-            z3_version
-        );
-    }
-
+    emit_human_report(&taint_audits, &proof_reports, &z3_version, all_passed);
     Ok(all_passed)
 }

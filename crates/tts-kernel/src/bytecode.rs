@@ -53,7 +53,13 @@ pub enum Builtin {
     JsonParse,
     ObjValues,
     ObjEntries,
+    ObjFromEntries,
     Typeof,
+    At,
+    ArrFlat,
+    ArrToReversed,
+    StrCharAt,
+    StrSubstring,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

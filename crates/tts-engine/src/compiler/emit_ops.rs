@@ -15,13 +15,18 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
         "pop" => (Builtin::Pop, 0, 0),
         "join" => (Builtin::ArrJoin, 0, 1),
         "concat" => (Builtin::ArrConcat, 1, 1),
+        "flat" => (Builtin::ArrFlat, 0, 1),
+        "toReversed" => (Builtin::ArrToReversed, 0, 0),
+        "at" => (Builtin::At, 1, 1),
         "slice" => (Builtin::Slice, 0, 2),
         "indexOf" => (Builtin::IndexOf, 1, 2),
         "lastIndexOf" => (Builtin::LastIndexOf, 1, 2),
         "includes" => (Builtin::Includes, 1, 2),
         "startsWith" => (Builtin::StartsWith, 1, 2),
         "endsWith" => (Builtin::EndsWith, 1, 2),
+        "charAt" => (Builtin::StrCharAt, 1, 1),
         "charCodeAt" => (Builtin::CharCodeAt, 1, 1),
+        "substring" => (Builtin::StrSubstring, 1, 2),
         "trim" => (Builtin::Trim, 0, 0),
         "trimStart" => (Builtin::TrimStart, 0, 0),
         "trimEnd" => (Builtin::TrimEnd, 0, 0),
@@ -47,6 +52,9 @@ fn is_method_only_property(name: &str) -> bool {
         "pop"
             | "join"
             | "concat"
+            | "flat"
+            | "toReversed"
+            | "at"
             | "slice"
             | "indexOf"
             | "lastIndexOf"
@@ -60,7 +68,9 @@ fn is_method_only_property(name: &str) -> bool {
             | "every"
             | "startsWith"
             | "endsWith"
+            | "charAt"
             | "charCodeAt"
+            | "substring"
             | "trim"
             | "trimStart"
             | "trimEnd"
@@ -99,6 +109,7 @@ fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, usize, usize)> {
         ("Object", "keys") => (Builtin::ObjKeys, 1, 1),
         ("Object", "values") => (Builtin::ObjValues, 1, 1),
         ("Object", "entries") => (Builtin::ObjEntries, 1, 1),
+        ("Object", "fromEntries") => (Builtin::ObjFromEntries, 1, 1),
         ("JSON", "stringify") => (Builtin::JsonStringify, 1, 1),
         ("JSON", "parse") => (Builtin::JsonParse, 1, 1),
         _ => return None,

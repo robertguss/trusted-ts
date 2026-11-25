@@ -1,0 +1,431 @@
+//! Content-addressed `VERIFIED` proof cache (`--cache=<dir>`, `TTS_PROVE_CACHE`) and `--json` encoder (`contract.md` §10.2).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tts_engine::compiler::bundle::display_path_from;
+use tts_engine::compiler::compile_file_with_meta;
+use tts_engine::sim::manifest_spec::{ActorSpec, JsonVal, ManifestSpec, parse_json};
+use tts_kernel::names::Names;
+
+use super::ProveOptions;
+use super::cert::sha256_hex;
+use super::loop_inv::LoopCertEntry;
+use super::symexec::{
+    ActorProofReport, ObligationReport, ObligationStatus, verify_actor_program_with_session,
+};
+use super::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
+use super::z3_session::Z3Session;
+
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v1";
+
+pub(crate) fn emit_human_report(
+    taint_audits: &[ActorTaintAudit],
+    proof_reports: &[ActorProofReport],
+    z3_version: &str,
+    all_passed: bool,
+) {
+    for audit in taint_audits {
+        for v in &audit.violations {
+            eprintln!(
+                "tts prove: TAINT VIOLATION on {} at {}:{}:{}: label {:?} reaches unapproved crossing sink {}",
+                v.actor, v.file, v.line, v.col, v.label, v.sink
+            );
+        }
+    }
+    for rep in proof_reports {
+        for ob in &rep.obligations {
+            if ob.status != ObligationStatus::Proved {
+                eprintln!(
+                    "tts prove: {} obligation {} on {}: {}",
+                    ob.status.label(),
+                    ob.name,
+                    rep.actor,
+                    ob.detail
+                );
+                if let Some(cex) = &ob.counterexample {
+                    eprintln!("  location:   {}", cex.location);
+                    if let Some(st) = &cex.state_json {
+                        eprintln!("  state:      {st}");
+                    }
+                    if let Some(m) = &cex.msg_json {
+                        eprintln!("  msg:        {m}");
+                    }
+                    if let Some(conf) = &cex.vm_confirmation {
+                        eprintln!("  vm confirm: {conf}");
+                    }
+                }
+            }
+        }
+    }
+    if all_passed {
+        let ob_count: usize = proof_reports.iter().map(|r| r.obligations.len()).sum();
+        println!(
+            "tts prove: VERIFIED ({} actors, {} obligations proved via {}, 0 taint violations)",
+            proof_reports.len(),
+            ob_count,
+            z3_version
+        );
+    }
+}
+
+pub(crate) struct JsonActorEntry<'a> {
+    pub name: &'a str,
+    pub file: String,
+    pub taint_ok: bool,
+    pub cached: bool,
+    pub report: &'a ActorProofReport,
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_obligation_status(status: ObligationStatus) -> &'static str {
+    match status {
+        ObligationStatus::Proved => "VERIFIED",
+        ObligationStatus::Falsified => "FALSIFIED",
+        ObligationStatus::Unproved => "UNKNOWN",
+    }
+}
+
+fn json_actor_status(taint_ok: bool, report: &ActorProofReport) -> &'static str {
+    if !taint_ok {
+        return "TAINT_REFUSED";
+    }
+    if report
+        .obligations
+        .iter()
+        .any(|o| o.status == ObligationStatus::Falsified)
+    {
+        return "FALSIFIED";
+    }
+    if report
+        .obligations
+        .iter()
+        .any(|o| o.status != ObligationStatus::Proved)
+    {
+        return "UNKNOWN";
+    }
+    "VERIFIED"
+}
+
+pub(crate) fn format_prove_json(
+    z3_version: &str,
+    unwind: usize,
+    entries: &[JsonActorEntry<'_>],
+) -> String {
+    let ok = entries
+        .iter()
+        .all(|e| json_actor_status(e.taint_ok, e.report) == "VERIFIED");
+    let cached_total = entries.iter().filter(|e| e.cached).count();
+    let mut out = String::with_capacity(256 + entries.len() * 192);
+    let _ = write!(out, "{{\"ok\":{ok},\"z3Version\":");
+    push_json_str(&mut out, z3_version);
+    let _ = write!(
+        out,
+        ",\"unwind\":{unwind},\"cached\":{cached_total},\"actors\":["
+    );
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let status = json_actor_status(entry.taint_ok, entry.report);
+        out.push_str("{\"name\":");
+        push_json_str(&mut out, entry.name);
+        out.push_str(",\"file\":");
+        push_json_str(&mut out, &entry.file);
+        out.push_str(",\"status\":");
+        push_json_str(&mut out, status);
+        let _ = write!(out, ",\"cached\":{},\"obligations\":[", entry.cached);
+        for (oidx, ob) in entry.report.obligations.iter().enumerate() {
+            if oidx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            push_json_str(&mut out, ob.name);
+            out.push_str(",\"status\":");
+            push_json_str(&mut out, json_obligation_status(ob.status));
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_actor_cache_key(
+    z3_version: &str,
+    unwind: usize,
+    timeout_ms: u64,
+    actor_name: &str,
+    kind_name: &str,
+    entry_path: &Path,
+    module_sources: &[(String, Vec<u8>)],
+    manifest_ctx: Option<(&ActorSpec, &ManifestSpec)>,
+) -> String {
+    let entry_dir = entry_path.parent();
+    let mut sorted_mods: BTreeMap<String, String> = BTreeMap::new();
+    for (shown, bytes) in module_sources {
+        let rel = display_path_from(Path::new(shown), entry_dir);
+        sorted_mods.insert(rel, sha256_hex(bytes));
+    }
+
+    let mut material = String::with_capacity(1024);
+    let _ = writeln!(material, "format:{CACHE_FORMAT_TAG}");
+    let _ = writeln!(material, "commit:{}", env!("TTS_COMMIT"));
+    let _ = writeln!(material, "z3:{z3_version}");
+    let _ = writeln!(material, "unwind:{unwind}");
+    let _ = writeln!(material, "timeout:{timeout_ms}");
+    let _ = writeln!(material, "actor:{actor_name}:{kind_name}");
+    for (path_key, digest) in &sorted_mods {
+        let _ = writeln!(material, "mod:{path_key}:{digest}");
+    }
+    match manifest_ctx {
+        None => {
+            let _ = writeln!(material, "mode:standalone");
+        }
+        Some((actor, manifest)) => {
+            let _ = writeln!(
+                material,
+                "mode:manifest:pool={}:cap={:?}:timer={}",
+                actor.is_pool, actor.cap, actor.timer
+            );
+            let _ = writeln!(material, "actor_boxes:{}", actor.boxes.join(","));
+            let _ = writeln!(material, "actor_http:{}", actor.http.join(","));
+            let _ = writeln!(material, "actor_peers:{}", actor.peers.join(","));
+            let _ = writeln!(material, "actor_allow:{}", actor.allow_labels.join(","));
+            let _ = writeln!(material, "actor_reply:{}", actor.reply_labels.join(","));
+            for (bname, bx) in &manifest.boxes {
+                let _ = writeln!(
+                    material,
+                    "box:{bname}:{}:{}",
+                    bx.lockfile,
+                    bx.allow_labels.join(",")
+                );
+            }
+            for (hname, ht) in &manifest.http {
+                let _ = writeln!(
+                    material,
+                    "http:{hname}:{}:{}",
+                    ht.origin,
+                    ht.allow_labels.join(",")
+                );
+            }
+            for peer_actor in &manifest.actors {
+                let _ = writeln!(
+                    material,
+                    "peer_policy:{}:{}:{}",
+                    peer_actor.name,
+                    peer_actor.allow_labels.join(","),
+                    peer_actor.reply_labels.join(",")
+                );
+            }
+        }
+    }
+    sha256_hex(material.as_bytes())
+}
+
+fn static_obligation_name(name: &str) -> Option<&'static str> {
+    match name {
+        "init_invariant" => Some("init_invariant"),
+        "loop_invariant" => Some("loop_invariant"),
+        "handle_no_panic" => Some("handle_no_panic"),
+        "inductive_invariant" => Some("inductive_invariant"),
+        _ => None,
+    }
+}
+
+fn static_loop_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "explicit (@invariant)" => Some("explicit (@invariant)"),
+        "automatic (bounded counter)" => Some("automatic (bounded counter)"),
+        _ => None,
+    }
+}
+
+pub(crate) fn load_cached_report(
+    cache_dir: &Path,
+    key: &str,
+    actor_name: &str,
+) -> Option<ActorProofReport> {
+    let path = cache_dir.join(format!("{key}.json"));
+    let raw = fs::read_to_string(path).ok()?;
+    let root = parse_json(&raw).ok()?;
+    if root.get("format").and_then(JsonVal::as_str) != Some(CACHE_FORMAT_TAG) {
+        return None;
+    }
+    if root.get("key").and_then(JsonVal::as_str) != Some(key) {
+        return None;
+    }
+    if root.get("actor").and_then(JsonVal::as_str) != Some(actor_name) {
+        return None;
+    }
+    let obs_arr = root.get("obligations").and_then(JsonVal::as_arr)?;
+    if obs_arr.is_empty() {
+        return None;
+    }
+    let mut obligations = Vec::with_capacity(obs_arr.len());
+    for item in obs_arr {
+        let name = static_obligation_name(item.get("name").and_then(JsonVal::as_str)?)?;
+        let paths_checked = item.get("pathsChecked").and_then(JsonVal::as_u64)? as usize;
+        let detail = item.get("detail").and_then(JsonVal::as_str)?.to_string();
+        obligations.push(ObligationReport {
+            name,
+            paths_checked,
+            status: ObligationStatus::Proved,
+            detail,
+            counterexample: None,
+        });
+    }
+    let loops_arr = root.get("loopInvariants").and_then(JsonVal::as_arr)?;
+    let mut loop_invariants = Vec::with_capacity(loops_arr.len());
+    for item in loops_arr {
+        let location = item.get("location").and_then(JsonVal::as_str)?.to_string();
+        let kind = static_loop_kind(item.get("kind").and_then(JsonVal::as_str)?)?;
+        let formula = item.get("formula").and_then(JsonVal::as_str)?.to_string();
+        loop_invariants.push(LoopCertEntry {
+            location,
+            kind,
+            formula,
+            status: ObligationStatus::Proved,
+        });
+    }
+    Some(ActorProofReport {
+        actor: actor_name.to_string(),
+        obligations,
+        loop_invariants,
+    })
+}
+
+pub(crate) fn store_verified_report(cache_dir: &Path, key: &str, report: &ActorProofReport) {
+    if report.obligations.is_empty()
+        || !report
+            .obligations
+            .iter()
+            .all(|o| o.status == ObligationStatus::Proved)
+    {
+        return;
+    }
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let mut json = String::with_capacity(512);
+    out_kv_str(&mut json, "{", "format", CACHE_FORMAT_TAG);
+    out_kv_str(&mut json, ",", "key", key);
+    out_kv_str(&mut json, ",", "actor", &report.actor);
+    json.push_str(",\"obligations\":[");
+    for (i, ob) in report.obligations.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        out_kv_str(&mut json, "{", "name", ob.name);
+        let _ = write!(json, ",\"pathsChecked\":{}", ob.paths_checked);
+        out_kv_str(&mut json, ",", "detail", &ob.detail);
+        json.push('}');
+    }
+    json.push_str("],\"loopInvariants\":[");
+    for (i, li) in report.loop_invariants.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        out_kv_str(&mut json, "{", "location", &li.location);
+        out_kv_str(&mut json, ",", "kind", li.kind);
+        out_kv_str(&mut json, ",", "formula", &li.formula);
+        json.push('}');
+    }
+    json.push_str("]}\n");
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(".tmp-{key}-{}-{seq}.json", std::process::id()));
+    let final_path = cache_dir.join(format!("{key}.json"));
+    if fs::write(&tmp_path, json.as_bytes()).is_ok() && fs::rename(&tmp_path, &final_path).is_err()
+    {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+fn out_kv_str(out: &mut String, prefix: &str, k: &str, v: &str) {
+    out.push_str(prefix);
+    push_json_str(out, k);
+    out.push(':');
+    push_json_str(out, v);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_one_actor(
+    actor_name: &str,
+    kind_name: &str,
+    entry_path: &Path,
+    manifest_ctx: Option<(&ActorSpec, &ManifestSpec)>,
+    z3_version: &str,
+    opts: &ProveOptions,
+    session: &mut Z3Session,
+    module_digests_map: &mut BTreeMap<String, String>,
+) -> Result<(ActorTaintAudit, ActorProofReport, bool), String> {
+    let mut names = Names::default();
+    let (program, meta) = compile_file_with_meta(entry_path, &mut names)?;
+    for (shown, bytes) in &meta.module_sources {
+        module_digests_map
+            .entry(shown.clone())
+            .or_insert_with(|| sha256_hex(bytes));
+    }
+    let taint_audit = match manifest_ctx {
+        Some((actor, spec)) => check_manifest_actor_taint(actor, spec, &meta),
+        None => check_standalone_taint(actor_name, &meta),
+    };
+    let taint_clean = taint_audit.violations.is_empty();
+    let cache_key = opts.cache_dir.as_ref().map(|_| {
+        compute_actor_cache_key(
+            z3_version,
+            opts.unwind,
+            opts.timeout_ms,
+            actor_name,
+            kind_name,
+            entry_path,
+            &meta.module_sources,
+            manifest_ctx,
+        )
+    });
+    if taint_clean
+        && let (Some(dir), Some(key)) = (&opts.cache_dir, &cache_key)
+        && let Some(cached_rep) = load_cached_report(dir, key, actor_name)
+    {
+        return Ok((taint_audit, cached_rep, true));
+    }
+    let proof_rep = verify_actor_program_with_session(
+        actor_name,
+        kind_name,
+        &program,
+        &names,
+        &meta,
+        session,
+        opts.unwind,
+        opts.timeout_ms,
+    )?;
+    if taint_clean && let (Some(dir), Some(key)) = (&opts.cache_dir, &cache_key) {
+        store_verified_report(dir, key, &proof_rep);
+    }
+    Ok((taint_audit, proof_rep, false))
+}

@@ -1,6 +1,5 @@
 //! Z3 verification-condition generator (`init_invariant`, `handle_no_panic`, `inductive_invariant`) and VM counterexample confirmer.
 
-use std::fmt::Write;
 use std::path::Path;
 
 use tts_kernel::bytecode::Program;
@@ -13,7 +12,8 @@ use super::domain::{
 };
 use super::interp_sym::{explore_fn, format_loc};
 use super::loop_inv::{LoopCertEntry, LoopFailure};
-use super::smt::{CheckResult, run_z3_query};
+use super::smt::{CheckResult, ctx_check_disjuncts, ctx_query};
+use super::z3_session::Z3Session;
 use tts_engine::compiler::meta::ProgramMeta;
 use tts_engine::runtime::{Config, Kind, Runtime};
 use tts_engine::sim::synth::{is_async_answer_member, quote_utf16};
@@ -106,17 +106,11 @@ fn confirm_in_vm(
 }
 
 fn check_assertion(
-    z3_bin: &Path,
+    ctx: &mut SymCtx<'_>,
     timeout_ms: u64,
-    ctx: &SymCtx<'_>,
     assertion: &str,
 ) -> Result<CheckResult, String> {
-    if assertion == "false" {
-        return Ok(CheckResult::Unsat);
-    }
-    let mut query = ctx.decls.clone();
-    let _ = writeln!(query, "(assert {assertion})");
-    run_z3_query(z3_bin, timeout_ms, &query, &ctx.model_vars)
+    ctx_query(ctx, timeout_ms, assertion)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -130,11 +124,35 @@ pub fn verify_actor_program(
     unwind: usize,
     timeout_ms: u64,
 ) -> Result<ActorProofReport, String> {
+    let mut session = Z3Session::new(z3_bin.to_path_buf());
+    verify_actor_program_with_session(
+        actor_name,
+        kind_name,
+        program,
+        names,
+        meta,
+        &mut session,
+        unwind,
+        timeout_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_actor_program_with_session(
+    actor_name: &str,
+    kind_name: &str,
+    program: &Program,
+    names: &Names,
+    meta: &ProgramMeta,
+    session: &mut Z3Session,
+    unwind: usize,
+    timeout_ms: u64,
+) -> Result<ActorProofReport, String> {
     let mut obligations = Vec::new();
 
     if let Some(inv_fn) = program.invariant {
         obligations.push(check_init_invariant(
-            kind_name, program, names, meta, z3_bin, unwind, timeout_ms, inv_fn,
+            kind_name, program, names, meta, session, unwind, timeout_ms, inv_fn,
         )?);
     }
 
@@ -166,7 +184,7 @@ pub fn verify_actor_program(
     let mut loop_fail: Option<(LoopFailure, Option<String>, Option<String>)> = None;
 
     for branch_ty in branch_types {
-        let mut ctx = SymCtx::new(program, names, meta).with_solver(z3_bin, timeout_ms);
+        let mut ctx = SymCtx::new(program, names, meta).with_session(session, timeout_ms);
         let mut heap = SymHeap::default();
         let state_schema = meta.state_schema.clone();
         let (state_val, state_tpl) =
@@ -242,13 +260,7 @@ pub fn verify_actor_program(
                 .iter()
                 .map(|f| smt_and_all(&f.conds))
                 .collect();
-            match super::smt::check_disjuncts(
-                z3_bin,
-                timeout_ms,
-                &ctx.decls,
-                &ctx.model_vars,
-                &fault_exprs,
-            )? {
+            match ctx_check_disjuncts(&mut ctx, timeout_ms, &fault_exprs)? {
                 CheckResult::Unsat => {}
                 CheckResult::Unknown(r) => {
                     panic_status = ObligationStatus::Unproved;
@@ -258,7 +270,7 @@ pub fn verify_actor_program(
                     for f in &handle_sum.faults {
                         let cond = smt_and_all(&f.conds);
                         if let CheckResult::Sat(model) =
-                            check_assertion(z3_bin, timeout_ms, &ctx, &cond)?
+                            check_assertion(&mut ctx, timeout_ms, &cond)?
                         {
                             let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
                             let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
@@ -291,19 +303,13 @@ pub fn verify_actor_program(
                 .iter()
                 .map(|u| smt_and_all(&u.conds))
                 .collect();
-            match super::smt::check_disjuncts(
-                z3_bin,
-                timeout_ms,
-                &ctx.decls,
-                &ctx.model_vars,
-                &unwind_exprs,
-            )? {
+            match ctx_check_disjuncts(&mut ctx, timeout_ms, &unwind_exprs)? {
                 CheckResult::Unsat => {}
                 _ => {
                     for u in &handle_sum.unwinds {
                         let cond = smt_and_all(&u.conds);
                         if !matches!(
-                            check_assertion(z3_bin, timeout_ms, &ctx, &cond)?,
+                            check_assertion(&mut ctx, timeout_ms, &cond)?,
                             CheckResult::Unsat
                         ) {
                             panic_status = ObligationStatus::Unproved;
@@ -335,7 +341,7 @@ pub fn verify_actor_program(
                     if panic_status == ObligationStatus::Proved {
                         let cond = smt_and_all(&path_cs);
                         if let CheckResult::Sat(model) =
-                            check_assertion(z3_bin, timeout_ms, &ctx, &cond)?
+                            check_assertion(&mut ctx, timeout_ms, &cond)?
                         {
                             let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
                             let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
@@ -386,7 +392,7 @@ pub fn verify_actor_program(
                     if push_conds(&mut fcs, &f.conds) {
                         let cond = smt_and_all(&fcs);
                         if let CheckResult::Sat(model) =
-                            check_assertion(z3_bin, timeout_ms, &ctx, &cond)?
+                            check_assertion(&mut ctx, timeout_ms, &cond)?
                         {
                             let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
                             let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
@@ -419,7 +425,7 @@ pub fn verify_actor_program(
                         if push_conds(&mut ucs, &u.conds) {
                             let cond = smt_and_all(&ucs);
                             if !matches!(
-                                check_assertion(z3_bin, timeout_ms, &ctx, &cond)?,
+                                check_assertion(&mut ctx, timeout_ms, &cond)?,
                                 CheckResult::Unsat
                             ) {
                                 ind_status = ObligationStatus::Unproved;
@@ -457,13 +463,7 @@ pub fn verify_actor_program(
             && ind_status == ObligationStatus::Proved
             && !branch_ind_viols.is_empty()
         {
-            match super::smt::check_disjuncts(
-                z3_bin,
-                timeout_ms,
-                &ctx.decls,
-                &ctx.model_vars,
-                &branch_ind_viols,
-            )? {
+            match ctx_check_disjuncts(&mut ctx, timeout_ms, &branch_ind_viols)? {
                 CheckResult::Unsat => {}
                 CheckResult::Sat(model) => {
                     let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
@@ -483,7 +483,7 @@ pub fn verify_actor_program(
                 }
                 CheckResult::Unknown(r) => {
                     for single in &branch_ind_viols {
-                        match check_assertion(z3_bin, timeout_ms, &ctx, single)? {
+                        match check_assertion(&mut ctx, timeout_ms, single)? {
                             CheckResult::Unsat => {}
                             CheckResult::Sat(model) => {
                                 let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
@@ -576,12 +576,12 @@ fn check_init_invariant(
     program: &Program,
     names: &Names,
     meta: &ProgramMeta,
-    z3_bin: &Path,
+    session: &mut Z3Session,
     unwind: usize,
     timeout_ms: u64,
     inv_fn: u32,
 ) -> Result<ObligationReport, String> {
-    let mut ctx = SymCtx::new(program, names, meta).with_solver(z3_bin, timeout_ms);
+    let mut ctx = SymCtx::new(program, names, meta).with_session(session, timeout_ms);
     let mut heap = SymHeap::default();
     let start_val = ctx.load_image(&program.start, program.start.root(), &mut heap);
     let summary = explore_fn(&mut ctx, inv_fn, &[start_val], heap, Vec::new(), unwind);
@@ -591,7 +591,7 @@ fn check_init_invariant(
 
     for f in &summary.faults {
         let cond = smt_and_all(&f.conds);
-        match check_assertion(z3_bin, timeout_ms, &ctx, &cond)? {
+        match check_assertion(&mut ctx, timeout_ms, &cond)? {
             CheckResult::Unsat => {}
             CheckResult::Sat(_) => {
                 status = ObligationStatus::Falsified;
@@ -629,7 +629,7 @@ fn check_init_invariant(
             }
         }
         let formula = smt_not(&smt_or_all(&true_disj));
-        match check_assertion(z3_bin, timeout_ms, &ctx, &formula)? {
+        match check_assertion(&mut ctx, timeout_ms, &formula)? {
             CheckResult::Unsat => {}
             CheckResult::Sat(_) => {
                 status = ObligationStatus::Falsified;

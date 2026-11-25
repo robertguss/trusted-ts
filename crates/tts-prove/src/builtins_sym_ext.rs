@@ -376,6 +376,11 @@ pub(super) fn step_global_or_ns_builtin(
                 }
             }
         }
+        Builtin::ObjFromEntries => {
+            super::builtins_sym_s12::step_obj_from_entries(
+                ctx, state, f_idx, &arg0, loc, worklist, faults,
+            );
+        }
         Builtin::JsonParse => {
             for (cs_0, v0) in flatten_choices(&arg0) {
                 let mut st0 = state.clone();
@@ -915,7 +920,7 @@ fn decode_smt_str_lit(lit: &str) -> Option<Vec<u16>> {
     Some(units)
 }
 
-fn resolve_concrete_smt_str(s: &str, conds: &[String]) -> Option<Vec<u16>> {
+pub(super) fn resolve_concrete_smt_str(s: &str, conds: &[String]) -> Option<Vec<u16>> {
     if let Some(u) = decode_smt_str_lit(s) {
         return Some(u);
     }

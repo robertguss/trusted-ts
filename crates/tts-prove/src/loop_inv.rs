@@ -1,8 +1,6 @@
 //! Z3 Floyd-Hoare inductive loop-invariant verifier (`/** @invariant ... */` & automatic bounded-counter induction, `contract/contract.md` §10.2).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write;
-use std::path::Path;
 
 use tts_kernel::bytecode::{Builtin, Function, Op};
 
@@ -15,7 +13,7 @@ use super::interp_sym::{
     run_states,
 };
 use super::smt::{
-    CheckResult, SmtVal, check_disjuncts, run_z3_batch_statuses, run_z3_query, smt_real_literal,
+    CheckResult, SmtVal, ctx_batch_statuses, ctx_check_disjuncts, ctx_query, smt_real_literal,
 };
 use super::symexec::ObligationStatus;
 use tts_engine::compiler::loop_meta::{LoopKindMeta, LoopMeta};
@@ -58,18 +56,12 @@ struct ModSet {
     loop_consts: Vec<f64>,
 }
 
-fn query_z3(z3_bin: &Path, timeout_ms: u64, ctx: &SymCtx<'_>, expr: &str) -> CheckResult {
-    if expr == "false" {
-        return CheckResult::Unsat;
-    }
-    let mut q = ctx.decls.clone();
-    let _ = writeln!(q, "(assert {expr})");
-    run_z3_query(z3_bin, timeout_ms, &q, &ctx.model_vars).unwrap_or_else(CheckResult::Unknown)
+fn query_z3(timeout_ms: u64, ctx: &mut SymCtx<'_>, expr: &str) -> CheckResult {
+    ctx_query(ctx, timeout_ms, expr).unwrap_or_else(CheckResult::Unknown)
 }
 
 fn prune_step(
-    ctx: &SymCtx<'_>,
-    z3_bin: &Path,
+    ctx: &mut SymCtx<'_>,
     timeout_ms: u64,
     mut preds: Vec<AuxPred>,
     viol_fn: impl Fn(&AuxPred) -> Vec<String>,
@@ -93,7 +85,7 @@ fn prune_step(
     let mut drop_set = trivial_drop;
     if !flat_exprs.is_empty() {
         let step_ms = timeout_ms.min(1500);
-        match run_z3_batch_statuses(z3_bin, step_ms, &ctx.decls, &flat_exprs) {
+        match ctx_batch_statuses(ctx, step_ms, &flat_exprs) {
             Ok(statuses) if statuses.len() == flat_exprs.len() => {
                 for (st, &owner) in statuses.iter().zip(&owners) {
                     if st != "unsat" {
@@ -496,7 +488,6 @@ fn detect_auto_counter(
     entry: &PathState,
     lm: &LoopMeta,
     mod_set: &ModSet,
-    z3_bin: &Path,
     timeout_ms: u64,
     unwind: usize,
 ) -> Option<AutoBound> {
@@ -515,7 +506,7 @@ fn detect_auto_counter(
         let mut ex_cs = entry.conds.clone();
         if !push_conds(&mut ex_cs, &[format!("(> (nval {bound_smt}) {unwind}.0)")])
             || !matches!(
-                query_z3(z3_bin, timeout_ms, ctx, &smt_and_all(&ex_cs)),
+                query_z3(timeout_ms, ctx, &smt_and_all(&ex_cs)),
                 CheckResult::Sat(_)
             )
         {
@@ -626,7 +617,7 @@ fn detect_auto_counter(
     let mut bad_b = entry.conds.clone();
     if push_conds(&mut bad_b, &[smt_not(&valid_b)])
         && !matches!(
-            query_z3(z3_bin, timeout_ms, ctx, &smt_and_all(&bad_b)),
+            query_z3(timeout_ms, ctx, &smt_and_all(&bad_b)),
             CheckResult::Unsat
         )
     {
@@ -639,7 +630,7 @@ fn detect_auto_counter(
     );
     if !push_conds(&mut ex_cs, &[span_gt])
         || !matches!(
-            query_z3(z3_bin, timeout_ms, ctx, &smt_and_all(&ex_cs)),
+            query_z3(timeout_ms, ctx, &smt_and_all(&ex_cs)),
             CheckResult::Sat(_)
         )
     {
@@ -792,12 +783,14 @@ fn check_faults_on_state(
     phase: &str,
     inv_src: &str,
 ) -> Option<InductOutcome> {
-    let z3_bin = ctx.z3_bin?;
+    if ctx.session.is_none() && ctx.z3_bin.is_none() {
+        return None;
+    }
     let timeout_ms = ctx.timeout_ms;
     for f in inv_faults {
         let mut fcs = base_conds.to_vec();
         if push_conds(&mut fcs, &f.conds)
-            && let CheckResult::Sat(m) = query_z3(z3_bin, timeout_ms, ctx, &smt_and_all(&fcs))
+            && let CheckResult::Sat(m) = query_z3(timeout_ms, ctx, &smt_and_all(&fcs))
         {
             return Some(push_failure(
                 ctx,
@@ -849,9 +842,9 @@ pub(super) fn try_induct_loop(
     faults: &mut Vec<FaultPath>,
     unwinds: &mut Vec<UnwindPath>,
 ) -> InductOutcome {
-    let Some(z3_bin) = ctx.z3_bin else {
+    if ctx.session.is_none() && ctx.z3_bin.is_none() {
         return InductOutcome::NotInducted(Box::new(entry));
-    };
+    }
     let timeout_ms = ctx.timeout_ms;
     let Some(lm) = ctx
         .meta
@@ -865,8 +858,7 @@ pub(super) fn try_induct_loop(
 
     let mod_set = discover_mod_set(ctx, &entry, &lm);
     let auto_bound = if lm.inv_fn.is_none() {
-        let Some(ab) = detect_auto_counter(ctx, &entry, &lm, &mod_set, z3_bin, timeout_ms, unwind)
-        else {
+        let Some(ab) = detect_auto_counter(ctx, &entry, &lm, &mod_set, timeout_ms, unwind) else {
             return InductOutcome::NotInducted(Box::new(entry));
         };
         Some(ab)
@@ -888,7 +880,7 @@ pub(super) fn try_induct_loop(
         }
         let mut init_viol = entry.conds.clone();
         if push_conds(&mut init_viol, &[smt_not(&init_true)]) {
-            let res = query_z3(z3_bin, timeout_ms, ctx, &smt_and_all(&init_viol));
+            let res = query_z3(timeout_ms, ctx, &smt_and_all(&init_viol));
             if let Some(out) = check_vc(ctx, res, &lm.location, "initiation", inv_src) {
                 return out;
             }
@@ -907,7 +899,7 @@ pub(super) fn try_induct_loop(
     let fracs = ctx.num_frac_vars.clone();
     let mut active = candidate_aux_preds(&entry, &lm, &mod_set, auto_bound.as_ref());
     while !active.is_empty() {
-        let (next, ok) = prune_step(ctx, z3_bin, timeout_ms, active, |p| {
+        let (next, ok) = prune_step(ctx, timeout_ms, active, |p| {
             let Some(pe) = p.eval(&entry, &fracs) else {
                 return vec!["true".to_string()];
             };
@@ -949,7 +941,7 @@ pub(super) fn try_induct_loop(
             break;
         }
         let fracs_step = ctx.num_frac_vars.clone();
-        let (next, ok) = prune_step(ctx, z3_bin, timeout_ms, active, |p| {
+        let (next, ok) = prune_step(ctx, timeout_ms, active, |p| {
             let mut bv = Vec::new();
             for b in &iter_out.back_edges {
                 let Some(pe) = p.eval(b, &fracs_step) else {
@@ -987,8 +979,8 @@ pub(super) fn try_induct_loop(
                 cons_viols.push(smt_and_all(&vcs));
             }
         }
-        let res = check_disjuncts(z3_bin, timeout_ms, &ctx.decls, &ctx.model_vars, &cons_viols)
-            .unwrap_or_else(CheckResult::Unknown);
+        let res =
+            ctx_check_disjuncts(ctx, timeout_ms, &cons_viols).unwrap_or_else(CheckResult::Unknown);
         if let Some(out) = check_vc(ctx, res, &lm.location, "consecution", inv_src) {
             return out;
         }
@@ -1011,7 +1003,7 @@ pub(super) fn try_induct_loop(
             let mut vcs = b.conds.clone();
             !push_conds(&mut vcs, &[smt_not(&step_ok)])
                 || matches!(
-                    query_z3(z3_bin, timeout_ms, ctx, &smt_and_all(&vcs)),
+                    query_z3(timeout_ms, ctx, &smt_and_all(&vcs)),
                     CheckResult::Unsat
                 )
         });

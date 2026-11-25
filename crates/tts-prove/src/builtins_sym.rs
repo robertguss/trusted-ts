@@ -7,6 +7,7 @@ use tts_kernel::bytecode::Builtin;
 use tts_kernel::message::{MessageType, Type};
 
 use super::builtins_sym_ext::{step_arr_slice, step_global_or_ns_builtin, step_map_builtin};
+use super::builtins_sym_s12::{step_arr_flat, step_at_builtin};
 use super::domain::{
     ElemOrigin, SymArr, SymCtx, SymField, SymMap, SymVal, flatten_choices, push_conds, smt_and_all,
     smt_not, smt_or_all,
@@ -286,6 +287,7 @@ pub(super) fn step_builtin(
             | Builtin::ObjKeys
             | Builtin::ObjValues
             | Builtin::ObjEntries
+            | Builtin::ObjFromEntries
             | Builtin::JsonStringify
             | Builtin::JsonParse
     ) {
@@ -331,6 +333,90 @@ pub(super) fn step_builtin(
             | Builtin::Includes
             | Builtin::LastIndexOf => {
                 step_search_builtin(ctx, st, f_idx, builtin, recv, &args, &loc, worklist, faults);
+            }
+            Builtin::At => step_at_builtin(ctx, st, f_idx, recv, &args, &loc, worklist, faults),
+            Builtin::ArrFlat => {
+                step_arr_flat(ctx, st, f_idx, recv, &args, &loc, worklist, faults);
+            }
+            Builtin::ArrToReversed => {
+                if let SymVal::Arr(aid) = recv {
+                    let next_arr = match st.heap.arrays[aid].clone() {
+                        SymArr::Exact(mut items) => {
+                            items.reverse();
+                            SymArr::Exact(items)
+                        }
+                        SymArr::Symbolic {
+                            len_var,
+                            origin,
+                            pushed,
+                            ..
+                        } => {
+                            let lv = ctx.fresh("rev_len");
+                            ctx.decl_const(&lv, "Int", false);
+                            let src_len = if pushed.is_empty() {
+                                len_var
+                            } else {
+                                format!("(+ {len_var} {})", pushed.len())
+                            };
+                            ctx.assert_global(&format!("(= {lv} {src_len})"));
+                            SymArr::Symbolic {
+                                len_var: lv,
+                                origin,
+                                writes: Vec::new(),
+                                pushed: Vec::new(),
+                            }
+                        }
+                    };
+                    let out_id = st.heap.alloc_arr(next_arr);
+                    st.frames[f_idx].stack.push(SymVal::Arr(out_id));
+                    worklist.push(st);
+                } else {
+                    faults.push(FaultPath {
+                        conds: st.conds,
+                        reason: End::Error,
+                        location: loc.clone(),
+                    });
+                }
+            }
+            Builtin::StrCharAt => {
+                let SymVal::Str(s) = recv else {
+                    faults.push(FaultPath {
+                        conds: st.conds,
+                        reason: End::Error,
+                        location: loc.clone(),
+                    });
+                    continue;
+                };
+                for mut st_ok in check_optional_num_arg(&st, args.first(), &loc, faults) {
+                    let out = ctx.fresh_str("charat", false).0;
+                    if let SymVal::Str(ref cv) = out {
+                        ctx.assert_global(&format!(
+                            "(and (<= (str.len {cv}) 1) (<= (str.len {cv}) (str.len {s})))"
+                        ));
+                    }
+                    st_ok.frames[f_idx].stack.push(out);
+                    worklist.push(st_ok);
+                }
+            }
+            Builtin::StrSubstring => {
+                let SymVal::Str(s) = recv else {
+                    faults.push(FaultPath {
+                        conds: st.conds,
+                        reason: End::Error,
+                        location: loc.clone(),
+                    });
+                    continue;
+                };
+                for st_ok in check_optional_num_arg(&st, args.first(), &loc, faults) {
+                    for mut st_ok2 in check_optional_num_arg(&st_ok, args.get(1), &loc, faults) {
+                        let out = ctx.fresh_str("substr", false).0;
+                        if let SymVal::Str(ref sv) = out {
+                            ctx.assert_global(&format!("(<= (str.len {sv}) (str.len {s}))"));
+                        }
+                        st_ok2.frames[f_idx].stack.push(out);
+                        worklist.push(st_ok2);
+                    }
+                }
             }
             Builtin::Slice => match recv {
                 SymVal::Str(_) => {

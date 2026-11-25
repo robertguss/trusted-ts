@@ -164,6 +164,7 @@ pub(super) struct SymCtx<'p> {
     pub names: &'p Names,
     pub meta: &'p ProgramMeta,
     pub z3_bin: Option<&'p std::path::Path>,
+    pub(super) session: Option<&'p mut super::z3_session::Z3Session>,
     pub timeout_ms: u64,
     pub decls: String,
     pub model_vars: Vec<String>,
@@ -183,6 +184,7 @@ impl<'p> SymCtx<'p> {
             names,
             meta,
             z3_bin: None,
+            session: None,
             timeout_ms: 10_000,
             decls: String::new(),
             model_vars: Vec::new(),
@@ -196,8 +198,12 @@ impl<'p> SymCtx<'p> {
         }
     }
 
-    pub fn with_solver(mut self, z3_bin: &'p std::path::Path, timeout_ms: u64) -> Self {
-        self.z3_bin = Some(z3_bin);
+    pub(super) fn with_session(
+        mut self,
+        session: &'p mut super::z3_session::Z3Session,
+        timeout_ms: u64,
+    ) -> Self {
+        self.session = Some(session);
         self.timeout_ms = timeout_ms;
         self
     }

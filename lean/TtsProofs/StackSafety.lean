@@ -64,7 +64,13 @@ inductive Builtin where
   | jsonParse
   | objValues
   | objEntries
+  | objFromEntries
   | typeof_
+  | at_
+  | arrFlat
+  | arrToReversed
+  | strCharAt
+  | strSubstring
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where
