@@ -4,6 +4,19 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.14.0] - 2026-11-25
+
+**Slice 14 — Engine Contract v13 & Box Contract v15 (Pre-1.0)**
+
+### Added
+
+- **Engine Contract v13 zero-opcode daily-driver TypeScript ergonomics (`41` VM opcodes preserved)**: Added compile-time-folded top-level primitive `const` and `export const` declarations (`number`, `-number`, `string`, `boolean`, `null`, `undefined`, importable across local `.ts` modules while refusing non-primitive top-level `const` other than `start`), short-circuiting logical assignment statements (`??=`, `||=`, `&&=` with single-evaluation `a.b` and `a[i]` targets), `Array.isArray(x)`, `Object.hasOwn(obj, key)` (prototype-free own property check), `String.fromCharCode(code)` (`ToUint16` UTF-16 code unit), and inline array `.forEach`, `.flatMap`, `.findLast`, and `.findLastIndex` callbacks with byte-for-byte Node 24 parity, crossing taint propagation, and Z3 symbolic semantics (`#51`).
+- **Machine-readable `tts check --json` & `tts prove --sarif=<file>` (Engine Contract v13 §9, §10.2)**: Added `tts check --json <file.ts>…` emitting deterministic single-line JSON diagnostics (`tsc` `TSxxxx` and `tts` `refused` entries with normalized `file`, `line`, `col`, and `message`), added `tts prove --sarif=<file>` emitting deterministic **SARIF 2.1.0** logs (`rules` `TTS001`–`TTS005`, `error` on `FALSIFIED`/`TAINT_REFUSED`, `warning` on `UNKNOWN`, empty `results` on `VERIFIED`, byte-identical across `--jobs=1` and `--jobs=<n>`), and bumped the proof cache format tag to `tts-prove-cache-v3` (`#51`).
+- **Mutual TLS (`listen[].tls.clientCa`) with `SIGHUP` CA rotation & `doctor` validation (Box Contract v15 §3.8, §5, §6.7)**: Added optional `listen[].tls.clientCa` (`O_NOFOLLOW` non-symlink PEM CA bundle protected by workspace write guards) requiring and cryptographically verifying client X.509 certificates during the TLS handshake across `"http"`, `"mcp"`, and `"admin"` listeners, rotating atomically and failing closed on `SIGHUP`, and validated by `tts-box doctor` (`#52`).
+- **Edge token-bucket `listen[].rateLimit`, `X-Request-Id` correlation & 12-metric `/metrics` (Box Contract v15 §5, §6.7, §7.3)**: Added per-listener monotonic token-bucket rate limiting (`{"requestsPerSecond":<>=1>,"burst":<>=1>}` on `"http"` and `"mcp"`, refused on `"admin"`) answering `429 Too Many Requests` + `Retry-After` + `X-Request-Id` + `{"error":"rate_limited"}` before actor dispatch, added `tts_box_http_rate_limited_total` (`12` typed metrics on `/metrics`) and `"event":"rate_limited"` JSON logs, and added end-to-end `X-Request-Id` echo/generation (`req-<n>`) across `"http"`, `"mcp"`, `"admin"`, and `--log-format=json` (`#52`).
+- **Cross-platform `tts-box wal verify` (Box Contract v15 §1, §8.2)**: Added read-only `tts-box wal verify <manifest> <db> [--json]` on Linux and macOS running SQLite `PRAGMA integrity_check`, WAL sequence continuity checks, and deterministic zero-box/zero-network replay verifying every stored snapshot (`#52`).
+- **Reproducible `v0.14.0` benchmarks & CI gates**: Added `docs/benchmarks-v0.14.0.md` measuring mutual TLS vs server-only TLS handshakes and `keep-alive` throughput, edge `429` `rateLimit` rejection latency/throughput, `tts-box wal verify` on 1,000-turn WAL databases, and Engine Contract v13 ergonomics vs Node 24, plus Linux and macOS CI smoke checks for `tts check --json`, `tts prove --sarif`, and `tts-box wal verify`.
+
 ## [0.13.0] - 2026-11-25
 
 **Slice 13 — Engine Contract v12 & Box Contract v14 (Pre-1.0)**
