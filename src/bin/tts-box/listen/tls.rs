@@ -14,6 +14,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 pub(crate) struct TlsSpec {
     pub(crate) cert: PathBuf,
     pub(crate) key: PathBuf,
+    pub(crate) client_ca: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -110,18 +111,53 @@ pub(crate) fn load_server_config(
     })?;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("listen {listener}: TLS protocol setup failed: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| {
-            format!(
-                "listen {listener}: TLS cert {} / key {}: {e}",
-                spec.cert.display(),
-                spec.key.display()
+        .map_err(|e| format!("listen {listener}: TLS protocol setup failed: {e}"))?;
+    let want_cert = match &spec.client_ca {
+        Some(ca_path) => {
+            let ca_file = open_regular_nofollow(ca_path, listener, "clientCa", false)?;
+            let mut roots = rustls::RootCertStore::empty();
+            let mut parsed_any = false;
+            for item in CertificateDer::pem_reader_iter(ca_file) {
+                let cert = item.map_err(|e| {
+                    format!(
+                        "listen {listener}: TLS clientCa {}: {}",
+                        ca_path.display(),
+                        describe_pem_error(&e)
+                    )
+                })?;
+                roots.add(cert).map_err(|e| {
+                    format!(
+                        "listen {listener}: TLS clientCa {}: invalid CA certificate: {e}",
+                        ca_path.display()
+                    )
+                })?;
+                parsed_any = true;
+            }
+            if !parsed_any || roots.is_empty() {
+                return Err(format!(
+                    "listen {listener}: TLS clientCa {}: no CA certificates found",
+                    ca_path.display()
+                ));
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                Arc::clone(&provider),
             )
-        })?;
+            .build()
+            .map_err(|e| format!("listen {listener}: TLS clientCa {}: {e}", ca_path.display()))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let cfg = want_cert.with_single_cert(certs, key).map_err(|e| {
+        format!(
+            "listen {listener}: TLS cert {} / key {}: {e}",
+            spec.cert.display(),
+            spec.key.display()
+        )
+    })?;
     Ok(Arc::new(cfg))
 }
 

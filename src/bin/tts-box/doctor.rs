@@ -360,11 +360,21 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                 }
                 let tls_count = m.listen.iter().filter(|l| l.tls.is_some()).count();
                 if tls_count > 0 {
+                    let mtls_count = m
+                        .listen
+                        .iter()
+                        .filter(|l| l.tls.as_ref().is_some_and(|t| t.spec.client_ca.is_some()))
+                        .count();
+                    let detail = if mtls_count > 0 {
+                        format!("validated {tls_count} TLS listener(s) ({mtls_count} mTLS)")
+                    } else {
+                        format!("validated {tls_count} TLS listener(s)")
+                    };
                     checks.push(DoctorCheck {
                         name: "tls",
                         ok: true,
                         required: true,
-                        detail: format!("validated {tls_count} TLS listener(s)"),
+                        detail,
                     });
                 }
             }

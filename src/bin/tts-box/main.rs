@@ -19,6 +19,7 @@ mod listen;
 mod lock;
 mod lockfile;
 mod manifest;
+mod manifest_net;
 mod mcp;
 mod path;
 mod peer;
@@ -27,6 +28,7 @@ mod router;
 mod supervise;
 mod timer;
 mod wal;
+mod wal_verify;
 
 #[cfg(target_os = "linux")]
 use std::convert::Infallible;
@@ -64,12 +66,13 @@ Commands:
   tts-box wal status <db>                            Inspect WAL turns, snapshots, and pending workflows
   tts-box wal compact <manifest> <db> [flags]        Snapshot live actors and compact WAL
   tts-box wal backup <db> <dest>                     Create an online atomic SQLite WAL backup
+  tts-box wal verify <manifest> <db> [--json]        Verify WAL integrity, sequence, and snapshots
   tts-box run <parent pid> <folder> [grants] -- ...  Enter Landlock + seccomp box sandbox
   tts-box status                                     Report Landlock ABI and system read paths
   tts-box --help | -h                                Print this subcommand help summary
   tts-box --version                                  Print the 40-character build commit hash";
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp] | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box status | tts-box --help | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp] | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box wal verify [--json] <manifest> <db> | tts-box status | tts-box --help | tts-box --version";
 
 fn parse_host_args(
     args: &[OsString],
@@ -160,7 +163,7 @@ fn main() {
             }
         },
         Some("wal") => match replay::run_wal_cli(&arguments[1..], USAGE) {
-            Ok(()) => 0,
+            Ok(code) => code,
             Err(message) => {
                 eprintln!("tts-box: {message}");
                 2

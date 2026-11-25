@@ -1,0 +1,525 @@
+//! HTTP/1.1 response serialization, `X-Request-Id` correlation, and socket drain helpers (`contract/boxes.md` §6.7, §7.2, §7.3).
+
+use std::io::ErrorKind;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use super::super::http::{is_header_token, is_header_value};
+use super::super::json::{Json, Kind, quoted};
+use super::super::peer::read;
+use super::http_wire::peek_request_line;
+use super::{ConnPhase, ListenHub};
+
+pub(super) fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Response",
+    }
+}
+
+pub(super) fn status_forces_close(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 413 | 503 | 504)
+}
+
+pub(super) fn is_valid_request_id(val: &str) -> bool {
+    (1..=64).contains(&val.len())
+        && val
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+pub(super) fn extract_request_id(headers: &[(String, String)]) -> Option<&str> {
+    let mut found: Option<&str> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("x-request-id") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v.as_str());
+        }
+    }
+    found.filter(|val| is_valid_request_id(val))
+}
+
+pub(super) fn build_http_response(
+    status: u16,
+    request_id: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    keep_alive: bool,
+    is_head: bool,
+) -> Vec<u8> {
+    let omit_body = is_head || (100..200).contains(&status) || status == 204 || status == 304;
+    let content_len = if (100..200).contains(&status) || status == 204 {
+        0
+    } else {
+        body.len()
+    };
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    let mut out = Vec::with_capacity(160 + body.len());
+    out.extend_from_slice(format!("HTTP/1.1 {status} {}\r\n", reason_phrase(status)).as_bytes());
+    for &(k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("x-request-id") {
+            continue;
+        }
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(
+        format!(
+            "X-Request-Id: {request_id}\r\nContent-Length: {content_len}\r\nConnection: {conn_hdr}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    if !omit_body {
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+pub(super) fn plain_response(status: u16, request_id: &str, keep_alive: bool) -> Vec<u8> {
+    build_http_response(
+        status,
+        request_id,
+        &[],
+        &[],
+        keep_alive && !status_forces_close(status),
+        false,
+    )
+}
+
+pub(super) fn rate_limited_response(
+    request_id: &str,
+    retry_after_secs: u64,
+    keep_alive: bool,
+    is_head: bool,
+) -> Vec<u8> {
+    let retry = retry_after_secs.max(1).to_string();
+    build_http_response(
+        429,
+        request_id,
+        &[
+            ("Content-Type", "application/json"),
+            ("Retry-After", &retry),
+        ],
+        br#"{"error":"rate_limited"}"#,
+        keep_alive,
+        is_head,
+    )
+}
+
+fn is_forbidden_response_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+}
+
+pub(super) fn encode_actor_reply(
+    value_raw: &str,
+    request_id: &str,
+    depth: usize,
+    is_head: bool,
+    allow_keep_alive: bool,
+) -> (u16, bool, Vec<u8>) {
+    let fail = || (502, false, plain_response(502, request_id, false));
+    let Some(json) = Json::parse(value_raw, depth) else {
+        return fail();
+    };
+    if !matches!(json.kind, Kind::Object(_)) {
+        return fail();
+    }
+    let allowed = ["status", "headers", "body", "json"];
+    if json
+        .entries()
+        .iter()
+        .any(|(k, _)| !allowed.contains(&k.as_str()))
+    {
+        return fail();
+    }
+    let Some(status) = json
+        .get("status")
+        .and_then(Json::whole)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&s| (100..=599).contains(&s))
+    else {
+        return fail();
+    };
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(hdrs) = json.get("headers") {
+        let Some(items) = hdrs.items() else {
+            return fail();
+        };
+        for tuple in items {
+            let Some([k, v]) = tuple.items() else {
+                return fail();
+            };
+            let (Some(k_str), Some(v_str)) = (k.text(), v.text()) else {
+                return fail();
+            };
+            if !is_header_token(k_str)
+                || !is_header_value(v_str)
+                || is_forbidden_response_header(k_str)
+            {
+                return fail();
+            }
+            headers.push((k_str.to_string(), v_str.to_string()));
+        }
+    }
+
+    let (body_bytes, add_json_ct): (&[u8], bool) = match (json.get("body"), json.get("json")) {
+        (Some(_), Some(_)) => return fail(),
+        (Some(b), None) => {
+            let Some(text) = b.text() else {
+                return fail();
+            };
+            (text.as_bytes(), false)
+        }
+        (None, Some(j)) => (j.raw.as_bytes(), true),
+        (None, None) => (&[], false),
+    };
+
+    if add_json_ct
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("content-type".to_string(), "application/json".to_string()));
+    }
+
+    let keep_alive = allow_keep_alive && !status_forces_close(status);
+    let hdr_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let wire = build_http_response(
+        status, request_id, &hdr_refs, body_bytes, keep_alive, is_head,
+    );
+    (status, keep_alive, wire)
+}
+
+pub(crate) fn compact_validated_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if !matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn is_body_bad_message(json: &Json) -> bool {
+    json.get("at")
+        .and_then(Json::items)
+        .and_then(|items| items.first())
+        .and_then(Json::text)
+        == Some("body")
+}
+
+pub(super) fn try_write_bytes(fd: &OwnedFd, buf: &[u8]) -> Result<usize, ()> {
+    // SAFETY: `fd` is a live `OwnedFd` and `buf` is a valid byte slice of `buf.len()` bytes.
+    let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+    if n >= 0 {
+        return Ok(n as usize);
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+        Ok(0)
+    } else {
+        Err(())
+    }
+}
+
+pub(super) fn format_listen_envelope(
+    listener_name: &str,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body_json: &str,
+) -> String {
+    let hdrs_json: Vec<String> = headers
+        .iter()
+        .map(|(k, v)| format!("[{},{}]", quoted(k), quoted(v)))
+        .collect();
+    format!(
+        r#"{{"from":"listen","listener":{},"method":{},"path":{},"headers":[{}],"body":{body_json}}}"#,
+        quoted(listener_name),
+        quoted(method),
+        quoted(path),
+        hdrs_json.join(","),
+    )
+}
+
+impl ListenHub {
+    pub(crate) fn respond_actor(&mut self, conn_id: u64, value_raw: &str, depth: usize) {
+        let Some((req_id, is_head, want_ka, leftover)) = self.take_waiting(conn_id) else {
+            return;
+        };
+        let (status, ka, bytes) = encode_actor_reply(
+            value_raw,
+            &req_id,
+            depth,
+            is_head,
+            want_ka && !self.draining,
+        );
+        self.start_response(
+            conn_id,
+            status,
+            bytes,
+            ka,
+            leftover,
+            Instant::now() + Duration::from_secs(2),
+        );
+    }
+
+    pub(crate) fn respond_status(&mut self, conn_id: u64, status: u16) {
+        if let Some((req_id, _, _, _)) = self.take_waiting(conn_id) {
+            self.start_response(
+                conn_id,
+                status,
+                plain_response(status, &req_id, false),
+                false,
+                Vec::new(),
+                Instant::now() + Duration::from_secs(2),
+            );
+        }
+    }
+
+    pub(crate) fn respond_admin(
+        &mut self,
+        conn_id: u64,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let Some((req_id, _, want_ka, leftover)) = self.take_waiting(conn_id) else {
+            return;
+        };
+        let ka = want_ka && !self.draining && !status_forces_close(status);
+        let bytes = build_http_response(
+            status,
+            &req_id,
+            &[("Content-Type", content_type)],
+            body,
+            ka,
+            false,
+        );
+        self.start_response(
+            conn_id,
+            status,
+            bytes,
+            ka,
+            leftover,
+            Instant::now() + Duration::from_secs(2),
+        );
+    }
+
+    pub(super) fn fail_parse(&mut self, conn_id: u64, status: u16, now: Instant) {
+        let req_id = if let Some(conn) = self.conns.get_mut(&conn_id) {
+            if let ConnPhase::Reading { buf } = &conn.phase
+                && let Some((m, p)) = peek_request_line(buf)
+            {
+                conn.method = Some(m);
+                conn.path = Some(p);
+            }
+            conn.request_id.clone()
+        } else {
+            return;
+        };
+        self.start_response(
+            conn_id,
+            status,
+            plain_response(status, &req_id, false),
+            false,
+            Vec::new(),
+            now + Duration::from_secs(1),
+        );
+    }
+
+    pub(super) fn take_waiting(&mut self, conn_id: u64) -> Option<(String, bool, bool, Vec<u8>)> {
+        let conn = self.conns.get_mut(&conn_id)?;
+        match &mut conn.phase {
+            ConnPhase::WaitingActor {
+                is_head,
+                keep_alive,
+                leftover,
+            } => Some((
+                conn.request_id.clone(),
+                *is_head,
+                *keep_alive,
+                std::mem::take(leftover),
+            )),
+            _ => None,
+        }
+    }
+
+    pub(super) fn start_response(
+        &mut self,
+        conn_id: u64,
+        status: u16,
+        bytes: Vec<u8>,
+        keep_alive: bool,
+        leftover: Vec<u8>,
+        write_deadline: Instant,
+    ) {
+        if let Some(conn) = self.conns.get_mut(&conn_id)
+            && !conn.logged
+        {
+            conn.logged = true;
+            let dur_ms =
+                u64::try_from(conn.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.logger.log_http_request(
+                &self.listeners[conn.listener_idx].name,
+                conn.method.as_deref().unwrap_or("-"),
+                conn.path.as_deref().unwrap_or("-"),
+                status,
+                dur_ms,
+                &conn.request_id,
+            );
+        }
+        let Some(conn) = self.conns.get_mut(&conn_id) else {
+            return;
+        };
+        if conn.tls.is_some() {
+            conn.deadline = write_deadline;
+            conn.phase = ConnPhase::Writing {
+                buf: bytes,
+                pos: 0,
+                keep_alive,
+                close_notified: false,
+                leftover,
+            };
+            let _ = self.advance_conn(conn_id, Instant::now());
+            return;
+        }
+        match try_write_bytes(&conn.fd, &bytes) {
+            Ok(written) if written < bytes.len() => {
+                conn.deadline = write_deadline;
+                conn.phase = ConnPhase::Writing {
+                    buf: bytes,
+                    pos: written,
+                    keep_alive,
+                    close_notified: false,
+                    leftover,
+                };
+            }
+            Ok(_) => self.finish_response(conn_id, keep_alive, leftover),
+            Err(()) => self.close_conn(conn_id),
+        }
+    }
+
+    pub(super) fn finish_response(&mut self, conn_id: u64, keep_alive: bool, leftover: Vec<u8>) {
+        if keep_alive && !self.draining {
+            let next_req_id = self.logger.fresh_request_id();
+            if let Some(conn) = self.conns.get_mut(&conn_id) {
+                let now = Instant::now();
+                conn.request_id = next_req_id;
+                conn.req_started_at = now;
+                conn.deadline = now + self.deadline;
+                conn.logged = false;
+                conn.method = None;
+                conn.path = None;
+                let tls_buf = conn
+                    .tls
+                    .as_mut()
+                    .is_some_and(super::tls::has_buffered_plaintext);
+                conn.ready_buffered = !leftover.is_empty() || tls_buf;
+                conn.phase = ConnPhase::Reading { buf: leftover };
+                return;
+            }
+        }
+        self.begin_drain(conn_id);
+    }
+
+    pub(super) fn begin_drain(&mut self, conn_id: u64) {
+        let Some(conn) = self.conns.get_mut(&conn_id) else {
+            return;
+        };
+        if conn.counted {
+            conn.counted = false;
+            self.listeners[conn.listener_idx].open =
+                self.listeners[conn.listener_idx].open.saturating_sub(1);
+        }
+        // SAFETY: `conn.fd` is a live `OwnedFd` socket descriptor owned by `self.conns`.
+        unsafe { libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR) };
+        let mut scratch = [0u8; 4096];
+        while let Some(n) = read(&conn.fd, &mut scratch) {
+            if n == 0 {
+                conn.deadline = Instant::now() + Duration::from_millis(100);
+                conn.phase = ConnPhase::Draining;
+                return;
+            }
+        }
+        self.close_conn(conn_id);
+    }
+
+    pub(super) fn close_conn(&mut self, conn_id: u64) {
+        if let Some(conn) = self.conns.remove(&conn_id)
+            && conn.counted
+        {
+            self.listeners[conn.listener_idx].open =
+                self.listeners[conn.listener_idx].open.saturating_sub(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_request_id, is_valid_request_id};
+
+    #[test]
+    fn validates_and_extracts_single_request_id_header() {
+        assert!(is_valid_request_id("trace-abc_1.0"));
+        assert!(is_valid_request_id(&"A".repeat(64)));
+        assert!(!is_valid_request_id(""));
+        assert!(!is_valid_request_id(&"A".repeat(65)));
+        assert!(!is_valid_request_id("bad space"));
+        assert!(!is_valid_request_id("bad/slash"));
+
+        let ok = vec![("x-request-id".to_string(), "req_123.abc-XYZ".to_string())];
+        assert_eq!(extract_request_id(&ok), Some("req_123.abc-XYZ"));
+
+        let dup = vec![
+            ("x-request-id".to_string(), "one".to_string()),
+            ("x-request-id".to_string(), "two".to_string()),
+        ];
+        assert_eq!(extract_request_id(&dup), None);
+
+        let invalid = vec![("x-request-id".to_string(), "bad$char".to_string())];
+        assert_eq!(extract_request_id(&invalid), None);
+    }
+}

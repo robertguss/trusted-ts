@@ -44,7 +44,7 @@ pub fn sync_call(
     }
 }
 
-fn start_pure_engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
+pub(crate) fn start_pure_engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
     let failed = |error: io::Error| error.to_string();
     let mut programs: Vec<&Path> = Vec::new();
     for process in &manifest.processes {
@@ -336,7 +336,7 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
+pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<i32, String> {
     let Some((sub, rest)) = arguments.split_first() else {
         return Err(usage.to_string());
     };
@@ -351,7 +351,7 @@ pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<(), Str
             }
             let summary = wal_status(Path::new(arg))?;
             println!("{summary}");
-            Ok(())
+            Ok(0)
         }
         Some("compact") => {
             let mut positional: Vec<PathBuf> = Vec::new();
@@ -379,7 +379,7 @@ pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<(), Str
             }
             let summary = compact_wal(&positional[0], &positional[1], keep_snapshots.unwrap_or(1))?;
             println!("{summary}");
-            Ok(())
+            Ok(0)
         }
         Some("backup") => {
             if rest.len() != 2 {
@@ -396,8 +396,9 @@ pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<(), Str
             }
             let summary = wal_backup(db_raw, dest_raw)?;
             println!("{summary}");
-            Ok(())
+            Ok(0)
         }
+        Some("verify") => super::wal_verify::run_verify_cli(rest),
         _ => Err(usage.to_string()),
     }
 }

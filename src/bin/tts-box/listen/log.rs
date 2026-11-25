@@ -75,7 +75,7 @@ pub(crate) fn format_http_request_json(
     path: &str,
     status: u16,
     duration_ms: u64,
-    req_id: u64,
+    req_id: &str,
 ) -> String {
     let level = if status >= 500 {
         "error"
@@ -85,11 +85,30 @@ pub(crate) fn format_http_request_json(
         "info"
     };
     format!(
-        r#"{{"ts":{},"level":"{level}","event":"http_request","listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":"req-{req_id}"}}"#,
+        r#"{{"ts":{},"level":"{level}","event":"http_request","listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}}}"#,
         quoted(ts),
         quoted(listener),
         quoted(method),
         quoted(path),
+        quoted(req_id),
+    )
+}
+
+pub(crate) fn format_rate_limited_json(
+    ts: &str,
+    listener: &str,
+    method: &str,
+    path: &str,
+    duration_ms: u64,
+    req_id: &str,
+) -> String {
+    format!(
+        r#"{{"ts":{},"level":"warn","event":"rate_limited","listener":{},"method":{},"path":{},"status":429,"durationMs":{duration_ms},"requestId":{}}}"#,
+        quoted(ts),
+        quoted(listener),
+        quoted(method),
+        quoted(path),
+        quoted(req_id),
     )
 }
 
@@ -108,10 +127,10 @@ impl Logger {
         }
     }
 
-    pub(crate) fn fresh_request_id(&mut self) -> u64 {
+    pub(crate) fn fresh_request_id(&mut self) -> String {
         let id = self.next_req;
         self.next_req += 1;
-        id
+        format!("req-{id}")
     }
 
     pub(crate) fn log_http_request(
@@ -121,7 +140,7 @@ impl Logger {
         path: &str,
         status: u16,
         duration_ms: u64,
-        req_id: u64,
+        req_id: &str,
     ) {
         match self.format {
             LogFormat::Json => {
@@ -144,15 +163,45 @@ impl Logger {
             LogFormat::Plain => {}
         }
     }
+
+    pub(crate) fn log_rate_limited(
+        &self,
+        listener: &str,
+        method: &str,
+        path: &str,
+        duration_ms: u64,
+        req_id: &str,
+    ) {
+        match self.format {
+            LogFormat::Json => {
+                let ts = now_iso8601();
+                emit_stderr_line(&format_rate_limited_json(
+                    &ts,
+                    listener,
+                    method,
+                    path,
+                    duration_ms,
+                    req_id,
+                ));
+            }
+            LogFormat::Plain if self.log_http_plain => {
+                emit_stderr_line(&format!(
+                    "listen {listener} {method} {path} -> 429 {duration_ms}ms"
+                ));
+            }
+            LogFormat::Plain => {}
+        }
+    }
 }
 
-pub(crate) fn log_mcp_call(format: LogFormat, tool: &str) {
+pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str) {
     if format == LogFormat::Json {
         let ts = now_iso8601();
         emit_stderr_line(&format!(
-            r#"{{"ts":{},"level":"info","event":"mcp_call","tool":{}}}"#,
+            r#"{{"ts":{},"level":"info","event":"mcp_call","tool":{},"requestId":{}}}"#,
             quoted(&ts),
             quoted(tool),
+            quoted(req_id),
         ));
     }
 }
@@ -216,7 +265,9 @@ pub(crate) fn log_shutdown(format: LogFormat, status: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogFormat, format_http_request_json, format_utc_iso8601};
+    use super::{
+        LogFormat, format_http_request_json, format_rate_limited_json, format_utc_iso8601,
+    };
     use crate::json::{DEPTH, Json};
 
     #[test]
@@ -244,7 +295,7 @@ mod tests {
             "/hook",
             200,
             7,
-            42,
+            "req-42",
         );
         let parsed = Json::parse(&line, DEPTH).unwrap();
         assert_eq!(parsed.get("level").and_then(Json::text), Some("info"));
@@ -253,5 +304,25 @@ mod tests {
             Some("http_request")
         );
         assert_eq!(parsed.get("requestId").and_then(Json::text), Some("req-42"));
+
+        let rl = format_rate_limited_json(
+            "2026-11-25T02:06:10.123Z",
+            "hook",
+            "POST",
+            "/hook",
+            1,
+            "trace-1",
+        );
+        let rl_parsed = Json::parse(&rl, DEPTH).unwrap();
+        assert_eq!(rl_parsed.get("level").and_then(Json::text), Some("warn"));
+        assert_eq!(
+            rl_parsed.get("event").and_then(Json::text),
+            Some("rate_limited")
+        );
+        assert_eq!(rl_parsed.get("status").and_then(Json::whole), Some(429));
+        assert_eq!(
+            rl_parsed.get("requestId").and_then(Json::text),
+            Some("trace-1")
+        );
     }
 }

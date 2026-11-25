@@ -1,9 +1,11 @@
 //! Non-blocking HTTP/1.1, TLS 1.2/1.3 & Streamable HTTP MCP inbound hub (`contract/boxes.md` §5, §6.1, §6.7, §7.2, §7.3).
 
 pub(crate) mod auth;
+mod http_resp;
 mod http_wire;
 pub(crate) mod log;
 mod mcp_http;
+pub(crate) mod rate_limit;
 pub(crate) mod tls;
 
 use std::collections::BTreeMap;
@@ -19,9 +21,10 @@ use super::manifest::{ListenParse, ListenTarget, Manifest};
 use auth::InboundAuth;
 use log::{LogFormat, Logger};
 use mcp_http::McpEndpoint;
+use rate_limit::RateLimiter;
 use tls::TlsSpec;
 
-pub(crate) use http_wire::is_body_bad_message;
+pub(crate) use http_resp::is_body_bad_message;
 pub(crate) use mcp_http::{mcp_error_json, mcp_tool_result_json};
 
 static STOP_SIGNALS: AtomicUsize = AtomicUsize::new(0);
@@ -82,6 +85,7 @@ pub(crate) struct InboundRequest {
 
 pub(crate) struct InboundMcpCall {
     pub(crate) conn_id: u64,
+    pub(crate) request_id: String,
     pub(crate) rpc_id: String,
     pub(crate) session_id: Option<String>,
     pub(crate) tool_name: String,
@@ -114,6 +118,7 @@ struct BoundListener {
     name: String,
     kind: ListenerKind,
     auth: Option<InboundAuth>,
+    rate_limiter: Option<RateLimiter>,
     tls_spec: Option<TlsSpec>,
     tls: Option<Arc<rustls::ServerConfig>>,
     listener: Option<TcpListener>,
@@ -143,7 +148,7 @@ struct Conn {
     listener_idx: usize,
     fd: OwnedFd,
     tls: Option<rustls::ServerConnection>,
-    request_id: u64,
+    request_id: String,
     req_started_at: Instant,
     deadline: Instant,
     counted: bool,
@@ -168,6 +173,7 @@ pub(crate) struct ListenHub {
     pub(super) logger: Logger,
     pub(super) http_requests_total: u64,
     pub(super) http_auth_failures_total: u64,
+    pub(super) http_rate_limited_total: u64,
 }
 
 impl ListenHub {
@@ -176,6 +182,7 @@ impl ListenHub {
         tools_json: Option<String>,
         log_format: LogFormat,
     ) -> Result<Self, String> {
+        let now = Instant::now();
         let mut listeners = Vec::with_capacity(manifest.listen.len());
         let mut bound_json = Vec::with_capacity(manifest.listen.len());
         for spec in &manifest.listen {
@@ -211,10 +218,12 @@ impl ListenHub {
                 Some(loaded) => (Some(loaded.spec.clone()), Some(Arc::clone(&loaded.config))),
                 None => (None, None),
             };
+            let rate_limiter = spec.rate_limit.map(|rl| RateLimiter::new(rl, now));
             listeners.push(BoundListener {
                 name: spec.name.clone(),
                 kind,
                 auth: spec.auth.clone(),
+                rate_limiter,
                 tls_spec,
                 tls,
                 listener: Some(listener),
@@ -238,11 +247,16 @@ impl ListenHub {
             logger: Logger::new(log_format),
             http_requests_total: 0,
             http_auth_failures_total: 0,
+            http_rate_limited_total: 0,
         })
     }
 
-    pub(crate) fn request_counters(&self) -> (u64, u64) {
-        (self.http_requests_total, self.http_auth_failures_total)
+    pub(crate) fn request_counters(&self) -> (u64, u64, u64) {
+        (
+            self.http_requests_total,
+            self.http_auth_failures_total,
+            self.http_rate_limited_total,
+        )
     }
 
     pub(crate) fn is_draining(&self) -> bool {
