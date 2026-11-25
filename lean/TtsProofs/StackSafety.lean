@@ -3,16 +3,19 @@ namespace TtsProofs.StackSafety
 /-!
 # Operand-Stack Height Safety (`emit.rs` Frame Calculator & `interp.rs` Machine)
 
-Formalizes all 41 bytecode instructions (`crates/tts-kernel/src/bytecode.rs`), the compiler's
-`Emitter` frame-height calculator (`src/compiler/emit.rs:49-149`), the static bytecode verifier
-(`Program::verify_function_stack`), and multi-frame call-stack execution (`src/engine/interp.rs`),
-proving:
+Formalizes all 41 bytecode instructions (`crates/tts-kernel/src/bytecode.rs`), static per-function
+exception-handler tables (`HandlerSpec` / `Function.handlers`), the compiler's `Emitter`
+frame-height calculator (`crates/tts-engine/src/compiler/emit.rs`), the static bytecode verifier
+(`Program::verify_function_stack`), and multi-frame call-stack + exception-unwinding execution
+(`crates/tts-engine/src/engine/interp.rs`), proving:
 1. **Emitter Frame Bound (`emitter_frame_bound`)**: `Emitter` maintains `slots ≤ mostSlots` and
    `depth ≤ mostDepth` across all emitted instructions and expressions/statements, producing
    `frame = mostSlots + 2 + mostDepth`.
-2. **Operand-Stack Height Safety (`stepMach_preserves_inv` & `runSteps_stack_bounds`)**:
-   Across all 41 `Op` variants—including asymmetric `And`/`Or` short-circuit vs fallthrough
-   heights and nested `Call`/`Return` frames with 2-word return records—every reachable state
+2. **Exception-Unwinding & Operand-Stack Height Safety (`unwindFrames_preserves_inv`,
+   `stepMach_preserves_inv` & `runMachTrace_stack_safe`)**:
+   Across all 41 `Op` variants—including `Op.throw`, recoverable runtime `End::Error` unwinding
+   via `findHandler` and `unwindFrames`, asymmetric `And`/`Or` short-circuit vs fallthrough
+   heights, and nested `Call`/`Return` frames with 2-word return records—every reachable state
    satisfies **`base + func.slots + 2 ≤ top ≤ base + func.frame ≤ reserved`** at every PC!
 -/
 
@@ -97,6 +100,7 @@ inductive Op where
   | builtin (b : Builtin) (argc : Nat)
   | call (callee : Nat)
   | return_
+  | throw
   | jump (to : Nat)
   | jumpIfNot (to : Nat)
   | and_ (to : Nat)
@@ -119,7 +123,7 @@ inductive Op where
 /-- Exact mirror of `tts_kernel::bytecode::stack_effect` (`crates/tts-kernel/src/bytecode.rs`). -/
 def stackEffect (shapes arity : Array Nat) : Op → Nat × Nat
   | .number _ | .text _ | .undefined | .null | .true_ | .false_ | .load _ => (0, 1)
-  | .store _ | .pop | .jumpIfNot _ | .and_ _ | .or_ _ | .return_ => (1, 0)
+  | .store _ | .pop | .jumpIfNot _ | .and_ _ | .or_ _ | .return_ | .throw => (1, 0)
   | .object shape => (shapes.getD shape 0, 1)
   | .array len => (len, 1)
   | .newMap argc => (argc, 1)
@@ -192,14 +196,23 @@ theorem emitter_frame_bound (st : EmitState) (base h : Nat) (hh : h ≤ st.mostD
   omega
 
 /-!
-## Part 2: Static Bytecode Height Typing (`Program::verify_function_stack`)
+## Part 2: Static Bytecode & Exception-Handler Height Typing (`Program::verify_function_stack`)
 -/
+
+/-- Exact mirror of `tts_kernel::bytecode::Handler` (`[start, endPc) -> target` at `stackDepth`). -/
+structure HandlerSpec where
+  start : Nat
+  endPc : Nat
+  target : Nat
+  stackDepth : Nat
+  deriving Repr, DecidableEq, Inhabited
 
 structure FunctionSpec where
   code : Array Op
   params : Nat
   slots : Nat
   frame : Nat
+  handlers : List HandlerSpec := []
   deriving Repr, DecidableEq
 
 structure ProgramSpec where
@@ -224,14 +237,39 @@ def indexOk (p : ProgramSpec) (f : FunctionSpec) : Op → Bool
   | .call c => decide (c < p.functions.size)
   | _ => true
 
+/-- Up-front handler table structural bounds (`start < endPc ≤ code.size`, `target < code.size`,
+`stackDepth + 1 ≤ maxDepth`). -/
+def checkHandlerBounds (codeSize maxDepth : Nat) (hd : HandlerSpec) : Bool :=
+  decide (hd.start < hd.endPc) &&
+  decide (hd.endPc ≤ codeSize) &&
+  decide (hd.target < codeSize) &&
+  decide (hd.stackDepth + 1 ≤ maxDepth)
+
+def checkAllHandlerBounds (f : FunctionSpec) : Bool :=
+  let maxDepth := f.frame - f.slots - 2
+  f.handlers.all (checkHandlerBounds f.code.size maxDepth)
+
+/-- Per-reachable-PC handler height check: every handler covering `pc` requires
+`hd.stackDepth ≤ h` and propagates `hd.target` at height `hd.stackDepth + 1 ≤ maxDepth`. -/
+def checkHandlerAt (heights : Array (Option Nat)) (maxDepth pc h : Nat)
+    (hd : HandlerSpec) : Bool :=
+  if decide (hd.start ≤ pc ∧ pc < hd.endPc) then
+    decide (hd.stackDepth ≤ h) &&
+    ((heights[hd.target]? == some (some (hd.stackDepth + 1))) &&
+     decide (hd.stackDepth + 1 ≤ maxDepth))
+  else
+    true
+
 /-- Executable per-instruction bytecode height check matching `Program::verify_function_stack`. -/
 def checkInstrAt (p : ProgramSpec) (f : FunctionSpec) (heights : Array (Option Nat))
     (pc : Nat) (h : Nat) : Bool :=
-  if f.params > f.slots || f.frame < f.slots + 2 then
+  if f.params > f.slots || f.frame < f.slots + 2 || !checkAllHandlerBounds f then
     false
   else
     let maxDepth := f.frame - f.slots - 2
     if h > maxDepth then
+      false
+    else if !(f.handlers.all (checkHandlerAt heights maxDepth pc h)) then
       false
     else
       match f.code[pc]? with
@@ -243,12 +281,12 @@ def checkInstrAt (p : ProgramSpec) (f : FunctionSpec) (heights : Array (Option N
             let hasHeight (target expected : Nat) : Bool :=
               heights[target]? == some (some expected) && decide (expected ≤ maxDepth)
             match op with
-            | .return_ => decide (1 ≤ h)
+            | .return_ | .throw => decide (1 ≤ h)
             | .jump to => hasHeight to h
             | .jumpIfNot to =>
                 decide (1 ≤ h) && hasHeight to (h - 1) && hasHeight (pc + 1) (h - 1)
             | .and_ to | .or_ to =>
-                -- Asymmetric control-flow heights (`emit.rs:535-545`, `interp.rs:399-405`):
+                -- Asymmetric control-flow heights (`emit.rs`, `interp.rs`):
                 -- short-circuit jump to `to` keeps the left operand (`h`),
                 -- fallthrough to `pc + 1` pops it (`h - 1`)!
                 decide (1 ≤ h) && hasHeight to h && hasHeight (pc + 1) (h - 1)
@@ -261,6 +299,7 @@ structure WellTypedWith (p : ProgramSpec) (f : FunctionSpec) (heights : Array (O
   size_eq : heights.size = f.code.size
   params_le_slots : f.params ≤ f.slots
   slots_plus_record_le_frame : f.slots + 2 ≤ f.frame
+  handlers_ok : checkAllHandlerBounds f = true
   entry_zero : heights[0]? = some (some 0)
   instr_ok : ∀ pc h, heights[pc]? = some (some h) → checkInstrAt p f heights pc h = true
 
@@ -269,10 +308,10 @@ structure WellTypedProgram (p : ProgramSpec) (heightsOf : Nat → Array (Option 
   fn_typed : ∀ i f, p.functions[i]? = some f → WellTypedWith p f (heightsOf i)
 
 /-!
-## Part 3: Multi-Frame Machine Semantics & Stack-Height Safety Proof (`interp.rs`)
+## Part 3: Multi-Frame Machine & Exception Unwinding Semantics (`interp.rs`)
 -/
 
-/-- Saved 2-word activation record written at `record = base + slots` (`interp.rs:110-114`). -/
+/-- Saved 2-word activation record written at `record = base + slots` (`interp.rs:151-155`). -/
 structure SavedFrame where
   callerFn : Nat
   returnPc : Nat
@@ -280,15 +319,16 @@ structure SavedFrame where
   prevReserved : Nat
   deriving Repr, DecidableEq
 
-/-- Non-deterministic environment choice for branch outcomes & heap side-conditions,
-universally quantifying over ALL runtime values (`truthy`, `equal`, bounds, OOM, etc.)! -/
+/-- Non-deterministic environment choice for branch outcomes, non-catchable resource/unsupported
+faults (`heapOk = false`), and catchable runtime `End::Error` faults (`runtimeErr = true`). -/
 structure StepEnv where
   cond : Bool
   canReserve : Bool
   heapOk : Bool
+  runtimeErr : Bool := false
   deriving Repr, DecidableEq
 
-/-- Machine stack configuration (`src/engine/interp.rs:22-34`). -/
+/-- Machine stack configuration (`crates/tts-engine/src/engine/interp.rs`). -/
 structure MachState where
   fnIdx : Nat
   pc : Nat
@@ -306,8 +346,65 @@ inductive MachOut where
   | ended
   deriving Repr, DecidableEq
 
-/-- Exact stack-pointer transition of `Machine::execute`, `enter`, and `leave`
-across all 38 bytecode instructions (`src/engine/interp.rs:102-149, 263-442`). -/
+/-- First matching handler in inner-to-outer `handlers` covering `faultPc`. -/
+def findHandler : List HandlerSpec → Nat → Option HandlerSpec
+  | [], _ => none
+  | hd :: rest, faultPc =>
+      if decide (hd.start ≤ faultPc ∧ faultPc < hd.endPc) then
+        some hd
+      else
+        findHandler rest faultPc
+
+/-- Multi-frame exception unwinding across `frames`:
+If `fnIdx` has a matching handler `hd` for `faultPc`, truncates operand stack to `hd.stackDepth`,
+pushes the caught exception (`top = base + f.slots + 2 + hd.stackDepth + 1`), and jumps to
+`hd.target`. Otherwise pops the caller frame `(callerFn, returnPc, callerBase, prevReserved)`
+(refunding stack reservation to `prevReserved`) and continues unwinding at `returnPc - 1`.
+If no frames remain (`[]`), halts cleanly (`MachOut.ended`). -/
+def unwindFrames (p : ProgramSpec) (depthLimit : Nat) :
+    List SavedFrame → Nat → Nat → Nat → Nat → Nat → MachOut
+  | [], fnIdx, faultPc, base, reserved, depth =>
+      match p.functions[fnIdx]? with
+      | none => .ended
+      | some f =>
+          match findHandler f.handlers faultPc with
+          | some hd =>
+              .cont {
+                fnIdx := fnIdx
+                pc := hd.target
+                base := base
+                top := base + f.slots + 2 + hd.stackDepth + 1
+                reserved := reserved
+                depth := depth
+                depthLimit := depthLimit
+                frames := []
+              }
+          | none => .ended
+  | sf :: rest, fnIdx, faultPc, base, reserved, depth =>
+      match p.functions[fnIdx]? with
+      | none => .ended
+      | some f =>
+          match findHandler f.handlers faultPc with
+          | some hd =>
+              .cont {
+                fnIdx := fnIdx
+                pc := hd.target
+                base := base
+                top := base + f.slots + 2 + hd.stackDepth + 1
+                reserved := reserved
+                depth := depth
+                depthLimit := depthLimit
+                frames := sf :: rest
+              }
+          | none =>
+              if sf.returnPc < 1 then
+                .ended
+              else
+                unwindFrames p depthLimit rest
+                  sf.callerFn (sf.returnPc - 1) sf.callerBase sf.prevReserved (depth - 1)
+
+/-- Exact stack-pointer transition of `Machine::execute`, `enter`, `leave`, and exception unwinding
+across all 41 bytecode instructions (`crates/tts-engine/src/engine/interp.rs`). -/
 def stepMach (p : ProgramSpec) (env : StepEnv) (m : MachState) : MachOut :=
   match p.functions[m.fnIdx]? with
   | none => .ended
@@ -316,9 +413,19 @@ def stepMach (p : ProgramSpec) (env : StepEnv) (m : MachState) : MachOut :=
       | none => .ended
       | some op =>
           if !env.heapOk then
+            -- Non-catchable faults (`End::Memory`, `End::Stack`, `End::Unsupported`, fuel)
+            -- bypass all handlers and halt/pause immediately.
             .ended
+          else if env.runtimeErr then
+            -- Catchable runtime `End::Error` unwinds through static handler tables!
+            unwindFrames p m.depthLimit m.frames m.fnIdx m.pc m.base m.reserved m.depth
           else
             match op with
+            | .throw =>
+                if m.top < 1 then
+                  .ended
+                else
+                  unwindFrames p m.depthLimit m.frames m.fnIdx m.pc m.base m.reserved m.depth
             | .return_ =>
                 -- `leave`: pops 1 return value; if top-level frame, returns to host,
                 -- else restores caller frame and pushes 1 return value at `callerTop'`.
@@ -396,14 +503,18 @@ def stepMach (p : ProgramSpec) (env : StepEnv) (m : MachState) : MachOut :=
                 else
                   .cont { m with pc := m.pc + 1, top := m.top - pops + pushes }
 
-/-- Inductive call-chain invariant linking every suspended caller activation record to
-the current frame's `calleeBase` and `curReserved`. -/
+/-- Inductive call-chain invariant linking every suspended caller activation record
+(both at the `Call` site `returnPc - 1` for exception unwinding and at `returnPc` for `Return`)
+to the current frame's `calleeBase` and `curReserved`. -/
 inductive ValidFrames (p : ProgramSpec) (heightsOf : Nat → Array (Option Nat)) :
     List SavedFrame → Nat → Nat → Prop where
   | nil {calleeBase curReserved} :
       ValidFrames p heightsOf [] calleeBase curReserved
-  | cons {sf rest calleeBase curReserved cf hret} :
+  | cons {sf rest calleeBase curReserved cf hcall hret} :
       p.functions[sf.callerFn]? = some cf →
+      1 ≤ sf.returnPc →
+      (heightsOf sf.callerFn)[sf.returnPc - 1]? = some (some hcall) →
+      hcall ≤ cf.frame - cf.slots - 2 →
       (heightsOf sf.callerFn)[sf.returnPc]? = some (some hret) →
       1 ≤ hret →
       hret ≤ cf.frame - cf.slots - 2 →
@@ -445,7 +556,7 @@ theorem machInv_stack_bounds {p : ProgramSpec} {heightsOf : Nat → Array (Optio
   dsimp only
   omega
 
-/-- Initial entry into `program.handle` (`Machine::start` in `interp.rs:53-65`) satisfies `MachInv`. -/
+/-- Initial entry into `program.handle` (`Machine::start` in `interp.rs`) satisfies `MachInv`. -/
 def startMach (p : ProgramSpec) (depthLimit : Nat) : Option MachState :=
   if h : p.handle < p.functions.size then
     if 1 ≤ depthLimit then
@@ -497,7 +608,116 @@ private theorem extract_hasHeight {heights : Array (Option Nat)} {maxDepth targe
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
   exact h
 
-/-- **Theorem 2A (Single-Step Preservation Across All 38 Opcodes)**:
+/-- Soundness of `findHandler`: any handler matched at `pc` satisfies `stackDepth ≤ h` and
+propagates `hd.target` with height `hd.stackDepth + 1 ≤ maxDepth`. -/
+theorem findHandler_sound {hs : List HandlerSpec} {heights : Array (Option Nat)}
+    {maxDepth pc h : Nat} {hd : HandlerSpec}
+    (hall : hs.all (checkHandlerAt heights maxDepth pc h) = true)
+    (hfind : findHandler hs pc = some hd) :
+    hd.start ≤ pc ∧ pc < hd.endPc ∧ hd.stackDepth ≤ h ∧
+    heights[hd.target]? = some (some (hd.stackDepth + 1)) ∧
+    hd.stackDepth + 1 ≤ maxDepth := by
+  induction hs with
+  | nil => cases hfind
+  | cons x xs ih =>
+      simp only [List.all_cons, Bool.and_eq_true] at hall
+      simp only [findHandler] at hfind
+      split at hfind
+      · rename_i hcov
+        injection hfind with hxeq; subst x
+        have hcov' : hd.start ≤ pc ∧ pc < hd.endPc := of_decide_eq_true hcov
+        have h1 := hall.1
+        simp only [checkHandlerAt, hcov, ite_true, Bool.and_eq_true,
+          decide_eq_true_eq, beq_iff_eq] at h1
+        exact ⟨hcov'.1, hcov'.2, h1.1, h1.2.1, h1.2.2⟩
+      · exact ih hall.2 hfind
+
+private theorem extract_handlers_ok {p : ProgramSpec} {f : FunctionSpec}
+    {heights : Array (Option Nat)} {pc h : Nat}
+    (hwt : WellTypedWith p f heights)
+    (hhLe : h ≤ f.frame - f.slots - 2)
+    (hchk : checkInstrAt p f heights pc h = true) :
+    f.handlers.all (checkHandlerAt heights (f.frame - f.slots - 2) pc h) = true := by
+  unfold checkInstrAt at hchk
+  have hparams := hwt.params_le_slots
+  have hslots := hwt.slots_plus_record_le_frame
+  have hbnds := hwt.handlers_ok
+  have hnotBad : (f.params > f.slots || f.frame < f.slots + 2 || !checkAllHandlerBounds f) = false := by
+    simp only [hbnds, Bool.not_true, Bool.or_false, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+    exact ⟨by omega, by omega⟩
+  have hnotOver : ¬ (h > f.frame - f.slots - 2) := by omega
+  simp only [hnotBad, Bool.false_eq_true, hnotOver, ite_false] at hchk
+  cases hall : f.handlers.all (checkHandlerAt heights (f.frame - f.slots - 2) pc h)
+  · simp [hall] at hchk
+  · rfl
+
+private theorem unwindFrames_aux_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Option Nat)}
+    (hprog : WellTypedProgram p heightsOf) {depthLimit : Nat}
+    (frames : List SavedFrame)
+    {fnIdx faultPc base reserved depth h : Nat} {m' : MachState}
+    (hfnLt : fnIdx < p.functions.size)
+    (hpcH : (heightsOf fnIdx)[faultPc]? = some (some h))
+    (hhLe : h ≤ p.functions[fnIdx].frame - p.functions[fnIdx].slots - 2)
+    (hresLe : base + p.functions[fnIdx].frame ≤ reserved)
+    (hdepEq : frames.length + 1 = depth)
+    (hdepLe : depth ≤ depthLimit)
+    (hframes : ValidFrames p heightsOf frames base reserved)
+    (hunw : unwindFrames p depthLimit frames fnIdx faultPc base reserved depth = .cont m') :
+    MachInv p heightsOf m' := by
+  induction frames generalizing fnIdx faultPc base reserved depth h with
+  | nil =>
+      have hfMem : p.functions[fnIdx]? = some p.functions[fnIdx] := Array.getElem?_eq_getElem hfnLt
+      have hwt := hprog.fn_typed fnIdx p.functions[fnIdx] hfMem
+      have hchk := hwt.instr_ok faultPc h hpcH
+      have hall := extract_handlers_ok hwt hhLe hchk
+      simp only [unwindFrames, hfMem] at hunw
+      cases hfind : findHandler p.functions[fnIdx].handlers faultPc with
+      | none => simp [hfind] at hunw
+      | some hd =>
+          simp only [hfind] at hunw
+          injection hunw with hm'; subst hm'
+          rcases findHandler_sound hall hfind with ⟨_, _, _, htargetH, htargetLe⟩
+          exact ⟨hfnLt, ⟨hd.stackDepth + 1, htargetH, htargetLe, by dsimp only; omega, hresLe⟩,
+            ⟨hdepEq, hdepLe⟩, ValidFrames.nil⟩
+  | cons sf rest ih =>
+      have hfMem : p.functions[fnIdx]? = some p.functions[fnIdx] := Array.getElem?_eq_getElem hfnLt
+      have hwt := hprog.fn_typed fnIdx p.functions[fnIdx] hfMem
+      have hchk := hwt.instr_ok faultPc h hpcH
+      have hall := extract_handlers_ok hwt hhLe hchk
+      simp only [unwindFrames, hfMem] at hunw
+      cases hfind : findHandler p.functions[fnIdx].handlers faultPc with
+      | some hd =>
+          simp only [hfind] at hunw
+          injection hunw with hm'; subst hm'
+          rcases findHandler_sound hall hfind with ⟨_, _, _, htargetH, htargetLe⟩
+          exact ⟨hfnLt, ⟨hd.stackDepth + 1, htargetH, htargetLe, by dsimp only; omega, hresLe⟩,
+            ⟨hdepEq, hdepLe⟩, hframes⟩
+      | none =>
+          simp only [hfind] at hunw
+          cases hframes with
+          | @cons _ _ _ _ cf hcall hret hcfMem hretPcPos hcallH hcallLe _ _ _ _ hcfRes _ hrest =>
+              have hnotLt1 : ¬ (sf.returnPc < 1) := by omega
+              simp only [hnotLt1, ite_false] at hunw
+              have hcallerLt : sf.callerFn < p.functions.size :=
+                (Array.getElem?_eq_some_iff.mp hcfMem).1
+              have hcfEq : p.functions[sf.callerFn] = cf :=
+                Option.some.inj ((Array.getElem?_eq_getElem hcallerLt).symm.trans hcfMem)
+              exact @ih sf.callerFn (sf.returnPc - 1) sf.callerBase sf.prevReserved (depth - 1) hcall
+                hcallerLt hcallH (by rw [hcfEq]; exact hcallLe) (by rw [hcfEq]; exact hcfRes)
+                (by simp at hdepEq; omega) (by omega) hrest hunw
+
+/-- **Theorem 2A.1 (Exception-Unwinding Invariant Preservation)**:
+Whenever `unwindFrames` catches a thrown or runtime exception across zero or more call frames,
+the resulting catch-entry `MachState` satisfies `MachInv`! -/
+theorem unwindFrames_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Option Nat)}
+    (hprog : WellTypedProgram p heightsOf) {m m' : MachState}
+    (hinv : MachInv p heightsOf m)
+    (hunw : unwindFrames p m.depthLimit m.frames m.fnIdx m.pc m.base m.reserved m.depth = .cont m') :
+    MachInv p heightsOf m' := by
+  rcases hinv with ⟨hfnLt, ⟨h, hpcH, hhLe, _, hresLe⟩, ⟨hdepEq, hdepLe⟩, hframes⟩
+  exact unwindFrames_aux_preserves_inv hprog m.frames hfnLt hpcH hhLe hresLe hdepEq hdepLe hframes hunw
+
+/-- **Theorem 2A (Single-Step Preservation Across All 41 Opcodes & Exception Unwinding)**:
 Every non-terminating bytecode transition `stepMach p env m = .cont m'` preserves `MachInv`! -/
 theorem stepMach_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Option Nat)}
     (hprog : WellTypedProgram p heightsOf) {env : StepEnv} {m m' : MachState}
@@ -505,6 +725,9 @@ theorem stepMach_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Opt
     (hstep : stepMach p env m = .cont m') :
     MachInv p heightsOf m' := by
   rcases m with ⟨fnIdx, pc, base, top, reserved, depth, depthLimit, frames⟩
+  have hinvOrig : MachInv p heightsOf
+      { fnIdx := fnIdx, pc := pc, base := base, top := top, reserved := reserved,
+        depth := depth, depthLimit := depthLimit, frames := frames } := hinv
   rcases hinv with ⟨hfnLt, ⟨h, hpcH, hhLe, htopEq, hresLe⟩, ⟨hdepEq, hdepLe⟩, hframes⟩
   dsimp only at hfnLt hpcH hhLe htopEq hresLe hdepEq hdepLe hframes
   have hfMem : p.functions[fnIdx]? = some p.functions[fnIdx] := Array.getElem?_eq_getElem hfnLt
@@ -513,17 +736,23 @@ theorem stepMach_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Opt
   have hpcLt : pc < p.functions[fnIdx].code.size := by rw [← hwt.size_eq]; exact hpcLtH
   have hopMem : p.functions[fnIdx].code[pc]? = some p.functions[fnIdx].code[pc] := Array.getElem?_eq_getElem hpcLt
   have hchk := hwt.instr_ok pc h hpcH
+  have hall := extract_handlers_ok hwt hhLe hchk
   have hparamsSlots := hwt.params_le_slots
   have hslotsFrame := hwt.slots_plus_record_le_frame
+  have hbnds := hwt.handlers_ok
   unfold stepMach at hstep
   simp only [hfMem, hopMem] at hstep
   split at hstep; · cases hstep
+  split at hstep
+  · exact unwindFrames_preserves_inv hprog hinvOrig hstep
   unfold checkInstrAt at hchk
-  have hnotBad : (p.functions[fnIdx].params > p.functions[fnIdx].slots || p.functions[fnIdx].frame < p.functions[fnIdx].slots + 2) = false := by
-    simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]
+  have hnotBad : (p.functions[fnIdx].params > p.functions[fnIdx].slots ||
+      p.functions[fnIdx].frame < p.functions[fnIdx].slots + 2 ||
+      !checkAllHandlerBounds p.functions[fnIdx]) = false := by
+    simp only [hbnds, Bool.not_true, Bool.or_false, Bool.or_eq_false_iff, decide_eq_false_iff_not]
     exact ⟨by omega, by omega⟩
   have hnotOver : ¬ (h > p.functions[fnIdx].frame - p.functions[fnIdx].slots - 2) := by omega
-  simp only [hnotBad, Bool.false_eq_true, hnotOver, ite_false, hopMem] at hchk
+  simp only [hnotBad, Bool.false_eq_true, hnotOver, hall, Bool.not_true, ite_false, hopMem] at hchk
   have hseq (op : Op)
       (hchkSeq : (decide ((stackEffect p.shapes p.arity op).1 ≤ h) &&
         (((heightsOf fnIdx)[pc + 1]? == some (some (h - (stackEffect p.shapes p.arity op).1 + (stackEffect p.shapes p.arity op).2))) &&
@@ -541,11 +770,14 @@ theorem stepMach_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Opt
       hnextH, hnextLe, ?_, hresLe⟩, ⟨hdepEq, hdepLe⟩, hframes⟩
     dsimp only; omega
   cases hopEq : p.functions[fnIdx].code[pc] <;> simp only [hopEq, indexOk] at hstep hchk
+  case throw =>
+    split at hstep; · cases hstep
+    exact unwindFrames_preserves_inv hprog hinvOrig hstep
   case return_ =>
     split at hstep; · cases hstep
     cases hframes with
     | nil => simp at hstep
-    | @cons sf rest _ _ cf hret hcfMem hretH hretPos hretLe hbaseEq hcfRes hprevLe hrest =>
+    | @cons sf rest _ _ cf hcall hret hcfMem hretPcPos hcallH hcallLe hretH hretPos hretLe hbaseEq hcfRes hprevLe hrest =>
         injection hstep with hm'
         subst hm'
         have hcallerLt : sf.callerFn < p.functions.size := (Array.getElem?_eq_some_iff.mp hcfMem).1
@@ -580,7 +812,9 @@ theorem stepMach_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Opt
     refine ⟨hcalleeLt, ⟨0, hcfWt.entry_zero, Nat.zero_le _, rfl, ?_⟩,
       ⟨by simp; omega, by dsimp only; omega⟩, ?_⟩
     · dsimp only; exact Nat.le_max_right _ _
-    · exact ValidFrames.cons hfMem hretH (by omega) hretLe (by dsimp only; omega) hresLe (Nat.le_max_left _ _) hframes
+    · exact ValidFrames.cons hfMem (by dsimp only; omega)
+        (by dsimp only; simpa [Nat.add_sub_cancel] using hpcH) hhLe
+        hretH (by omega) hretLe (by dsimp only; omega) hresLe (Nat.le_max_left _ _) hframes
   case jump to =>
     simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hchk
     rcases extract_hasHeight hchk with ⟨htoH, htoLe⟩
@@ -621,7 +855,8 @@ theorem stepMach_preserves_inv {p : ProgramSpec} {heightsOf : Nat → Array (Opt
     try (simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hchk)
     exact hseq _ hchk hstep
 
-/-- Multi-step execution trace over an arbitrary sequence of runtime `StepEnv` Nondeterminism. -/
+/-- Multi-step execution trace over an arbitrary sequence of runtime `StepEnv` nondeterminism
+(including branches, nested calls, `Op.throw`, and catchable runtime errors). -/
 def runMachTrace (p : ProgramSpec) : List StepEnv → MachState → Option MachState
   | [], m => some m
   | env :: rest, m =>
@@ -629,11 +864,11 @@ def runMachTrace (p : ProgramSpec) : List StepEnv → MachState → Option MachS
       | .cont m' => runMachTrace p rest m'
       | _ => none
 
-/-- **Theorem 2B (Global Multi-Step Operand-Stack Height Safety)**:
+/-- **Theorem 2B (Global Multi-Step Operand-Stack & Exception-Unwinding Safety)**:
 Starting from `startMach` on any well-typed `ProgramSpec`, after **any** sequence of executed
-instructions `trace` (across arbitrarily nested calls, returns, loops, and short-circuit branches),
-`top ≤ base + function.frame` and `base + function.slots + 2 ≤ top` and `base + function.frame ≤ reserved`
-hold unconditionally! -/
+instructions `trace` (across arbitrarily nested calls, returns, `Op.throw` and catchable runtime
+exception unwinds, loops, and short-circuit branches), `top ≤ base + function.frame` and
+`base + function.slots + 2 ≤ top` and `base + function.frame ≤ reserved` hold unconditionally! -/
 theorem runMachTrace_stack_safe {p : ProgramSpec} {heightsOf : Nat → Array (Option Nat)}
     (hprog : WellTypedProgram p heightsOf)
     {depthLimit : Nat} {m₀ mf : MachState}

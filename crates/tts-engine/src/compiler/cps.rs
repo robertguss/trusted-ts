@@ -62,6 +62,7 @@ pub(super) fn emit_invariant_wrapper(
         frame: em.most_slots + 2 + em.most_depth,
         file: file_id,
         spans: em.spans,
+        handlers: Vec::new(),
     }
 }
 
@@ -748,6 +749,7 @@ pub(super) fn compile_async_handle<'a>(
             frame: slots + 2 + em.most_depth,
             file: em.context.file_id,
             spans: em.spans,
+            handlers: Vec::new(),
         });
     };
 
@@ -800,5 +802,6 @@ pub(super) fn compile_async_handle<'a>(
         frame: em.most_slots + 2 + em.most_depth,
         file: em.context.file_id,
         spans: em.spans,
+        handlers: Vec::new(),
     })
 }

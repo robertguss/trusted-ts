@@ -484,6 +484,10 @@ impl Machine {
                         return Ok(Some(result));
                     }
                 }
+                Op::Throw => {
+                    let _ = self.pop();
+                    return Err(End::Error);
+                }
                 Op::Jump(to) => self.pc = to,
                 Op::JumpIfNot(to) => {
                     let test = self.pop();

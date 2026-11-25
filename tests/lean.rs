@@ -5,7 +5,7 @@ use std::path::Path;
 
 use common::Session;
 use tts::compiler::{compile, compile_file};
-use tts_kernel::bytecode::{Builtin, Function, Op, Program, stack_effect};
+use tts_kernel::bytecode::{Builtin, Function, Handler, Op, Program, stack_effect};
 use tts_kernel::message::{Field, Literal, Member, MessageType, Object, TagKey, Type};
 use tts_kernel::names::Names;
 
@@ -172,6 +172,7 @@ fn stack_effect_table_matches_lean_specification_across_all_41_ops() {
         (Op::Call(0), (2, 1)),
         (Op::Call(2), (4, 1)),
         (Op::Return, (1, 0)),
+        (Op::Throw, (1, 0)),
         (Op::Jump(0), (0, 0)),
         (Op::JumpIfNot(0), (1, 0)),
         (Op::And(0), (1, 0)),
@@ -210,6 +211,7 @@ fn stack_verifier_rejects_malformed_bytecode_frames_and_jumps() {
         frame,
         file: 0,
         spans: Vec::new(),
+        handlers: Vec::new(),
     };
 
     let make_prog = |f: Function| Program {
@@ -293,6 +295,20 @@ fn stack_verifier_rejects_malformed_bytecode_frames_and_jumps() {
         ))
         .verify_stack_safety()
     );
+
+    // Valid static exception handler + Op::Throw vs malformed handler bounds/depths
+    let mut try_fn = base_fn(vec![Op::True, Op::Throw, Op::Return], 0, 0, 3);
+    try_fn.handlers.push(Handler {
+        start: 0,
+        end: 2,
+        target: 2,
+        stack_depth: 0,
+    });
+    assert!(make_prog(try_fn.clone()).verify_stack_safety());
+
+    let mut bad_handler = try_fn;
+    bad_handler.handlers[0].stack_depth = 1;
+    assert!(!make_prog(bad_handler).verify_stack_safety());
 }
 
 #[test]
@@ -584,6 +600,7 @@ export function handle(state: { count: number; history: number[] }, msg: Expr) {
     assert!(verify_lean.contains("theorem cps_frame_isolation_sound"));
     assert!(!verify_lean.contains("sorry"));
     let audit_lean = fs::read_to_string("lean/AxiomAudit.lean").unwrap();
+    assert!(audit_lean.contains("#print axioms TtsProofs.StackSafety.unwindFrames_preserves_inv"));
     assert!(audit_lean.contains("#print axioms TtsProofs.Verify.hoare_loop_sound"));
     assert!(audit_lean.contains("#print axioms TtsProofs.Verify.cps_frame_isolation_sound"));
 }

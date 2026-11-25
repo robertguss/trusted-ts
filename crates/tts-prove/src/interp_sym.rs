@@ -275,48 +275,35 @@ pub(super) fn run_states(
         state.frames[f_idx].pc += 1;
 
         match op {
-            Op::Number(at) => {
-                let lit = smt_real_literal(ctx.program.numbers[at as usize]);
-                state.frames[f_idx].stack.push(SymVal::Num(lit));
-                worklist.push(state);
-            }
-            Op::Text(at) => {
-                let lit = smt_string_literal(&ctx.program.texts[at as usize]);
-                state.frames[f_idx].stack.push(SymVal::Str(lit));
-                worklist.push(state);
-            }
-            Op::Undefined => {
-                state.frames[f_idx].stack.push(SymVal::Undefined);
-                worklist.push(state);
-            }
-            Op::Null => {
-                state.frames[f_idx].stack.push(SymVal::Null);
-                worklist.push(state);
-            }
-            Op::True => {
-                state.frames[f_idx]
-                    .stack
-                    .push(SymVal::Bool("true".to_string()));
-                worklist.push(state);
-            }
-            Op::False => {
-                state.frames[f_idx]
-                    .stack
-                    .push(SymVal::Bool("false".to_string()));
-                worklist.push(state);
-            }
-            Op::Load(slot) => {
-                let v = state.frames[f_idx].slots[slot as usize].clone();
+            Op::Number(_)
+            | Op::Text(_)
+            | Op::Undefined
+            | Op::Null
+            | Op::True
+            | Op::False
+            | Op::Load(_) => {
+                let v = match op {
+                    Op::Number(at) => {
+                        SymVal::Num(smt_real_literal(ctx.program.numbers[at as usize]))
+                    }
+                    Op::Text(at) => {
+                        SymVal::Str(smt_string_literal(&ctx.program.texts[at as usize]))
+                    }
+                    Op::Undefined => SymVal::Undefined,
+                    Op::Null => SymVal::Null,
+                    Op::True => SymVal::Bool("true".to_string()),
+                    Op::False => SymVal::Bool("false".to_string()),
+                    Op::Load(slot) => state.frames[f_idx].slots[slot as usize].clone(),
+                    _ => unreachable!(),
+                };
                 state.frames[f_idx].stack.push(v);
                 worklist.push(state);
             }
-            Op::Store(slot) => {
+            Op::Store(_) | Op::Pop => {
                 let v = state.frames[f_idx].stack.pop().unwrap();
-                state.frames[f_idx].slots[slot as usize] = v;
-                worklist.push(state);
-            }
-            Op::Pop => {
-                state.frames[f_idx].stack.pop();
+                if let Op::Store(slot) = op {
+                    state.frames[f_idx].slots[slot as usize] = v;
+                }
                 worklist.push(state);
             }
             Op::Object(shape) => {
@@ -552,23 +539,29 @@ pub(super) fn run_states(
                 let mut popped = state.frames.pop().unwrap();
                 let ret = popped.stack.pop().unwrap();
                 maybe_resume_await(ctx, &state, &popped, cur_fn, cur_pc, is_dry, &mut worklist);
-                if let RunMode::LoopBody { target_depth, .. } = mode
-                    && state.frames.len() < target_depth
-                {
-                    if let Some(caller) = state.frames.last_mut() {
-                        caller.stack.push(ret);
+                let caller_exit = matches!(
+                    mode,
+                    RunMode::LoopBody { target_depth, .. } if state.frames.len() < target_depth
+                );
+                if let Some(caller) = state.frames.last_mut() {
+                    caller.stack.push(ret);
+                    if caller_exit {
                         caller_returns.push(state);
                     } else {
-                        paths_checked += 1;
-                        returns.push((state.conds, state.heap, ret));
+                        worklist.push(state);
                     }
-                } else if let Some(caller) = state.frames.last_mut() {
-                    caller.stack.push(ret);
-                    worklist.push(state);
                 } else {
                     paths_checked += 1;
                     returns.push((state.conds, state.heap, ret));
                 }
+            }
+            Op::Throw => {
+                let _ = state.frames[f_idx].stack.pop();
+                faults.push(FaultPath {
+                    conds: state.conds,
+                    reason: End::Error,
+                    location: format_loc(ctx.program, cur_fn, cur_pc),
+                });
             }
             Op::Jump(to) => {
                 if to <= cur_pc {
@@ -612,31 +605,21 @@ pub(super) fn run_states(
                     &mut unwinds,
                 );
             }
-            Op::Not => {
+            Op::Not | Op::Neg => {
                 let val = state.frames[f_idx].stack.pop().unwrap();
                 for (cs, leaf) in flatten_choices(&val) {
                     let mut st = state.clone();
                     if !push_conds(&mut st.conds, &cs) {
                         continue;
                     }
-                    st.frames[f_idx]
-                        .stack
-                        .push(SymVal::Bool(smt_not(&sym_truthy(&leaf))));
-                    worklist.push(st);
-                }
-            }
-            Op::Neg => {
-                let val = state.frames[f_idx].stack.pop().unwrap();
-                for (cs, leaf) in flatten_choices(&val) {
-                    let mut st = state.clone();
-                    if !push_conds(&mut st.conds, &cs) {
-                        continue;
-                    }
-                    if let SymVal::Num(n) = leaf {
-                        let expr = match parse_const_finite(&n) {
-                            Some(f) => smt_real_literal(-f),
-                            None => format!("(num-neg {n})"),
-                        };
+                    if op == Op::Not {
+                        st.frames[f_idx]
+                            .stack
+                            .push(SymVal::Bool(smt_not(&sym_truthy(&leaf))));
+                        worklist.push(st);
+                    } else if let SymVal::Num(n) = leaf {
+                        let expr = parse_const_finite(&n)
+                            .map_or_else(|| format!("(num-neg {n})"), |f| smt_real_literal(-f));
                         st.frames[f_idx].stack.push(SymVal::Num(expr));
                         worklist.push(st);
                     } else {
@@ -888,16 +871,14 @@ fn step_binary(
                             (Op::Le, Some(fx), Some(fy), _) => (fx <= fy).to_string(),
                             (Op::Gt, Some(fx), Some(fy), _) => (fx > fy).to_string(),
                             (Op::Ge, Some(fx), Some(fy), _) => (fx >= fy).to_string(),
-                            (Op::Lt, Some(fx), None, Some(my)) if fx >= my as f64 => {
+                            (Op::Lt | Op::Le, Some(fx), None, Some(my))
+                                if fx > my as f64 || (op == Op::Lt && fx >= my as f64) =>
+                            {
                                 "false".to_string()
                             }
-                            (Op::Le, Some(fx), None, Some(my)) if fx > my as f64 => {
-                                "false".to_string()
-                            }
-                            (Op::Ge, Some(fx), None, Some(my)) if fx >= my as f64 => {
-                                "true".to_string()
-                            }
-                            (Op::Gt, Some(fx), None, Some(my)) if fx > my as f64 => {
+                            (Op::Ge | Op::Gt, Some(fx), None, Some(my))
+                                if fx > my as f64 || (op == Op::Ge && fx >= my as f64) =>
+                            {
                                 "true".to_string()
                             }
                             (Op::Lt, _, _, _) => format!("(num-lt {x} {y})"),
