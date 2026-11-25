@@ -1,5 +1,6 @@
 //! Extended ECMA-262 string, object, number-parsing, and JSON builtins (`contract.md` §3.3, §3.6).
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use super::builtins::{check_str_capacity, is_ecma_ws};
@@ -8,7 +9,7 @@ use super::number::units_of;
 use tts_kernel::End;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::{Names, key_index};
-use tts_kernel::object::{object_words, write_object};
+use tts_kernel::object::{array_words, object_words, write_object};
 use tts_kernel::region::Region;
 use tts_kernel::value::{Tag, Value};
 
@@ -549,6 +550,155 @@ impl Machine {
                     self.region.set_item(out, i, v);
                 }
                 Ok(out)
+            }
+            _ => Err(self.unsupported(program, 10)),
+        }
+    }
+
+    pub(super) fn builtin_arr_flat(
+        &mut self,
+        program: &Program,
+        recv: Value,
+        depth_arg: Option<Value>,
+        fuel: &mut i64,
+    ) -> Result<Value, End> {
+        if recv.tag() != Tag::Arr {
+            return Err(End::Error);
+        }
+        let max_depth: u64 = match depth_arg.filter(|&v| v != Value::UNDEFINED) {
+            None => 1,
+            Some(v) => {
+                let Some(n) = v.as_number() else {
+                    return Err(self.unsupported(program, 9));
+                };
+                if n.is_nan() || n <= 0.0 {
+                    0
+                } else if n == f64::INFINITY || n.trunc() >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    n.trunc() as u64
+                }
+            }
+        };
+        let root_len = self.region.array_len(recv);
+        if max_depth == 0 {
+            *fuel -= root_len as i64;
+            let out = self.region.new_array(&mut self.meter, root_len)?;
+            for i in 0..root_len {
+                let item = self.region.item(recv, i);
+                self.region.set_item(out, i, item);
+            }
+            return Ok(out);
+        }
+        let max_alloc = self.meter.largest();
+        let depth_lim = self.depth_limit.max(1) as usize;
+        let mut items: Vec<Value> = Vec::new();
+        let mut stack: Vec<(Value, usize, usize, u64)> = vec![(recv, 0, root_len, max_depth)];
+        while let Some((arr, idx, len, rem)) = stack.last_mut() {
+            if *idx >= *len {
+                stack.pop();
+                continue;
+            }
+            *fuel -= 1;
+            let cur_arr = *arr;
+            let cur_idx = *idx;
+            let cur_rem = *rem;
+            *idx += 1;
+            let el = self.region.item(cur_arr, cur_idx);
+            if cur_rem > 0 && el.tag() == Tag::Arr {
+                if stack.len() >= depth_lim {
+                    return Err(End::Stack);
+                }
+                let child_len = self.region.array_len(el);
+                stack.push((el, 0, child_len, cur_rem - 1));
+            } else {
+                let next_len = items.len() + 1;
+                if next_len > u32::MAX as usize
+                    || array_words(next_len).saturating_mul(8) > max_alloc
+                {
+                    return Err(End::Memory);
+                }
+                items.push(el);
+            }
+        }
+        *fuel -= items.len() as i64;
+        let out = self.region.new_array(&mut self.meter, items.len())?;
+        for (i, item) in items.into_iter().enumerate() {
+            self.region.set_item(out, i, item);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn builtin_obj_from_entries(
+        &mut self,
+        program: &Program,
+        names: &Names,
+        entries_val: Value,
+        fuel: &mut i64,
+    ) -> Result<Value, End> {
+        match entries_val.tag() {
+            Tag::Null | Tag::Undefined => Err(End::Error),
+            Tag::Arr => {
+                struct FromEntry {
+                    key: u64,
+                    idx: Option<u32>,
+                    pos: usize,
+                    val: Value,
+                }
+                let len = self.region.array_len(entries_val);
+                let mut seen: HashMap<Vec<u16>, usize> = HashMap::new();
+                let mut merged: Vec<FromEntry> = Vec::new();
+                for i in 0..len {
+                    *fuel -= 1;
+                    let pair = self.region.item(entries_val, i);
+                    if pair.tag() != Tag::Arr {
+                        return Err(self.unsupported(program, 10));
+                    }
+                    let plen = self.region.array_len(pair);
+                    if plen == 0 {
+                        return Err(self.unsupported(program, 10));
+                    }
+                    let k_val = self.region.item(pair, 0);
+                    if k_val.tag() != Tag::Str {
+                        return Err(self.unsupported(program, 10));
+                    }
+                    let v_val = if plen >= 2 {
+                        self.region.item(pair, 1)
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let units = self.region.units(k_val).to_vec();
+                    *fuel -= units.len() as i64 / 16;
+                    if let Some(&slot) = seen.get(&units) {
+                        merged[slot].val = v_val;
+                    } else {
+                        let (key, idx) = match names.find(&units) {
+                            Some(id) => (u64::from(id), names.index(id)),
+                            None => (k_val.bits(), key_index(&units)),
+                        };
+                        let pos = merged.len();
+                        seen.insert(units, pos);
+                        merged.push(FromEntry {
+                            key,
+                            idx,
+                            pos,
+                            val: v_val,
+                        });
+                    }
+                }
+                merged.sort_unstable_by_key(|it| match it.idx {
+                    Some(i) => (0usize, i as usize),
+                    None => (1usize, it.pos),
+                });
+                let n = merged.len();
+                *fuel -= n as i64;
+                let at = self.region.alloc(&mut self.meter, object_words(n))?;
+                write_object(self.region.words_mut(at, 2), n);
+                for (i, it) in merged.into_iter().enumerate() {
+                    self.region.set(at + 2 + 2 * i, it.key);
+                    self.region.set(at + 3 + 2 * i, it.val.bits());
+                }
+                Ok(Value::reference(Tag::Obj, at))
             }
             _ => Err(self.unsupported(program, 10)),
         }

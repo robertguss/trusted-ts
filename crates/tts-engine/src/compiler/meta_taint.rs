@@ -675,6 +675,15 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                             };
                             return ValSummary::from_taint(tv);
                         }
+                        "Object" if method == "fromEntries" => {
+                            let entries_tv = arg_svs
+                                .first()
+                                .map_or_else(TaintVal::default, |a| a.taint.clone());
+                            let pair_tv = entries_tv.get_elem();
+                            let mut tv = TaintVal::from_labels(entries_tv.all_labels());
+                            tv.elem = Some(Box::new(pair_tv.get_field("1")));
+                            return ValSummary::from_taint(tv);
+                        }
                         _ => {}
                     }
                 }
@@ -704,8 +713,24 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 let out_tv = match method {
                     "has" | "delete" | "startsWith" | "endsWith" | "indexOf" | "lastIndexOf"
                     | "includes" => TaintVal::default(),
-                    "pop" | "get" => recv_tv.get_elem(),
+                    "pop" | "get" | "at" => recv_tv.get_elem(),
                     "slice" => recv_tv,
+                    "toReversed" => {
+                        let elem = recv_tv.get_elem();
+                        let mut tv = TaintVal::from_labels(recv_tv.direct);
+                        tv.elem = Some(Box::new(elem));
+                        tv
+                    }
+                    "flat" => {
+                        let mut elem = recv_tv.get_elem();
+                        for _ in 0..4 {
+                            let inner = elem.get_elem();
+                            elem.join(&inner);
+                        }
+                        let mut tv = TaintVal::from_labels(recv_tv.direct);
+                        tv.elem = Some(Box::new(elem));
+                        tv
+                    }
                     "concat" => {
                         let mut elem = recv_tv.get_elem();
                         if let Some(a0) = arg_svs.first() {
@@ -719,9 +744,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                         elem: Some(Box::new(TaintVal::from_labels(recv_tv.all_labels()))),
                         ..Default::default()
                     },
-                    "charCodeAt" | "trim" | "trimStart" | "trimEnd" | "toLowerCase"
-                    | "toUpperCase" | "repeat" | "replace" | "replaceAll" | "padStart"
-                    | "padEnd" | "join" => {
+                    "charAt" | "charCodeAt" | "substring" | "trim" | "trimStart" | "trimEnd"
+                    | "toLowerCase" | "toUpperCase" | "repeat" | "replace" | "replaceAll"
+                    | "padStart" | "padEnd" | "join" => {
                         let mut all = recv_tv.all_labels();
                         for a in &arg_svs {
                             all.extend(a.taint.all_labels());
@@ -1164,34 +1189,9 @@ fn extract_peer_target_prop<'a>(expr: &'a Expression<'a>, key_name: &str) -> Opt
             if let ObjectPropertyKind::ObjectProperty(p) = prop
                 && let PropertyKey::StaticIdentifier(k) = &p.key
                 && k.name == key_name
+                && let Some(target) = extract_direct_peer_target(&p.value)
             {
-                match &p.value {
-                    Expression::StringLiteral(s) => return s.value.as_str().map(str::to_string),
-                    Expression::TemplateLiteral(tpl) => {
-                        if let Some(first) = tpl
-                            .quasis
-                            .first()
-                            .and_then(|q| q.value.cooked.as_ref())
-                            .and_then(|s| s.as_str())
-                            && let Some((pool, _)) = first.split_once(':')
-                            && !pool.is_empty()
-                        {
-                            return Some(format!("{pool}:*"));
-                        }
-                    }
-                    Expression::BinaryExpression(bin)
-                        if bin.operator == BinaryOperator::Addition =>
-                    {
-                        if let Expression::StringLiteral(s) = &bin.left
-                            && let Some(text) = s.value.as_str()
-                            && let Some((pool, _)) = text.split_once(':')
-                            && !pool.is_empty()
-                        {
-                            return Some(format!("{pool}:*"));
-                        }
-                    }
-                    _ => {}
-                }
+                return Some(target);
             }
         }
     }

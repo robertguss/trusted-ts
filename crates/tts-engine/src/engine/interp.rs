@@ -25,7 +25,7 @@ pub struct Machine {
     literals: HashMap<u32, Value>,
     pub(super) typeof_strs: [Option<Value>; 5],
     pub(super) json_depth: usize,
-    depth_limit: u32,
+    pub(super) depth_limit: u32,
     pub(super) function: u32,
     pc: u32,
     last_loc: Option<(u32, u32)>,

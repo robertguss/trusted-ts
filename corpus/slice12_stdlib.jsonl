@@ -1,0 +1,7 @@
+{"id":1,"op":"spawn","kind":"slice12_stdlib","name":"s1"}
+{"id":2,"op":"send","to":"s1","msg":{"pairs":[["zeta","first"],["2","two"],["10","ten"],["0","zero"],["01","leading"],["-1","neg"],["4294967294","max_idx"],["4294967295","not_idx"],["__proto__",true],["constructor","ctor_own"],["zeta","last"],["2","two_new"]],"nums":[10,20,30,40],"nested":[1,[2,[3,4]],[],[[5],6]],"text":"abcdef","bag":{"alpha":7,"beta":"hello","extra":true},"optArr":[100,200,300],"optNested":[[8,[9]],10],"optStr":"xyz"}}
+{"id":3,"op":"send","to":"s1","msg":{"pairs":[],"nums":[],"nested":[],"text":"","bag":{"alpha":0,"beta":""},"optArr":null,"optNested":null,"optStr":null}}
+{"id":4,"op":"send","to":"s1","msg":{"pairs":[["only",null],["alpha",false],["beta",0],["only","override"]],"nums":[99],"nested":[[[42]]],"text":"\ud83d\ude00ab","bag":{"alpha":-3,"beta":"utf16"}}}
+{"id":5,"op":"send","to":"s1","msg":{"pairs":[["k1",1.5],["k2","v2"]],"nums":[-5,0,5],"nested":[0,[1],[2,[3]]],"text":"hi","bag":{"alpha":-1,"beta":"ok"},"optArr":[],"optNested":[],"optStr":""}}
+{"id":6,"op":"snapshot","name":"s1"}
+{"id":7,"op":"stop","name":"s1"}

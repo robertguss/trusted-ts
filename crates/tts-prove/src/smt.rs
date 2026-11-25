@@ -254,6 +254,15 @@ pub fn run_z3_query(
     declarations_and_asserts: &str,
     model_vars: &[String],
 ) -> Result<CheckResult, String> {
+    run_z3_oneshot(z3_bin, timeout_ms, declarations_and_asserts, model_vars)
+}
+
+pub(super) fn run_z3_oneshot(
+    z3_bin: &Path,
+    timeout_ms: u64,
+    declarations_and_asserts: &str,
+    model_vars: &[String],
+) -> Result<CheckResult, String> {
     let timeout_arg = format!("-T:{}", timeout_ms.div_ceil(1000).max(1));
     let mut script =
         String::with_capacity(SMT_PRELUDE.len() + declarations_and_asserts.len() + 256);
@@ -304,7 +313,7 @@ pub fn run_z3_query(
     }
 }
 
-pub(super) fn run_z3_batch_statuses(
+pub(super) fn run_z3_batch_oneshot(
     z3_bin: &Path,
     timeout_ms: u64,
     declarations: &str,
@@ -347,37 +356,63 @@ pub(super) fn run_z3_batch_statuses(
         .collect())
 }
 
-pub(super) fn check_disjuncts(
-    z3_bin: &Path,
+pub(super) fn ctx_query(
+    ctx: &mut super::domain::SymCtx<'_>,
     timeout_ms: u64,
-    declarations: &str,
-    model_vars: &[String],
-    exprs: &[String],
+    assertion: &str,
 ) -> Result<CheckResult, String> {
-    let active: Vec<&String> = exprs.iter().filter(|e| e.as_str() != "false").collect();
-    if active.is_empty() {
+    if assertion == "false" {
         return Ok(CheckResult::Unsat);
     }
-    if active.len() == 1 {
-        let mut q = declarations.to_string();
-        let _ = writeln!(q, "(assert {})", active[0]);
-        return run_z3_query(z3_bin, timeout_ms, &q, model_vars);
+    let mut q = ctx.decls.clone();
+    let _ = writeln!(q, "(assert {assertion})");
+    if let Some(sess) = ctx.session.as_deref_mut() {
+        return sess.query(timeout_ms, &q, &ctx.model_vars);
     }
-    let mut fast_q = declarations.to_string();
-    let _ = writeln!(fast_q, "(set-option :timeout {})", timeout_ms.min(150));
-    fast_q.push_str("\n(assert (or");
-    for e in &active {
-        fast_q.push(' ');
-        fast_q.push_str(e);
+    let z3_bin = ctx.z3_bin.ok_or_else(|| "missing z3 solver".to_string())?;
+    run_z3_oneshot(z3_bin, timeout_ms, &q, &ctx.model_vars)
+}
+
+pub(super) fn ctx_batch_statuses(
+    ctx: &mut super::domain::SymCtx<'_>,
+    timeout_ms: u64,
+    exprs: &[String],
+) -> Result<Vec<String>, String> {
+    if let Some(sess) = ctx.session.as_deref_mut() {
+        return sess.batch_statuses(timeout_ms, &ctx.decls, exprs);
     }
-    fast_q.push_str("))\n");
-    match run_z3_query(z3_bin, timeout_ms.min(1000), &fast_q, model_vars)? {
+    let z3_bin = ctx.z3_bin.ok_or_else(|| "missing z3 solver".to_string())?;
+    run_z3_batch_oneshot(z3_bin, timeout_ms, &ctx.decls, exprs)
+}
+
+pub(super) fn ctx_check_disjuncts(
+    ctx: &mut super::domain::SymCtx<'_>,
+    timeout_ms: u64,
+    exprs: &[String],
+) -> Result<CheckResult, String> {
+    let owned: Vec<String> = exprs
+        .iter()
+        .filter(|e| e.as_str() != "false")
+        .cloned()
+        .collect();
+    if owned.is_empty() {
+        return Ok(CheckResult::Unsat);
+    }
+    if owned.len() == 1 {
+        return ctx_query(ctx, timeout_ms, &owned[0]);
+    }
+    let mut fast_or = String::from("(or");
+    for e in &owned {
+        fast_or.push(' ');
+        fast_or.push_str(e);
+    }
+    fast_or.push(')');
+    match ctx_query(ctx, timeout_ms.min(150), &fast_or)? {
         CheckResult::Unsat => return Ok(CheckResult::Unsat),
         CheckResult::Sat(m) => return Ok(CheckResult::Sat(m)),
         CheckResult::Unknown(_) => {}
     }
-    let owned: Vec<String> = active.iter().map(|s| (*s).clone()).collect();
-    let statuses = run_z3_batch_statuses(z3_bin, timeout_ms, declarations, &owned)?;
+    let statuses = ctx_batch_statuses(ctx, timeout_ms, &owned)?;
     if statuses.len() == owned.len() && statuses.iter().all(|s| s == "unsat") {
         return Ok(CheckResult::Unsat);
     }
@@ -385,9 +420,7 @@ pub(super) fn check_disjuncts(
         if st == "sat"
             && let Some(e) = owned.get(i)
         {
-            let mut q = declarations.to_string();
-            let _ = writeln!(q, "(assert {e})");
-            return run_z3_query(z3_bin, timeout_ms, &q, model_vars);
+            return ctx_query(ctx, timeout_ms, e);
         }
     }
     let reason = statuses
@@ -537,7 +570,7 @@ fn eval_sexp_val(s: &Sexp) -> Option<SmtVal> {
     }
 }
 
-fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
+pub(super) fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
     let mut map = HashMap::new();
     for top in parse_sexp(raw) {
         if let Sexp::List(pairs) = top {

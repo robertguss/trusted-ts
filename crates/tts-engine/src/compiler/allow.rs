@@ -212,6 +212,7 @@ const REFUSED_PROPERTIES: &[&str] = &[
     "fontcolor",
     "fontsize",
     "forEach",
+    "fromEntries",
     "hasOwnProperty",
     "includes",
     "indexOf",

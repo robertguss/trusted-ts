@@ -238,6 +238,39 @@ impl Machine {
                 }
                 Ok(self.region.pop_array(recv))
             }
+            Builtin::At => {
+                let len = match recv.tag() {
+                    Tag::Arr => self.region.array_len(recv),
+                    Tag::Str => self.region.units(recv).len(),
+                    _ => return Err(End::Error),
+                };
+                let idx_opt = if args[0] == Value::UNDEFINED {
+                    (len > 0).then_some(0usize)
+                } else {
+                    let Some(n) = args[0].as_number() else {
+                        return Err(self.unsupported(program, 8));
+                    };
+                    if n.is_nan() || n == 0.0 {
+                        (len > 0).then_some(0usize)
+                    } else if !n.is_finite() {
+                        None
+                    } else {
+                        let t = n.trunc();
+                        if t >= 0.0 {
+                            (t < len as f64).then_some(t as usize)
+                        } else if -t <= len as f64 {
+                            Some((len as i64 + (t as i64)) as usize)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match idx_opt {
+                    None => Ok(Value::UNDEFINED),
+                    Some(k) if recv.tag() == Tag::Arr => Ok(self.region.item(recv, k)),
+                    Some(k) => self.region.slice_string(&mut self.meter, recv, k, 1),
+                }
+            }
             Builtin::Slice => match recv.tag() {
                 Tag::Str => {
                     let len = self.region.units(recv).len();
@@ -460,6 +493,47 @@ impl Machine {
                 *fuel -= needle.len() as i64 / 16;
                 Ok(Value::boolean(hay[..end_pos].ends_with(needle)))
             }
+            Builtin::StrCharAt => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                let len = self.region.units(recv).len();
+                let idx_opt = if args[0] == Value::UNDEFINED {
+                    (len > 0).then_some(0usize)
+                } else {
+                    let Some(n) = args[0].as_number() else {
+                        return Err(self.unsupported(program, 8));
+                    };
+                    if n.is_nan() || n == 0.0 {
+                        (len > 0).then_some(0usize)
+                    } else if !n.is_finite() {
+                        None
+                    } else {
+                        let t = n.trunc();
+                        (t >= 0.0 && t < len as f64).then_some(t as usize)
+                    }
+                };
+                match idx_opt {
+                    Some(k) => self.region.slice_string(&mut self.meter, recv, k, 1),
+                    None => self.region.new_string(&mut self.meter, &[]),
+                }
+            }
+            Builtin::StrSubstring => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                let len = self.region.units(recv).len();
+                let start = self.clamped_pos(program, arg(0), 0, len)?;
+                let end = self.clamped_pos(program, arg(1), len, len)?;
+                let (from, to) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                let count = to - from;
+                *fuel -= count as i64 / 8;
+                self.region.slice_string(&mut self.meter, recv, from, count)
+            }
             Builtin::CharCodeAt => {
                 if recv.tag() != Tag::Str {
                     return Err(End::Error);
@@ -584,6 +658,20 @@ impl Machine {
             ),
             Builtin::Repeat => self.builtin_repeat(program, recv, args[0], fuel),
             Builtin::ArrJoin => self.builtin_join(program, recv, arg(0), fuel),
+            Builtin::ArrFlat => self.builtin_arr_flat(program, recv, arg(0), fuel),
+            Builtin::ArrToReversed => {
+                if recv.tag() != Tag::Arr {
+                    return Err(End::Error);
+                }
+                let len = self.region.array_len(recv);
+                *fuel -= len as i64;
+                let out = self.region.new_array(&mut self.meter, len)?;
+                for i in 0..len {
+                    let item = self.region.item(recv, len - 1 - i);
+                    self.region.set_item(out, i, item);
+                }
+                Ok(out)
+            }
             Builtin::ArrConcat => {
                 if recv.tag() == Tag::Str {
                     return Err(self.unsupported(program, 9));
@@ -632,6 +720,7 @@ impl Machine {
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),
+            Builtin::ObjFromEntries => self.builtin_obj_from_entries(program, names, args[0], fuel),
             Builtin::ObjAssign => self.builtin_obj_assign(program, names, recv, args[0], fuel),
             Builtin::Typeof => {
                 let (slot, ascii): (usize, &[u8]) = match recv.tag() {
