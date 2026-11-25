@@ -265,6 +265,7 @@ pub struct HttpGrantSpec {
 pub struct ListenTlsSpec {
     pub cert: PathBuf,
     pub key: PathBuf,
+    pub client_ca: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -554,20 +555,51 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                     if l.get("to").is_none()
                         && l.get("parse").is_none()
                         && l.get("path").is_none()
-                        && l.get("allowedOrigins").is_none() =>
+                        && l.get("allowedOrigins").is_none()
+                        && l.get("rateLimit").is_none() =>
                 {
                     String::new()
                 }
                 _ => return Err("invalid listen mode or listener field".to_string()),
             };
+            if let Some(rl_val) = l.get("rateLimit") {
+                let JsonVal::Obj(entries) = rl_val else {
+                    return Err(format!("listen {name}: rateLimit must be an object"));
+                };
+                if let Some((unknown, _)) = entries
+                    .iter()
+                    .find(|(k, _)| k != "requestsPerSecond" && k != "burst")
+                {
+                    return Err(format!(
+                        "listen {name}: rateLimit has unknown key {unknown}"
+                    ));
+                }
+                let _ = rl_val
+                    .get("requestsPerSecond")
+                    .and_then(JsonVal::as_u64)
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        format!(
+                            "listen {name}: rateLimit.requestsPerSecond must be a whole number >= 1"
+                        )
+                    })?;
+                let _ = rl_val
+                    .get("burst")
+                    .and_then(JsonVal::as_u64)
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        format!("listen {name}: rateLimit.burst must be a whole number >= 1")
+                    })?;
+            }
             let tls = match l.get("tls") {
                 None => None,
                 Some(tls_val) => {
                     let JsonVal::Obj(entries) = tls_val else {
                         return Err(format!("listen {name}: tls must be an object"));
                     };
-                    if let Some((unknown, _)) =
-                        entries.iter().find(|(k, _)| k != "cert" && k != "key")
+                    if let Some((unknown, _)) = entries
+                        .iter()
+                        .find(|(k, _)| k != "cert" && k != "key" && k != "clientCa")
                     {
                         return Err(format!("listen {name}: tls has unknown key {unknown}"));
                     }
@@ -585,9 +617,22 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                         .ok_or_else(|| {
                             format!("listen {name}: tls.key must be a non-empty string")
                         })?;
+                    let client_ca = match tls_val.get("clientCa") {
+                        None => None,
+                        Some(ca_val) => {
+                            let ca =
+                                ca_val.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                                    format!(
+                                        "listen {name}: tls.clientCa must be a non-empty string"
+                                    )
+                                })?;
+                            Some(base.join(ca))
+                        }
+                    };
                     Some(ListenTlsSpec {
                         cert: base.join(cert),
                         key: base.join(key),
+                        client_ca,
                     })
                 }
             };

@@ -396,7 +396,7 @@ impl Host {
 
     fn dispatch_mcp_http(&mut self, call: InboundMcpCall) {
         self.mcp_calls_total += 1;
-        listen::log::log_mcp_call(self.log_format, &call.tool_name);
+        listen::log::log_mcp_call(self.log_format, &call.tool_name, &call.request_id);
         let Some(actor_id) = self.router.lookup_static(&call.tool_name) else {
             let body = mcp_error_json(&call.rpc_id, -32602, "Unknown tool");
             return self
@@ -452,12 +452,15 @@ impl Host {
                     .respond_admin(conn_id, status, "application/json", body.as_bytes());
             }
             AdminRoute::Metrics => {
-                let (http_reqs, http_auth_fails) = self.listen.request_counters();
+                let (http_reqs, http_auth_fails, http_rate_limited) =
+                    self.listen.request_counters();
                 let body = format!(
                     "# TYPE tts_box_http_requests_total counter\n\
                      tts_box_http_requests_total {http_reqs}\n\
                      # TYPE tts_box_http_auth_failures_total counter\n\
                      tts_box_http_auth_failures_total {http_auth_fails}\n\
+                     # TYPE tts_box_http_rate_limited_total counter\n\
+                     tts_box_http_rate_limited_total {http_rate_limited}\n\
                      # TYPE tts_box_mcp_calls_total counter\n\
                      tts_box_mcp_calls_total {mcp_calls}\n\
                      # TYPE tts_box_actors_live gauge\n\
@@ -589,22 +592,23 @@ impl Host {
                 let Some(name) = params.get("name").and_then(Json::text) else {
                     return mcp_error(rpc_id, -32602, "Invalid params");
                 };
-                listen::log::log_mcp_call(self.log_format, name);
-                if self.router.lookup_static(name).is_none() {
-                    return mcp_error(rpc_id, -32602, "Unknown tool");
-                }
-                let args_raw = params.get("arguments").map_or("{}", |args| args.raw);
                 let caller = match &mut self.mode {
-                    Mode::Mcp {
-                        calls, next_caller, ..
-                    } => {
+                    Mode::Mcp { next_caller, .. } => {
                         let id_num = *next_caller;
                         *next_caller += 1;
-                        calls.insert(id_num, rpc_id.to_string());
                         id_num
                     }
                     Mode::Line | Mode::Serve => unreachable!(),
                 };
+                let req_id = format!("req-{caller}");
+                listen::log::log_mcp_call(self.log_format, name, &req_id);
+                if self.router.lookup_static(name).is_none() {
+                    return mcp_error(rpc_id, -32602, "Unknown tool");
+                }
+                let args_raw = params.get("arguments").map_or("{}", |args| args.raw);
+                if let Mode::Mcp { calls, .. } = &mut self.mode {
+                    calls.insert(caller, rpc_id.to_string());
+                }
                 self.dispatch_caller(caller, name, args_raw);
             }
             _ => mcp_error(rpc_id, -32601, "Method not found"),

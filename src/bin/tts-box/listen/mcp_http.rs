@@ -411,7 +411,7 @@ impl super::ListenHub {
         session_id: Option<&str>,
         json_body: &str,
     ) {
-        let Some((_, want_ka, leftover)) = self.take_waiting(conn_id) else {
+        let Some((req_id, _, want_ka, leftover)) = self.take_waiting(conn_id) else {
             return;
         };
         let ka = want_ka && !self.draining;
@@ -419,8 +419,14 @@ impl super::ListenHub {
         if let Some(sid) = session_id {
             hdrs.push(("Mcp-Session-Id", sid));
         }
-        let bytes =
-            super::http_wire::build_http_response(200, &hdrs, json_body.as_bytes(), ka, false);
+        let bytes = super::http_resp::build_http_response(
+            200,
+            &req_id,
+            &hdrs,
+            json_body.as_bytes(),
+            ka,
+            false,
+        );
         self.start_response(
             conn_id,
             200,
@@ -431,11 +437,16 @@ impl super::ListenHub {
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "MCP listener dispatch threads connection, request ID, parsed request, and keep-alive state without extra heap wrapper"
+    )]
     pub(super) fn dispatch_mcp_request(
         &mut self,
         conn_id: u64,
         idx: usize,
         req: &super::http_wire::ParsedRequest,
+        req_id: &str,
         allow_ka: bool,
         leftover: Vec<u8>,
         now: std::time::Instant,
@@ -457,10 +468,11 @@ impl super::ListenHub {
                 extra,
                 body,
             } => {
-                let ka = allow_ka && !super::http_wire::status_forces_close(status);
+                let ka = allow_ka && !super::http_resp::status_forces_close(status);
                 let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                let wire = super::http_wire::build_http_response(
+                let wire = super::http_resp::build_http_response(
                     status,
+                    req_id,
                     &refs,
                     &body,
                     ka,
@@ -489,6 +501,7 @@ impl super::ListenHub {
                 };
                 Some(super::InboundEvent::McpCall(super::InboundMcpCall {
                     conn_id,
+                    request_id: req_id.to_string(),
                     rpc_id,
                     session_id,
                     tool_name,

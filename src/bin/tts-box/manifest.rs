@@ -8,13 +8,13 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use super::group;
-use super::http::{
-    HttpOrigin, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
-};
+use super::http::HttpOrigin;
 use super::json::{DEPTH, Json, Kind};
-use super::listen::auth::{InboundAuth, parse_listen_auth};
-use super::listen::tls::{LoadedTls, TlsSpec, load_server_config};
+use super::listen::auth::InboundAuth;
+use super::listen::rate_limit::RateLimitSpec;
+use super::listen::tls::LoadedTls;
 use super::lockfile::{check_boxes_supported, programs};
+use super::manifest_net::{parse_http_origins, parse_listen_entries};
 use super::path::{beside, flag, links, real, settled};
 use super::supervise::RestartPolicy;
 use tts::runtime::Config;
@@ -86,13 +86,6 @@ pub struct Pool {
     pub reply_labels: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ListenMode {
-    Http,
-    Mcp,
-    Admin,
-}
-
 pub(crate) enum ListenTarget {
     Http {
         to: usize,
@@ -111,6 +104,7 @@ pub struct Listener {
     pub(crate) target: ListenTarget,
     pub(crate) auth: Option<InboundAuth>,
     pub(crate) tls: Option<LoadedTls>,
+    pub(crate) rate_limit: Option<RateLimitSpec>,
 }
 
 pub struct Boxed {
@@ -158,7 +152,7 @@ impl Manifest {
     }
 }
 
-fn object<'j, 'a>(
+pub(super) fn object<'j, 'a>(
     json: &'j Json<'a>,
     place: &str,
     required: &[&str],
@@ -177,22 +171,22 @@ fn object<'j, 'a>(
     }
 }
 
-fn text(json: &Json, place: &str) -> Result<String, String> {
+pub(super) fn text(json: &Json, place: &str) -> Result<String, String> {
     let text = json.text().map(str::to_string);
     text.ok_or_else(|| format!("{place} must be a string"))
 }
 
-fn list<'j, 'a>(json: &'j Json<'a>, place: &str) -> Result<&'j [Json<'a>], String> {
+pub(super) fn list<'j, 'a>(json: &'j Json<'a>, place: &str) -> Result<&'j [Json<'a>], String> {
     json.items()
         .ok_or_else(|| format!("{place} must be an array"))
 }
 
-fn texts(json: &Json, place: &str) -> Result<Vec<String>, String> {
+pub(super) fn texts(json: &Json, place: &str) -> Result<Vec<String>, String> {
     let items = list(json, place)?.iter();
     items.map(|item| text(item, place)).collect()
 }
 
-fn whole(json: &Json, place: &str) -> Result<u64, String> {
+pub(super) fn whole(json: &Json, place: &str) -> Result<u64, String> {
     let count = json.whole().filter(|count| *count > 0);
     count.ok_or_else(|| format!("{place} must be a whole number above 0"))
 }
@@ -201,7 +195,10 @@ fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> 
     json.map_or(Ok(default), |json| whole(json, place))
 }
 
-fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(), String> {
+pub(super) fn unique<'n>(
+    names: impl Iterator<Item = &'n String>,
+    kind: &str,
+) -> Result<(), String> {
     let mut seen = HashSet::new();
     for name in names {
         if !seen.insert(name) {
@@ -211,7 +208,7 @@ fn unique<'n>(names: impl Iterator<Item = &'n String>, kind: &str) -> Result<(),
     Ok(())
 }
 
-fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>, String> {
+pub(super) fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>, String> {
     let Some(json) = json else {
         return Ok(Vec::new());
     };
@@ -345,90 +342,6 @@ fn granted(
     Ok(flags)
 }
 
-fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>, String> {
-    let Some(json) = json else {
-        return Ok(Vec::new());
-    };
-    let mut origins = Vec::new();
-    for item in list(json, "http")? {
-        let item = object(
-            item,
-            "an http entry",
-            &["name", "origin"],
-            &["headers", "allowPrivate", "allowLabels"],
-        )?;
-        let name = text(item.get("name").unwrap(), "an http entry's name")?;
-        let allow_private = match item.get("allowPrivate").map(|v| &v.kind) {
-            None => false,
-            Some(Kind::Bool(flag)) => *flag,
-            Some(_) => return Err("allowPrivate must be true or false".to_string()),
-        };
-        let origin_raw = text(item.get("origin").unwrap(), "origin")?;
-        let (https, host, port, host_header) = parse_origin_url(&origin_raw, allow_private)
-            .map_err(|reason| format!("http {name}: {reason}"))?;
-
-        let mut secret_headers = Vec::new();
-        let mut secret_envs = Vec::new();
-        if let Some(headers_obj) = item.get("headers") {
-            if !matches!(headers_obj.kind, Kind::Object(_)) {
-                return Err(format!("http {name}: headers must be an object"));
-            }
-            let mut seen_lower = HashSet::new();
-            for (header_name, spec) in headers_obj.entries() {
-                if !is_header_token(header_name) || is_reserved_header(header_name) {
-                    return Err(format!(
-                        "http {name}: invalid or reserved secret header {header_name}"
-                    ));
-                }
-                if !seen_lower.insert(header_name.to_ascii_lowercase()) {
-                    return Err(format!(
-                        "http {name}: duplicate secret header {header_name}"
-                    ));
-                }
-                let spec = object(spec, "a secret header", &["env"], &["prefix"])?;
-                let env_name = text(spec.get("env").unwrap(), "a secret header's env")?;
-                if env_name.is_empty() {
-                    return Err(format!("http {name}: secret header env must not be empty"));
-                }
-                let prefix = match spec.get("prefix") {
-                    Some(p) => text(p, "a secret header's prefix")?,
-                    None => String::new(),
-                };
-                if !is_header_value(&prefix) {
-                    return Err(format!(
-                        "http {name}: invalid prefix for header {header_name}"
-                    ));
-                }
-                let secret = env::var(&env_name)
-                    .ok()
-                    .filter(|val| !val.is_empty() && is_header_value(val))
-                    .ok_or_else(|| {
-                        format!("http {name}: secret environment variable {env_name} is unset, empty or invalid")
-                    })?;
-                secret_headers.push((header_name.clone(), format!("{prefix}{secret}")));
-                if !secret_envs.contains(&env_name) {
-                    secret_envs.push(env_name);
-                }
-            }
-        }
-        let allow_labels =
-            label_tags(item.get("allowLabels"), &format!("http {name} allowLabels"))?;
-        origins.push(HttpOrigin {
-            name,
-            https,
-            host,
-            port,
-            host_header,
-            allow_private,
-            secret_headers,
-            secret_envs,
-            allow_labels,
-        });
-    }
-    unique(origins.iter().map(|o| &o.name), "http entries")?;
-    Ok(origins)
-}
-
 fn parse_restart(json: Option<&Json>, box_name: &str) -> Result<Option<RestartPolicy>, String> {
     let Some(json) = json else {
         return Ok(None);
@@ -523,47 +436,6 @@ fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<St
         ));
     }
     Ok(Some(desc))
-}
-
-fn parse_listen_mode(val: Option<&Json>, name: &str) -> Result<ListenParse, String> {
-    match val {
-        None => Ok(ListenParse::Text),
-        Some(v) => match v.text() {
-            Some("text") => Ok(ListenParse::Text),
-            Some("json") => Ok(ListenParse::Json),
-            _ => Err(format!("listen {name}: parse must be \"text\" or \"json\"")),
-        },
-    }
-}
-
-fn parse_listen_tls(
-    val: Option<&Json>,
-    base: &Path,
-    name: &str,
-) -> Result<Option<LoadedTls>, String> {
-    let Some(val) = val else {
-        return Ok(None);
-    };
-    let tls_obj = object(val, &format!("listen {name} tls"), &["cert", "key"], &[])?;
-    let cert_raw = text(
-        tls_obj.get("cert").ok_or("missing tls.cert")?,
-        &format!("listen {name} tls.cert"),
-    )?;
-    let key_raw = text(
-        tls_obj.get("key").ok_or("missing tls.key")?,
-        &format!("listen {name} tls.key"),
-    )?;
-    if cert_raw.is_empty() || key_raw.is_empty() {
-        return Err(format!(
-            "listen {name}: tls.cert and tls.key must not be empty"
-        ));
-    }
-    let spec = TlsSpec {
-        cert: base.join(&cert_raw),
-        key: base.join(&key_raw),
-    };
-    let config = load_server_config(&spec, name)?;
-    Ok(Some(LoadedTls { spec, config }))
 }
 
 #[allow(dead_code)]
@@ -851,125 +723,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     }
     unique(pools.iter().map(|pool| &pool.name), "pools")?;
 
-    let mut listen = Vec::new();
-    if let Some(listen_json) = json.get("listen") {
-        for found in list(listen_json, "listen")? {
-            let found = object(
-                found,
-                "a listen entry",
-                &["name", "bind"],
-                &[
-                    "mode",
-                    "to",
-                    "parse",
-                    "path",
-                    "allowedOrigins",
-                    "auth",
-                    "tls",
-                ],
-            )?;
-            let name = text(found.get("name").unwrap(), "a listen entry's name")?;
-            if name.is_empty() {
-                return Err("a listen entry's name must not be empty".to_string());
-            }
-            let bind_raw = text(found.get("bind").unwrap(), "a listen entry's bind")?;
-            let bind: SocketAddr = bind_raw
-                .parse()
-                .map_err(|_| format!("listen {name}: invalid bind address {bind_raw:?}"))?;
-            let mode = match found.get("mode") {
-                None => ListenMode::Http,
-                Some(v) => match v.text() {
-                    Some("http") => ListenMode::Http,
-                    Some("mcp") => ListenMode::Mcp,
-                    Some("admin") => ListenMode::Admin,
-                    _ => {
-                        return Err(format!(
-                            "listen {name}: mode must be \"http\", \"mcp\" or \"admin\""
-                        ));
-                    }
-                },
-            };
-            let target = match mode {
-                ListenMode::Http => {
-                    if found.get("path").is_some() || found.get("allowedOrigins").is_some() {
-                        return Err(format!(
-                            "listen {name}: path and allowedOrigins are refused in \"http\" mode"
-                        ));
-                    }
-                    let to_val = found
-                        .get("to")
-                        .ok_or_else(|| format!("listen {name} has no to"))?;
-                    let to_name = text(to_val, "a listen entry's to")?;
-                    let to = processes
-                        .iter()
-                        .position(|p| p.name == to_name)
-                        .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
-                    let parse = parse_listen_mode(found.get("parse"), &name)?;
-                    ListenTarget::Http { to, parse }
-                }
-                ListenMode::Mcp => {
-                    if found.get("to").is_some() || found.get("parse").is_some() {
-                        return Err(format!(
-                            "listen {name}: to and parse are refused in \"mcp\" mode"
-                        ));
-                    }
-                    let path = match found.get("path") {
-                        None => "/mcp".to_string(),
-                        Some(v) => text(v, &format!("listen {name} path"))?,
-                    };
-                    if !path.starts_with('/')
-                        || path
-                            .bytes()
-                            .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
-                        || path.chars().any(char::is_whitespace)
-                    {
-                        return Err(format!("listen {name}: invalid mcp path {path:?}"));
-                    }
-                    let mut allowed_origins = Vec::new();
-                    if let Some(origins_val) = found.get("allowedOrigins") {
-                        for orig in texts(origins_val, &format!("listen {name} allowedOrigins"))? {
-                            parse_origin_url(&orig, true).map_err(|reason| {
-                                format!("listen {name} allowedOrigins: {reason}")
-                            })?;
-                            allowed_origins.push(orig);
-                        }
-                    }
-                    ListenTarget::Mcp {
-                        path,
-                        allowed_origins,
-                    }
-                }
-                ListenMode::Admin => {
-                    if found.get("to").is_some()
-                        || found.get("parse").is_some()
-                        || found.get("path").is_some()
-                        || found.get("allowedOrigins").is_some()
-                    {
-                        return Err(format!(
-                            "listen {name}: to, parse, path and allowedOrigins are refused in \"admin\" mode"
-                        ));
-                    }
-                    ListenTarget::Admin
-                }
-            };
-            let auth = parse_listen_auth(found.get("auth"), &name)?;
-            let tls = parse_listen_tls(found.get("tls"), base, &name)?;
-            if let Some(ref loaded) = tls {
-                for p in [&loaded.spec.cert, &loaded.spec.key] {
-                    links(p, &mut guarded);
-                    guarded.push(settled(p));
-                }
-            }
-            listen.push(Listener {
-                name,
-                bind,
-                target,
-                auth,
-                tls,
-            });
-        }
-    }
-    unique(listen.iter().map(|l| &l.name), "listen entries")?;
+    let listen = parse_listen_entries(json.get("listen"), base, &processes, &mut guarded)?;
 
     let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
     let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
@@ -1031,11 +785,13 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
 
 #[cfg(test)]
 mod tests {
-    use super::{ListenParse, parse_listen_mode, parse_process_description};
+    use super::super::listen::rate_limit::RateLimitSpec;
+    use super::super::manifest_net::{parse_listen_mode, parse_listen_rate_limit};
+    use super::{ListenParse, parse_process_description};
     use crate::json::{DEPTH, Json};
 
     #[test]
-    fn validates_process_description_and_listen_parse_modes() {
+    fn validates_process_description_listen_parse_and_rate_limit() {
         assert_eq!(parse_process_description(None, "p").unwrap(), None);
         let max_desc = "x".repeat(512);
         let max_raw = format!(r#""{max_desc}""#);
@@ -1072,6 +828,30 @@ mod tests {
             assert!(
                 parse_listen_mode(Some(&j), "web").is_err(),
                 "expected refusal for parse {bad_parse}"
+            );
+        }
+
+        assert_eq!(parse_listen_rate_limit(None, "web").unwrap(), None);
+        let rl_ok = Json::parse(r#"{"requestsPerSecond":5,"burst":10}"#, DEPTH).unwrap();
+        assert_eq!(
+            parse_listen_rate_limit(Some(&rl_ok), "web").unwrap(),
+            Some(RateLimitSpec {
+                requests_per_second: 5,
+                burst: 10,
+            })
+        );
+        for bad_rl in [
+            r#"{"requestsPerSecond":0,"burst":1}"#,
+            r#"{"requestsPerSecond":1,"burst":0}"#,
+            r#"{"requestsPerSecond":1.5,"burst":2}"#,
+            r#"{"requestsPerSecond":1}"#,
+            r#"{"requestsPerSecond":1,"burst":2,"extra":true}"#,
+            r#""fast""#,
+        ] {
+            let j = Json::parse(bad_rl, DEPTH).unwrap();
+            assert!(
+                parse_listen_rate_limit(Some(&j), "web").is_err(),
+                "expected refusal for rateLimit {bad_rl}"
             );
         }
     }
