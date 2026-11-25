@@ -434,6 +434,12 @@ pub fn verify_actor_program_with_session(
                                     "loop bound (--unwind={unwind}) exceeded in `invariant(nextState)` at {}",
                                     u.location
                                 );
+                                ind_cex = Some(Counterexample {
+                                    location: u.location.clone(),
+                                    state_json: None,
+                                    msg_json: None,
+                                    vm_confirmation: None,
+                                });
                                 break;
                             }
                         }
@@ -619,6 +625,12 @@ fn check_init_invariant(
             "loop unwinding bound ({unwind}) exceeded in `invariant(start)` at {}",
             summary.unwinds[0].location
         );
+        counterexample = Some(Counterexample {
+            location: summary.unwinds[0].location.clone(),
+            state_json: None,
+            msg_json: None,
+            vm_confirmation: None,
+        });
     }
 
     if status == ObligationStatus::Proved {

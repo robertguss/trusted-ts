@@ -208,6 +208,7 @@ impl<'a, 'n> super::emit::Context<'a, 'n> {
     ) -> Self {
         Self {
             functions: std::collections::HashMap::new(),
+            consts: std::collections::HashMap::new(),
             arity: Vec::new(),
             aliases: std::collections::HashSet::new(),
             disallowed_aliases: std::collections::HashSet::new(),
@@ -283,6 +284,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 .iter()
                 .map(|(&k, &v)| (k, v))
                 .collect(),
+            consts: self.context.consts.clone(),
             arity: std::mem::take(&mut self.context.arity),
             aliases: self.context.aliases.iter().copied().collect(),
             disallowed_aliases: self.context.disallowed_aliases.iter().copied().collect(),

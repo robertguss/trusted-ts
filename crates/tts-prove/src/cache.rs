@@ -20,8 +20,8 @@ use super::symexec::{
 use super::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
 use super::z3_session::Z3Session;
 
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 2;
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v2";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 3;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v3";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],
@@ -81,7 +81,7 @@ pub(crate) struct JsonActorEntry<'a> {
     pub report: &'a ActorProofReport,
 }
 
-fn push_json_str(out: &mut String, s: &str) {
+pub(super) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {

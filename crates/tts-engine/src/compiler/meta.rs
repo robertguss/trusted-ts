@@ -529,8 +529,20 @@ pub(crate) fn extract_meta<'a>(
     let mut start_type_ann: Option<&'a TSType<'a>> = None;
     let mut handle_ast: Option<&'a Function<'a>> = None;
     let mut invariant_ast: Option<&'a Function<'a>> = None;
+    let mut exported_const_taints: Vec<HashMap<&'a str, TaintVal>> =
+        vec![HashMap::new(); modules.len()];
+    let mut module_const_taints: Vec<HashMap<String, TaintVal>> =
+        vec![HashMap::new(); modules.len()];
+    let mut const_labels = BTreeSet::new();
 
     for (m_idx, module) in modules.iter().enumerate() {
+        for imp in &module.imports {
+            if !imp.type_only
+                && let Some(tv) = exported_const_taints[imp.target_module].get(imp.imported)
+            {
+                module_const_taints[m_idx].insert(imp.local.to_string(), tv.clone());
+            }
+        }
         for stmt in &module.program.body {
             match stmt {
                 Statement::FunctionDeclaration(f) => {
@@ -539,6 +551,31 @@ pub(crate) fn extract_meta<'a>(
                         func: f,
                         sanitizer: None,
                     });
+                }
+                Statement::VariableDeclaration(v) => {
+                    if let [decl] = v.declarations.as_slice()
+                        && let BindingPattern::BindingIdentifier(id) = &decl.id
+                        && id.name != "start"
+                    {
+                        let tv = match &decl.type_annotation {
+                            Some(ann) => {
+                                let mut sb = SchemaBuilder::new(alias_maps, names);
+                                let cid = sb.build(m_idx, &ann.type_annotation, 0);
+                                let schema = ShapeSchema {
+                                    root: cid,
+                                    nodes: sb.nodes,
+                                };
+                                schema.reachable_labels(
+                                    cid,
+                                    &mut HashSet::new(),
+                                    &mut const_labels,
+                                );
+                                schema_to_taint(&schema, cid, 0)
+                            }
+                            None => TaintVal::default(),
+                        };
+                        module_const_taints[m_idx].insert(id.name.to_string(), tv);
+                    }
                 }
                 Statement::ExportDeclaration(exp) => match &exp.declaration {
                     Declaration::FunctionDeclaration(f) => {
@@ -559,13 +596,39 @@ pub(crate) fn extract_meta<'a>(
                             sanitizer: None,
                         });
                     }
-                    Declaration::VariableDeclaration(v) if module.is_entry => {
+                    Declaration::VariableDeclaration(v) => {
                         if let [decl] = v.declarations.as_slice()
                             && let BindingPattern::BindingIdentifier(id) = &decl.id
-                            && id.name == "start"
-                            && let Some(ann) = &decl.type_annotation
                         {
-                            start_type_ann = Some(&ann.type_annotation);
+                            if id.name == "start" {
+                                if module.is_entry
+                                    && let Some(ann) = &decl.type_annotation
+                                {
+                                    start_type_ann = Some(&ann.type_annotation);
+                                }
+                            } else {
+                                let tv = match &decl.type_annotation {
+                                    Some(ann) => {
+                                        let mut sb = SchemaBuilder::new(alias_maps, names);
+                                        let cid = sb.build(m_idx, &ann.type_annotation, 0);
+                                        let schema = ShapeSchema {
+                                            root: cid,
+                                            nodes: sb.nodes,
+                                        };
+                                        schema.reachable_labels(
+                                            cid,
+                                            &mut HashSet::new(),
+                                            &mut const_labels,
+                                        );
+                                        schema_to_taint(&schema, cid, 0)
+                                    }
+                                    None => TaintVal::default(),
+                                };
+                                module_const_taints[m_idx].insert(id.name.to_string(), tv.clone());
+                                if !module.is_entry {
+                                    exported_const_taints[m_idx].insert(id.name.as_str(), tv);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -612,7 +675,7 @@ pub(crate) fn extract_meta<'a>(
         None => ShapeSchema::default(),
     };
 
-    let mut declared_labels = BTreeSet::new();
+    let mut declared_labels = const_labels;
     state_schema.reachable_labels(state_schema.root, &mut HashSet::new(), &mut declared_labels);
     msg_schema.reachable_labels(msg_schema.root, &mut HashSet::new(), &mut declared_labels);
 
@@ -689,7 +752,14 @@ pub(crate) fn extract_meta<'a>(
 
     let state_seed = schema_to_taint(&state_schema, state_schema.root, 0);
     let msg_seed = schema_to_taint(&msg_schema, msg_schema.root, 0);
-    let mut analyzer = TaintAnalyzer::new(modules, &fn_asts, local_fns, caps_name, caps_ans_taint);
+    let mut analyzer = TaintAnalyzer::new(
+        modules,
+        &fn_asts,
+        local_fns,
+        &module_const_taints,
+        caps_name,
+        caps_ans_taint,
+    );
     if fn_asts.get(handle_fn_id as usize).is_some() {
         analyzer.run_handle(handle_fn_id as usize, state_seed, msg_seed);
     }

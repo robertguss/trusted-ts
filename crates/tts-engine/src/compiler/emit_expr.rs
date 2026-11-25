@@ -7,15 +7,63 @@ use tts_kernel::bytecode::Op;
 use super::allow::{self, Allowed, refuse, refuse_kind, refuse_operator};
 use super::emit::Emitter;
 
+#[derive(Clone, Copy)]
+enum LogicalAssignKind {
+    Or,
+    And,
+    Nullish,
+}
+
+#[derive(Clone, Copy)]
+enum AssignOpKind {
+    Simple,
+    Compound(Op),
+    Logical(LogicalAssignKind),
+}
+
 impl<'a> Emitter<'a, '_, '_> {
+    fn emit_logical_assign_guard(&mut self, kind: LogicalAssignKind) -> usize {
+        match kind {
+            LogicalAssignKind::And => self.jump(Op::JumpIfNot),
+            LogicalAssignKind::Or => {
+                self.emit(Op::Not);
+                self.jump(Op::JumpIfNot)
+            }
+            LogicalAssignKind::Nullish => {
+                let cur_slot = self.scratch_slot();
+                self.emit(Op::Store(cur_slot));
+                self.emit(Op::Load(cur_slot));
+                self.emit(Op::Null);
+                self.emit(Op::Eq);
+                let is_null = self.jump(Op::Or);
+                self.emit(Op::Load(cur_slot));
+                self.emit(Op::Undefined);
+                self.emit(Op::Eq);
+                self.land(is_null);
+                self.jump(Op::JumpIfNot)
+            }
+        }
+    }
+
+    fn emit_static_prop_read(&mut self, prop: &str, key: u32) {
+        match prop {
+            "length" => self.emit(Op::Length),
+            "size" => self.emit(Op::Size),
+            _ => self.emit(Op::Get(key)),
+        }
+    }
+
     pub(super) fn assignment(&mut self, assignment: &'a AssignmentExpression<'a>) -> Allowed<()> {
-        let compound_op = match assignment.operator {
-            AssignmentOperator::Assign => None,
-            AssignmentOperator::Addition => Some(Op::Add),
-            AssignmentOperator::Subtraction => Some(Op::Sub),
-            AssignmentOperator::Multiplication => Some(Op::Mul),
-            AssignmentOperator::Division => Some(Op::Div),
-            AssignmentOperator::Remainder => Some(Op::Rem),
+        let op_kind = match assignment.operator {
+            AssignmentOperator::Assign => AssignOpKind::Simple,
+            AssignmentOperator::Addition => AssignOpKind::Compound(Op::Add),
+            AssignmentOperator::Subtraction => AssignOpKind::Compound(Op::Sub),
+            AssignmentOperator::Multiplication => AssignOpKind::Compound(Op::Mul),
+            AssignmentOperator::Division => AssignOpKind::Compound(Op::Div),
+            AssignmentOperator::Remainder => AssignOpKind::Compound(Op::Rem),
+            AssignmentOperator::LogicalOr => AssignOpKind::Logical(LogicalAssignKind::Or),
+            AssignmentOperator::LogicalAnd => AssignOpKind::Logical(LogicalAssignKind::And),
+            AssignmentOperator::LogicalNullish => AssignOpKind::Logical(LogicalAssignKind::Nullish),
             other => return refuse_operator(assignment.span, other.as_str()),
         };
         match &assignment.left {
@@ -28,6 +76,12 @@ impl<'a> Emitter<'a, '_, '_> {
                     );
                 }
                 let Some(local) = self.resolve(name, target.span)? else {
+                    if self.context.consts.contains_key(name) {
+                        return refuse(
+                            target.span,
+                            format!("the constant {name} may not be assigned to"),
+                        );
+                    }
                     return refuse(
                         target.span,
                         format!("{name} is not a local or a parameter and may not be assigned to"),
@@ -49,41 +103,83 @@ impl<'a> Emitter<'a, '_, '_> {
                         ),
                     );
                 }
-                if let Some(op) = compound_op {
-                    self.emit(Op::Load(local.slot));
-                    self.expression(&assignment.right)?;
-                    self.emit(op);
-                } else {
-                    self.expression(&assignment.right)?;
+                match op_kind {
+                    AssignOpKind::Simple => {
+                        self.expression(&assignment.right)?;
+                        self.emit(Op::Store(local.slot));
+                    }
+                    AssignOpKind::Compound(op) => {
+                        self.emit(Op::Load(local.slot));
+                        self.expression(&assignment.right)?;
+                        self.emit(op);
+                        self.emit(Op::Store(local.slot));
+                    }
+                    AssignOpKind::Logical(lkind) => {
+                        let saved = self.slots;
+                        self.emit(Op::Load(local.slot));
+                        let done = self.emit_logical_assign_guard(lkind);
+                        self.expression(&assignment.right)?;
+                        self.emit(Op::Store(local.slot));
+                        self.land(done);
+                        self.slots = saved;
+                    }
                 }
-                self.emit(Op::Store(local.slot));
             }
-            AssignmentTarget::StaticMemberExpression(member) => {
-                if let Some(op) = compound_op {
+            AssignmentTarget::StaticMemberExpression(member) => match op_kind {
+                AssignOpKind::Simple => {
+                    let key = self.member(member)?;
+                    self.expression(&assignment.right)?;
+                    self.emit(Op::Set(key));
+                }
+                AssignOpKind::Compound(op) => {
                     if member.optional {
                         return refuse(member.span, "optional chaining is not allowed");
                     }
                     let saved = self.slots;
                     self.expression(&member.object)?;
-                    allow::property(member.property.span, &member.property.name)?;
-                    let key = self.context.names.intern_str(&member.property.name);
+                    let prop = member.property.name.as_str();
+                    allow::property(member.property.span, prop)?;
+                    let key = self.context.names.intern_str(prop);
                     let obj_slot = self.scratch_slot();
                     self.emit(Op::Store(obj_slot));
                     self.emit(Op::Load(obj_slot));
                     self.emit(Op::Load(obj_slot));
-                    self.emit(Op::Get(key));
+                    self.emit_static_prop_read(prop, key);
                     self.expression(&assignment.right)?;
                     self.emit(op);
                     self.emit(Op::Set(key));
                     self.slots = saved;
-                } else {
-                    let key = self.member(member)?;
+                }
+                AssignOpKind::Logical(lkind) => {
+                    if member.optional {
+                        return refuse(member.span, "optional chaining is not allowed");
+                    }
+                    let saved = self.slots;
+                    self.expression(&member.object)?;
+                    let prop = member.property.name.as_str();
+                    allow::property(member.property.span, prop)?;
+                    let key = self.context.names.intern_str(prop);
+                    let obj_slot = self.scratch_slot();
+                    self.emit(Op::Store(obj_slot));
+                    self.emit(Op::Load(obj_slot));
+                    self.emit_static_prop_read(prop, key);
+                    let done = self.emit_logical_assign_guard(lkind);
+                    self.emit(Op::Load(obj_slot));
                     self.expression(&assignment.right)?;
                     self.emit(Op::Set(key));
+                    self.land(done);
+                    self.slots = saved;
                 }
-            }
-            AssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
-                if let Some(op) = compound_op {
+            },
+            AssignmentTarget::ComputedMemberExpression(member) if !member.optional => match op_kind
+            {
+                AssignOpKind::Simple => {
+                    self.expression(&member.object)?;
+                    self.expression(&member.expression)?;
+                    self.expression(&assignment.right)?;
+                    self.emit(Op::SetIndex);
+                }
+                AssignOpKind::Compound(op) => {
                     let saved = self.slots;
                     self.expression(&member.object)?;
                     let arr_slot = self.scratch_slot();
@@ -100,13 +196,27 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.emit(op);
                     self.emit(Op::SetIndex);
                     self.slots = saved;
-                } else {
+                }
+                AssignOpKind::Logical(lkind) => {
+                    let saved = self.slots;
                     self.expression(&member.object)?;
+                    let arr_slot = self.scratch_slot();
+                    self.emit(Op::Store(arr_slot));
                     self.expression(&member.expression)?;
+                    let idx_slot = self.scratch_slot();
+                    self.emit(Op::Store(idx_slot));
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
+                    self.emit(Op::Index);
+                    let done = self.emit_logical_assign_guard(lkind);
+                    self.emit(Op::Load(arr_slot));
+                    self.emit(Op::Load(idx_slot));
                     self.expression(&assignment.right)?;
                     self.emit(Op::SetIndex);
+                    self.land(done);
+                    self.slots = saved;
                 }
-            }
+            },
             other => return refuse_kind(other),
         }
         Ok(())
@@ -133,6 +243,12 @@ impl<'a> Emitter<'a, '_, '_> {
                     );
                 }
                 let Some(local) = self.resolve(name, target.span)? else {
+                    if self.context.consts.contains_key(name) {
+                        return refuse(
+                            target.span,
+                            format!("the constant {name} may not be assigned to"),
+                        );
+                    }
                     return refuse(
                         target.span,
                         format!("{name} is not a local or a parameter and may not be assigned to"),

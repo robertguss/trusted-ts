@@ -2,24 +2,23 @@ use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Declaration, Expression, Function, Statement, TSInterfaceDeclaration,
-    TSTypeAliasDeclaration, VariableDeclarationKind,
+    BindingPattern, Declaration, Function, Statement, TSInterfaceDeclaration,
+    TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::operator::UnaryOperator;
 use tts_kernel::bytecode::Program;
 use tts_kernel::image::Image;
 use tts_kernel::names::Names;
-use tts_kernel::value::Value;
 
-use super::allow::{self, Allowed, Refused, refuse};
+use super::allow::{self, Allowed, PrimConst, Refused, refuse};
 use super::bundle::{Module, format_refused};
 use super::cps;
 use super::cps_caps;
 use super::emit::{self, Context};
 use super::message::{self, AliasEntry, AliasTarget};
 use super::meta;
+use super::start_const::{constant, find_direct_call, starting_state};
 
 pub(super) fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
     allow::nesting(source)?;
@@ -94,6 +93,25 @@ fn top_interface<'a>(
     }
 }
 
+fn top_var_decl<'a>(statement: &'a Statement<'a>) -> Option<(&'a VariableDeclaration<'a>, bool)> {
+    match statement {
+        Statement::VariableDeclaration(v)
+            if !v.declare && v.kind == VariableDeclarationKind::Const =>
+        {
+            Some((v, false))
+        }
+        Statement::ExportDeclaration(export) => match &export.declaration {
+            Declaration::VariableDeclaration(v)
+                if !v.declare && v.kind == VariableDeclarationKind::Const =>
+            {
+                Some((v, true))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn translate_modules<'a>(
     modules: &'a [Module<'a>],
     names: &mut Names,
@@ -162,13 +180,15 @@ fn translate_modules_inner<'a>(
     let mut context = Context::new_base(names, files, want_meta);
 
     let mut exported_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
+    let mut exported_consts: Vec<HashMap<&'a str, PrimConst>> = vec![HashMap::new(); n_mods];
     let mut exported_async_fns: Vec<HashSet<&'a str>> = vec![HashSet::new(); n_mods];
     let mut exported_types: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
     let mut local_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
+    let mut local_consts: Vec<HashMap<&'a str, PrimConst>> = vec![HashMap::new(); n_mods];
     let mut local_types: Vec<HashSet<&'a str>> = vec![HashSet::new(); n_mods];
     let mut alias_maps: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
 
-    // Pass 1: Resolve imports, register function signatures & type aliases in topological order.
+    // Pass 1: Resolve imports, register function signatures, consts & type aliases in topological order.
     for (m_idx, module) in modules.iter().enumerate() {
         let ast_prog = &module.program;
         let first = ast_prog.hashbang.as_ref().map(|h| h.span);
@@ -225,8 +245,15 @@ fn translate_modules_inner<'a>(
             let found_fn = (!imp.type_only)
                 .then(|| exported_fns[imp.target_module].get(imp.imported).copied())
                 .flatten();
+            let found_const = (!imp.type_only)
+                .then(|| {
+                    exported_consts[imp.target_module]
+                        .get(imp.imported)
+                        .cloned()
+                })
+                .flatten();
             let found_ty = exported_types[imp.target_module].get(imp.imported).copied();
-            if found_fn.is_none() && found_ty.is_none() {
+            if found_fn.is_none() && found_const.is_none() && found_ty.is_none() {
                 return Err(fail(
                     m_idx,
                     Refused {
@@ -242,6 +269,9 @@ fn translate_modules_inner<'a>(
             if let Some(fn_entry) = found_fn {
                 local_fns[m_idx].insert(imp.local, fn_entry);
             }
+            if let Some(const_val) = found_const {
+                local_consts[m_idx].insert(imp.local, const_val);
+            }
             if let Some(ty_entry) = found_ty {
                 local_types[m_idx].insert(imp.local);
                 alias_maps[m_idx].insert(imp.local, ty_entry);
@@ -252,7 +282,7 @@ fn translate_modules_inner<'a>(
         for statement in &ast_prog.body {
             if let Some((function, is_exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
-                if seen_import_locals.contains(name) {
+                if seen_import_locals.contains(name) || local_consts[m_idx].contains_key(name) {
                     return Err(fail(
                         m_idx,
                         Refused {
@@ -281,6 +311,107 @@ fn translate_modules_inner<'a>(
                 context.arity.push(entry.1);
                 if !module.is_entry && is_exported {
                     exported_fns[m_idx].entry(name).or_insert(entry);
+                }
+            } else if let Some((vdecl, is_exported)) = top_var_decl(statement) {
+                if vdecl.declare || vdecl.kind != VariableDeclarationKind::Const {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: vdecl.span.start,
+                            what: "only primitive const declarations are allowed at top level"
+                                .to_string(),
+                        },
+                        raw_out,
+                    ));
+                }
+                let [declarator] = vdecl.declarations.as_slice() else {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: vdecl.span.start,
+                            what: "two names in one declaration are not allowed".to_string(),
+                        },
+                        raw_out,
+                    ));
+                };
+                if declarator.definite {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: declarator.span.start,
+                            what: "declare and definite declarations are not allowed".to_string(),
+                        },
+                        raw_out,
+                    ));
+                }
+                let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: declarator.id.span().start,
+                            what: "top-level const binding must be a plain identifier".to_string(),
+                        },
+                        raw_out,
+                    ));
+                };
+                let Some(init) = &declarator.init else {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: declarator.span.start,
+                            what: "a declaration without an initialiser is not allowed".to_string(),
+                        },
+                        raw_out,
+                    ));
+                };
+                let name = id.name.as_str();
+                if name == "start" {
+                    let allow_start = is_exported
+                        && ((module.is_entry && entry_mode == EntryMode::Actor)
+                            || !module.is_entry);
+                    if !allow_start {
+                        return Err(fail(
+                            m_idx,
+                            Refused {
+                                at: id.span.start,
+                                what: "a constant may not be named start here".to_string(),
+                            },
+                            raw_out,
+                        ));
+                    }
+                    continue;
+                }
+                if name == "undefined"
+                    || (module.is_entry
+                        && entry_mode == EntryMode::Actor
+                        && (name == "handle" || name == "invariant"))
+                {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: id.span.start,
+                            what: format!("a constant may not be named {name} here"),
+                        },
+                        raw_out,
+                    ));
+                }
+                if seen_import_locals.contains(name)
+                    || local_fns[m_idx].contains_key(name)
+                    || local_consts[m_idx].contains_key(name)
+                {
+                    return Err(fail(
+                        m_idx,
+                        Refused {
+                            at: id.span.start,
+                            what: format!("the constant {name} is declared twice"),
+                        },
+                        raw_out,
+                    ));
+                }
+                let pval = allow::prim_const(init).map_err(|r| fail(m_idx, r, raw_out))?;
+                local_consts[m_idx].insert(name, pval.clone());
+                if !module.is_entry && is_exported {
+                    exported_consts[m_idx].insert(name, pval);
                 }
             } else if let Some((alias, is_exported)) = top_type_alias(statement) {
                 let name = alias.id.name.as_str();
@@ -366,6 +497,7 @@ fn translate_modules_inner<'a>(
     for (m_idx, module) in modules.iter().enumerate() {
         let mut mod_start = false;
         context.functions = local_fns[m_idx].clone();
+        context.consts = local_consts[m_idx].clone();
         context.aliases = local_types[m_idx].clone();
         context.disallowed_aliases = alias_maps[m_idx]
             .iter()
@@ -615,6 +747,32 @@ fn translate_modules_inner<'a>(
                 }
                 continue;
             }
+            if let Some((vdecl, _)) = top_var_decl(statement) {
+                let declarator = &vdecl.declarations[0];
+                if let BindingPattern::BindingIdentifier(id) = &declarator.id
+                    && id.name != "start"
+                {
+                    allow::annotation(&declarator.type_annotation, &context.aliases)
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    if let Some(ann) = &declarator.type_annotation {
+                        allow::check_no_disallowed_alias(
+                            &ann.type_annotation,
+                            &context.disallowed_aliases,
+                            0,
+                        )
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        message::check_type_brands(
+                            m_idx,
+                            &ann.type_annotation,
+                            &alias_maps,
+                            false,
+                            0,
+                        )
+                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    }
+                    continue;
+                }
+            }
             match statement {
                 Statement::ExportDeclaration(export)
                     if (module.is_entry && entry_mode == EntryMode::Actor) || !module.is_entry =>
@@ -636,12 +794,15 @@ fn translate_modules_inner<'a>(
                         ));
                     }
                     mod_start = true;
+                    let map_shadowed =
+                        context.consts.contains_key("Map") || context.functions.contains_key("Map");
                     if module.is_entry {
                         let root = constant(
                             initialiser,
                             &mut context.program.start,
                             context.names,
                             &context.aliases,
+                            map_shadowed,
                         )
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                         context.program.start.seal(root);
@@ -653,6 +814,7 @@ fn translate_modules_inner<'a>(
                             &mut ignored_img,
                             context.names,
                             &context.aliases,
+                            map_shadowed,
                         )
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                     }
@@ -750,347 +912,4 @@ fn translate_modules_inner<'a>(
             raw_out,
         )),
     }
-}
-
-fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
-    for st in stmts {
-        match st {
-            Statement::BlockStatement(b) => {
-                if let Some(s) = find_direct_call(&b.body, fn_name) {
-                    return Some(s);
-                }
-            }
-            Statement::VariableDeclaration(d) => {
-                for v in &d.declarations {
-                    if let Some(init) = &v.init
-                        && let Some(s) = find_direct_call_expr(init, fn_name)
-                    {
-                        return Some(s);
-                    }
-                }
-            }
-            Statement::ExpressionStatement(e) => {
-                if let Some(s) = find_direct_call_expr(&e.expression, fn_name) {
-                    return Some(s);
-                }
-            }
-            Statement::IfStatement(i) => {
-                if let Some(s) = find_direct_call_expr(&i.test, fn_name)
-                    .or_else(|| find_direct_call(std::slice::from_ref(&i.consequent), fn_name))
-                    .or_else(|| {
-                        i.alternate
-                            .as_ref()
-                            .and_then(|a| find_direct_call(std::slice::from_ref(a), fn_name))
-                    })
-                {
-                    return Some(s);
-                }
-            }
-            Statement::WhileStatement(w) => {
-                if let Some(s) = find_direct_call_expr(&w.test, fn_name)
-                    .or_else(|| find_direct_call(std::slice::from_ref(&w.body), fn_name))
-                {
-                    return Some(s);
-                }
-            }
-            Statement::ForStatement(f) => {
-                if let Some(init) = &f.init {
-                    match init {
-                        oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
-                            for v in &vd.declarations {
-                                if let Some(e) = &v.init
-                                    && let Some(s) = find_direct_call_expr(e, fn_name)
-                                {
-                                    return Some(s);
-                                }
-                            }
-                        }
-                        other => {
-                            if let Some(e) = other.as_expression()
-                                && let Some(s) = find_direct_call_expr(e, fn_name)
-                            {
-                                return Some(s);
-                            }
-                        }
-                    }
-                }
-                if let Some(s) = f
-                    .test
-                    .as_ref()
-                    .and_then(|t| find_direct_call_expr(t, fn_name))
-                    .or_else(|| {
-                        f.update
-                            .as_ref()
-                            .and_then(|u| find_direct_call_expr(u, fn_name))
-                    })
-                    .or_else(|| find_direct_call(std::slice::from_ref(&f.body), fn_name))
-                {
-                    return Some(s);
-                }
-            }
-            Statement::ForOfStatement(fo) => {
-                if let Some(s) = find_direct_call_expr(&fo.right, fn_name)
-                    .or_else(|| find_direct_call(std::slice::from_ref(&fo.body), fn_name))
-                {
-                    return Some(s);
-                }
-            }
-            Statement::SwitchStatement(sw) => {
-                if let Some(s) = find_direct_call_expr(&sw.discriminant, fn_name) {
-                    return Some(s);
-                }
-                for c in &sw.cases {
-                    if let Some(s) = c
-                        .test
-                        .as_ref()
-                        .and_then(|t| find_direct_call_expr(t, fn_name))
-                        .or_else(|| find_direct_call(&c.consequent, fn_name))
-                    {
-                        return Some(s);
-                    }
-                }
-            }
-            Statement::ReturnStatement(r) => {
-                if let Some(arg) = &r.argument
-                    && let Some(s) = find_direct_call_expr(arg, fn_name)
-                {
-                    return Some(s);
-                }
-            }
-            Statement::ThrowStatement(t) => {
-                if let Some(s) = find_direct_call_expr(&t.argument, fn_name) {
-                    return Some(s);
-                }
-            }
-            Statement::TryStatement(t) => {
-                if let Some(s) = find_direct_call(&t.block.body, fn_name)
-                    .or_else(|| {
-                        t.handler
-                            .as_ref()
-                            .and_then(|c| find_direct_call(&c.body.body, fn_name))
-                    })
-                    .or_else(|| {
-                        t.finalizer
-                            .as_ref()
-                            .and_then(|f| find_direct_call(&f.body, fn_name))
-                    })
-                {
-                    return Some(s);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn find_direct_call_expr(expr: &Expression<'_>, fn_name: &str) -> Option<Span> {
-    match expr {
-        Expression::CallExpression(c) => {
-            if matches!(&c.callee, Expression::Identifier(id) if id.name == fn_name) {
-                return Some(c.span);
-            }
-            find_direct_call_expr(&c.callee, fn_name).or_else(|| {
-                c.arguments.iter().find_map(|a| {
-                    a.as_expression()
-                        .and_then(|e| find_direct_call_expr(e, fn_name))
-                })
-            })
-        }
-        Expression::ParenthesizedExpression(p) => find_direct_call_expr(&p.expression, fn_name),
-        Expression::AwaitExpression(a) => find_direct_call_expr(&a.argument, fn_name),
-        Expression::AssignmentExpression(a) => find_direct_call_expr(&a.right, fn_name),
-        Expression::UnaryExpression(u) => find_direct_call_expr(&u.argument, fn_name),
-        Expression::BinaryExpression(b) => find_direct_call_expr(&b.left, fn_name)
-            .or_else(|| find_direct_call_expr(&b.right, fn_name)),
-        Expression::LogicalExpression(l) => find_direct_call_expr(&l.left, fn_name)
-            .or_else(|| find_direct_call_expr(&l.right, fn_name)),
-        Expression::ConditionalExpression(c) => find_direct_call_expr(&c.test, fn_name)
-            .or_else(|| find_direct_call_expr(&c.consequent, fn_name))
-            .or_else(|| find_direct_call_expr(&c.alternate, fn_name)),
-        Expression::ArrayExpression(arr) => arr.elements.iter().find_map(|el| {
-            el.as_expression()
-                .and_then(|e| find_direct_call_expr(e, fn_name))
-        }),
-        Expression::ObjectExpression(obj) => obj.properties.iter().find_map(|p| match p {
-            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                find_direct_call_expr(&op.value, fn_name)
-            }
-            oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
-                find_direct_call_expr(&sp.argument, fn_name)
-            }
-        }),
-        Expression::TemplateLiteral(t) => t
-            .expressions
-            .iter()
-            .find_map(|e| find_direct_call_expr(e, fn_name)),
-        Expression::ArrowFunctionExpression(arrow) => {
-            if let Some(expr) = arrow.body.as_expression() {
-                find_direct_call_expr(expr, fn_name)
-            } else if let Some(fb) = arrow.body.as_function_body() {
-                find_direct_call(&fb.statements, fn_name)
-            } else {
-                None
-            }
-        }
-        Expression::ChainExpression(ch) => match &ch.expression {
-            oxc_ast::ast::ChainElement::CallExpression(c) => {
-                find_direct_call_expr(&c.callee, fn_name).or_else(|| {
-                    c.arguments.iter().find_map(|a| {
-                        a.as_expression()
-                            .and_then(|e| find_direct_call_expr(e, fn_name))
-                    })
-                })
-            }
-            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => {
-                find_direct_call_expr(&m.object, fn_name)
-            }
-            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
-                find_direct_call_expr(&m.object, fn_name)
-                    .or_else(|| find_direct_call_expr(&m.expression, fn_name))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn starting_state<'a>(
-    declaration: &'a Declaration<'a>,
-    aliases: &HashSet<&str>,
-    disallowed_aliases: &HashSet<&str>,
-) -> Allowed<&'a Expression<'a>> {
-    if let Declaration::VariableDeclaration(variable) = declaration
-        && let [declarator] = variable.declarations.as_slice()
-        && let BindingPattern::BindingIdentifier(name) = &declarator.id
-        && let Some(initialiser) = &declarator.init
-        && variable.kind == VariableDeclarationKind::Const
-        && name.name == "start"
-        && !variable.declare
-    {
-        allow::annotation(&declarator.type_annotation, aliases)?;
-        if let Some(ann) = &declarator.type_annotation {
-            allow::check_no_disallowed_alias(&ann.type_annotation, disallowed_aliases, 0)?;
-        }
-        return Ok(initialiser);
-    }
-    refuse(
-        declaration.span(),
-        "only `const start = <constant data>`, `function handle` and `function invariant` may be exported",
-    )
-}
-
-fn constant(
-    expression: &Expression,
-    image: &mut Image,
-    names: &mut Names,
-    aliases: &HashSet<&str>,
-) -> Allowed<Value> {
-    constant_at(expression, image, names, aliases, 0)
-}
-
-fn constant_at(
-    expression: &Expression,
-    image: &mut Image,
-    names: &mut Names,
-    aliases: &HashSet<&str>,
-    depth: usize,
-) -> Allowed<Value> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(expression.span().start as usize);
-    }
-    Ok(match expression {
-        Expression::NumericLiteral(literal) => Value::number(allow::number(literal)?),
-        Expression::StringLiteral(literal) => {
-            image.string(&literal.value.encode_utf16().collect::<Vec<u16>>())
-        }
-        Expression::BooleanLiteral(literal) => Value::boolean(literal.value),
-        Expression::NullLiteral(_) => Value::NULL,
-        Expression::Identifier(name) if name.name == "undefined" => Value::UNDEFINED,
-        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
-            match &unary.argument {
-                Expression::NumericLiteral(literal) => Value::number(-allow::number(literal)?),
-                other => return refuse(other.span(), "the starting state must be constant data"),
-            }
-        }
-        Expression::ObjectExpression(object) => {
-            let mut entries: Vec<(u64, Value)> = Vec::new();
-            for property in &object.properties {
-                let (name, span, value) = allow::key(property)?;
-                let key = u64::from(names.intern_str(name));
-                if entries.iter().any(|entry| entry.0 == key) {
-                    return refuse(span, format!("the key {name} is repeated"));
-                }
-                entries.push((key, constant_at(value, image, names, aliases, depth + 1)?));
-            }
-            image.object(entries.into_iter())
-        }
-        Expression::ArrayExpression(array) => {
-            let mut items = Vec::new();
-            for element in &array.elements {
-                match element.as_expression() {
-                    Some(item) => items.push(constant_at(item, image, names, aliases, depth + 1)?),
-                    None => {
-                        return refuse(element.span(), "the starting state must be constant data");
-                    }
-                }
-            }
-            image.array(&items)
-        }
-        Expression::NewExpression(made) if matches!(&made.callee, Expression::Identifier(id) if id.name == "Map") =>
-        {
-            if let Some(targs) = &made.type_arguments {
-                if targs.params.len() != 2 {
-                    return refuse(targs.span, "Map requires exactly two type arguments");
-                }
-                allow::type_of(&targs.params[0], aliases)?;
-                allow::type_of(&targs.params[1], aliases)?;
-            }
-            match made.arguments.as_slice() {
-                [] => image.map(&[]),
-                [arg] => {
-                    let Some(Expression::ArrayExpression(arr)) = arg.as_expression() else {
-                        return refuse(arg.span(), "the starting state must be constant data");
-                    };
-                    let mut keys_seen: Vec<Vec<u16>> = Vec::new();
-                    let mut entries: Vec<(Value, Value)> = Vec::new();
-                    for element in &arr.elements {
-                        let Some(Expression::ArrayExpression(pair_arr)) = element.as_expression()
-                        else {
-                            return refuse(
-                                element.span(),
-                                "the starting state must be constant data",
-                            );
-                        };
-                        let [k_el, v_el] = pair_arr.elements.as_slice() else {
-                            return refuse(
-                                pair_arr.span,
-                                "the starting state must be constant data",
-                            );
-                        };
-                        let (Some(Expression::StringLiteral(k_lit)), Some(v_expr)) =
-                            (k_el.as_expression(), v_el.as_expression())
-                        else {
-                            return refuse(
-                                pair_arr.span,
-                                "the starting state must be constant data",
-                            );
-                        };
-                        let units: Vec<u16> = k_lit.value.encode_utf16().collect();
-                        let val = constant_at(v_expr, image, names, aliases, depth + 1)?;
-                        if let Some(pos) = keys_seen.iter().position(|seen| seen == &units) {
-                            entries[pos].1 = val;
-                        } else {
-                            let k_val = image.string(&units);
-                            keys_seen.push(units);
-                            entries.push((k_val, val));
-                        }
-                    }
-                    image.map(&entries)
-                }
-                _ => return refuse(made.span, "the starting state must be constant data"),
-            }
-        }
-        other => return refuse(other.span(), "the starting state must be constant data"),
-    })
 }

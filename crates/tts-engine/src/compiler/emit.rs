@@ -14,6 +14,7 @@ use tts_kernel::names::Names;
 
 pub struct Context<'a, 'n> {
     pub functions: HashMap<&'a str, (u32, u32)>,
+    pub consts: HashMap<&'a str, allow::PrimConst>,
     pub arity: Vec<u32>,
     pub aliases: HashSet<&'a str>,
     pub disallowed_aliases: HashSet<&'a str>,

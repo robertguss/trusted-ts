@@ -717,6 +717,9 @@ impl Machine {
                 }
             }
             Builtin::HasKey => self.builtin_has_key(program, names, recv, args[0], fuel),
+            Builtin::ArrIsArray => Ok(Self::builtin_arr_is_array(args[0])),
+            Builtin::ObjHasOwn => self.builtin_obj_has_own(program, names, args[0], args[1], fuel),
+            Builtin::StrFromCharCode => self.builtin_str_from_char_code(program, args[0]),
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),

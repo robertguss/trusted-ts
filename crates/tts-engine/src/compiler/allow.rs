@@ -284,6 +284,44 @@ pub fn property(span: Span, name: &str) -> Allowed<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub enum PrimConst {
+    Number(f64),
+    String(Box<[u16]>),
+    Bool(bool),
+    Null,
+    Undefined,
+}
+
+pub fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
+    Ok(match expression {
+        Expression::NumericLiteral(literal) => PrimConst::Number(number(literal)?),
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
+            match &unary.argument {
+                Expression::NumericLiteral(literal) => PrimConst::Number(-number(literal)?),
+                other => {
+                    return refuse(
+                        other.span(),
+                        "top-level const must hold a primitive literal",
+                    );
+                }
+            }
+        }
+        Expression::StringLiteral(literal) => {
+            PrimConst::String(literal.value.encode_utf16().collect())
+        }
+        Expression::BooleanLiteral(literal) => PrimConst::Bool(literal.value),
+        Expression::NullLiteral(_) => PrimConst::Null,
+        Expression::Identifier(name) if name.name == "undefined" => PrimConst::Undefined,
+        other => {
+            return refuse(
+                other.span(),
+                "top-level const must hold a primitive literal",
+            );
+        }
+    })
+}
+
 pub fn number(literal: &NumericLiteral) -> Allowed<f64> {
     let decimal = literal.raw.is_some_and(|raw| {
         raw.bytes()

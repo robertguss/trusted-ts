@@ -667,6 +667,12 @@ impl<'a> Emitter<'a, '_, '_> {
             );
         }
         let Some(local) = self.resolve(name, target.span)? else {
+            if self.context.consts.contains_key(name) {
+                return refuse(
+                    target.span,
+                    format!("the constant {name} may not be assigned to"),
+                );
+            }
             return refuse(
                 target.span,
                 format!("{name} is not a local or a parameter and may not be assigned to"),

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::exit;
 
+use tts::compiler::check_diag::check_files_json;
 use tts::compiler::{compile_file, compile_test_file, typecheck_files};
 use tts::prove;
 use tts::runtime::{Config, Kind, serve};
@@ -81,15 +82,70 @@ fn check(files: &[OsString]) -> bool {
     typed && refused == 0
 }
 
+fn check_cli(arguments: &[OsString]) -> i32 {
+    let mut json = false;
+    let mut files: Vec<OsString> = Vec::new();
+    for arg in arguments {
+        if let Some(s) = arg.to_str()
+            && s.starts_with("--")
+        {
+            if s == "--json" {
+                json = true;
+            } else {
+                eprintln!("{s}: not a flag of tts check");
+                return 2;
+            }
+        } else {
+            files.push(arg.clone());
+        }
+    }
+    if files.is_empty() {
+        eprintln!("usage: tts check [--json] <file.ts>...");
+        return 2;
+    }
+    if json {
+        return match check_files_json(&files) {
+            Ok((ok, out)) => {
+                println!("{out}");
+                i32::from(!ok)
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                2
+            }
+        };
+    }
+    for file in &files {
+        let path = Path::new(file);
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                if let Err(e) = std::fs::File::open(path) {
+                    eprintln!("{}: {e}", path.display());
+                    return 2;
+                }
+            }
+            Ok(_) => {
+                eprintln!("{}: not a regular file", path.display());
+                return 2;
+            }
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                return 2;
+            }
+        }
+    }
+    i32::from(!check(&files))
+}
+
 const HELP: &str = "\
 usage: tts <command> [flags] [args]
 
 Commands:
   tts run [--flag=value]... <file.ts>...       Run strict TypeScript actors over JSON lines
-  tts check <file.ts>...                       Type-check and validate strict TypeScript files
+  tts check [--json] <file.ts>...              Type-check and validate strict TypeScript files
   tts test [flags] <file.ts | dir>...          Run native unit tests in isolated VM regions
   tts sim [flags] <file.ts | manifest.json>    Run deterministic simulation and fault schedules
-  tts prove [--jobs=<n>] [flags] <file.ts | manifest.json>  Verify invariants and taint flows in Z3
+  tts prove [--jobs=<n>] [--sarif=<file>] [flags] <file.ts | manifest.json>  Verify invariants and taint flows in Z3
   tts --help | -h                              Print this subcommand help summary
   tts --version                                Print the 40-character build commit hash";
 
@@ -109,13 +165,13 @@ fn main() {
             eprintln!("{message}");
             2
         }
-        Some("check") if arguments.len() > 1 => i32::from(!check(&arguments[1..])),
+        Some("check") => check_cli(&arguments[1..]),
         Some("test") => test_runner::cli(&arguments[1..]),
         Some("sim") => sim::cli(&arguments[1..]),
         Some("prove") => prove::cli(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: tts run [--flag=value]... <file.ts>... | tts check <file.ts>... | tts test [flags] <file.ts | dir>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts --help | tts --version"
+                "usage: tts run [--flag=value]... <file.ts>... | tts check [--json] <file.ts>... | tts test [flags] <file.ts | dir>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts --help | tts --version"
             );
             2
         }
