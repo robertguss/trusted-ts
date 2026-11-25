@@ -4,6 +4,18 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.15.0] - 2026-11-25
+
+**Slice 15 — Engine Contract v14 & Box Contract v16 (Pre-1.0)**
+
+### Added
+
+- **Engine Contract v14 zero-opcode defaults, bitwise/exponentiation operators, array methods & stable inline-comparator sorting (`41` VM opcodes preserved)**: Added lazy left-to-right default parameter initialisers on non-entry helper functions (refused on entry `handle` and `invariant`), lazy destructuring default values on object and array bindings, exponentiation (`**`, `**=`) and 32-bit bitwise/shift operators (`~`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=`), array `reverse()`, `shift()`, `unshift(v)`, and inline `reduceRight((acc, x, i?) => …, init)`, and stable 0-arg (UTF-16 code-unit order) and 1-arg inline-comparator `toSorted(cmp?)` and `sort(cmp?)` with byte-for-byte Node 24 parity, crossing `__label` taint propagation, Z3 symbolic semantics (`builtins_sym_s15.rs`), and proof cache format bump to `tts-prove-cache-v4` (`#54`).
+- **Parallel `tts test --jobs=<n>` (Engine Contract v14 §10.3)**: Added `--jobs=<n>` (`1..=64`, default `1`; invalid values exit `2`) executing unit tests concurrently across isolated VM worker regions while preserving byte-for-byte identical human output and `--json` result ordering relative to `--jobs=1` (`#54`).
+- **Host-edge CORS (`listen[].cors`) on `"http"` listeners (Box Contract v16 §5, §6.7)**: Added optional `listen[].cors` (`allowedOrigins`, `allowedMethods`, `allowedHeaders`, `maxAgeSeconds`; refused on `"mcp"` and `"admin"`), handling preflight `OPTIONS` requests with `Access-Control-Request-Method` at the host edge before `auth` and `rateLimit` (`204 No Content` on match, `403 Forbidden` otherwise, with zero actor turns and zero rate-limit token drain) and appending `Access-Control-Allow-Origin` and `Vary: Origin` on matching responses (`#55`).
+- **Symmetric outbound `http[].tls` mTLS/CA, per-origin `http[].timeoutMs` & 14-metric `/metrics` (Box Contract v16 §3.8, §5, §6.5, §6.7, §7.3)**: Added optional `http[].tls` (`{"ca"?,"cert"?,"key"?}` on `https://` origins with `O_NOFOLLOW` non-symlink checks, `mode & 0o004 == 0` private-key guards, workspace write-path protection, `tts-box doctor` validation, and atomic fail-closed `SIGHUP` reload alongside `listen[].tls`), optional per-origin `http[].timeoutMs` (`100..=300000`), and `tts_box_http_outbound_requests_total` + `tts_box_http_outbound_errors_total` on `GET /metrics` (`14` typed Prometheus metrics total, `#55`).
+- **Reproducible `v0.15.0` benchmarks & CI gates**: Added `docs/benchmarks-v0.15.0.md` measuring host-edge `listen[].cors` preflight latency/throughput, outbound `http[].tls` mTLS + custom-CA vs plaintext `http://` roundtrips, Engine Contract v14 `toSorted` & bitwise/exponentiation VM throughput vs Node 24, and parallel `tts test --jobs=4` wall-clock speedups, plus Linux and macOS CI gates for `tts test --jobs` and Slice 15 integration suites.
+
 ## [0.14.0] - 2026-11-25
 
 **Slice 14 — Engine Contract v13 & Box Contract v15 (Pre-1.0)**
