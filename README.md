@@ -10,40 +10,41 @@ Modern TypeScript software increasingly combines machine-generated application l
 
 `trusted-ts` splits execution across a strict capability boundary in a 4-crate Cargo workspace (`tts-kernel` → `tts-engine` → `tts-prove` → `tts`):
 
-1. **`tts` (Strict TypeScript Engine, Unit Test Runner & Verifier — Engine Contract v10, `v0.11.0`)**: Compiles a deterministic, prototype-free subset of standard TypeScript (zero-opcode `export async function handle(state, msg, caps)` CPS workflow lowering, inline array `.map`/`.filter`/`.reduce`/`.find`/`.findIndex`/`.some`/`.every` callbacks, local `.ts` module bundling, `interface` and `type` aliases, `Map<string, V>`, C-style `for` and `for … of`, `switch`, optional chaining `?.`, array/object spread `...`, `in`, `typeof`, `JSON.parse`, `JSON.stringify`, `Object.keys`/`Object.values`/`Object.entries`, destructuring, templates, `??`, `?:`, and pure stdlib built-ins) to a 41-opcode bytecode VM (within the 45-opcode verification ceiling) with zero runtime I/O or syscalls. Thousands of isolated processes share one OS thread (`8.44 KiB` total `VmRSS` / `4.78 KiB` marginal `VmRSS` per live actor at 1,000 actors), each inside its own buddy-allocated virtual-memory region with instruction-fuel preemption, runtime message-type validation, transactional `export function invariant(state)` rollback (at `spawn`, every `await` suspension, and terminal return), native isolated-region unit testing with Node 24 differential parity (`tts test --compare-node`), first-class adversarial fuzzing (`tts sim`), and push-button Z3 formal verification with Floyd-Hoare `/** @invariant ... */` inductive loop proofs, CPS frame isolation (proved in Lean 4 `hoare_loop_sound` and `cps_frame_isolation_sound`), stdlib modeling, interprocedural crossing taint checking, and portable `--cert` proof certificates (`tts prove`).
-2. **`tts-box` (Cross-Platform Scaffolder, Supply-Chain Auditor, Durable Host, Admin & Streamable HTTP MCP Server + Linux npm Boxes — Box Contract v13, `v0.11.0`)**: Scaffolds verified 4-file strict projects (`tts-box init <dir> [--template=basic|webhook|mcp]` generating `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md`), audits lockfiles (`tts-box audit` against OSV `MAL-*`/`GHSA-*`/`CVE-*` advisories, `--osv-file`, or `--offline`), and runs strict-actor-only (`boxes: []`) `tts-box serve`, `tts-box host`, `tts-box mcp`, `tts-box wal status`/`compact`, and `tts-box replay` natively on **both Linux and macOS** without requiring `node` on `PATH`. On **Linux**, `tts-box` also resolves (`tts-box add` with a 7-day release-age cooldown and optional `adapter.mjs`), installs (`tts-box install`), and runs (`tts-box run`) unmodified npm packages inside locked sandboxes enforced by Landlock v6+ filesystem/TCP-port/IPC scopes, a 64-bit `x86_64`/`aarch64` seccomp-BPF allow-list, descriptor limits, `OOMScoreAdj=1000`, and per-box `systemd` cgroup v2 groups (`MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `CPUWeight`) — refusing any box command or non-empty `boxes` manifest off Linux with `exit 2` rather than ever running an unsandboxed box. `tts-box serve`, `tts-box host`, and `tts-box mcp` mediate strict actor topologies: on-demand actor `pools` (`<pool>:<key>`), bounded multi-hop `peer` calls, bounded-backoff box supervision, persistent HTTP/1.1 `keep-alive` `listen` (`mode: "http"` with `Transfer-Encoding: chunked` and `parse: "json"`, `mode: "mcp"` serving **Streamable HTTP MCP `2025-03-26`** with `Mcp-Session-Id` and DNS-rebinding `Origin` guards, and read-only `mode: "admin"` serving `/healthz` JSON and Prometheus `/metrics`), constant-time host-edge `bearer` and `hmac-sha256` request authentication (`stripHeader: true`), host-brokered outbound HTTPS with edge-injected secret headers and post-DNS SSRF/IMDS blocking, deterministic host `timer` wakeups, SQLite WAL durability (`--db`), offline WAL inspection & compaction (`tts-box wal status`, `tts-box wal compact`), and deterministic time-travel state reconstruction (`tts-box replay`).
+1. **`tts` (Strict TypeScript Engine, Unit Test Runner & Verifier — Engine Contract v11, `v0.12.0`)**: Compiles a deterministic, prototype-free subset of standard TypeScript (zero-opcode `export async function handle(state, msg, caps)` CPS workflow lowering, inline array `.map`/`.filter`/`.reduce`/`.find`/`.findIndex`/`.some`/`.every` callbacks, local `.ts` module bundling, `interface` and `type` aliases, `Map<string, V>`, C-style `for` and `for … of`, `switch`, optional chaining `?.`, array/object spread `...`, `in`, `typeof`, `JSON.parse`, `JSON.stringify`, `Object.keys`/`Object.values`/`Object.entries`/`Object.fromEntries`, string/array `.at`, array `.flat`/`.toReversed`, string `.charAt`/`.substring`, destructuring, templates, `??`, `?:`, and pure stdlib built-ins) to a bytecode VM (within the 45-opcode verification ceiling) with zero runtime I/O or syscalls. Thousands of isolated processes share one OS thread (`8.44 KiB` total `VmRSS` / `4.78 KiB` marginal `VmRSS` per live actor at 1,000 actors), each inside its own buddy-allocated virtual-memory region with instruction-fuel preemption, runtime message-type validation, transactional `export function invariant(state)` rollback (at `spawn`, every `await` suspension, and terminal return), native isolated-region unit testing with Node 24 differential parity (`tts test --compare-node`), first-class adversarial fuzzing (`tts sim`), and push-button Z3 formal verification over a persistent incremental `Z3Session` with Floyd-Hoare `/** @invariant ... */` inductive loop proofs, CPS frame isolation (proved in Lean 4 `hoare_loop_sound` and `cps_frame_isolation_sound`), stdlib modeling, interprocedural crossing taint checking, content-addressed `VERIFIED`-only proof caching (`--cache` / `TTS_PROVE_CACHE`), deterministic `--json` summaries, and portable `--cert` proof certificates (`tts prove`).
+2. **`tts-box` (Cross-Platform Scaffolder, Doctor, Supply-Chain Auditor, Durable HTTPS/MCP Host & Linux npm Boxes — Box Contract v14, `v0.12.0`)**: Scaffolds verified 4-file strict projects (`tts-box init <dir> [--template=basic|webhook|mcp]` generating `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md`), runs host/toolchain and manifest preflight diagnostics (`tts-box doctor [--json] [<manifest>]`), audits lockfiles (`tts-box audit` against OSV `MAL-*`/`GHSA-*`/`CVE-*` advisories, `--osv-file`, or `--offline`), and runs strict-actor-only (`boxes: []`) `tts-box serve`, `tts-box host`, `tts-box mcp`, `tts-box wal status`/`compact`/`backup`, and `tts-box replay` natively on **both Linux and macOS** without requiring `node` on `PATH`. On **Linux**, `tts-box` also resolves (`tts-box add` with a 7-day release-age cooldown and optional `adapter.mjs`), installs (`tts-box install`), and runs (`tts-box run`) unmodified npm packages inside locked sandboxes enforced by Landlock v6+ filesystem/TCP-port/IPC scopes, a 64-bit `x86_64`/`aarch64` seccomp-BPF allow-list, descriptor limits, `OOMScoreAdj=1000`, and per-box `systemd` cgroup v2 groups (`MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `CPUWeight`) — refusing any box command or non-empty `boxes` manifest off Linux with `exit 2` rather than ever running an unsandboxed box. `tts-box serve`, `tts-box host`, and `tts-box mcp` mediate strict actor topologies: on-demand actor `pools` (`<pool>:<key>`), bounded multi-hop `peer` calls, bounded-backoff box supervision, persistent HTTP/1.1 `keep-alive` and native `rustls` TLS 1.2/1.3 `listen` (`listen[].tls` with `O_NOFOLLOW` non-symlink + `mode & 0o004 == 0` key checks and zero-downtime fail-closed `SIGHUP` certificate reload across `mode: "http"` with `Transfer-Encoding: chunked` and `parse: "json"`, `mode: "mcp"` serving **Streamable HTTP MCP `2025-03-26`** with `Mcp-Session-Id` and HTTP/HTTPS loopback `Origin` guards, and read-only `mode: "admin"` serving `/healthz`, `/readyz`, and 11-metric Prometheus `/metrics`), `--log-format=plain|json` (`TTS_BOX_LOG_JSON=1`) secret-redacted operational logs, constant-time host-edge `bearer` and `hmac-sha256` request authentication (`stripHeader: true`), host-brokered outbound HTTPS with edge-injected secret headers and post-DNS SSRF/IMDS blocking, deterministic host `timer` wakeups, SQLite WAL durability (`--db`), online atomic WAL backups (`tts-box wal backup <db> <dest>` via `VACUUM INTO`), offline WAL inspection & compaction (`tts-box wal status`, `tts-box wal compact`), and deterministic time-travel state reconstruction (`tts-box replay`).
 
 ## Guarantees
 
 - **CPU fairness**: Preemptive fuel accounting yields long-running loops and deep state copies without starving neighbouring processes (`0.049 ms` p50 / `0.159 ms` p99 honest-turn latency beside dual infinite-loop and allocation-churn neighbours).
 - **Bounded memory & audited `unsafe`**: Each strict process runs inside a buddy-allocated region capped by `--cap` and `--alloc`; each npm box runs alone in its own cgroup v2 memory/pids/cpu group (or `RLIMIT_AS` bound) and open-descriptor cap. Workspace lints enforce `100%` documented `unsafe` blocks (`unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`), backed by Verus (`141` verified), Lean 4 (`0 sorryAx`, including Theorem 5 `cps_frame_isolation_sound`), Kani (`12/12` kernel harnesses), and `@tsmodel` (`6/6` protocol specs).
 - **Typed crossings**: Incoming caller messages, `listen` requests, `peer` calls, `http` responses, `timer` wakeups, and box envelopes are validated against `handle`'s declared `msg` type (and synthesized `Caps` answer envelopes) before user code executes; misfits return `bad_message` (or `bad_answer`) while leaving process state untouched.
-- **Transactional invariants & formal proofs**: `export function invariant(state)` rolls back violating turns across synchronous and `async` workflow steps without losing committed state; `tts sim` fuzzes types, fuel slices, and capability faults; `tts prove` discharges `init_invariant`, Floyd-Hoare `loop_invariant` (`/** @invariant ... */` + automatic bounded counters, proved sound in Lean 4 `hoare_loop_sound`), `handle_no_panic`, and `inductive_invariant` in Z3, checks phantom `__label` crossing taint flows, and emits Markdown Proof & Capability Certificates (`--cert`).
-- **Zero ambient authority & edge auth**: Strict code has no `eval`, globals, clocks, prototype mutation, or I/O. Boxed npm packages have install scripts disabled (`--ignore-scripts`), URL-pinned lockfiles (`tts-box audit`), workspace/HOME/`.git` write guards, and zero network/file/env access unless explicitly granted. Inbound `bearer` and `hmac-sha256` secrets and outbound `http` secret headers are verified or injected at the host edge and never enter `tts`, any box, or the SQLite WAL.
-- **Write-before-effect durability & compaction**: With `--db=<file>`, committed turns are written to SQLite WAL (`synchronous = FULL`) before outbound effects leave the host, preventing duplicate already-answered `box`/`http` calls across `SIGKILL` crashes and enabling `tts-box wal status`, safe offline `tts-box wal compact`, and `tts-box replay`.
+- **Transactional invariants & cached formal proofs**: `export function invariant(state)` rolls back violating turns across synchronous and `async` workflow steps without losing committed state; `tts sim` fuzzes types, fuel slices, and capability faults; `tts prove` discharges `init_invariant`, Floyd-Hoare `loop_invariant` (`/** @invariant ... */` + automatic bounded counters, proved sound in Lean 4 `hoare_loop_sound`), `handle_no_panic`, and `inductive_invariant` over persistent incremental Z3 frames, checks phantom `__label` crossing taint flows, caches **only `VERIFIED`** results by `SHA-256` (`--cache`), and emits `--json` verdicts and Markdown Proof & Capability Certificates (`--cert`).
+- **Zero ambient authority, TLS key hygiene & edge auth**: Strict code has no `eval`, globals, clocks, prototype mutation, or I/O. Boxed npm packages have install scripts disabled (`--ignore-scripts`), URL-pinned lockfiles (`tts-box audit`), workspace/HOME/`.git`/`listen[].tls` write guards, and zero network/file/env access unless explicitly granted. Inbound `listen[].tls` refuses symlinks and world-readable keys (`mode & 0o004 != 0`) and fails closed on `SIGHUP` reload errors; inbound `bearer`/`hmac-sha256` secrets and outbound `http` secret headers stay at the host edge and never enter `tts`, boxes, `--log-format=json` logs, or the SQLite WAL.
+- **Write-before-effect durability, online backup & compaction**: With `--db=<file>`, committed turns are written to SQLite WAL (`synchronous = FULL`) before outbound effects leave the host, preventing duplicate already-answered `box`/`http` calls across `SIGKILL` crashes and enabling live online `tts-box wal backup`, `tts-box wal status`, safe offline `tts-box wal compact`, and `tts-box replay`.
 
 ## Quickstart
 
 Platform support & requirements:
 - **`tts`** (`run`, `check`, `test`, `sim`, `prove`, `--help`/`-h`, `--version`) builds and runs on **Linux and macOS** (`x86_64` and `aarch64`), with Node `24.20.0`, the pinned Rust toolchain (`rust-toolchain.toml`), and Z3 (`z3` on `PATH` or `TTS_Z3`) for `tts prove`.
-- **`tts-box` cross-platform (`init`, `audit`, `replay`, `wal status`/`compact`, `--help`/`-h`, `--version`, and strict-actor-only `boxes: []` `host`, `serve`, `mcp`)**: builds and runs on **Linux and macOS** (`x86_64` and `aarch64`) without requiring `node` on `PATH` for strict-only manifests.
+- **`tts-box` cross-platform (`init`, `doctor`, `audit`, `replay`, `wal status`/`compact`/`backup`, `--help`/`-h`, `--version`, and strict-actor-only `boxes: []` `host`, `serve`, `mcp` with optional `listen[].tls` and `--log-format=json`)**: builds and runs on **Linux and macOS** (`x86_64` and `aarch64`) without requiring `node` on `PATH` for strict-only manifests.
 - **`tts-box` sandboxed npm boxes (`run`, `add`, `install`, `status`, and manifests with non-empty `boxes`)**: requires **Linux** (`x86_64` or `aarch64`) with Landlock v6+, 64-bit `seccomp-BPF`, Node `24.20.0`, and user `systemd` with memory cgroup v2 delegation (`systemd-run --user`); refuses cleanly with `exit 2` off Linux.
 
 ```sh
 npm ci
 cargo build --release --locked
 
-# Inspect CLI subcommands (and Linux Landlock ABI status on Linux)
+# Inspect CLI subcommands, preflight doctor checks, and Linux Landlock ABI status
 target/release/tts --help
 target/release/tts-box --help
+target/release/tts-box doctor
 target/release/tts-box status
 
-# Scaffold a new verified 4-file project (`basic`, `webhook`, or `mcp`), test, fuzz, and prove it
+# Scaffold a new verified 4-file project (`basic`, `webhook`, or `mcp`), test, fuzz, and prove it with caching
 target/release/tts-box init /tmp/my-service --template=webhook
 target/release/tts check /tmp/my-service/actor.ts /tmp/my-service/actor.test.ts
 target/release/tts test --compare-node /tmp/my-service/actor.test.ts
 target/release/tts sim --seeds=1..20 /tmp/my-service/manifest.json
-target/release/tts prove --cert=/tmp/my-service-cert.md /tmp/my-service/manifest.json
+target/release/tts prove --json --cache=/tmp/my-prove-cache --cert=/tmp/my-service-cert.md /tmp/my-service/manifest.json
 
 # Type-check and validate the reference corpus
 target/release/tts check corpus/*.ts
@@ -57,17 +58,17 @@ node contract/smoke/run.mjs "target/release/tts run"
 node contract/compare.mjs corpus "target/release/tts run"
 ```
 
-## Measured `v0.10.0` Highlights
+## Measured `v0.12.0` Highlights
 
-Full reproducible methodology and commands are published in [docs/benchmarks-v0.10.0.md](docs/benchmarks-v0.10.0.md):
+Full reproducible methodology and commands are published in [docs/benchmarks-v0.12.0.md](docs/benchmarks-v0.12.0.md) (with 1,000-actor RSS and preemption baselines in [docs/benchmarks-v0.10.0.md](docs/benchmarks-v0.10.0.md)):
 
 | Workload (`--release --locked`, Linux `6.12` `x86_64`) | Measured Result |
 | :--- | :--- |
 | **1,000 live stateful actors on 1 OS thread** (`tts run`) | **`8.44 KiB / actor`** total `VmRSS` (`4.78 KiB / actor` marginal; `34.5 µs / turn`) |
 | **Honest-actor latency under infinite-loop + allocation-churn neighbours** (`--fuel=2000`) | **`0.049 ms` p50 / `0.159 ms` p99** (`<= 15.0 ms` target) |
-| **Durable `tts-box serve --db` HTTP/1.1 `keep-alive` throughput** (`synchronous = FULL`) | **`398 req/s`** HMAC-SHA256 JSON webhook (`2.37 ms` p50) · **`559 req/s`** Streamable HTTP MCP `2025-03-26` (`1.62 ms` p50) |
-| **Offline SQLite WAL compaction** (`1,000` turns + `40` snapshots → `1` snapshot) | **`99.4%` smaller (`4.23 MiB` → `28.0 KiB`, `154.6x`)** in **`28.1 ms`** with exact `replay` parity |
-| **End-to-end Z3 `tts prove` latency** (`tsc` + VC generation + Z3 `4.16.0`) | **`1.08 s`** (`verified_escrow.ts`) · **`3.03 s`** (`webhook-relay`) · **`3.33 s`** (`loop_invariant.ts`) |
+| **Persistent `Z3Session` + `--cache` `tts prove` latency** (cold → warm `p50`) | **`2.10 s` → `0.39 s`** (`loop_invariant.ts`, **`5.45x`**) · **`1.98 s` → `0.41 s`** (`webhook-relay`, **`4.79x`**) · **`14.40 s` → `0.59 s`** (`ops-desk`, **`24.30x`**) |
+| **Durable `tts-box serve --db --log-format=json` TLS 1.3 `keep-alive` throughput** | **`293 req/s`** HTTPS HMAC-SHA256 JSON webhook (`2.30 ms` p50) · **`463 req/s`** HTTPS Streamable HTTP MCP `2025-03-26` (`1.16 ms` p50) |
+| **Zero-downtime `SIGHUP` TLS reload & live online `wal backup`** (`VACUUM INTO`) | **`3.44 ms` p50** `SIGHUP` cert rotation (`0` dropped conns) · **`10.38 ms` p50** online WAL backup (`1,008` turns, exact `replay` parity) |
 
 ### Running the end-to-end durable MCP + HTTP example (`examples/ops-desk`)
 
@@ -108,8 +109,9 @@ target/release/tts prove --cert=/tmp/relay-cert.md examples/webhook-relay/manife
 WEBHOOK_SECRET="dev-webhook-secret" MCP_TOKEN="dev-mcp-token" NOTIFY_TOKEN="dev-notify-token" \
   target/release/tts-box serve --db=/tmp/relay.db examples/webhook-relay/manifest.json
 
-# Inspect, compact, and replay the SQLite WAL offline
+# Inspect, back up online, compact, and replay the SQLite WAL
 target/release/tts-box wal status /tmp/relay.db
+target/release/tts-box wal backup /tmp/relay.db /tmp/relay-backup.db
 WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
   target/release/tts-box wal compact examples/webhook-relay/manifest.json /tmp/relay.db
 ```
@@ -146,9 +148,11 @@ cargo test --doc
 cargo llvm-cov --workspace --fail-under-lines 85
 cargo build --release --locked
 target/release/tts --version
+target/release/tts-box --version
 target/release/tts --help
 target/release/tts-box --help
 target/release/tts-box status
+target/release/tts-box doctor --json
 target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts
 target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
 target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
@@ -157,6 +161,7 @@ target/release/tts prove --cert=/tmp/escrow-cert.md corpus/verified_escrow.ts
 target/release/tts prove --cert=/tmp/loop-cert.md corpus/loop_invariant.ts
 target/release/tts prove --cert=/tmp/ops-desk-cert.md examples/ops-desk/manifest.json
 target/release/tts prove --cert=/tmp/relay-cert.md examples/webhook-relay/manifest.json
+target/release/tts prove --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json
 node contract/smoke/run.mjs "target/release/tts run"
 node contract/compare.mjs corpus "target/release/tts run"
 cargo build
@@ -173,15 +178,15 @@ cargo kani -p tts-kernel
 
 ## Specifications, Governance & Documentation
 
-`trusted-ts` is currently pre-1.0 (`v0.11.0`); Engine Contract and Box Contract specifications evolve cleanly under bumped contract version numbers.
+`trusted-ts` is currently pre-1.0 (`v0.12.0`); Engine Contract and Box Contract specifications evolve cleanly under bumped contract version numbers.
 
-- [contract/contract.md](contract/contract.md) — Engine Contract v10 (`tts` language subset, inline `.map`/`.filter`/`.reduce`/`.find`/`.findIndex`/`.some`/`.every`, `Object.values`/`Object.entries`, `typeof`, `JSON.parse`, `export async function handle` zero-opcode CPS, memory bounds, message checking, `invariant()`, `tts test`, `tts sim`, `tts prove` with `/** @invariant ... */` loop induction, `--cert` certificates, `--help`/`-h`, and line protocol)
-- [contract/boxes.md](contract/boxes.md) — Box Contract v13 (cross-platform Linux & macOS strict-actor `tts-box`, 4-file `tts-box init` with `actor.test.ts`, `--help`/`-h`, Linux Landlock/seccomp lock, cgroup v2 bounds, `audit`, manifests, `pools`/`peers`, `serve`, HTTP/1.1 `keep-alive` `listen` with `bearer`/`hmac-sha256` edge auth, Streamable HTTP MCP `2025-03-26`, `listen[].mode: "admin"` `/healthz` + `/metrics`, `http`, `timer`, `--db` SQLite WAL, `wal status`/`compact`, and `replay`)
+- [contract/contract.md](contract/contract.md) — Engine Contract v11 (`tts` language subset, inline `.map`/`.filter`/`.reduce`/`.find`/`.findIndex`/`.some`/`.every`, `Object.values`/`Object.entries`/`Object.fromEntries`, `.at`, `.flat`, `.toReversed`, `.charAt`, `.substring`, `typeof`, `JSON.parse`, `export async function handle` zero-opcode CPS, memory bounds, message checking, `invariant()`, `tts test`, `tts sim`, `tts prove` over persistent incremental Z3 with `--cache` / `TTS_PROVE_CACHE`, `--json`, `/** @invariant ... */` loop induction, `--cert` certificates, `--help`/`-h`, and line protocol)
+- [contract/boxes.md](contract/boxes.md) — Box Contract v14 (cross-platform Linux & macOS strict-actor `tts-box`, `tts-box doctor`, 4-file `tts-box init` with `actor.test.ts`, `--help`/`-h`, Linux Landlock/seccomp lock, cgroup v2 bounds, `audit`, manifests, `pools`/`peers`, `serve`, HTTP/1.1 `keep-alive` and native TLS 1.2/1.3 `listen` with fail-closed `SIGHUP` certificate reload and `bearer`/`hmac-sha256` edge auth, Streamable HTTP MCP `2025-03-26`, `listen[].mode: "admin"` `/healthz` + `/readyz` + 11-metric `/metrics`, `--log-format=plain|json`, `http`, `timer`, `--db` SQLite WAL, `wal status`/`compact`/`backup`, and `replay`)
 - [docs/security-model.md](docs/security-model.md) — Defense-in-depth security model, cross-platform vs Linux sandbox boundary, audited `unsafe` inventory, and Verus/Lean/Kani/Z3/red-team proof map
-- [docs/benchmarks-v0.10.0.md](docs/benchmarks-v0.10.0.md) — Reproducible memory density, preemption fairness, HTTP/MCP/WAL, and Z3 benchmark report
-- [docs/hands-on-testing.md](docs/hands-on-testing.md) — 15-minute copy-paste hands-on `v0.11.0` evaluation playbook & verification checklist
+- [docs/benchmarks-v0.12.0.md](docs/benchmarks-v0.12.0.md) — Reproducible `v0.12.0` persistent `Z3Session` + `--cache`, native TLS 1.2/1.3 + WAL + JSON logging, `SIGHUP` cert rotation, and online `wal backup` benchmark report ([docs/benchmarks-v0.10.0.md](docs/benchmarks-v0.10.0.md) baseline)
+- [docs/hands-on-testing.md](docs/hands-on-testing.md) — 15-minute copy-paste hands-on `v0.12.0` evaluation playbook & verification checklist
 - [SECURITY.md](SECURITY.md) — Supported versions, coordinated vulnerability disclosure policy, and threat-model boundaries
-- [CHANGELOG.md](CHANGELOG.md) — Chronological release history (`v0.1.0` through `v0.11.0`)
+- [CHANGELOG.md](CHANGELOG.md) — Chronological release history (`v0.1.0` through `v0.12.0`)
 - [slices/1/pass-line.md](slices/1/pass-line.md) — Slice 1 latency, memory, and isolation pass line
 - [examples/ops-desk/README.md](examples/ops-desk/README.md) — End-to-end dogfood app over `tts-box serve` (JSON/`chunked` HTTP/1.1), durable `--db`/`replay`, and `tts-box mcp` (`2025-03-26`)
 - [examples/webhook-relay/README.md](examples/webhook-relay/README.md) — End-to-end dogfood app exercising `export async function handle`, `/** @invariant ... */` loop proofs, `tts-box audit`, boxed `formatter`, HMAC-SHA256 webhooks, edge-secret outbound HTTP, Streamable HTTP MCP `2025-03-26`, and `wal compact`/`replay`

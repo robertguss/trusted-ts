@@ -4,6 +4,19 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.12.0] - 2026-11-25
+
+**Slice 12 — Engine Contract v11 & Box Contract v14 (Pre-1.0)**
+
+### Added
+
+- **Engine Contract v11 pure stdlib built-ins**: Added `Object.fromEntries(entries)`, string/array `.at(index)`, array `.flat(depth?)` and `.toReversed()`, and string `.charAt(index)` and `.substring(start, end?)` across the compiler, VM, crossing taint propagation, and Z3 symbolic domain (`#45`).
+- **Persistent incremental `Z3Session`, content-addressed `--cache` & `tts prove --json` (Engine Contract v11 §10.2)**: Replaced per-obligation Z3 subprocess spawns with a persistent incremental `(push 1)`/`(pop 1)` SMT-LIB2 session (`crates/tts-prove/src/z3_session.rs`), added SHA-256 content-addressed `VERIFIED`-only proof caching (`--cache=<dir>` / `TTS_PROVE_CACHE`, byte-identical `--cert` output on cache hit), and added deterministic single-line `tts prove --json` output (`#45`).
+- **Native inbound TLS 1.2/1.3 & fail-closed `SIGHUP` certificate reload (Box Contract v14 §5, §6.7)**: Added `listen[].tls` (`{"cert":"<path>","key":"<path>"}`) over `rustls` (`ring`) across `"http"`, `"mcp"`, and `"admin"` listeners with `O_NOFOLLOW` non-symlink checks, `mode & 0o004 == 0` private-key permission refusal, workspace write-grant protection on cert/key paths, `https://localhost`/`127.0.0.1`/`[::1]` MCP `Origin` loopback support, and zero-downtime `SIGHUP` certificate rotation (`#46`).
+- **Admin `/readyz`, 11-metric `/metrics` & structured `--log-format=json` (Box Contract v14 §6, §7.3)**: Added `GET /readyz` (`200` ready vs `503` draining or degraded box count, keeping `"admin"` listeners open during `SIGINT`/`SIGTERM` drain), added `tts_box_reloads_total` and `tts_box_reload_failures_total` to `/metrics` (`11` typed metrics total), and added `--log-format=plain|json` (`TTS_BOX_LOG_JSON=1`) structured operational stderr logs with strict secret/auth/key/body omission (`#46`).
+- **Cross-platform `tts-box doctor` & online `tts-box wal backup` (Box Contract v14 §3.8, §8.2)**: Added `tts-box doctor [--json] [<manifest>]` preflight diagnostics (OS/arch, sibling `tts` commit match, `node`/`tsc`/`z3`, Linux Landlock/seccomp/cgroup v2 or macOS POSIX strict-only mode, actor compilation, TLS PEM/key mode, and secret env presence) and live atomic `tts-box wal backup <db> <dest>` (`VACUUM INTO`) while `host`/`serve`/`mcp` is running (`#46`).
+- **Reproducible `v0.12.0` benchmarks & CI release gates**: Added `docs/benchmarks-v0.12.0.md` measuring persistent `Z3Session` + `--cache` speedups, inbound TLS 1.2/1.3 + WAL + JSON-log throughput, `SIGHUP` rotation turnaround, and online `wal backup` latency, alongside Linux and macOS CI gates for `doctor` and cached `tts prove --json`.
+
 ## [0.11.0] - 2026-11-24
 
 **Slice 11 — Engine Contract v10 & Box Contract v13 (Pre-1.0)**
