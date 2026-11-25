@@ -1,6 +1,6 @@
-# 15-Minute Hands-On v0.13.0 Evaluation Playbook
+# 15-Minute Hands-On v0.14.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.13.0` (Slice 13, pre-1.0) capability in **15 minutes** on a Linux host (Steps 1–2 and strict-only `tts-box` commands also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.14.0` (Slice 14, pre-1.0) capability in **15 minutes** on a Linux host (Steps 1–2 and strict-only `tts-box` commands also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
 
 ## Prerequisites (1 min)
 
@@ -13,12 +13,12 @@ cargo build --release --locked
 
 ---
 
-## Step 1 — Doctor Preflight, Scaffold, Unit-Test & Cached Prove (Min 0–2)
+## Step 1 — Doctor Preflight, Scaffold, `tts check --json`, Unit-Test & Cached/SARIF Prove (Min 0–2)
 
-Verify CLI `--help` (`exit 0`), 40-char SHA `--version`, cross-platform `tts-box doctor` preflight diagnostics, and zero-config 4-file project scaffolding (`tts-box init`) through `tts check`, `tts test --compare-node`, `tts sim`, and content-addressed `tts prove --json --cache=...`:
+Verify CLI `--help` (`exit 0`), 40-char SHA `--version`, cross-platform `tts-box doctor` preflight diagnostics, and zero-config 4-file project scaffolding (`tts-box init`) through `tts check --json`, `tts test --compare-node`, `tts sim`, and content-addressed `tts prove --json --sarif=... --cache=...`:
 
 ```sh
-rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove-cache /tmp/tts-lab /tmp/tts-state.db* /tmp/tts-backup.db
+rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove.sarif /tmp/tts-broken.sarif /tmp/tts-prove-cache /tmp/tts-lab /tmp/tts-state.db* /tmp/tts-backup.db
 
 target/release/tts --help
 target/release/tts --version
@@ -31,16 +31,17 @@ target/release/tts-box doctor --json | jq .
 target/release/tts-box init /tmp/tts-demo --template=webhook
 WEBHOOK_SECRET="demo-secret" target/release/tts-box doctor /tmp/tts-demo/manifest.json
 
-# Type-check, run isolated-region unit tests with Node 24 parity, fuzz 20 seeds, and discharge Z3 proofs + cache + certificate
-target/release/tts check /tmp/tts-demo/actor.ts /tmp/tts-demo/actor.test.ts
+# Type-check (--json), run isolated-region unit tests with Node 24 parity, fuzz 20 seeds, and discharge Z3 proofs + SARIF + cache + certificate
+target/release/tts check --json /tmp/tts-demo/actor.ts /tmp/tts-demo/actor.test.ts | jq .
 target/release/tts test --compare-node /tmp/tts-demo/actor.test.ts
 target/release/tts sim --seeds=1..20 /tmp/tts-demo/manifest.json
-target/release/tts prove --json --cache=/tmp/tts-prove-cache --cert=/tmp/tts-cert.md /tmp/tts-demo/manifest.json
+target/release/tts prove --json --sarif=/tmp/tts-prove.sarif --cache=/tmp/tts-prove-cache --cert=/tmp/tts-cert.md /tmp/tts-demo/manifest.json
 target/release/tts prove --json --cache=/tmp/tts-prove-cache /tmp/tts-demo/manifest.json
+jq '{version, runs: (.runs | length), results: (.runs[0].results | length)}' /tmp/tts-prove.sarif
 head -n 20 /tmp/tts-cert.md
 ```
 
-**Expected**: `tts-box doctor --json` prints `"ok": true`, `tts test: 1 passed, 0 failed`, `tts sim: PASS (20 seeds, 500 turns, …)`, the first `tts prove --json --cache=...` prints `"ok":true,…,"cached":0` while the second hits the cache immediately (`"ok":true,…,"cached":1`), and `/tmp/tts-cert.md` records SHA-256 source/manifest digests and obligation verdicts.
+**Expected**: `tts-box doctor --json` prints `"ok": true`, `tts check --json` prints `{"ok": true, "diagnostics": []}`, `tts test: 1 passed, 0 failed`, `tts sim: PASS (20 seeds, 500 turns, …)`, the first `tts prove --json --sarif=... --cache=...` prints `"ok":true,…,"cached":0` and writes a SARIF 2.1.0 log with `0` results while the second hits the cache immediately (`"ok":true,…,"cached":1`), and `/tmp/tts-cert.md` records SHA-256 source/manifest digests and obligation verdicts.
 
 ---
 
@@ -85,10 +86,11 @@ export function handle(state: State, msg: Msg): [State, string] {
 }
 EOF
 
-target/release/tts prove /tmp/tts-lab/broken_taint.ts ; echo "exit=$?"
+target/release/tts prove --sarif=/tmp/tts-broken.sarif /tmp/tts-lab/broken_taint.ts ; echo "exit=$?"
+jq '.runs[0].results[0] | {ruleId, level, location: .locations[0].physicalLocation}' /tmp/tts-broken.sarif
 ```
 
-**Expected (`exit=1`)**: `TAINT VIOLATION on broken_taint at /tmp/tts-lab/broken_taint.ts:6:10: label "secret" reaches unapproved crossing sink reply`.
+**Expected (`exit=1`)**: `TAINT VIOLATION on broken_taint at /tmp/tts-lab/broken_taint.ts:6:10: label "secret" reaches unapproved crossing sink reply`, with SARIF rule `"TTS005"` (`"level": "error"`) in `/tmp/tts-broken.sarif`.
 
 ---
 
@@ -152,8 +154,9 @@ curl -s -o /dev/null -w "unsigned HTTP %{http_code}\n" -X POST http://127.0.0.1:
 BODY='{"event":"deploy","title":"v0.10.0","labels":["security","p0"],"internalPayload":"tok_live_abc123"}'
 SIG=$(node -e 'const c=require("node:crypto");process.stdout.write(c.createHmac("sha256",process.argv[1]).update(process.argv[2]).digest("hex"))' \
   "demo-webhook-secret" "$BODY")
-curl -fsS -X POST http://127.0.0.1:8788/webhook \
+curl -fsS -D - -X POST http://127.0.0.1:8788/webhook \
   -H "Content-Type: application/json" \
+  -H "X-Request-Id: demo-req-1" \
   -H "X-Hub-Signature-256: sha256=$SIG" \
   -d "$BODY" && echo ""
 
@@ -171,7 +174,7 @@ curl -fsS -X POST http://127.0.0.1:8789/mcp \
   -H "Authorization: Bearer demo-mcp-token" -H "Mcp-Session-Id: $SID" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"relay","arguments":{"op":"history"}}}' && echo ""
 
-# 4d. Readiness probe + Prometheus telemetry (all 11 tts_box_* counters and gauges)
+# 4d. Readiness probe + Prometheus telemetry (all 12 tts_box_* counters and gauges)
 curl -fsS http://127.0.0.1:8790/readyz && echo ""
 curl -fsS http://127.0.0.1:8790/metrics
 ```
@@ -197,9 +200,9 @@ To wire any manifest directly into **Claude Code** (`.mcp.json`), **Cursor** (`.
 
 ---
 
-## Step 5 — Online WAL Backup, Crash Recovery, Compaction & Replay (Min 12–15)
+## Step 5 — Online WAL Backup, Crash Recovery, `wal verify`, Compaction & Replay (Min 12–15)
 
-Capture a live atomic `tts-box wal backup` (`VACUUM INTO`) while `tts-box serve` is running, hard-kill the running daemon (`kill -9`), verify zero-loss SQLite WAL state recovery on restart, then stop cleanly and run offline `wal status`, `wal compact`, and `replay`:
+Capture a live atomic `tts-box wal backup` (`VACUUM INTO`) while `tts-box serve` is running, hard-kill the running daemon (`kill -9`), verify zero-loss SQLite WAL state recovery on restart, then stop cleanly and run offline `wal status`, `wal verify`, `wal compact`, and `replay`:
 
 ```sh
 # Live online atomic SQLite WAL backup while serving
@@ -220,30 +223,34 @@ curl -fsS http://127.0.0.1:8790/readyz && echo ""
 kill -TERM "$SRV_PID" && wait "$SRV_PID"
 kill "$MOCK_PID" 2>/dev/null || true
 
-# Offline WAL inspection, snapshot compaction, and zero-box/zero-network state replay (both primary and online backup)
+# Offline WAL inspection, PRAGMA + deterministic snapshot verification, compaction, and zero-box/zero-network state replay
 target/release/tts-box wal status /tmp/tts-state.db
+WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
+  target/release/tts-box wal verify --json /tmp/tts-lab/relay/manifest.local.json /tmp/tts-backup.db
 WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
   target/release/tts-box replay /tmp/tts-lab/relay/manifest.local.json /tmp/tts-backup.db
 WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
   target/release/tts-box wal compact /tmp/tts-lab/relay/manifest.local.json /tmp/tts-state.db
 WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
+  target/release/tts-box wal verify --json /tmp/tts-lab/relay/manifest.local.json /tmp/tts-state.db
+WEBHOOK_SECRET="x" MCP_TOKEN="x" NOTIFY_TOKEN="x" \
   target/release/tts-box replay /tmp/tts-lab/relay/manifest.local.json /tmp/tts-state.db
 
 # Clean scratch files
-rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove-cache /tmp/tts-lab /tmp/tts-state.db* /tmp/tts-backup.db
+rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove.sarif /tmp/tts-broken.sarif /tmp/tts-prove-cache /tmp/tts-lab /tmp/tts-state.db* /tmp/tts-backup.db
 ```
 
-**Expected**: `wal backup` captures an online snapshot (`"turns":4`) while serving, `wal compact` prunes superseded turns (`retainedSnapshots: 1`, `retainedTurns: 0`), and `replay` prints the exact post-crash state (`"totalRelayed":1`, `"priorityTotal":2`, `"redactedPayload":"redacted:15c"`).
+**Expected**: `wal backup` captures an online snapshot (`"turns":4`) while serving, `wal verify --json` reports `"ok": true, "integrity": "ok"` both before and after `wal compact` (`retainedSnapshots: 1`, `retainedTurns: 0`), and `replay` prints the exact post-crash state (`"totalRelayed":1`, `"priorityTotal":2`, `"redactedPayload":"redacted:15c"`).
 
 ---
 
-## `v0.13.0` Hands-On Verification Checklist
+## `v0.14.0` Hands-On Verification Checklist
 
-Verify that every item below passes for `v0.13.0` (Slice 13):
+Verify that every item below passes for `v0.14.0` (Slice 14):
 
-- [ ] **CLI, `doctor`, 4-File Scaffolding, `tts test` & `--cache`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), and `tts-box init` (`basic`, `webhook`, `mcp`) create `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md` passing `tts check` + `tts test --compare-node` + `tts sim` + `tts prove --jobs=2 --json --cache=...` (`cached: 0` then `cached > 0`).
-- [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)`, uncaught `throw` / uncatchable `unsupported`-in-`try`, and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics (and never caches non-`VERIFIED` results).
+- [ ] **CLI, `doctor`, 4-File Scaffolding, `tts check --json`, `tts test` & `--cache` / `--sarif`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), and `tts-box init` (`basic`, `webhook`, `mcp`) create `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md` passing `tts check --json` + `tts test --compare-node` + `tts sim` + `tts prove --jobs=2 --json --sarif=... --cache=...` (`cached: 0` then `cached > 0`).
+- [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)`, uncaught `throw` / uncatchable `unsupported`-in-`try`, and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics and SARIF `TTS001`–`TTS005` findings (and never caches non-`VERIFIED` results).
 - [ ] **Supply-Chain & Box Sandbox**: `tts-box add`, `tts-box audit` (blocking `MAL-*` with `exit 1`), and `tts-box install` succeed under Landlock + seccomp.
-- [ ] **Live Daemon, TLS/`SIGHUP`, Auth, MCP & Admin**: `tts-box serve --db=... --log-format=json` enforces `401` on bad auth, `200` on valid HMAC/Bearer calls, Streamable HTTP MCP `2025-03-26`, fail-closed `SIGHUP` TLS reload, and accurate `/healthz`, `/readyz`, and 11-metric `/metrics`.
-- [ ] **Online Backup, Crash Durability & Replay**: `tts-box wal backup` snapshots live state online (`VACUUM INTO`), `kill -9` + restart loses zero committed turns, and `wal status`, `wal compact`, and `replay` agree byte-for-byte on actor state.
-- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`14/14`), and external `trusted-ts-checks` `slices/13/conformance.mjs` (`16/16`) are 100% green.
+- [ ] **Live Daemon, TLS/mTLS/`SIGHUP`, `rateLimit`, `X-Request-Id`, Auth, MCP & Admin**: `tts-box serve --db=... --log-format=json` enforces `401` on bad auth, `429` on `listen[].rateLimit` bursts without touching actors, `200` on valid HMAC/Bearer/mTLS calls, end-to-end `X-Request-Id` echo/generation, Streamable HTTP MCP `2025-03-26`, fail-closed `SIGHUP` TLS/`clientCa` reload, and accurate `/healthz`, `/readyz`, and 12-metric `/metrics`.
+- [ ] **Online Backup, `wal verify`, Crash Durability & Replay**: `tts-box wal backup` snapshots live state online (`VACUUM INTO`), `tts-box wal verify --json` validates `PRAGMA integrity_check` + deterministic replay + snapshots, `kill -9` + restart loses zero committed turns, and `wal status`, `wal compact`, and `replay` agree byte-for-byte on actor state.
+- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`14/14`), and external `trusted-ts-checks` `slices/14/conformance.mjs` (`19/19`) are 100% green.

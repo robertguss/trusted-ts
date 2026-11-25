@@ -73,7 +73,10 @@ jobs:
           rm -rf /tmp/ci-init-demo
           target/release/tts-box init /tmp/ci-init-demo --template=basic
           target/release/tts check /tmp/ci-init-demo/actor.ts /tmp/ci-init-demo/actor.test.ts
+          target/release/tts check --json /tmp/ci-init-demo/actor.ts /tmp/ci-init-demo/actor.test.ts | jq -e '.ok == true and (.diagnostics | length == 0)'
           target/release/tts test --compare-node /tmp/ci-init-demo/actor.test.ts
+          node -e 'const {spawn}=require("node:child_process");const p=spawn("target/release/tts-box",["host","--db=/tmp/ci-init-demo/wal.db","/tmp/ci-init-demo/manifest.json"],{stdio:["pipe","pipe","inherit"]});let n=0,b="";p.stdout.on("data",c=>{b+=c;const ls=b.split("\n");b=ls.pop();for(const l of ls)if(l){if(++n===2)p.stdin.end();else p.stdin.write("{\"id\":2,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"status\"}}\n");}});p.on("exit",code=>process.exit(code??1));p.stdin.write("{\"id\":1,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"inc\"}}\n");'
+          target/release/tts-box wal verify --json /tmp/ci-init-demo/manifest.json /tmp/ci-init-demo/wal.db | jq -e '.ok == true and .integrity == "ok" and .turns == 2'
           rm -rf /tmp/ci-init-demo
       - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
@@ -84,10 +87,12 @@ jobs:
       - run: target/release/tts prove --cert=/tmp/ops-desk-cert.md examples/ops-desk/manifest.json
       - run: target/release/tts prove --cert=/tmp/relay-cert.md examples/webhook-relay/manifest.json
       - run: |
-          rm -rf /tmp/ci-prove-cache
-          target/release/tts prove --jobs=2 --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 0'
-          target/release/tts prove --jobs=2 --json --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 2'
-          rm -rf /tmp/ci-prove-cache
+          rm -rf /tmp/ci-prove-cache /tmp/ci-prove-cold.sarif /tmp/ci-prove-warm.sarif
+          target/release/tts prove --jobs=2 --json --sarif=/tmp/ci-prove-cold.sarif --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 0'
+          jq -e '.version == "2.1.0" and (.runs[0].results | length == 0)' /tmp/ci-prove-cold.sarif
+          target/release/tts prove --jobs=2 --json --sarif=/tmp/ci-prove-warm.sarif --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 2'
+          cmp -s /tmp/ci-prove-cold.sarif /tmp/ci-prove-warm.sarif
+          rm -rf /tmp/ci-prove-cache /tmp/ci-prove-cold.sarif /tmp/ci-prove-warm.sarif
       - run: node contract/smoke/run.mjs "target/release/tts run"
       - run: node contract/compare.mjs corpus "target/release/tts run"
       - run: cargo build
@@ -126,18 +131,23 @@ jobs:
       - run: target/release/tts-box --help
       - run: |
           target/release/tts-box doctor --json | node -e 'const d=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!d.ok) process.exit(1);'
-      - name: Verify macOS init, tts test, prove cache, audit, and Linux-only sandbox refusals
+      - name: Verify macOS init, check --json, tts test, prove cache/SARIF, wal verify, audit, and Linux-only sandbox refusals
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf /tmp/macos-init /tmp/macos-prove-cache
+          rm -rf /tmp/macos-init /tmp/macos-basic /tmp/macos-prove-cache /tmp/macos-prove.sarif
           target/release/tts-box init /tmp/macos-init --template=webhook
           target/release/tts check /tmp/macos-init/actor.ts /tmp/macos-init/actor.test.ts
+          target/release/tts check --json /tmp/macos-init/actor.ts /tmp/macos-init/actor.test.ts | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.diagnostics.length!==0) process.exit(1);'
           target/release/tts test --compare-node /tmp/macos-init/actor.test.ts
           target/release/tts sim --seeds=1..20 /tmp/macos-init/manifest.json
-          target/release/tts prove --json --cache=/tmp/macos-prove-cache /tmp/macos-init/manifest.json | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.cached!==0) process.exit(1);'
+          target/release/tts prove --json --sarif=/tmp/macos-prove.sarif --cache=/tmp/macos-prove-cache /tmp/macos-init/manifest.json | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.cached!==0) process.exit(1);'
+          node -e 'const s=JSON.parse(require("node:fs").readFileSync("/tmp/macos-prove.sarif","utf8")); if(s.version!=="2.1.0" || s.runs[0].results.length!==0) process.exit(1);'
           target/release/tts prove --json --cache=/tmp/macos-prove-cache /tmp/macos-init/manifest.json | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.cached<1) process.exit(1);'
-          rm -rf /tmp/macos-prove-cache
+          target/release/tts-box init /tmp/macos-basic --template=basic
+          node -e 'const {spawn}=require("node:child_process");const p=spawn("target/release/tts-box",["host","--db=/tmp/macos-basic/wal.db","/tmp/macos-basic/manifest.json"],{stdio:["pipe","pipe","inherit"]});let n=0,b="";p.stdout.on("data",c=>{b+=c;const ls=b.split("\n");b=ls.pop();for(const l of ls)if(l){if(++n===2)p.stdin.end();else p.stdin.write("{\"id\":2,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"status\"}}\n");}});p.on("exit",code=>process.exit(code??1));p.stdin.write("{\"id\":1,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"inc\"}}\n");'
+          target/release/tts-box wal verify --json /tmp/macos-basic/manifest.json /tmp/macos-basic/wal.db | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.integrity!=="ok" || r.turns!==2) process.exit(1);'
+          rm -rf /tmp/macos-prove-cache /tmp/macos-prove.sarif /tmp/macos-basic
           target/release/tts-box audit --offline examples/webhook-relay/boxes/formatter/box
           for sub in status "run 1 /tmp -- node"; do
             set +e
@@ -162,3 +172,5 @@ jobs:
       - run: cargo test --test slice12_ops_tls_and_doctor
       - run: cargo test --test slice13_exceptions
       - run: cargo test --test slice13_prove_and_jobs
+      - run: cargo test --test slice14_engine_and_tooling
+      - run: cargo test --test slice14_box_v15
