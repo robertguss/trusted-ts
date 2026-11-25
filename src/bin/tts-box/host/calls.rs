@@ -177,12 +177,18 @@ impl Host {
         body: &str,
         checked: bool,
     ) {
+        if source == "http" && !checked {
+            self.http_outbound_errors_total += 1;
+        }
         if self.router.frame(frame).is_none() {
             return;
         }
         let envelope = |part: &str| format!(r#"{{"from":"{source}","tag":{tag},{part}}}"#);
         let crossing = checked.then(|| (source, tag.to_string()));
         if let Err(frame) = self.send(frame, &envelope(body), crossing) {
+            if source == "http" && checked {
+                self.http_outbound_errors_total += 1;
+            }
             self.deliver(frame, &envelope(r#""error":"too_large""#));
         }
     }
@@ -606,6 +612,7 @@ impl Host {
             (None, None) => (None, false),
         };
 
+        self.http_outbound_requests_total += 1;
         let granted = self.router.actor_http(&self.manifest, actor_id);
         let found = granted
             .iter()
@@ -635,7 +642,8 @@ impl Host {
 
         let call_id = self.next;
         self.next += 1;
-        let deadline = Instant::now() + self.manifest.deadline;
+        let timeout = origin.timeout.unwrap_or(self.manifest.deadline);
+        let deadline = Instant::now() + timeout;
         self.http_counts[origin_idx] += 1;
         self.http_open.insert(
             call_id,
@@ -663,7 +671,11 @@ impl Host {
             deadline,
             max_body: self.manifest.line,
         };
-        let tls = self.tls.clone();
+        let tls = self
+            .http_tls
+            .get(&origin_idx)
+            .cloned()
+            .or_else(|| self.tls.clone());
         let done = Arc::clone(&self.http_done);
         let wake = Arc::clone(&self.http_tx);
         let spawned = thread::Builder::new()

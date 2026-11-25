@@ -11,6 +11,7 @@ use super::group;
 use super::http::HttpOrigin;
 use super::json::{DEPTH, Json, Kind};
 use super::listen::auth::InboundAuth;
+use super::listen::cors::CorsSpec;
 use super::listen::rate_limit::RateLimitSpec;
 use super::listen::tls::LoadedTls;
 use super::lockfile::{check_boxes_supported, programs};
@@ -104,6 +105,7 @@ pub struct Listener {
     pub(crate) target: ListenTarget,
     pub(crate) auth: Option<InboundAuth>,
     pub(crate) tls: Option<LoadedTls>,
+    pub(crate) cors: Option<CorsSpec>,
     pub(crate) rate_limit: Option<RateLimitSpec>,
 }
 
@@ -511,11 +513,10 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         }
     };
 
-    let http = parse_http_origins(json.get("http"))?;
-
     let own = env::current_exe().map_err(|error| error.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
+    let http = parse_http_origins(json.get("http"), base, &mut guarded)?;
     if let Some(db) = db_file {
         let cwd = env::current_dir().map_err(|error| error.to_string())?;
         let joined = cwd.join(db);

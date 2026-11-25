@@ -459,11 +459,21 @@ pub(super) fn start_with_mode(
         Some(db) => Some(WalStore::open(db)?),
         None => None,
     };
-    let tls = if manifest.http.iter().any(|origin| origin.https) {
+    let tls = if manifest
+        .http
+        .iter()
+        .any(|origin| origin.https && origin.tls.is_none())
+    {
         Some(http::tls_config()?)
     } else {
         None
     };
+    let mut http_tls = BTreeMap::new();
+    for (idx, origin) in manifest.http.iter().enumerate() {
+        if let Some(loaded) = &origin.tls {
+            http_tls.insert(idx, Arc::clone(&loaded.config));
+        }
+    }
     #[cfg(target_os = "linux")]
     let node: Option<PathBuf> = if manifest.boxes.is_empty() {
         None
@@ -538,11 +548,14 @@ pub(super) fn start_with_mode(
         http_open: BTreeMap::new(),
         http_counts,
         tls,
+        http_tls,
         chains: HashMap::new(),
         conform: ConformLog::from_env(),
         durability_conform,
         started_at: Instant::now(),
         log_format,
+        http_outbound_requests_total: 0,
+        http_outbound_errors_total: 0,
         mcp_calls_total: 0,
         box_restarts_total: 0,
         reloads_total: 0,

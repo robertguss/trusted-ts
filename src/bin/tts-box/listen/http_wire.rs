@@ -7,9 +7,10 @@ use super::super::http::{is_header_token, is_header_value};
 use super::super::json::{Json, quoted};
 use super::super::manifest::ListenParse;
 use super::super::peer::{read, unblock};
+use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
 use super::http_resp::{
     build_http_response, compact_validated_json, extract_request_id, format_listen_envelope,
-    plain_response, rate_limited_response, try_write_bytes,
+    plain_response, plain_response_cors, rate_limited_response, try_write_bytes,
 };
 use super::{AdminRoute, Conn, ConnPhase, InboundEvent, InboundRequest, ListenHub, ListenerKind};
 
@@ -368,6 +369,7 @@ impl ListenHub {
                             requests_handled: 0,
                             method: None,
                             path: None,
+                            cors_origin: None,
                             phase,
                         },
                     );
@@ -392,6 +394,7 @@ impl ListenHub {
                         requests_handled: 0,
                         method: None,
                         path: None,
+                        cors_origin: None,
                         phase: ConnPhase::Reading { buf: Vec::new() },
                     },
                 );
@@ -415,10 +418,11 @@ impl ListenHub {
                     self.close_conn(conn_id)
                 }
                 Some((ConnPhase::Reading { .. } | ConnPhase::WaitingActor { .. }, _, req_id)) => {
+                    let cors_orig = self.cors_origin_for(conn_id);
                     self.start_response(
                         conn_id,
                         504,
-                        plain_response(504, &req_id, false),
+                        plain_response_cors(504, &req_id, false, cors_orig.as_deref()),
                         false,
                         Vec::new(),
                         now + Duration::from_secs(1),
@@ -552,15 +556,75 @@ impl ListenHub {
                 self.http_requests_total += 1;
                 let allow_ka =
                     req.keep_alive && conn.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
+                if let Some(cors) = &self.listeners[idx].cors {
+                    if CorsSpec::is_preflight(&req.method, &req.headers) {
+                        let (status, ka, rem, wire) = match cors.evaluate_preflight(&req.headers) {
+                            PreflightOutcome::Allow {
+                                origin,
+                                methods,
+                                headers,
+                                max_age,
+                            } => {
+                                let mut extra = vec![
+                                    ("Access-Control-Allow-Origin", origin),
+                                    ("Access-Control-Allow-Methods", methods),
+                                ];
+                                if let Some(h) = headers {
+                                    extra.push(("Access-Control-Allow-Headers", h));
+                                }
+                                if let Some(age) = max_age {
+                                    extra.push(("Access-Control-Max-Age", age));
+                                }
+                                extra.push(("Vary", "Origin"));
+                                let w =
+                                    build_http_response(204, &req_id, &extra, &[], allow_ka, false);
+                                (204, allow_ka, leftover, w)
+                            }
+                            PreflightOutcome::Forbidden => {
+                                let w = build_http_response(
+                                    403,
+                                    &req_id,
+                                    &[("Vary", "Origin")],
+                                    &[],
+                                    false,
+                                    false,
+                                );
+                                (403, false, Vec::new(), w)
+                            }
+                        };
+                        self.start_response(
+                            conn_id,
+                            status,
+                            wire,
+                            ka,
+                            rem,
+                            now + Duration::from_secs(1),
+                        );
+                        return None;
+                    }
+                    let matched = cors.match_origin(&req.headers).map(str::to_string);
+                    if let Some(c) = self.conns.get_mut(&conn_id) {
+                        c.cors_origin = matched;
+                    }
+                }
+                let cors_origin = self.conns.get(&conn_id).and_then(|c| c.cors_origin.clone());
                 if let Some(auth) = &self.listeners[idx].auth {
                     if !auth.verify_request(&req.headers, req.body.as_bytes()) {
                         self.http_auth_failures_total += 1;
-                        let extra: Vec<(&str, &str)> =
-                            auth.www_authenticate().into_iter().collect();
+                        let mut extra: Vec<(String, String)> = auth
+                            .www_authenticate()
+                            .into_iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect();
+                        append_cors_headers(&mut extra, cors_origin.as_deref());
+                        let refs: Vec<(&str, &str)> = extra
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
                         let wire = build_http_response(
                             401,
                             &req_id,
-                            &extra,
+                            &refs,
                             &[],
                             false,
                             req.method == "HEAD",
@@ -593,8 +657,13 @@ impl ListenHub {
                             &req_id,
                         );
                     }
-                    let wire =
-                        rate_limited_response(&req_id, retry_after, allow_ka, req.method == "HEAD");
+                    let wire = rate_limited_response(
+                        &req_id,
+                        retry_after,
+                        allow_ka,
+                        req.method == "HEAD",
+                        cors_origin.as_deref(),
+                    );
                     self.start_response(
                         conn_id,
                         429,
@@ -620,7 +689,7 @@ impl ListenHub {
                                 self.start_response(
                                     conn_id,
                                     st,
-                                    plain_response(st, &req_id, false),
+                                    plain_response_cors(st, &req_id, false, cors_origin.as_deref()),
                                     false,
                                     Vec::new(),
                                     now + Duration::from_secs(1),

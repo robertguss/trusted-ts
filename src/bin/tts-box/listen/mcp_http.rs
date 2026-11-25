@@ -411,17 +411,17 @@ impl super::ListenHub {
         session_id: Option<&str>,
         json_body: &str,
     ) {
-        let Some((req_id, _, want_ka, leftover)) = self.take_waiting(conn_id) else {
+        let Some(w) = self.take_waiting(conn_id) else {
             return;
         };
-        let ka = want_ka && !self.draining;
+        let ka = w.keep_alive && !self.draining;
         let mut hdrs = vec![("Content-Type", "application/json")];
         if let Some(sid) = session_id {
             hdrs.push(("Mcp-Session-Id", sid));
         }
         let bytes = super::http_resp::build_http_response(
             200,
-            &req_id,
+            &w.request_id,
             &hdrs,
             json_body.as_bytes(),
             ka,
@@ -432,7 +432,7 @@ impl super::ListenHub {
             200,
             bytes,
             ka,
-            leftover,
+            w.leftover,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
     }

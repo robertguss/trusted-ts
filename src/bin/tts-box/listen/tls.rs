@@ -1,14 +1,17 @@
-//! Native inbound TLS 1.2 / 1.3 loader, key permission guard, and non-blocking socket driver (`contract/boxes.md` §5, §6.1, §6.7).
+//! Native inbound and outbound TLS 1.2 / 1.3 loaders, key permission guards, and non-blocking socket driver (`contract/boxes.md` §5, §6.1, §6.5, §6.7).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+use super::super::http::load_default_roots;
 
 #[derive(Clone)]
 pub(crate) struct TlsSpec {
@@ -21,6 +24,18 @@ pub(crate) struct TlsSpec {
 pub(crate) struct LoadedTls {
     pub(crate) spec: TlsSpec,
     pub(crate) config: Arc<rustls::ServerConfig>,
+}
+
+#[derive(Clone)]
+pub(crate) struct OutboundTlsSpec {
+    pub(crate) ca: Option<PathBuf>,
+    pub(crate) identity: Option<(PathBuf, PathBuf)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LoadedOutboundTls {
+    pub(crate) spec: OutboundTlsSpec,
+    pub(crate) config: Arc<rustls::ClientConfig>,
 }
 
 fn describe_pem_error(err: &PemError) -> String {
@@ -38,58 +53,93 @@ fn describe_pem_error(err: &PemError) -> String {
 
 fn open_regular_nofollow(
     path: &Path,
-    listener: &str,
+    scope: &str,
     role: &str,
     forbid_world_read: bool,
 ) -> Result<File, String> {
     let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("listen {listener}: TLS {role} {}: {e}", path.display()))?;
+        .map_err(|e| format!("{scope}: TLS {role} {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!(
-            "listen {listener}: TLS {role} {} must be a regular non-symlink file",
+            "{scope}: TLS {role} {} must be a regular non-symlink file",
             path.display()
         ));
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts
         .open(path)
-        .map_err(|e| format!("listen {listener}: TLS {role} {}: {e}", path.display()))?;
+        .map_err(|e| format!("{scope}: TLS {role} {}: {e}", path.display()))?;
     let fmeta = file
         .metadata()
-        .map_err(|e| format!("listen {listener}: TLS {role} {}: {e}", path.display()))?;
+        .map_err(|e| format!("{scope}: TLS {role} {}: {e}", path.display()))?;
     if !fmeta.file_type().is_file() {
         return Err(format!(
-            "listen {listener}: TLS {role} {} must be a regular non-symlink file",
+            "{scope}: TLS {role} {} must be a regular non-symlink file",
             path.display()
         ));
     }
+    #[cfg(unix)]
     if forbid_world_read {
         let mode = fmeta.mode();
         if mode & 0o004 != 0 {
             return Err(format!(
-                "listen {listener}: TLS private key {} must not be world-readable (mode {:04o})",
+                "{scope}: TLS private key {} must not be world-readable (mode {:04o})",
                 path.display(),
                 mode & 0o7777
             ));
         }
     }
+    #[cfg(not(unix))]
+    let _ = forbid_world_read;
     Ok(file)
 }
 
-pub(crate) fn load_server_config(
-    spec: &TlsSpec,
-    listener: &str,
-) -> Result<Arc<rustls::ServerConfig>, String> {
-    let cert_file = open_regular_nofollow(&spec.cert, listener, "cert", false)?;
-    let key_file = open_regular_nofollow(&spec.key, listener, "key", true)?;
+fn load_ca_roots(ca_path: &Path, scope: &str, role: &str) -> Result<rustls::RootCertStore, String> {
+    let ca_file = open_regular_nofollow(ca_path, scope, role, false)?;
+    let mut roots = rustls::RootCertStore::empty();
+    let mut parsed_any = false;
+    for item in CertificateDer::pem_reader_iter(ca_file) {
+        let cert = item.map_err(|e| {
+            format!(
+                "{scope}: TLS {role} {}: {}",
+                ca_path.display(),
+                describe_pem_error(&e)
+            )
+        })?;
+        roots.add(cert).map_err(|e| {
+            format!(
+                "{scope}: TLS {role} {}: invalid CA certificate: {e}",
+                ca_path.display()
+            )
+        })?;
+        parsed_any = true;
+    }
+    if !parsed_any || roots.is_empty() {
+        return Err(format!(
+            "{scope}: TLS {role} {}: no CA certificates found",
+            ca_path.display()
+        ));
+    }
+    Ok(roots)
+}
+
+fn load_cert_and_key(
+    cert_path: &Path,
+    key_path: &Path,
+    scope: &str,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let cert_file = open_regular_nofollow(cert_path, scope, "cert", false)?;
+    let key_file = open_regular_nofollow(key_path, scope, "key", true)?;
 
     let mut certs = Vec::new();
     for item in CertificateDer::pem_reader_iter(cert_file) {
         let cert = item.map_err(|e| {
             format!(
-                "listen {listener}: TLS cert {}: {}",
-                spec.cert.display(),
+                "{scope}: TLS cert {}: {}",
+                cert_path.display(),
                 describe_pem_error(&e)
             )
         })?;
@@ -97,67 +147,82 @@ pub(crate) fn load_server_config(
     }
     if certs.is_empty() {
         return Err(format!(
-            "listen {listener}: TLS cert {}: no X.509 certificates found",
-            spec.cert.display()
+            "{scope}: TLS cert {}: no X.509 certificates found",
+            cert_path.display()
         ));
     }
 
     let key = PrivateKeyDer::from_pem_reader(key_file).map_err(|e| {
         format!(
-            "listen {listener}: TLS key {}: {}",
-            spec.key.display(),
+            "{scope}: TLS key {}: {}",
+            key_path.display(),
             describe_pem_error(&e)
         )
     })?;
+    Ok((certs, key))
+}
+
+pub(crate) fn load_server_config(
+    spec: &TlsSpec,
+    listener: &str,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    let scope = format!("listen {listener}");
+    let (certs, key) = load_cert_and_key(&spec.cert, &spec.key, &scope)?;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("listen {listener}: TLS protocol setup failed: {e}"))?;
+        .map_err(|e| format!("{scope}: TLS protocol setup failed: {e}"))?;
     let want_cert = match &spec.client_ca {
         Some(ca_path) => {
-            let ca_file = open_regular_nofollow(ca_path, listener, "clientCa", false)?;
-            let mut roots = rustls::RootCertStore::empty();
-            let mut parsed_any = false;
-            for item in CertificateDer::pem_reader_iter(ca_file) {
-                let cert = item.map_err(|e| {
-                    format!(
-                        "listen {listener}: TLS clientCa {}: {}",
-                        ca_path.display(),
-                        describe_pem_error(&e)
-                    )
-                })?;
-                roots.add(cert).map_err(|e| {
-                    format!(
-                        "listen {listener}: TLS clientCa {}: invalid CA certificate: {e}",
-                        ca_path.display()
-                    )
-                })?;
-                parsed_any = true;
-            }
-            if !parsed_any || roots.is_empty() {
-                return Err(format!(
-                    "listen {listener}: TLS clientCa {}: no CA certificates found",
-                    ca_path.display()
-                ));
-            }
+            let roots = load_ca_roots(ca_path, &scope, "clientCa")?;
             let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
                 Arc::clone(&provider),
             )
             .build()
-            .map_err(|e| format!("listen {listener}: TLS clientCa {}: {e}", ca_path.display()))?;
+            .map_err(|e| format!("{scope}: TLS clientCa {}: {e}", ca_path.display()))?;
             builder.with_client_cert_verifier(verifier)
         }
         None => builder.with_no_client_auth(),
     };
     let cfg = want_cert.with_single_cert(certs, key).map_err(|e| {
         format!(
-            "listen {listener}: TLS cert {} / key {}: {e}",
+            "{scope}: TLS cert {} / key {}: {e}",
             spec.cert.display(),
             spec.key.display()
         )
     })?;
+    Ok(Arc::new(cfg))
+}
+
+pub(crate) fn load_client_config(
+    spec: &OutboundTlsSpec,
+    origin: &str,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let scope = format!("http {origin}");
+    let roots = match &spec.ca {
+        Some(ca_path) => load_ca_roots(ca_path, &scope, "ca")?,
+        None => load_default_roots()?,
+    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("{scope}: TLS protocol setup failed: {e}"))?
+        .with_root_certificates(roots);
+    let cfg = match &spec.identity {
+        Some((cert_path, key_path)) => {
+            let (certs, key) = load_cert_and_key(cert_path, key_path, &scope)?;
+            builder.with_client_auth_cert(certs, key).map_err(|e| {
+                format!(
+                    "{scope}: TLS cert {} / key {}: {e}",
+                    cert_path.display(),
+                    key_path.display()
+                )
+            })?
+        }
+        None => builder.with_no_client_auth(),
+    };
     Ok(Arc::new(cfg))
 }
 
@@ -325,18 +390,22 @@ pub(crate) fn has_buffered_plaintext(tls: &mut rustls::ServerConnection) -> bool
 }
 
 impl super::ListenHub {
-    pub(crate) fn reload_tls(&mut self) -> Result<usize, String> {
+    pub(crate) fn stage_tls_reload(
+        &self,
+    ) -> Result<Vec<(usize, Arc<rustls::ServerConfig>)>, String> {
         let mut staged = Vec::new();
         for (idx, bound) in self.listeners.iter().enumerate() {
             if let Some(spec) = &bound.tls_spec {
                 staged.push((idx, load_server_config(spec, &bound.name)?));
             }
         }
-        let count = staged.len();
+        Ok(staged)
+    }
+
+    pub(crate) fn commit_tls_reload(&mut self, staged: Vec<(usize, Arc<rustls::ServerConfig>)>) {
         for (idx, cfg) in staged {
             self.listeners[idx].tls = Some(cfg);
         }
-        Ok(count)
     }
 
     pub(crate) fn stop_accepting(&mut self) {

@@ -358,17 +358,32 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                         detail: err,
                     }),
                 }
-                let tls_count = m.listen.iter().filter(|l| l.tls.is_some()).count();
-                if tls_count > 0 {
-                    let mtls_count = m
+                let listen_tls = m.listen.iter().filter(|l| l.tls.is_some()).count();
+                let http_tls = m.http.iter().filter(|h| h.tls.is_some()).count();
+                if listen_tls > 0 || http_tls > 0 {
+                    let listen_mtls = m
                         .listen
                         .iter()
                         .filter(|l| l.tls.as_ref().is_some_and(|t| t.spec.client_ca.is_some()))
                         .count();
-                    let detail = if mtls_count > 0 {
-                        format!("validated {tls_count} TLS listener(s) ({mtls_count} mTLS)")
-                    } else {
-                        format!("validated {tls_count} TLS listener(s)")
+                    let http_mtls = m
+                        .http
+                        .iter()
+                        .filter(|h| h.tls.as_ref().is_some_and(|t| t.spec.identity.is_some()))
+                        .count();
+                    let detail = match (listen_tls > 0, http_tls > 0) {
+                        (true, false) if listen_mtls > 0 => {
+                            format!("validated {listen_tls} TLS listener(s) ({listen_mtls} mTLS)")
+                        }
+                        (true, false) => format!("validated {listen_tls} TLS listener(s)"),
+                        (false, true) if http_mtls > 0 => format!(
+                            "validated {http_tls} outbound TLS origin(s) ({http_mtls} mTLS)"
+                        ),
+                        (false, true) => format!("validated {http_tls} outbound TLS origin(s)"),
+                        (true, true) => format!(
+                            "validated {listen_tls} TLS listener(s) and {http_tls} outbound TLS origin(s)"
+                        ),
+                        (false, false) => unreachable!(),
                     };
                     checks.push(DoctorCheck {
                         name: "tls",
