@@ -125,11 +125,11 @@ export function handle(
     for (top_src, expected) in [
         (
             "interface Sub extends Base { x: number }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }",
-            "interface type parameters and extends are not allowed",
+            "the type Base is not a declared alias",
         ),
         (
             "interface Box<T> { x: T }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }",
-            "interface type parameters and extends are not allowed",
+            "interface type parameters are not allowed",
         ),
         (
             "interface Bad { x: number; readonly __label?: 's' }\nexport const start = 0;\nexport function handle(s: number, m: Bad) { return [s, 0]; }",

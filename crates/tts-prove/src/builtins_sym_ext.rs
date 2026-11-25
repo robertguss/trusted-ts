@@ -809,6 +809,12 @@ pub(super) fn step_arr_slice(
                         }
                     } else if start_i64 == Some(0) && end_opt == Some(None) {
                         ctx.assert_global(&format!("(= {lv} {src_len})"));
+                    } else if let (Some(k), Some(None)) = (start_i64, end_opt)
+                        && k > 0
+                    {
+                        ctx.assert_global(&format!(
+                            "(= {lv} (ite (> {src_len} {k}) (- {src_len} {k}) 0))"
+                        ));
                     } else {
                         ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} {src_len}))"));
                     }

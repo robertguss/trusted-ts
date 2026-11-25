@@ -455,7 +455,7 @@ fn translate_modules_inner<'a>(
                 local_types[m_idx].insert(name);
                 let next_entry = AliasEntry::Defined {
                     module: m_idx,
-                    target: AliasTarget::Interface(&iface.body),
+                    target: AliasTarget::Interface(iface),
                 };
                 alias_maps[m_idx].insert(name, next_entry);
                 if !module.is_entry && is_exported {
@@ -733,20 +733,31 @@ fn translate_modules_inner<'a>(
                 if !caps_aliases.contains(&(m_idx, iface.id.name.as_str())) {
                     allow::interface_declaration(iface, &context.aliases)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
-                    for sig in &iface.body.body {
-                        if let oxc_ast::ast::TSSignature::TSPropertySignature(p) = sig
-                            && let Some(ann) = &p.type_annotation
+                    for h in &iface.extends {
+                        if let oxc_ast::ast::TSTypeName::IdentifierReference(pid) = &h.type_name
+                            && context.disallowed_aliases.contains(pid.name.as_str())
                         {
-                            allow::check_no_disallowed_alias(
-                                &ann.type_annotation,
-                                &context.disallowed_aliases,
-                                0,
-                            )
-                            .map_err(|r| fail(m_idx, r, raw_out))?;
+                            return Err(fail(
+                                m_idx,
+                                Refused {
+                                    at: h.span.start,
+                                    what: "Caps type may not be used outside async handle"
+                                        .to_string(),
+                                },
+                                raw_out,
+                            ));
                         }
                     }
-                    message::check_interface_brands(m_idx, &iface.body, &alias_maps)
+                    let props = message::flatten_interface_props(m_idx, iface, &alias_maps, 0)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
+                    for (pmod, _, _, fty) in props {
+                        if pmod == m_idx {
+                            allow::check_no_disallowed_alias(fty, &context.disallowed_aliases, 0)
+                                .map_err(|r| fail(m_idx, r, raw_out))?;
+                        }
+                        message::check_type_brands(pmod, fty, &alias_maps, false, 0)
+                            .map_err(|r| fail(m_idx, r, raw_out))?;
+                    }
                 }
                 continue;
             }

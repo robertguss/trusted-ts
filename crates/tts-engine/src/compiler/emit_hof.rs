@@ -394,31 +394,23 @@ impl<'a> Emitter<'a, '_, '_> {
             HofKind::Reduce | HofKind::ReduceRight => {
                 self.emit(Op::Store(res_slot));
             }
-            HofKind::Find | HofKind::FindLast => {
+            HofKind::Find
+            | HofKind::FindLast
+            | HofKind::FindIndex
+            | HofKind::FindLastIndex
+            | HofKind::Some
+            | HofKind::Every => {
+                if kind == HofKind::Every {
+                    self.emit(Op::Not);
+                }
                 let next = self.jump(Op::JumpIfNot);
-                self.emit(Op::Load(elem_slot));
-                self.emit(Op::Store(res_slot));
-                short_jump = Some(self.jump(Op::Jump));
-                self.land(next);
-            }
-            HofKind::FindIndex | HofKind::FindLastIndex => {
-                let next = self.jump(Op::JumpIfNot);
-                self.emit(Op::Load(idx_slot));
-                self.emit(Op::Store(res_slot));
-                short_jump = Some(self.jump(Op::Jump));
-                self.land(next);
-            }
-            HofKind::Some => {
-                let next = self.jump(Op::JumpIfNot);
-                self.emit(Op::True);
-                self.emit(Op::Store(res_slot));
-                short_jump = Some(self.jump(Op::Jump));
-                self.land(next);
-            }
-            HofKind::Every => {
-                self.emit(Op::Not);
-                let next = self.jump(Op::JumpIfNot);
-                self.emit(Op::False);
+                match kind {
+                    HofKind::Find | HofKind::FindLast => self.emit(Op::Load(elem_slot)),
+                    HofKind::FindIndex | HofKind::FindLastIndex => self.emit(Op::Load(idx_slot)),
+                    HofKind::Some => self.emit(Op::True),
+                    HofKind::Every => self.emit(Op::False),
+                    _ => unreachable!(),
+                }
                 self.emit(Op::Store(res_slot));
                 short_jump = Some(self.jump(Op::Jump));
                 self.land(next);

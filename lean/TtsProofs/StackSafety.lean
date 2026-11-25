@@ -90,6 +90,11 @@ inductive Builtin where
   | arrUnshift
   | arrToSorted
   | arrSort
+  | objOmit
+  | mapClear
+  | arrWith
+  | mathSqrt
+  | mathSign
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

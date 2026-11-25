@@ -74,6 +74,11 @@ pub enum Builtin {
     ArrUnshift,
     ArrToSorted,
     ArrSort,
+    ObjOmit,
+    MapClear,
+    ArrWith,
+    MathSqrt,
+    MathSign,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

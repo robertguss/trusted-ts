@@ -328,9 +328,7 @@ fn validate_imported_module(
             Statement::TSTypeAliasDeclaration(alias)
                 if alias.type_parameters.is_none() && !alias.declare => {}
             Statement::TSInterfaceDeclaration(iface)
-                if !iface.declare
-                    && iface.type_parameters.is_none()
-                    && iface.extends.is_empty() => {}
+                if !iface.declare && iface.type_parameters.is_none() => {}
             Statement::ExportDeclaration(export) => match &export.declaration {
                 Declaration::FunctionDeclaration(_) => {}
                 Declaration::VariableDeclaration(v)
@@ -338,17 +336,14 @@ fn validate_imported_module(
                 Declaration::TSTypeAliasDeclaration(alias)
                     if alias.type_parameters.is_none() && !alias.declare => {}
                 Declaration::TSInterfaceDeclaration(iface)
-                    if !iface.declare
-                        && iface.type_parameters.is_none()
-                        && iface.extends.is_empty() => {}
+                    if !iface.declare && iface.type_parameters.is_none() => {}
                 Declaration::TSInterfaceDeclaration(iface) => {
                     return Err(format_refused(
                         shown,
                         source,
                         Refused {
                             at: iface.span.start,
-                            what: "interface type parameters and extends are not allowed"
-                                .to_string(),
+                            what: "interface type parameters are not allowed".to_string(),
                         },
                     ));
                 }
@@ -370,7 +365,7 @@ fn validate_imported_module(
                     source,
                     Refused {
                         at: iface.span.start,
-                        what: "interface type parameters and extends are not allowed".to_string(),
+                        what: "interface type parameters are not allowed".to_string(),
                     },
                 ));
             }

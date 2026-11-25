@@ -295,88 +295,71 @@ impl Machine {
                 }
                 _ => Err(End::Error),
             },
-            Builtin::IndexOf => match recv.tag() {
-                Tag::Str => {
-                    if args[0].tag() != Tag::Str {
-                        return Err(self.unsupported(program, 8));
-                    }
-                    let hay_len = self.region.units(recv).len();
-                    let start = self.clamped_pos(program, arg(1), 0, hay_len)?;
-                    let hay = self.region.units(recv);
-                    let needle = self.region.units(args[0]);
-                    if needle.is_empty() {
-                        return Ok(Value::number(start as f64));
-                    }
-                    if start + needle.len() > hay.len() {
-                        return Ok(Value::number(-1.0));
-                    }
-                    let last = hay.len() - needle.len();
-                    for pos in start..=last {
-                        *fuel -= 1 + (needle.len() as i64 / 32);
-                        if &hay[pos..pos + needle.len()] == needle {
-                            return Ok(Value::number(pos as f64));
+            Builtin::IndexOf | Builtin::Includes => {
+                let inc = builtin == Builtin::Includes;
+                let miss = if inc {
+                    Value::FALSE
+                } else {
+                    Value::number(-1.0)
+                };
+                match recv.tag() {
+                    Tag::Str => {
+                        if args[0].tag() != Tag::Str {
+                            return Err(self.unsupported(program, 8));
                         }
-                    }
-                    Ok(Value::number(-1.0))
-                }
-                Tag::Arr => {
-                    let len = self.region.array_len(recv);
-                    let Some(start) = self.array_from_index(program, arg(1), len)? else {
-                        return Ok(Value::number(-1.0));
-                    };
-                    let search = args[0];
-                    for idx in start..len {
-                        *fuel -= 1;
-                        let item = self.region.item(recv, idx);
-                        if self.equal(item, search, fuel) {
-                            return Ok(Value::number(idx as f64));
+                        let hay_len = self.region.units(recv).len();
+                        let start = self.clamped_pos(program, arg(1), 0, hay_len)?;
+                        let hay = self.region.units(recv);
+                        let needle = self.region.units(args[0]);
+                        if needle.is_empty() {
+                            return Ok(if inc {
+                                Value::TRUE
+                            } else {
+                                Value::number(start as f64)
+                            });
                         }
-                    }
-                    Ok(Value::number(-1.0))
-                }
-                _ => Err(End::Error),
-            },
-            Builtin::Includes => match recv.tag() {
-                Tag::Str => {
-                    if args[0].tag() != Tag::Str {
-                        return Err(self.unsupported(program, 8));
-                    }
-                    let hay_len = self.region.units(recv).len();
-                    let start = self.clamped_pos(program, arg(1), 0, hay_len)?;
-                    let hay = self.region.units(recv);
-                    let needle = self.region.units(args[0]);
-                    if needle.is_empty() {
-                        return Ok(Value::TRUE);
-                    }
-                    if start + needle.len() > hay.len() {
-                        return Ok(Value::FALSE);
-                    }
-                    let last = hay.len() - needle.len();
-                    for pos in start..=last {
-                        *fuel -= 1 + (needle.len() as i64 / 32);
-                        if &hay[pos..pos + needle.len()] == needle {
-                            return Ok(Value::TRUE);
+                        if start + needle.len() > hay.len() {
+                            return Ok(miss);
                         }
-                    }
-                    Ok(Value::FALSE)
-                }
-                Tag::Arr => {
-                    let len = self.region.array_len(recv);
-                    let Some(start) = self.array_from_index(program, arg(1), len)? else {
-                        return Ok(Value::FALSE);
-                    };
-                    let search = args[0];
-                    for idx in start..len {
-                        *fuel -= 1;
-                        let item = self.region.item(recv, idx);
-                        if self.same_value_zero(item, search, fuel) {
-                            return Ok(Value::TRUE);
+                        for pos in start..=hay.len() - needle.len() {
+                            *fuel -= 1 + (needle.len() as i64 / 32);
+                            if &hay[pos..pos + needle.len()] == needle {
+                                return Ok(if inc {
+                                    Value::TRUE
+                                } else {
+                                    Value::number(pos as f64)
+                                });
+                            }
                         }
+                        Ok(miss)
                     }
-                    Ok(Value::FALSE)
+                    Tag::Arr => {
+                        let len = self.region.array_len(recv);
+                        let Some(start) = self.array_from_index(program, arg(1), len)? else {
+                            return Ok(miss);
+                        };
+                        let search = args[0];
+                        for idx in start..len {
+                            *fuel -= 1;
+                            let item = self.region.item(recv, idx);
+                            let eq = if inc {
+                                self.same_value_zero(item, search, fuel)
+                            } else {
+                                self.equal(item, search, fuel)
+                            };
+                            if eq {
+                                return Ok(if inc {
+                                    Value::TRUE
+                                } else {
+                                    Value::number(idx as f64)
+                                });
+                            }
+                        }
+                        Ok(miss)
+                    }
+                    _ => Err(End::Error),
                 }
-                _ => Err(End::Error),
-            },
+            }
             Builtin::LastIndexOf => match recv.tag() {
                 Tag::Str => {
                     if args[0].tag() != Tag::Str {
@@ -465,7 +448,7 @@ impl Machine {
                 }
                 _ => Err(End::Error),
             },
-            Builtin::StartsWith => {
+            Builtin::StartsWith | Builtin::EndsWith => {
                 if recv.tag() != Tag::Str {
                     return Err(End::Error);
                 }
@@ -473,25 +456,18 @@ impl Machine {
                     return Err(self.unsupported(program, 8));
                 }
                 let hay_len = self.region.units(recv).len();
-                let pos = self.clamped_pos(program, arg(1), 0, hay_len)?;
+                let is_start = builtin == Builtin::StartsWith;
+                let bound =
+                    self.clamped_pos(program, arg(1), if is_start { 0 } else { hay_len }, hay_len)?;
                 let hay = self.region.units(recv);
                 let needle = self.region.units(args[0]);
                 *fuel -= needle.len() as i64 / 16;
-                Ok(Value::boolean(hay[pos..].starts_with(needle)))
-            }
-            Builtin::EndsWith => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
-                if args[0].tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
-                let hay_len = self.region.units(recv).len();
-                let end_pos = self.clamped_pos(program, arg(1), hay_len, hay_len)?;
-                let hay = self.region.units(recv);
-                let needle = self.region.units(args[0]);
-                *fuel -= needle.len() as i64 / 16;
-                Ok(Value::boolean(hay[..end_pos].ends_with(needle)))
+                let ok = if is_start {
+                    hay[bound..].starts_with(needle)
+                } else {
+                    hay[..bound].ends_with(needle)
+                };
+                Ok(Value::boolean(ok))
             }
             Builtin::StrCharAt => {
                 if recv.tag() != Tag::Str {
@@ -732,7 +708,12 @@ impl Machine {
             | Builtin::ArrShift
             | Builtin::ArrUnshift
             | Builtin::ArrToSorted
-            | Builtin::ArrSort => self.builtin_s15(program, builtin, recv, args[0], fuel),
+            | Builtin::ArrSort
+            | Builtin::ObjOmit
+            | Builtin::MapClear
+            | Builtin::ArrWith
+            | Builtin::MathSqrt
+            | Builtin::MathSign => self.builtin_s15(program, names, builtin, recv, args, fuel),
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),
@@ -776,27 +757,17 @@ impl Machine {
                 let (Some(a), Some(b)) = (args[0].as_number(), args[1].as_number()) else {
                     return Err(self.unsupported(program, 10));
                 };
+                let is_min = builtin == Builtin::MathMin;
                 let out = if a.is_nan() || b.is_nan() {
                     f64::NAN
-                } else if builtin == Builtin::MathMin {
-                    if a == 0.0 && b == 0.0 {
-                        if a.is_sign_negative() || b.is_sign_negative() {
-                            -0.0
-                        } else {
-                            0.0
-                        }
-                    } else if a < b {
-                        a
-                    } else {
-                        b
-                    }
                 } else if a == 0.0 && b == 0.0 {
-                    if a.is_sign_positive() || b.is_sign_positive() {
-                        0.0
+                    let neg = if is_min {
+                        a.is_sign_negative() || b.is_sign_negative()
                     } else {
-                        -0.0
-                    }
-                } else if a > b {
+                        a.is_sign_negative() && b.is_sign_negative()
+                    };
+                    if neg { -0.0 } else { 0.0 }
+                } else if (is_min && a < b) || (!is_min && a > b) {
                     a
                 } else {
                     b
@@ -819,42 +790,25 @@ impl Machine {
             Builtin::ParseFloat => self.builtin_parse_float(program, args[0], fuel),
             Builtin::JsonStringify => self.builtin_json_stringify(program, names, args[0], fuel),
             Builtin::JsonParse => self.builtin_json_parse(names, args[0], fuel),
-            Builtin::MapGet => {
+            Builtin::MapGet | Builtin::MapSet | Builtin::MapHas | Builtin::MapDelete => {
                 if recv.tag() != Tag::Map {
                     return Err(End::Error);
                 }
                 if args[0].tag() != Tag::Str {
                     return Err(self.unsupported(program, 8));
                 }
-                Ok(self.region.map_get(recv, args[0], fuel))
-            }
-            Builtin::MapSet => {
-                if recv.tag() != Tag::Map {
-                    return Err(End::Error);
+                match builtin {
+                    Builtin::MapGet => Ok(self.region.map_get(recv, args[0], fuel)),
+                    Builtin::MapSet => {
+                        self.region
+                            .map_set(&mut self.meter, recv, args[0], args[1], fuel)
+                    }
+                    Builtin::MapHas => Ok(Value::boolean(self.region.map_has(recv, args[0], fuel))),
+                    Builtin::MapDelete => {
+                        Ok(Value::boolean(self.region.map_delete(recv, args[0], fuel)))
+                    }
+                    _ => unreachable!(),
                 }
-                if args[0].tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
-                self.region
-                    .map_set(&mut self.meter, recv, args[0], args[1], fuel)
-            }
-            Builtin::MapHas => {
-                if recv.tag() != Tag::Map {
-                    return Err(End::Error);
-                }
-                if args[0].tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
-                Ok(Value::boolean(self.region.map_has(recv, args[0], fuel)))
-            }
-            Builtin::MapDelete => {
-                if recv.tag() != Tag::Map {
-                    return Err(End::Error);
-                }
-                if args[0].tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
-                Ok(Value::boolean(self.region.map_delete(recv, args[0], fuel)))
             }
             Builtin::MapEntries => match recv.tag() {
                 Tag::Arr => Ok(recv),

@@ -107,7 +107,7 @@ fn refused_constructs_are_named_with_their_position() {
             "computed keys in destructuring",
         ),
         ("const [, a] = [1, 2];", "holes in array destructuring"),
-        ("const [...a] = [1, 2];", "rest destructuring"),
+        ("const [...[a]] = [1, 2];", "rest destructuring"),
         (
             "const f = handle;",
             "the function handle is used as a value",
@@ -202,7 +202,7 @@ fn top_level_rules_are_enforced() {
         ),
         (
             format!("interface A<T> {{ x: T }}\nexport const start = 0;\n{handle}"),
-            "interface type parameters and extends are not allowed",
+            "interface type parameters are not allowed",
         ),
         (
             format!("type A<T> = T;\nexport const start = 0;\n{handle}"),

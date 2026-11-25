@@ -12,7 +12,63 @@ use super::bundle::line_col;
 use super::meta::{CrossingEffect, HandleReturnSite, SanitizerCallSite, TaintVal};
 use super::meta_taint::{TaintAnalyzer, TurnReturnItem, ValSummary};
 
+fn arr_taint(direct: BTreeSet<String>, elem: TaintVal) -> TaintVal {
+    TaintVal {
+        direct,
+        elem: Some(Box::new(elem)),
+        ..Default::default()
+    }
+}
+
+fn entry_list_taint(src: &TaintVal) -> TaintVal {
+    let key_tv = TaintVal::from_labels(src.direct.clone());
+    let val_tv = src.get_elem();
+    let mut pair_tv = TaintVal {
+        elem: Some(Box::new(key_tv.clone().joined(&val_tv))),
+        ..Default::default()
+    };
+    pair_tv.fields.insert("0".to_string(), key_tv);
+    pair_tv.fields.insert("1".to_string(), val_tv);
+    arr_taint(BTreeSet::new(), pair_tv)
+}
+
+fn args_labels(args: &[ValSummary]) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    for a in args {
+        all.extend(a.taint.all_labels());
+    }
+    all
+}
+
 impl<'a> TaintAnalyzer<'a, '_> {
+    fn eval_static_member(
+        &mut self,
+        mod_idx: usize,
+        mem: &oxc_ast::ast::StaticMemberExpression<'a>,
+        env: &mut HashMap<String, ValSummary>,
+        call_stack: &mut HashSet<usize>,
+    ) -> ValSummary {
+        let prop = mem.property.name.as_str();
+        let base = self.eval_expr(mod_idx, &mem.object, env, call_stack);
+        if matches!(prop, "length" | "size") {
+            ValSummary::default()
+        } else {
+            ValSummary::from_taint(base.taint.get_field(prop))
+        }
+    }
+
+    fn eval_computed_member(
+        &mut self,
+        mod_idx: usize,
+        comp: &oxc_ast::ast::ComputedMemberExpression<'a>,
+        env: &mut HashMap<String, ValSummary>,
+        call_stack: &mut HashSet<usize>,
+    ) -> ValSummary {
+        let _ = self.eval_expr(mod_idx, &comp.expression, env, call_stack);
+        let base = self.eval_expr(mod_idx, &comp.object, env, call_stack);
+        ValSummary::from_taint(base.taint.get_elem())
+    }
+
     fn eval_chain_element(
         &mut self,
         mod_idx: usize,
@@ -22,18 +78,10 @@ impl<'a> TaintAnalyzer<'a, '_> {
     ) -> ValSummary {
         match elem {
             ChainElement::StaticMemberExpression(mem) => {
-                let prop = mem.property.name.as_str();
-                if matches!(prop, "length" | "size") {
-                    let _ = self.eval_expr(mod_idx, &mem.object, env, call_stack);
-                    return ValSummary::default();
-                }
-                let base = self.eval_expr(mod_idx, &mem.object, env, call_stack);
-                ValSummary::from_taint(base.taint.get_field(prop))
+                self.eval_static_member(mod_idx, mem, env, call_stack)
             }
             ChainElement::ComputedMemberExpression(comp) => {
-                let _ = self.eval_expr(mod_idx, &comp.expression, env, call_stack);
-                let base = self.eval_expr(mod_idx, &comp.object, env, call_stack);
-                ValSummary::from_taint(base.taint.get_elem())
+                self.eval_computed_member(mod_idx, comp, env, call_stack)
             }
             ChainElement::CallExpression(call) => self.eval_call(mod_idx, call, env, call_stack),
             _ => ValSummary::default(),
@@ -61,11 +109,8 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     if let Some(san) = &self.fn_asts[callee_idx].sanitizer {
                         let strip_set: BTreeSet<String> =
                             san.stripped_labels.iter().cloned().collect();
-                        let mut input_labels = BTreeSet::new();
-                        for a in &arg_svs {
-                            input_labels.extend(a.taint.all_labels());
-                        }
-                        raw.taint.join(&TaintVal::from_labels(input_labels));
+                        raw.taint
+                            .join(&TaintVal::from_labels(args_labels(&arg_svs)));
                         raw = raw.strip_labels(&strip_set);
                         if self.seen_call_sites.insert((mod_idx, call.span.start)) {
                             let (line, col) =
@@ -84,11 +129,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 if !env.contains_key(id.name.as_str())
                     && matches!(id.name.as_str(), "parseInt" | "parseFloat")
                 {
-                    let mut all = BTreeSet::new();
-                    for a in &arg_svs {
-                        all.extend(a.taint.all_labels());
-                    }
-                    return ValSummary::from_taint(TaintVal::from_labels(all));
+                    return ValSummary::from_taint(TaintVal::from_labels(args_labels(&arg_svs)));
                 }
                 ValSummary::default()
             }
@@ -98,70 +139,44 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     && !env.contains_key(ns_id.name.as_str())
                     && !self.local_fns[mod_idx].contains_key(ns_id.name.as_str())
                 {
+                    let a0 = arg_svs.first().map(|a| &a.taint);
                     match ns_id.name.as_str() {
                         "Number" => return ValSummary::default(),
                         "Array" if method == "isArray" => return ValSummary::default(),
                         "String" if method == "fromCharCode" => {
-                            let mut all = BTreeSet::new();
-                            for a in &arg_svs {
-                                all.extend(a.taint.all_labels());
-                            }
-                            return ValSummary::from_taint(TaintVal::from_labels(all));
+                            return ValSummary::from_taint(TaintVal::from_labels(args_labels(
+                                &arg_svs,
+                            )));
                         }
                         "Math" | "JSON" => {
-                            let mut all = BTreeSet::new();
-                            for a in &arg_svs {
-                                all.extend(a.taint.all_labels());
-                            }
-                            return ValSummary::from_taint(TaintVal::from_labels(all));
+                            return ValSummary::from_taint(TaintVal::from_labels(args_labels(
+                                &arg_svs,
+                            )));
                         }
                         "Object" if method == "hasOwn" => return ValSummary::default(),
                         "Object" if method == "keys" => {
-                            let direct = arg_svs
-                                .first()
-                                .map_or_else(BTreeSet::new, |a| a.taint.direct.clone());
-                            let tv = TaintVal {
-                                elem: Some(Box::new(TaintVal::from_labels(direct))),
-                                ..Default::default()
-                            };
-                            return ValSummary::from_taint(tv);
+                            let d = a0.map_or_else(BTreeSet::new, |t| t.direct.clone());
+                            return ValSummary::from_taint(arr_taint(
+                                BTreeSet::new(),
+                                TaintVal::from_labels(d),
+                            ));
                         }
                         "Object" if method == "values" => {
-                            let elem_tv = arg_svs
-                                .first()
-                                .map_or_else(TaintVal::default, |a| a.taint.get_elem());
-                            let tv = TaintVal {
-                                elem: Some(Box::new(elem_tv)),
-                                ..Default::default()
-                            };
-                            return ValSummary::from_taint(tv);
+                            let el = a0.map_or_else(TaintVal::default, TaintVal::get_elem);
+                            return ValSummary::from_taint(arr_taint(BTreeSet::new(), el));
                         }
                         "Object" if method == "entries" => {
-                            let obj_tv = arg_svs
-                                .first()
-                                .map_or_else(TaintVal::default, |a| a.taint.clone());
-                            let key_tv = TaintVal::from_labels(obj_tv.direct.clone());
-                            let val_tv = obj_tv.get_elem();
-                            let mut pair_elem = key_tv.clone();
-                            pair_elem.join(&val_tv);
-                            let mut pair_tv = TaintVal::default();
-                            pair_tv.fields.insert("0".to_string(), key_tv);
-                            pair_tv.fields.insert("1".to_string(), val_tv);
-                            pair_tv.elem = Some(Box::new(pair_elem));
-                            let tv = TaintVal {
-                                elem: Some(Box::new(pair_tv)),
-                                ..Default::default()
-                            };
-                            return ValSummary::from_taint(tv);
+                            let default_tv = TaintVal::default();
+                            return ValSummary::from_taint(entry_list_taint(
+                                a0.unwrap_or(&default_tv),
+                            ));
                         }
                         "Object" if method == "fromEntries" => {
-                            let entries_tv = arg_svs
-                                .first()
-                                .map_or_else(TaintVal::default, |a| a.taint.clone());
-                            let pair_tv = entries_tv.get_elem();
-                            let mut tv = TaintVal::from_labels(entries_tv.all_labels());
-                            tv.elem = Some(Box::new(pair_tv.get_field("1")));
-                            return ValSummary::from_taint(tv);
+                            let entries_tv = a0.cloned().unwrap_or_default();
+                            return ValSummary::from_taint(arr_taint(
+                                entries_tv.all_labels(),
+                                entries_tv.get_elem().get_field("1"),
+                            ));
                         }
                         _ => {}
                     }
@@ -206,11 +221,20 @@ impl<'a> TaintAnalyzer<'a, '_> {
                             .map(|s| s.taint.clone())
                             .unwrap_or_default();
                         let entry = env.entry(obj_id.name.to_string()).or_default();
+                        if method == "set"
+                            && let Some(k_sv) = arg_svs.first()
+                        {
+                            entry.taint.direct.extend(k_sv.taint.all_labels());
+                        }
                         match &mut entry.taint.elem {
                             Some(el) => el.join(&val_tv),
                             None => entry.taint.elem = Some(Box::new(val_tv.clone())),
                         }
                         recv_tv.join(&entry.taint);
+                    } else if method == "clear" {
+                        let entry = env.entry(obj_id.name.to_string()).or_default();
+                        entry.taint.fields.clear();
+                        entry.taint.elem = None;
                     } else if matches!(method, "reverse" | "sort" | "shift" | "unshift") {
                         let entry = env.entry(obj_id.name.to_string()).or_default();
                         let mut elem = entry.taint.get_elem();
@@ -225,15 +249,23 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     }
                 }
                 let out_tv = match method {
-                    "has" | "delete" | "startsWith" | "endsWith" | "indexOf" | "lastIndexOf"
-                    | "includes" | "unshift" => TaintVal::default(),
+                    "has" | "delete" | "clear" | "startsWith" | "endsWith" | "indexOf"
+                    | "lastIndexOf" | "includes" | "unshift" => TaintVal::default(),
                     "pop" | "shift" | "get" | "at" => recv_tv.get_elem(),
                     "slice" => recv_tv,
+                    "with" => {
+                        let mut elem = recv_tv.get_elem();
+                        if let Some(v_sv) = arg_svs.get(1) {
+                            elem.join(&v_sv.taint);
+                        }
+                        arr_taint(recv_tv.direct, elem)
+                    }
+                    "keys" => arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.direct)),
+                    "values" => arr_taint(BTreeSet::new(), recv_tv.get_elem()),
+                    "entries" => entry_list_taint(&recv_tv),
                     "toReversed" | "reverse" | "toSorted" | "sort" => {
-                        let elem = recv_tv.get_elem();
-                        let mut tv = TaintVal::from_labels(recv_tv.direct);
-                        tv.elem = Some(Box::new(elem));
-                        tv
+                        let el = recv_tv.get_elem();
+                        arr_taint(recv_tv.direct, el)
                     }
                     "flat" => {
                         let mut elem = recv_tv.get_elem();
@@ -241,30 +273,23 @@ impl<'a> TaintAnalyzer<'a, '_> {
                             let inner = elem.get_elem();
                             elem.join(&inner);
                         }
-                        let mut tv = TaintVal::from_labels(recv_tv.direct);
-                        tv.elem = Some(Box::new(elem));
-                        tv
+                        arr_taint(recv_tv.direct, elem)
                     }
                     "concat" => {
                         let mut elem = recv_tv.get_elem();
                         if let Some(a0) = arg_svs.first() {
                             elem.join(&a0.taint.get_elem());
                         }
-                        let mut tv = TaintVal::from_labels(recv_tv.direct);
-                        tv.elem = Some(Box::new(elem));
-                        tv
+                        arr_taint(recv_tv.direct, elem)
                     }
-                    "split" => TaintVal {
-                        elem: Some(Box::new(TaintVal::from_labels(recv_tv.all_labels()))),
-                        ..Default::default()
-                    },
+                    "split" => {
+                        arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.all_labels()))
+                    }
                     "charAt" | "charCodeAt" | "substring" | "trim" | "trimStart" | "trimEnd"
                     | "toLowerCase" | "toUpperCase" | "repeat" | "replace" | "replaceAll"
                     | "padStart" | "padEnd" | "join" => {
                         let mut all = recv_tv.all_labels();
-                        for a in &arg_svs {
-                            all.extend(a.taint.all_labels());
-                        }
+                        all.extend(args_labels(&arg_svs));
                         TaintVal::from_labels(all)
                     }
                     _ => recv_tv,
@@ -292,78 +317,38 @@ impl<'a> TaintAnalyzer<'a, '_> {
             return recv_tv;
         };
         let elem_sv = ValSummary::from_taint(recv_tv.get_elem());
-        match method {
-            "map" => {
-                let cb_out = self.eval_arrow(
+        if matches!(method, "reduce" | "reduceRight") {
+            let mut acc_sv = arg_svs.get(1).cloned().unwrap_or_default();
+            for _ in 0..2 {
+                let step = self.eval_arrow(
                     mod_idx,
                     arrow,
-                    &[elem_sv, ValSummary::default()],
+                    &[acc_sv.clone(), elem_sv.clone(), ValSummary::default()],
                     env,
                     call_stack,
                 );
-                let mut tv = TaintVal::from_labels(recv_tv.direct);
-                tv.elem = Some(Box::new(cb_out.taint));
-                tv
+                acc_sv.join(&step);
             }
+            acc_sv.taint.join(&TaintVal::from_labels(recv_tv.direct));
+            return acc_sv.taint;
+        }
+        let cb_out = self.eval_arrow(
+            mod_idx,
+            arrow,
+            &[elem_sv.clone(), ValSummary::default()],
+            env,
+            call_stack,
+        );
+        match method {
+            "map" => arr_taint(recv_tv.direct, cb_out.taint),
             "flatMap" => {
-                let cb_out = self.eval_arrow(
-                    mod_idx,
-                    arrow,
-                    &[elem_sv, ValSummary::default()],
-                    env,
-                    call_stack,
-                );
                 let mut flat_elem = cb_out.taint.clone();
                 flat_elem.join(&cb_out.taint.get_elem());
-                let mut tv = TaintVal::from_labels(recv_tv.direct);
-                tv.elem = Some(Box::new(flat_elem));
-                tv
+                arr_taint(recv_tv.direct, flat_elem)
             }
-            "filter" => {
-                let _ = self.eval_arrow(
-                    mod_idx,
-                    arrow,
-                    &[elem_sv, ValSummary::default()],
-                    env,
-                    call_stack,
-                );
-                recv_tv
-            }
-            "find" | "findLast" => {
-                let _ = self.eval_arrow(
-                    mod_idx,
-                    arrow,
-                    &[elem_sv.clone(), ValSummary::default()],
-                    env,
-                    call_stack,
-                );
-                elem_sv.taint
-            }
-            "forEach" | "findIndex" | "findLastIndex" | "some" | "every" => {
-                let _ = self.eval_arrow(
-                    mod_idx,
-                    arrow,
-                    &[elem_sv, ValSummary::default()],
-                    env,
-                    call_stack,
-                );
-                TaintVal::default()
-            }
-            "reduce" | "reduceRight" => {
-                let mut acc_sv = arg_svs.get(1).cloned().unwrap_or_default();
-                for _ in 0..2 {
-                    let step = self.eval_arrow(
-                        mod_idx,
-                        arrow,
-                        &[acc_sv.clone(), elem_sv.clone(), ValSummary::default()],
-                        env,
-                        call_stack,
-                    );
-                    acc_sv.join(&step);
-                }
-                acc_sv.taint.join(&TaintVal::from_labels(recv_tv.direct));
-                acc_sv.taint
-            }
+            "filter" => recv_tv,
+            "find" | "findLast" => elem_sv.taint,
+            "forEach" | "findIndex" | "findLastIndex" | "some" | "every" => TaintVal::default(),
             _ => recv_tv,
         }
     }
@@ -531,18 +516,10 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 self.eval_chain_element(mod_idx, &chain.expression, env, call_stack)
             }
             Expression::StaticMemberExpression(mem) => {
-                let prop = mem.property.name.as_str();
-                if matches!(prop, "length" | "size") {
-                    let _ = self.eval_expr(mod_idx, &mem.object, env, call_stack);
-                    return ValSummary::default();
-                }
-                let base = self.eval_expr(mod_idx, &mem.object, env, call_stack);
-                ValSummary::from_taint(base.taint.get_field(prop))
+                self.eval_static_member(mod_idx, mem, env, call_stack)
             }
             Expression::ComputedMemberExpression(comp) => {
-                let _ = self.eval_expr(mod_idx, &comp.expression, env, call_stack);
-                let base = self.eval_expr(mod_idx, &comp.object, env, call_stack);
-                ValSummary::from_taint(base.taint.get_elem())
+                self.eval_computed_member(mod_idx, comp, env, call_stack)
             }
             Expression::UpdateExpression(_) => ValSummary::default(),
             Expression::UnaryExpression(u) => {
@@ -678,64 +655,50 @@ impl<'a> TaintAnalyzer<'a, '_> {
 }
 
 fn extract_direct_peer_target<'a>(expr: &'a Expression<'a>) -> Option<String> {
-    match expr {
-        Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
-        Expression::TemplateLiteral(tpl) => {
-            if let Some(first) = tpl
-                .quasis
-                .first()
-                .and_then(|q| q.value.cooked.as_ref())
-                .and_then(|s| s.as_str())
-                && let Some((pool, _)) = first.split_once(':')
-                && !pool.is_empty()
-            {
-                return Some(format!("{pool}:*"));
-            }
-            None
-        }
+    let prefix = match expr {
+        Expression::StringLiteral(s) => return s.value.as_str().map(str::to_string),
+        Expression::TemplateLiteral(tpl) => tpl
+            .quasis
+            .first()
+            .and_then(|q| q.value.cooked.as_ref()?.as_str()),
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
-            if let Expression::StringLiteral(s) = &bin.left
-                && let Some(text) = s.value.as_str()
-                && let Some((pool, _)) = text.split_once(':')
-                && !pool.is_empty()
-            {
-                return Some(format!("{pool}:*"));
+            match &bin.left {
+                Expression::StringLiteral(s) => s.value.as_str(),
+                _ => None,
             }
-            None
         }
         _ => None,
-    }
+    }?;
+    let (pool, _) = prefix.split_once(':')?;
+    (!pool.is_empty()).then(|| format!("{pool}:*"))
+}
+
+fn find_obj_prop<'a>(expr: &'a Expression<'a>, key_name: &str) -> Option<&'a Expression<'a>> {
+    let Expression::ObjectExpression(obj) = expr else {
+        return None;
+    };
+    obj.properties.iter().find_map(|prop| {
+        if let ObjectPropertyKind::ObjectProperty(p) = prop
+            && let PropertyKey::StaticIdentifier(k) = &p.key
+            && k.name == key_name
+        {
+            Some(&p.value)
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn extract_string_prop<'a>(expr: &'a Expression<'a>, key_name: &str) -> Option<String> {
-    if let Expression::ObjectExpression(obj) = expr {
-        for prop in &obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop
-                && let PropertyKey::StaticIdentifier(k) = &p.key
-                && k.name == key_name
-                && let Expression::StringLiteral(s) = &p.value
-            {
-                return s.value.as_str().map(str::to_string);
-            }
-        }
+    match find_obj_prop(expr, key_name)? {
+        Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        _ => None,
     }
-    None
 }
 
 pub(super) fn extract_peer_target_prop<'a>(
     expr: &'a Expression<'a>,
     key_name: &str,
 ) -> Option<String> {
-    if let Expression::ObjectExpression(obj) = expr {
-        for prop in &obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop
-                && let PropertyKey::StaticIdentifier(k) = &p.key
-                && k.name == key_name
-                && let Some(target) = extract_direct_peer_target(&p.value)
-            {
-                return Some(target);
-            }
-        }
-    }
-    None
+    extract_direct_peer_target(find_obj_prop(expr, key_name)?)
 }

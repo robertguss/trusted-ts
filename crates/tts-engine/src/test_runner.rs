@@ -356,43 +356,37 @@ fn compare_with_node(abs_file: &Path, fn_name: &str, vm: &VmOutcome) -> Result<(
         VmOutcome::Pass(PassKind::Null) => raw == "null",
         VmOutcome::Pass(PassKind::Undefined) => raw == "undefined",
         VmOutcome::FailFalse => raw == "false",
-        VmOutcome::FailStr(units) => {
-            if let Some(rest) = raw.strip_prefix("str:") {
-                if rest.is_empty() {
-                    units.is_empty()
-                } else {
-                    let parsed: Option<Vec<u16>> =
-                        rest.split(',').map(|p| p.parse::<u16>().ok()).collect();
-                    parsed.as_deref() == Some(units.as_slice())
-                }
-            } else {
-                false
-            }
-        }
+        VmOutcome::FailStr(units) => raw.strip_prefix("str:").is_some_and(|rest| {
+            rest.is_empty() && units.is_empty()
+                || (!rest.is_empty()
+                    && rest
+                        .split(',')
+                        .map(|p| p.parse::<u16>().ok())
+                        .collect::<Option<Vec<u16>>>()
+                        .as_deref()
+                        == Some(units.as_slice()))
+        }),
         VmOutcome::FailOther(_) => raw.starts_with("other:"),
         VmOutcome::Fault(End::Error, _) => raw == "throw:error",
         VmOutcome::Fault(End::Stack, _) => raw == "throw:stack",
-        VmOutcome::Fault(End::Memory | End::Unsupported | End::Stopped, _) | VmOutcome::Fuel(_) => {
-            false
-        }
+        _ => false,
     };
     if matched {
-        Ok(())
-    } else {
-        let vm_desc = match vm {
-            VmOutcome::Pass(PassKind::True) => "true".to_string(),
-            VmOutcome::Pass(PassKind::Null) => "null".to_string(),
-            VmOutcome::Pass(PassKind::Undefined) => "undefined".to_string(),
-            VmOutcome::FailFalse => "false".to_string(),
-            VmOutcome::FailStr(u) => format!("string({:?})", String::from_utf16_lossy(u)),
-            VmOutcome::FailOther(k) => format!("other({k})"),
-            VmOutcome::Fault(e, _) => format!("fault({})", end_name(*e)),
-            VmOutcome::Fuel(_) => "fuel".to_string(),
-        };
-        Err(format!(
-            "Node 24 parity mismatch: tts={vm_desc}, node={raw}"
-        ))
+        return Ok(());
     }
+    let vm_desc = match vm {
+        VmOutcome::Pass(PassKind::True) => "true".into(),
+        VmOutcome::Pass(PassKind::Null) => "null".into(),
+        VmOutcome::Pass(PassKind::Undefined) => "undefined".into(),
+        VmOutcome::FailFalse => "false".into(),
+        VmOutcome::FailStr(u) => format!("string({:?})", String::from_utf16_lossy(u)),
+        VmOutcome::FailOther(k) => format!("other({k})"),
+        VmOutcome::Fault(e, _) => format!("fault({})", end_name(*e)),
+        VmOutcome::Fuel(_) => "fuel".into(),
+    };
+    Err(format!(
+        "Node 24 parity mismatch: tts={vm_desc}, node={raw}"
+    ))
 }
 
 fn push_json_str(out: &mut String, s: &str) {
