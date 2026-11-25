@@ -13,9 +13,13 @@ use super::emit::{CallbackCtx, Emitter, Scope, declared_in};
 pub(super) enum HofKind {
     Map,
     Filter,
+    ForEach,
+    FlatMap,
     Reduce,
     Find,
     FindIndex,
+    FindLast,
+    FindLastIndex,
     Some,
     Every,
 }
@@ -25,9 +29,13 @@ impl HofKind {
         Some(match name {
             "map" => Self::Map,
             "filter" => Self::Filter,
+            "forEach" => Self::ForEach,
+            "flatMap" => Self::FlatMap,
             "reduce" => Self::Reduce,
             "find" => Self::Find,
             "findIndex" => Self::FindIndex,
+            "findLast" => Self::FindLast,
+            "findLastIndex" => Self::FindLastIndex,
             "some" => Self::Some,
             "every" => Self::Every,
             _ => return None,
@@ -38,12 +46,20 @@ impl HofKind {
         match self {
             Self::Map => "map",
             Self::Filter => "filter",
+            Self::ForEach => "forEach",
+            Self::FlatMap => "flatMap",
             Self::Reduce => "reduce",
             Self::Find => "find",
             Self::FindIndex => "findIndex",
+            Self::FindLast => "findLast",
+            Self::FindLastIndex => "findLastIndex",
             Self::Some => "some",
             Self::Every => "every",
         }
+    }
+
+    fn is_reverse(self) -> bool {
+        matches!(self, Self::FindLast | Self::FindLastIndex)
     }
 }
 
@@ -179,16 +195,16 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Pop);
 
         match kind {
-            HofKind::Map | HofKind::Filter => {
+            HofKind::Map | HofKind::Filter | HofKind::FlatMap => {
                 self.emit(Op::Array(0));
                 self.emit(Op::Store(res_slot));
             }
             HofKind::Reduce => {}
-            HofKind::Find => {
+            HofKind::ForEach | HofKind::Find | HofKind::FindLast => {
                 self.emit(Op::Undefined);
                 self.emit(Op::Store(res_slot));
             }
-            HofKind::FindIndex => {
+            HofKind::FindIndex | HofKind::FindLastIndex => {
                 self.emit_number(-1.0);
                 self.emit(Op::Store(res_slot));
             }
@@ -208,7 +224,13 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Store(len_slot));
 
         let idx_slot = self.scratch_slot();
-        self.emit_number(0.0);
+        if kind.is_reverse() {
+            self.emit(Op::Load(len_slot));
+            self.emit_number(1.0);
+            self.emit(Op::Sub);
+        } else {
+            self.emit_number(0.0);
+        }
         self.emit(Op::Store(idx_slot));
 
         let elem_slot = self.scratch_slot();
@@ -217,8 +239,13 @@ impl<'a> Emitter<'a, '_, '_> {
         let head_pc = self.code.len() as u32;
         let live_slots = self.slots;
         self.emit(Op::Load(idx_slot));
-        self.emit(Op::Load(len_slot));
-        self.emit(Op::Lt);
+        if kind.is_reverse() {
+            self.emit_number(0.0);
+            self.emit(Op::Ge);
+        } else {
+            self.emit(Op::Load(len_slot));
+            self.emit(Op::Lt);
+        }
         let exit_jump = self.jump(Op::JumpIfNot);
         let body_pc = self.code.len() as u32;
 
@@ -257,7 +284,8 @@ impl<'a> Emitter<'a, '_, '_> {
             return_jumps: Vec::new(),
         });
 
-        let expr_direct = kind != HofKind::Map && arrow.body.as_expression().is_some();
+        let uses_cb_slot = matches!(kind, HofKind::Map | HofKind::FlatMap | HofKind::ForEach);
+        let expr_direct = !uses_cb_slot && arrow.body.as_expression().is_some();
         let body_res = if let Some(expr) = arrow.body.as_expression() {
             self.expression(expr).map(|()| {
                 if !expr_direct {
@@ -297,15 +325,33 @@ impl<'a> Emitter<'a, '_, '_> {
         }
 
         let mut short_jump: Option<usize> = None;
-        if !expr_direct && kind != HofKind::Map {
+        if !expr_direct && !uses_cb_slot {
             self.emit(Op::Load(cb_res_slot));
         }
         match kind {
+            HofKind::ForEach => {}
             HofKind::Map => {
                 self.emit(Op::Load(res_slot));
                 self.emit(Op::Load(cb_res_slot));
                 self.emit(Op::Push);
                 self.emit(Op::Pop);
+            }
+            HofKind::FlatMap => {
+                self.emit(Op::Undefined);
+                self.emit(Op::Load(cb_res_slot));
+                self.emit(Op::Builtin(Builtin::ArrIsArray, 1));
+                let not_arr = self.jump(Op::JumpIfNot);
+                self.emit(Op::Load(res_slot));
+                self.emit(Op::Load(cb_res_slot));
+                self.emit(Op::Builtin(Builtin::ArrSpread, 1));
+                self.emit(Op::Pop);
+                let done_flat = self.jump(Op::Jump);
+                self.land(not_arr);
+                self.emit(Op::Load(res_slot));
+                self.emit(Op::Load(cb_res_slot));
+                self.emit(Op::Push);
+                self.emit(Op::Pop);
+                self.land(done_flat);
             }
             HofKind::Filter => {
                 let skip = self.jump(Op::JumpIfNot);
@@ -318,14 +364,14 @@ impl<'a> Emitter<'a, '_, '_> {
             HofKind::Reduce => {
                 self.emit(Op::Store(res_slot));
             }
-            HofKind::Find => {
+            HofKind::Find | HofKind::FindLast => {
                 let next = self.jump(Op::JumpIfNot);
                 self.emit(Op::Load(elem_slot));
                 self.emit(Op::Store(res_slot));
                 short_jump = Some(self.jump(Op::Jump));
                 self.land(next);
             }
-            HofKind::FindIndex => {
+            HofKind::FindIndex | HofKind::FindLastIndex => {
                 let next = self.jump(Op::JumpIfNot);
                 self.emit(Op::Load(idx_slot));
                 self.emit(Op::Store(res_slot));
@@ -351,7 +397,11 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.emit(Op::Load(idx_slot));
         self.emit_number(1.0);
-        self.emit(Op::Add);
+        if kind.is_reverse() {
+            self.emit(Op::Sub);
+        } else {
+            self.emit(Op::Add);
+        }
         self.emit(Op::Store(idx_slot));
         self.emit(Op::Jump(head_pc));
 

@@ -345,6 +345,15 @@ pub(super) fn step_global_or_ns_builtin(
         Builtin::ObjFromEntries => {
             super::builtins_sym_s12::step_obj_from_entries(ctx, state, f_idx, &arg0, q);
         }
+        Builtin::ArrIsArray => {
+            super::builtins_sym_s12::step_arr_is_array(state, f_idx, &arg0, q);
+        }
+        Builtin::ObjHasOwn => {
+            super::builtins_sym_s12::step_obj_has_own(ctx, state, f_idx, args, q);
+        }
+        Builtin::StrFromCharCode => {
+            super::builtins_sym_s12::step_str_from_char_code(ctx, state, f_idx, &arg0, q);
+        }
         Builtin::JsonParse => {
             for (cs_0, v0) in flatten_choices(&arg0) {
                 let mut st0 = state.clone();

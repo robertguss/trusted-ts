@@ -262,6 +262,9 @@ pub(super) fn step_builtin(
             | Builtin::ObjValues
             | Builtin::ObjEntries
             | Builtin::ObjFromEntries
+            | Builtin::ArrIsArray
+            | Builtin::ObjHasOwn
+            | Builtin::StrFromCharCode
             | Builtin::JsonStringify
             | Builtin::JsonParse
     ) {

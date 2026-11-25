@@ -58,6 +58,9 @@ pub enum Builtin {
     ArrToReversed,
     StrCharAt,
     StrSubstring,
+    ArrIsArray,
+    ObjHasOwn,
+    StrFromCharCode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

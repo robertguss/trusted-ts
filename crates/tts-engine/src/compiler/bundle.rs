@@ -323,6 +323,8 @@ fn validate_imported_module(
     for statement in &program.body {
         match statement {
             Statement::ImportDeclaration(_) | Statement::FunctionDeclaration(_) => {}
+            Statement::VariableDeclaration(v)
+                if !v.declare && v.kind == oxc_ast::ast::VariableDeclarationKind::Const => {}
             Statement::TSTypeAliasDeclaration(alias)
                 if alias.type_parameters.is_none() && !alias.declare => {}
             Statement::TSInterfaceDeclaration(iface)
@@ -332,18 +334,7 @@ fn validate_imported_module(
             Statement::ExportDeclaration(export) => match &export.declaration {
                 Declaration::FunctionDeclaration(_) => {}
                 Declaration::VariableDeclaration(v)
-                    if !v.declare
-                        && v.kind == oxc_ast::ast::VariableDeclarationKind::Const
-                        && matches!(
-                            v.declarations.as_slice(),
-                            [decl]
-                                if decl.init.is_some()
-                                    && matches!(
-                                        &decl.id,
-                                        oxc_ast::ast::BindingPattern::BindingIdentifier(id)
-                                            if id.name == "start"
-                                    )
-                        ) => {}
+                    if !v.declare && v.kind == oxc_ast::ast::VariableDeclarationKind::Const => {}
                 Declaration::TSTypeAliasDeclaration(alias)
                     if alias.type_parameters.is_none() && !alias.declare => {}
                 Declaration::TSInterfaceDeclaration(iface)
@@ -367,7 +358,7 @@ fn validate_imported_module(
                         source,
                         Refused {
                             at: export.span.start,
-                            what: "imported modules may export only functions and type aliases"
+                            what: "imported modules may export only functions, primitive constants, interfaces and type aliases"
                                 .to_string(),
                         },
                     ));

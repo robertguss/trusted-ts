@@ -210,7 +210,11 @@ fn top_level_rules_are_enforced() {
             "a function may not be named start here",
         ),
         (
-            format!("export const start = 0;\nexport const more = 1;\n{handle}"),
+            format!("export const start = 0;\nexport const more = {{ a: 1 }};\n{handle}"),
+            "top-level const must hold a primitive literal",
+        ),
+        (
+            format!("export const start = 0;\nexport let more = 1;\n{handle}"),
             "may be exported",
         ),
         (

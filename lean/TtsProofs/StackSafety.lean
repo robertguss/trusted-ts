@@ -74,6 +74,9 @@ inductive Builtin where
   | arrToReversed
   | strCharAt
   | strSubstring
+  | arrIsArray
+  | objHasOwn
+  | strFromCharCode
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

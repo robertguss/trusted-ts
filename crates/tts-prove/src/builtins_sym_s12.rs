@@ -1,4 +1,4 @@
-//! Symbolic execution models for Slice 12 stdlib builtins (`At`, `ArrFlat`, `ObjFromEntries`).
+//! Symbolic execution models for Slice 12 & Slice 14 stdlib builtins (`At`, `ArrFlat`, `ObjFromEntries`, `ArrIsArray`, `ObjHasOwn`, `StrFromCharCode`).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -7,8 +7,10 @@ use tts_kernel::message::{Literal, MessageType, Type};
 use super::builtins_sym_ext::{parse_const_num, resolve_concrete_smt_str};
 use super::domain::{
     ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymVal, flatten_choices, push_conds,
+    smt_and_all, smt_or_all,
 };
 use super::interp_sym::PathState;
+use super::smt::smt_string_literal;
 use super::unwind_sym::StepQueues;
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 
@@ -418,5 +420,112 @@ pub(super) fn step_obj_from_entries(
             },
             _ => q.unsupported(ctx.program, st0),
         }
+    }
+}
+
+pub(super) fn step_arr_is_array(
+    mut state: PathState,
+    f_idx: usize,
+    arg0: &SymVal,
+    q: &mut StepQueues<'_, '_>,
+) {
+    let mut arr_disj = Vec::new();
+    for (cs_0, v0) in flatten_choices(arg0) {
+        if matches!(v0, SymVal::Arr(_)) {
+            let mut full = state.conds.clone();
+            if push_conds(&mut full, &cs_0) {
+                arr_disj.push(smt_and_all(&cs_0));
+            }
+        }
+    }
+    state.frames[f_idx]
+        .stack
+        .push(SymVal::Bool(smt_or_all(&arr_disj)));
+    q.worklist.push(state);
+}
+
+pub(super) fn step_obj_has_own(
+    ctx: &SymCtx<'_>,
+    state: PathState,
+    f_idx: usize,
+    args: &[SymVal],
+    q: &mut StepQueues<'_, '_>,
+) {
+    let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
+    let arg1 = args.get(1).cloned().unwrap_or(SymVal::Undefined);
+    for (cs_o, obj_v) in flatten_choices(&arg0) {
+        let mut sto = state.clone();
+        if !push_conds(&mut sto.conds, &cs_o) {
+            continue;
+        }
+        match obj_v {
+            SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, sto),
+            SymVal::Obj(oid) => {
+                for (cs_k, key_v) in flatten_choices(&arg1) {
+                    let mut stk = sto.clone();
+                    if !push_conds(&mut stk.conds, &cs_k) {
+                        continue;
+                    }
+                    let SymVal::Str(ks) = key_v else {
+                        q.unsupported(ctx.program, stk);
+                        continue;
+                    };
+                    let mut disj = Vec::new();
+                    for (&fk, sf) in &stk.heap.objs[oid] {
+                        let fk_smt = smt_string_literal(ctx.names.units(fk));
+                        if ks == fk_smt {
+                            disj.push(sf.present.clone());
+                        } else if !(ks.starts_with('"') && fk_smt.starts_with('"')) {
+                            disj.push(smt_and_all(&[
+                                format!("(= {ks} {fk_smt})"),
+                                sf.present.clone(),
+                            ]));
+                        }
+                    }
+                    stk.frames[f_idx]
+                        .stack
+                        .push(SymVal::Bool(smt_or_all(&disj)));
+                    q.worklist.push(stk);
+                }
+            }
+            _ => q.unsupported(ctx.program, sto),
+        }
+    }
+}
+
+pub(super) fn step_str_from_char_code(
+    ctx: &mut SymCtx<'_>,
+    state: PathState,
+    f_idx: usize,
+    arg0: &SymVal,
+    q: &mut StepQueues<'_, '_>,
+) {
+    for (cs_0, v0) in flatten_choices(arg0) {
+        let mut st0 = state.clone();
+        if !push_conds(&mut st0.conds, &cs_0) {
+            continue;
+        }
+        let SymVal::Num(n) = v0 else {
+            q.unsupported(ctx.program, st0);
+            continue;
+        };
+        let out = if n == "num-nan" || n == "num-pinf" || n == "num-ninf" {
+            SymVal::Str(smt_string_literal(&[0u16]))
+        } else if let Some(f) = parse_const_num(&n) {
+            let unit = if !f.is_finite() || f == 0.0 {
+                0u16
+            } else {
+                f.trunc().rem_euclid(65_536.0) as u16
+            };
+            SymVal::Str(smt_string_literal(&[unit]))
+        } else {
+            let ch = ctx.fresh_str("sfcc", false).0;
+            if let SymVal::Str(ref cv) = ch {
+                ctx.assert_global(&format!("(= (str.len {cv}) 1)"));
+            }
+            ch
+        };
+        st0.frames[f_idx].stack.push(out);
+        q.worklist.push(st0);
     }
 }

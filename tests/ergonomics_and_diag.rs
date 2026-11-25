@@ -107,8 +107,8 @@ fn bundler_refuses_cycles_missing_files_bare_imports_and_invalid_module_exports(
     let err = compile_file(&unexp, &mut Names::default()).err().unwrap();
     assert!(err.contains("does not export secret"), "got: {err}");
 
-    // 6. Exported const in imported module is refused
-    write_file(&dir.0, "const_mod.ts", "export const k = 1;\n");
+    // 6. Non-primitive exported const and exported let in imported module are refused
+    write_file(&dir.0, "const_mod.ts", "export const k = { a: 1 };\n");
     let bad_mod = write_file(
         &dir.0,
         "bad_mod.ts",
@@ -116,8 +116,21 @@ fn bundler_refuses_cycles_missing_files_bare_imports_and_invalid_module_exports(
     );
     let err = compile_file(&bad_mod, &mut Names::default()).err().unwrap();
     assert!(
-        err.contains("imported modules may export only functions and type aliases"),
+        err.contains("top-level const must hold a primitive literal"),
         "got: {err}"
+    );
+    write_file(&dir.0, "let_mod.ts", "export let k = 1;\n");
+    let bad_let_mod = write_file(
+        &dir.0,
+        "bad_let_mod.ts",
+        "import { k } from \"./let_mod.ts\";\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }\n",
+    );
+    let err_let = compile_file(&bad_let_mod, &mut Names::default())
+        .err()
+        .unwrap();
+    assert!(
+        err_let.contains("imported modules may export only"),
+        "got: {err_let}"
     );
 }
 

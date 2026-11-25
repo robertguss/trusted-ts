@@ -15,8 +15,8 @@ authority = [
 core = ["tts-kernel", "tts-engine", "tts-prove", "tts"]
 
 [size]
-core_token_lines = 46000
-crate = { "tts-kernel" = 6500, "tts-engine" = 17500, "tts-prove" = 8500, tts = 13500 }
+core_token_lines = 50500
+crate = { "tts-kernel" = 6500, "tts-engine" = 19500, "tts-prove" = 9500, tts = 15000 }
 
 [surface]
 "tts-kernel" = 210

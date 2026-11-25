@@ -2,6 +2,7 @@
 
 mod allow;
 pub mod bundle;
+pub mod check_diag;
 mod cps;
 mod cps_caps;
 mod emit;
@@ -15,6 +16,7 @@ pub mod meta;
 mod meta_taint;
 mod meta_taint_expr;
 mod parse;
+mod start_const;
 
 use std::env;
 use std::ffi::OsStr;

@@ -8,6 +8,7 @@ pub mod cert;
 mod domain;
 mod interp_sym;
 mod loop_inv;
+pub mod sarif;
 pub mod smt;
 pub mod symexec;
 pub mod taint;
@@ -26,6 +27,7 @@ use self::cache::{
     JsonActorEntry, emit_human_report, format_prove_json, prove_manifest_actors, prove_one_actor,
 };
 use self::cert::render_certificate;
+use self::sarif::render_sarif;
 use self::smt::find_z3;
 use self::symexec::{ActorProofReport, ObligationStatus};
 use self::taint::ActorTaintAudit;
@@ -41,6 +43,7 @@ pub struct ProveOptions {
     pub timeout_ms: u64,
     pub jobs: usize,
     pub cert_path: Option<PathBuf>,
+    pub sarif_path: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub json: bool,
 }
@@ -52,6 +55,7 @@ impl Default for ProveOptions {
             timeout_ms: 10_000,
             jobs: 1,
             cert_path: None,
+            sarif_path: None,
             cache_dir: None,
             json: false,
         }
@@ -89,6 +93,11 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
                 return Err("--cert=<file.md> requires a non-empty path".to_string());
             }
             opts.cert_path = Some(PathBuf::from(c));
+        } else if let Some(sr) = s.strip_prefix("--sarif=") {
+            if sr.is_empty() {
+                return Err("--sarif=<file.sarif> requires a non-empty path".to_string());
+            }
+            opts.sarif_path = Some(PathBuf::from(sr));
         } else if let Some(c) = s.strip_prefix("--cache=") {
             if c.is_empty() {
                 return Err("--cache=<dir> requires a non-empty path".to_string());
@@ -113,7 +122,7 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
 
     let Some(target) = target else {
         return Err(
-            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--jobs=<n>] [--cert=<file.md>] [--cache=<dir>] [--json] <file.ts | manifest.json>"
+            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--jobs=<n>] [--cert=<file.md>] [--sarif=<file.sarif>] [--cache=<dir>] [--json] <file.ts | manifest.json>"
                 .to_string(),
         );
     };
@@ -205,6 +214,16 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
             .all(|o| o.status == ObligationStatus::Proved)
     });
     let all_passed = taint_ok && proofs_ok;
+
+    if let Some(sarif_file) = &opts.sarif_path {
+        let anchor_dir = manifest_opt
+            .as_ref()
+            .and_then(|m| m.path.parent())
+            .or_else(|| target.parent());
+        let sarif_json = render_sarif(anchor_dir, &actor_files, &taint_audits, &proof_reports);
+        fs::write(sarif_file, sarif_json)
+            .map_err(|e| format!("failed writing SARIF {}: {e}", sarif_file.display()))?;
+    }
 
     if let Some(cert_file) = &opts.cert_path {
         let sim_summary = if all_passed {

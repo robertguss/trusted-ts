@@ -6,7 +6,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
-use super::allow::{self, Allowed, refuse, refuse_kind, refuse_operator};
+use super::allow::{self, Allowed, PrimConst, refuse, refuse_kind, refuse_operator};
 use super::emit::Emitter;
 use tts_kernel::bytecode::{Builtin, Op};
 
@@ -61,9 +61,13 @@ fn is_method_only_property(name: &str) -> bool {
             | "includes"
             | "map"
             | "filter"
+            | "forEach"
+            | "flatMap"
             | "reduce"
             | "find"
             | "findIndex"
+            | "findLast"
+            | "findLastIndex"
             | "some"
             | "every"
             | "startsWith"
@@ -95,6 +99,8 @@ fn global_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
 
 fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, usize, usize)> {
     Some(match (ns, prop) {
+        ("Array", "isArray") => (Builtin::ArrIsArray, 1, 1),
+        ("String", "fromCharCode") => (Builtin::StrFromCharCode, 1, 1),
         ("Math", "floor") => (Builtin::MathFloor, 1, 1),
         ("Math", "ceil") => (Builtin::MathCeil, 1, 1),
         ("Math", "round") => (Builtin::MathRound, 1, 1),
@@ -110,6 +116,7 @@ fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, usize, usize)> {
         ("Object", "values") => (Builtin::ObjValues, 1, 1),
         ("Object", "entries") => (Builtin::ObjEntries, 1, 1),
         ("Object", "fromEntries") => (Builtin::ObjFromEntries, 1, 1),
+        ("Object", "hasOwn") => (Builtin::ObjHasOwn, 2, 2),
         ("JSON", "stringify") => (Builtin::JsonStringify, 1, 1),
         ("JSON", "parse") => (Builtin::JsonParse, 1, 1),
         _ => return None,
@@ -120,6 +127,7 @@ impl<'a> Emitter<'a, '_, '_> {
     fn is_unshadowed_global(&self, name: &str, span: Span) -> Allowed<bool> {
         Ok(self.caps_name != Some(name)
             && self.resolve(name, span)?.is_none()
+            && !self.context.consts.contains_key(name)
             && !self.context.functions.contains_key(name))
     }
 
@@ -200,7 +208,9 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         match &call.callee {
             Expression::Identifier(name) => {
-                if self.resolve(name.name.as_str(), name.span)?.is_some() {
+                if self.resolve(name.name.as_str(), name.span)?.is_some()
+                    || self.context.consts.contains_key(name.name.as_str())
+                {
                     return refuse(
                         name.span,
                         "only a declared function or built-in method may be called",
@@ -236,7 +246,10 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             Expression::StaticMemberExpression(member) if !member.optional => {
                 if let Expression::Identifier(ns_id) = &member.object
-                    && matches!(ns_id.name.as_str(), "Math" | "Number" | "Object" | "JSON")
+                    && matches!(
+                        ns_id.name.as_str(),
+                        "Array" | "String" | "Math" | "Number" | "Object" | "JSON"
+                    )
                     && self.is_unshadowed_global(ns_id.name.as_str(), ns_id.span)?
                 {
                     let label = format!("{}.{}", ns_id.name, member.property.name);
@@ -364,7 +377,10 @@ impl<'a> Emitter<'a, '_, '_> {
             );
         };
         if let Expression::Identifier(ns_id) = &member.object
-            && matches!(ns_id.name.as_str(), "Math" | "Number" | "Object" | "JSON")
+            && matches!(
+                ns_id.name.as_str(),
+                "Array" | "String" | "Math" | "Number" | "Object" | "JSON"
+            )
             && self.is_unshadowed_global(ns_id.name.as_str(), ns_id.span)?
         {
             return refuse(
@@ -761,6 +777,15 @@ impl<'a> Emitter<'a, '_, '_> {
             None if text == "undefined" => self.emit(Op::Undefined),
             None if text == "start" => {
                 return refuse(name.span, "a function may not refer to start");
+            }
+            None if self.context.consts.contains_key(text) => {
+                match self.context.consts.get(text).cloned().unwrap() {
+                    PrimConst::Number(n) => self.emit_number(n),
+                    PrimConst::String(units) => self.emit_text_units(units),
+                    PrimConst::Bool(b) => self.emit(if b { Op::True } else { Op::False }),
+                    PrimConst::Null => self.emit(Op::Null),
+                    PrimConst::Undefined => self.emit(Op::Undefined),
+                }
             }
             None if self.context.functions.contains_key(text) => {
                 return refuse(name.span, format!("the function {text} is used as a value"));

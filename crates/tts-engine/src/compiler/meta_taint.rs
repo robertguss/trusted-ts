@@ -74,6 +74,7 @@ pub(super) struct TaintAnalyzer<'a, 'm> {
     pub(super) modules: &'m [Module<'a>],
     pub(super) fn_asts: &'m [FnAst<'a>],
     pub(super) local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+    pub(super) module_consts: &'m [HashMap<String, TaintVal>],
     pub(super) caps_name: Option<String>,
     pub(super) caps_ans_taint: HashMap<String, TaintVal>,
     pub(super) state_param_name: Option<String>,
@@ -88,6 +89,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         modules: &'m [Module<'a>],
         fn_asts: &'m [FnAst<'a>],
         local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+        module_consts: &'m [HashMap<String, TaintVal>],
         caps_name: Option<String>,
         caps_ans_taint: HashMap<String, TaintVal>,
     ) -> Self {
@@ -95,6 +97,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             modules,
             fn_asts,
             local_fns,
+            module_consts,
             caps_name,
             caps_ans_taint,
             state_param_name: None,
@@ -138,7 +141,10 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             return ValSummary::from_taint(fallback);
         }
         let saved_thrown = std::mem::take(&mut self.cur_thrown);
-        let mut env: HashMap<String, ValSummary> = HashMap::new();
+        let mut env: HashMap<String, ValSummary> = self.module_consts[entry.mod_idx]
+            .iter()
+            .map(|(k, tv)| (k.clone(), ValSummary::from_taint(tv.clone())))
+            .collect();
         for (idx, param) in entry.func.params.items.iter().enumerate() {
             if let BindingPattern::BindingIdentifier(id) = &param.pattern {
                 env.insert(
@@ -208,9 +214,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         env: &mut HashMap<String, ValSummary>,
         call_stack: &mut HashSet<usize>,
     ) {
-        let rhs = self.eval_expr(mod_idx, &assign.right, env, call_stack);
         match &assign.left {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                let rhs = self.eval_expr(mod_idx, &assign.right, env, call_stack);
                 let entry = env.entry(id.name.to_string()).or_default();
                 if assign.operator.is_assign() {
                     *entry = rhs;
@@ -219,6 +225,10 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 }
             }
             AssignmentTarget::StaticMemberExpression(mem) => {
+                if !matches!(&mem.object, Expression::Identifier(_)) {
+                    let _ = self.eval_expr(mod_idx, &mem.object, env, call_stack);
+                }
+                let rhs = self.eval_expr(mod_idx, &assign.right, env, call_stack);
                 if let Expression::Identifier(obj_id) = &mem.object {
                     let entry = env.entry(obj_id.name.to_string()).or_default();
                     let prop = mem.property.name.to_string();
@@ -230,6 +240,11 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 }
             }
             AssignmentTarget::ComputedMemberExpression(comp) => {
+                if !matches!(&comp.object, Expression::Identifier(_)) {
+                    let _ = self.eval_expr(mod_idx, &comp.object, env, call_stack);
+                }
+                let _ = self.eval_expr(mod_idx, &comp.expression, env, call_stack);
+                let rhs = self.eval_expr(mod_idx, &assign.right, env, call_stack);
                 if let Expression::Identifier(arr_id) = &comp.object {
                     let entry = env.entry(arr_id.name.to_string()).or_default();
                     match &mut entry.taint.elem {
@@ -238,7 +253,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                let _ = self.eval_expr(mod_idx, &assign.right, env, call_stack);
+            }
         }
     }
 

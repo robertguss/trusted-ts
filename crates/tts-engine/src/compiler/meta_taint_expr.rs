@@ -81,7 +81,9 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     }
                     return raw;
                 }
-                if matches!(id.name.as_str(), "parseInt" | "parseFloat") {
+                if !env.contains_key(id.name.as_str())
+                    && matches!(id.name.as_str(), "parseInt" | "parseFloat")
+                {
                     let mut all = BTreeSet::new();
                     for a in &arg_svs {
                         all.extend(a.taint.all_labels());
@@ -98,6 +100,14 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 {
                     match ns_id.name.as_str() {
                         "Number" => return ValSummary::default(),
+                        "Array" if method == "isArray" => return ValSummary::default(),
+                        "String" if method == "fromCharCode" => {
+                            let mut all = BTreeSet::new();
+                            for a in &arg_svs {
+                                all.extend(a.taint.all_labels());
+                            }
+                            return ValSummary::from_taint(TaintVal::from_labels(all));
+                        }
                         "Math" | "JSON" => {
                             let mut all = BTreeSet::new();
                             for a in &arg_svs {
@@ -105,6 +115,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                             }
                             return ValSummary::from_taint(TaintVal::from_labels(all));
                         }
+                        "Object" if method == "hasOwn" => return ValSummary::default(),
                         "Object" if method == "keys" => {
                             let direct = arg_svs
                                 .first()
@@ -158,7 +169,17 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 let mut recv_tv = self.eval_expr(mod_idx, &mem.object, env, call_stack).taint;
                 if matches!(
                     method,
-                    "map" | "filter" | "reduce" | "find" | "findIndex" | "some" | "every"
+                    "map"
+                        | "filter"
+                        | "forEach"
+                        | "flatMap"
+                        | "reduce"
+                        | "find"
+                        | "findIndex"
+                        | "findLast"
+                        | "findLastIndex"
+                        | "some"
+                        | "every"
                 ) {
                     let hof_tv = self
                         .eval_hof_call(mod_idx, method, recv_tv, call, &arg_svs, env, call_stack);
@@ -259,6 +280,20 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 tv.elem = Some(Box::new(cb_out.taint));
                 tv
             }
+            "flatMap" => {
+                let cb_out = self.eval_arrow(
+                    mod_idx,
+                    arrow,
+                    &[elem_sv, ValSummary::default()],
+                    env,
+                    call_stack,
+                );
+                let mut flat_elem = cb_out.taint.clone();
+                flat_elem.join(&cb_out.taint.get_elem());
+                let mut tv = TaintVal::from_labels(recv_tv.direct);
+                tv.elem = Some(Box::new(flat_elem));
+                tv
+            }
             "filter" => {
                 let _ = self.eval_arrow(
                     mod_idx,
@@ -269,7 +304,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 );
                 recv_tv
             }
-            "find" => {
+            "find" | "findLast" => {
                 let _ = self.eval_arrow(
                     mod_idx,
                     arrow,
@@ -279,7 +314,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 );
                 elem_sv.taint
             }
-            "findIndex" | "some" | "every" => {
+            "forEach" | "findIndex" | "findLastIndex" | "some" | "every" => {
                 let _ = self.eval_arrow(
                     mod_idx,
                     arrow,
@@ -313,25 +348,36 @@ impl<'a> TaintAnalyzer<'a, '_> {
         mod_idx: usize,
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
         params: &[ValSummary],
-        env: &HashMap<String, ValSummary>,
+        env: &mut HashMap<String, ValSummary>,
         call_stack: &mut HashSet<usize>,
     ) -> ValSummary {
         let mut cb_env = env.clone();
+        let mut shadowed = HashSet::new();
         for (idx, p) in arrow.params.items.iter().enumerate() {
             if let BindingPattern::BindingIdentifier(id) = &p.pattern {
+                shadowed.insert(id.name.as_str());
                 cb_env.insert(
                     id.name.to_string(),
                     params.get(idx).cloned().unwrap_or_default(),
                 );
             }
         }
-        if let Some(expr) = arrow.body.as_expression() {
-            return self.eval_expr(mod_idx, expr, &mut cb_env, call_stack);
-        }
-        let mut cb_ret = ValSummary::default();
-        if let Some(fb) = arrow.body.as_function_body() {
-            for s in &fb.statements {
-                self.eval_stmt(mod_idx, s, &mut cb_env, &mut cb_ret, false, call_stack);
+        let cb_ret = if let Some(expr) = arrow.body.as_expression() {
+            self.eval_expr(mod_idx, expr, &mut cb_env, call_stack)
+        } else {
+            let mut acc = ValSummary::default();
+            if let Some(fb) = arrow.body.as_function_body() {
+                for s in &fb.statements {
+                    self.eval_stmt(mod_idx, s, &mut cb_env, &mut acc, false, call_stack);
+                }
+            }
+            acc
+        };
+        for (k, v) in env.iter_mut() {
+            if !shadowed.contains(k.as_str())
+                && let Some(cv) = cb_env.get(k)
+            {
+                v.join(cv);
             }
         }
         cb_ret
