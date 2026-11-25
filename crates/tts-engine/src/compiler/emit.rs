@@ -73,6 +73,9 @@ pub(super) struct Emitter<'a, 'c, 'n> {
     pub depth: u32,
     pub most_depth: u32,
     pub nesting: usize,
+    pub handlers: Vec<bytecode::Handler>,
+    pub finalizers: Vec<super::emit_try::FinallyCtx>,
+    pub fn_ret_slot: Option<u32>,
 }
 
 impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
@@ -92,6 +95,9 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             depth: 0,
             most_depth: 0,
             nesting: 0,
+            handlers: Vec::new(),
+            finalizers: Vec::new(),
+            fn_ret_slot: None,
         }
     }
 }
@@ -134,7 +140,7 @@ pub fn function<'a>(
         frame: emitter.most_slots + 2 + emitter.most_depth,
         file: emitter.context.file_id,
         spans: emitter.spans,
-        handlers: Vec::new(),
+        handlers: emitter.handlers,
     })
 }
 
@@ -380,50 +386,16 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.switch_statement(sw)?;
             }
             Statement::BreakStatement(brk) => {
-                if brk.label.is_some() {
-                    return refuse(brk.span, "labelled break is not allowed");
-                }
-                if self.flows.is_empty() {
-                    return refuse(brk.span, "break is only allowed inside a loop or switch");
-                }
-                let j = self.jump(Op::Jump);
-                self.flows.last_mut().unwrap().break_jumps.push(j);
+                self.emit_break(brk.span, brk.label.is_some())?;
             }
             Statement::ContinueStatement(cont) => {
-                if cont.label.is_some() {
-                    return refuse(cont.span, "labelled continue is not allowed");
-                }
-                let j = self.jump(Op::Jump);
-                let found = self.flows.iter_mut().rev().find_map(|f| match &mut f.kind {
-                    FlowKind::Loop { continue_jumps } => Some(continue_jumps),
-                    FlowKind::Switch => None,
-                });
-                let Some(continues) = found else {
-                    return refuse(cont.span, "continue is only allowed inside a loop");
-                };
-                continues.push(j);
+                self.emit_continue(cont.span, cont.label.is_some())?;
             }
             Statement::ReturnStatement(done) => {
-                if let Some(res_slot) = self.callback.as_ref().map(|cb| cb.res_slot) {
-                    match &done.argument {
-                        Some(value) => self.expression(value)?,
-                        None => self.emit(Op::Undefined),
-                    }
-                    self.emit(Op::Store(res_slot));
-                    let j = self.jump(Op::Jump);
-                    if let Some(cb) = self.callback.as_mut() {
-                        cb.return_jumps.push(j);
-                    }
-                } else if self.cps.is_some() {
-                    self.emit_terminal_return(done.argument.as_ref())?;
-                } else {
-                    match &done.argument {
-                        Some(value) => self.expression(value)?,
-                        None => self.emit(Op::Undefined),
-                    }
-                    self.emit(Op::Return);
-                }
+                self.emit_return(done.argument.as_ref())?;
             }
+            Statement::ThrowStatement(thr) => self.throw_statement(thr)?,
+            Statement::TryStatement(try_stmt) => self.try_statement(try_stmt)?,
             Statement::BlockStatement(block) => self.block(&block.body)?,
             Statement::FunctionDeclaration(function) => {
                 return refuse(

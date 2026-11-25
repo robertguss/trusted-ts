@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use super::number::units_of;
 use tts_kernel::bytecode::{Builtin, Op, Program, bound};
-use tts_kernel::names::{LENGTH, Names, SIZE, as_index};
+use tts_kernel::names::{LENGTH, MESSAGE, NAME, Names, SIZE, as_index};
 use tts_kernel::object::{Part, high, low, pair};
 use tts_kernel::region::{Region, SPARE};
 use tts_kernel::value::{Tag, Value};
@@ -12,6 +12,28 @@ use tts_kernel::{End, Meter};
 
 const HOST: u32 = u32::MAX;
 const RECORD: usize = 2;
+const ERR_NAME_UTF16: &[u16] = &[
+    b'E' as u16,
+    b'r' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b'r' as u16,
+];
+const ERR_MSG_UTF16: &[u16] = &[
+    b'r' as u16,
+    b'u' as u16,
+    b'n' as u16,
+    b't' as u16,
+    b'i' as u16,
+    b'm' as u16,
+    b'e' as u16,
+    b' ' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b'r' as u16,
+];
 
 pub enum Step {
     Paused,
@@ -331,6 +353,69 @@ impl Machine {
         Ok(map)
     }
 
+    fn has_handler(&self, program: &Program) -> bool {
+        let mut fn_id = self.function;
+        let mut fault_pc = self.pc - 1;
+        let mut base = self.base;
+        loop {
+            let func = &program.functions[fn_id as usize];
+            if func
+                .handlers
+                .iter()
+                .any(|h| h.start <= fault_pc && fault_pc < h.end)
+            {
+                return true;
+            }
+            let record = base + func.slots as usize;
+            let (from, frame) = (self.region.slot(record), self.region.slot(record + 1));
+            let caller_fn = high(from) as u32;
+            if caller_fn == HOST {
+                return false;
+            }
+            fn_id = caller_fn;
+            fault_pc = (low(from) as u32) - 1;
+            base = low(frame);
+        }
+    }
+
+    fn alloc_runtime_error(&mut self) -> Result<Value, End> {
+        let name_str = self.region.new_string(&mut self.meter, ERR_NAME_UTF16)?;
+        let msg_str = self.region.new_string(&mut self.meter, ERR_MSG_UTF16)?;
+        let err_obj = self.region.new_object(&mut self.meter, &[NAME, MESSAGE])?;
+        self.region.set_field(err_obj, 0, name_str);
+        self.region.set_field(err_obj, 1, msg_str);
+        Ok(err_obj)
+    }
+
+    fn unwind(&mut self, program: &Program, thrown: Value) -> Result<(), End> {
+        let mut fault_pc = self.pc - 1;
+        loop {
+            let func = &program.functions[self.function as usize];
+            if let Some(h) = func
+                .handlers
+                .iter()
+                .find(|h| h.start <= fault_pc && fault_pc < h.end)
+            {
+                self.top = self.base + func.slots as usize + RECORD + h.stack_depth as usize;
+                self.push(thrown);
+                self.pc = h.target;
+                return Ok(());
+            }
+            let record = self.base + func.slots as usize;
+            let (from, frame) = (self.region.slot(record), self.region.slot(record + 1));
+            self.depth -= 1;
+            self.release(high(frame), bound(func));
+            if high(from) as u32 == HOST {
+                self.literals = HashMap::new();
+                self.typeof_strs = [None; 5];
+                self.release(0, usize::MAX);
+                return Err(End::Error);
+            }
+            (self.function, self.pc, self.base) = (high(from) as u32, low(from) as u32, low(frame));
+            fault_pc = self.pc - 1;
+        }
+    }
+
     fn execute(
         &mut self,
         program: &Program,
@@ -346,198 +431,222 @@ impl Machine {
             self.last_loc = Some((self.function, self.pc));
             let op = program.functions[self.function as usize].code[self.pc as usize];
             self.pc += 1;
-            match op {
-                Op::Number(at) => self.push(Value::number(program.numbers[at as usize])),
-                Op::Text(at) => {
-                    let text = match self.literals.get(&at).copied() {
-                        Some(text) => text,
-                        None => {
-                            let units = &program.texts[at as usize];
-                            *fuel -= units.len() as i64 / 8;
-                            let text = self.region.new_string(&mut self.meter, units)?;
-                            self.literals.insert(at, text);
-                            text
-                        }
-                    };
-                    self.push(text);
-                }
-                Op::Undefined => self.push(Value::UNDEFINED),
-                Op::Null => self.push(Value::NULL),
-                Op::True => self.push(Value::TRUE),
-                Op::False => self.push(Value::FALSE),
-                Op::Load(slot) => self.push(Value::from_bits(
-                    self.region.slot(self.base + slot as usize),
-                )),
-                Op::Store(slot) => {
-                    let value = self.pop();
-                    self.region
-                        .set_slot(self.base + slot as usize, value.bits());
-                }
-                Op::Pop => self.top -= 1,
-                Op::Object(shape) => {
-                    let keys = &program.shapes[shape as usize];
-                    *fuel -= keys.len() as i64;
-                    let object = self.region.new_object(&mut self.meter, keys)?;
-                    for entry in (0..keys.len()).rev() {
-                        let value = self.pop();
-                        self.region.set_field(object, entry, value);
-                    }
-                    self.push(object);
-                }
-                Op::Array(len) => {
-                    *fuel -= i64::from(len);
-                    let array = self.region.new_array(&mut self.meter, len as usize)?;
-                    for at in (0..len as usize).rev() {
-                        let item = self.pop();
-                        self.region.set_item(array, at, item);
-                    }
-                    self.push(array);
-                }
-                Op::NewMap(argc) => {
-                    let map = self.new_map(program, argc, fuel)?;
-                    self.push(map);
-                }
-                Op::Get(key) => {
-                    let target = self.pop();
-                    self.push(match target.tag() {
-                        Tag::Undefined | Tag::Null => return Err(End::Error),
-                        Tag::Obj => self.region.field(target, key, fuel),
-                        _ => Value::UNDEFINED,
-                    });
-                }
-                Op::Length => {
-                    let target = self.pop();
-                    self.push(match target.tag() {
-                        Tag::Undefined | Tag::Null => return Err(End::Error),
-                        Tag::Obj => self.region.field(target, LENGTH, fuel),
-                        Tag::Arr => Value::number(self.region.array_len(target) as f64),
-                        Tag::Str => Value::number(self.region.units(target).len() as f64),
-                        _ => Value::UNDEFINED,
-                    });
-                }
-                Op::Size => {
-                    let target = self.pop();
-                    self.push(match target.tag() {
-                        Tag::Undefined | Tag::Null => return Err(End::Error),
-                        Tag::Obj => self.region.field(target, SIZE, fuel),
-                        Tag::Map => Value::number(self.region.map_size(target) as f64),
-                        _ => Value::UNDEFINED,
-                    });
-                }
-                Op::Set(key) => {
-                    let value = self.pop();
-                    let target = self.pop();
-                    match target.tag() {
-                        Tag::Obj => self.region.put(&mut self.meter, target, key, value, fuel)?,
-                        Tag::Arr | Tag::Map => return Err(self.unsupported(program, 7)),
-                        _ => return Err(End::Error),
-                    }
-                }
-                Op::Index => {
-                    let index = self.pop();
-                    let array = self.pop();
-                    let at = self.element(program, array, index)?;
-                    let inside = at < self.region.array_len(array);
-                    self.push(if inside {
-                        self.region.item(array, at)
-                    } else {
-                        Value::UNDEFINED
-                    });
-                }
-                Op::SetIndex => {
-                    let value = self.pop();
-                    let index = self.pop();
-                    let array = self.pop();
-                    if matches!(array.tag(), Tag::Number | Tag::True | Tag::False | Tag::Str) {
+            if op == Op::Throw {
+                let thrown = self.pop();
+                self.unwind(program, thrown)?;
+                continue;
+            }
+            match self.step_op(op, program, names, fuel) {
+                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(None) => {}
+                Err(End::Error) => {
+                    if !self.has_handler(program) {
                         return Err(End::Error);
                     }
-                    let at = self.element(program, array, index)?;
-                    match at.cmp(&self.region.array_len(array)) {
-                        Ordering::Less => self.region.set_item(array, at, value),
-                        Ordering::Equal => {
-                            let _ = self.region.push(&mut self.meter, array, value, fuel)?;
-                        }
-                        Ordering::Greater => return Err(self.unsupported(program, 6)),
-                    }
+                    let err_obj = self.alloc_runtime_error()?;
+                    self.unwind(program, err_obj)?;
                 }
-                Op::Receiver => {
-                    if self.peek(0).is_nullish() {
-                        return Err(End::Error);
-                    }
-                }
-                Op::Push => {
-                    let item = self.pop();
-                    let array = self.pop();
-                    if array.tag() != Tag::Arr {
-                        return Err(End::Error);
-                    }
-                    let len = self.region.push(&mut self.meter, array, item, fuel)?;
-                    self.push(Value::number(len as f64));
-                }
-                Op::Builtin(builtin, argc) => {
-                    let out = self.builtin(program, names, builtin, argc, fuel)?;
-                    self.push(out);
-                }
-                Op::Call(callee) => self.enter(program, callee)?,
-                Op::Return => {
-                    if let Some(result) = self.leave(program) {
-                        return Ok(Some(result));
-                    }
-                }
-                Op::Throw => {
-                    let _ = self.pop();
-                    return Err(End::Error);
-                }
-                Op::Jump(to) => self.pc = to,
-                Op::JumpIfNot(to) => {
-                    let test = self.pop();
-                    if !self.truthy(test) {
-                        self.pc = to;
-                    }
-                }
-                Op::And(to) | Op::Or(to) => {
-                    if self.truthy(self.peek(0)) == (op == Op::Or(to)) {
-                        self.pc = to;
-                    } else {
-                        self.top -= 1;
-                    }
-                }
-                Op::Not => {
-                    let value = self.pop();
-                    self.push(Value::boolean(!self.truthy(value)));
-                }
-                Op::Neg => {
-                    let value = self.pop();
-                    self.push(Value::number(
-                        -value
-                            .as_number()
-                            .ok_or_else(|| self.unsupported(program, 2))?,
-                    ));
-                }
-                Op::Add => {
-                    let b = self.pop();
-                    let a = self.pop();
-                    let sum = match (a.as_number(), b.as_number()) {
-                        (Some(x), Some(y)) => Value::number(x + y),
-                        _ => self.add(program, a, b, fuel)?,
-                    };
-                    self.push(sum);
-                }
-                Op::Sub => self.arithmetic(program, |x, y| x - y)?,
-                Op::Mul => self.arithmetic(program, |x, y| x * y)?,
-                Op::Div => self.arithmetic(program, |x, y| x / y)?,
-                Op::Rem => self.arithmetic(program, |x, y| x % y)?,
-                Op::Lt => self.ordered(program, fuel, Ordering::is_lt)?,
-                Op::Le => self.ordered(program, fuel, Ordering::is_le)?,
-                Op::Gt => self.ordered(program, fuel, Ordering::is_gt)?,
-                Op::Ge => self.ordered(program, fuel, Ordering::is_ge)?,
-                Op::Eq | Op::Ne => {
-                    let b = self.pop();
-                    let a = self.pop();
-                    let same = self.equal(a, b, fuel);
-                    self.push(Value::boolean(same == (op == Op::Eq)));
-                }
+                Err(end) => return Err(end),
             }
         }
+    }
+
+    fn step_op(
+        &mut self,
+        op: Op,
+        program: &Program,
+        names: &Names,
+        fuel: &mut i64,
+    ) -> Result<Option<Value>, End> {
+        match op {
+            Op::Number(at) => self.push(Value::number(program.numbers[at as usize])),
+            Op::Text(at) => {
+                let text = match self.literals.get(&at).copied() {
+                    Some(text) => text,
+                    None => {
+                        let units = &program.texts[at as usize];
+                        *fuel -= units.len() as i64 / 8;
+                        let text = self.region.new_string(&mut self.meter, units)?;
+                        self.literals.insert(at, text);
+                        text
+                    }
+                };
+                self.push(text);
+            }
+            Op::Undefined => self.push(Value::UNDEFINED),
+            Op::Null => self.push(Value::NULL),
+            Op::True => self.push(Value::TRUE),
+            Op::False => self.push(Value::FALSE),
+            Op::Load(slot) => self.push(Value::from_bits(
+                self.region.slot(self.base + slot as usize),
+            )),
+            Op::Store(slot) => {
+                let value = self.pop();
+                self.region
+                    .set_slot(self.base + slot as usize, value.bits());
+            }
+            Op::Pop => self.top -= 1,
+            Op::Object(shape) => {
+                let keys = &program.shapes[shape as usize];
+                *fuel -= keys.len() as i64;
+                let object = self.region.new_object(&mut self.meter, keys)?;
+                for entry in (0..keys.len()).rev() {
+                    let value = self.pop();
+                    self.region.set_field(object, entry, value);
+                }
+                self.push(object);
+            }
+            Op::Array(len) => {
+                *fuel -= i64::from(len);
+                let array = self.region.new_array(&mut self.meter, len as usize)?;
+                for at in (0..len as usize).rev() {
+                    let item = self.pop();
+                    self.region.set_item(array, at, item);
+                }
+                self.push(array);
+            }
+            Op::NewMap(argc) => {
+                let map = self.new_map(program, argc, fuel)?;
+                self.push(map);
+            }
+            Op::Get(key) => {
+                let target = self.pop();
+                self.push(match target.tag() {
+                    Tag::Undefined | Tag::Null => return Err(End::Error),
+                    Tag::Obj => self.region.field(target, key, fuel),
+                    _ => Value::UNDEFINED,
+                });
+            }
+            Op::Length => {
+                let target = self.pop();
+                self.push(match target.tag() {
+                    Tag::Undefined | Tag::Null => return Err(End::Error),
+                    Tag::Obj => self.region.field(target, LENGTH, fuel),
+                    Tag::Arr => Value::number(self.region.array_len(target) as f64),
+                    Tag::Str => Value::number(self.region.units(target).len() as f64),
+                    _ => Value::UNDEFINED,
+                });
+            }
+            Op::Size => {
+                let target = self.pop();
+                self.push(match target.tag() {
+                    Tag::Undefined | Tag::Null => return Err(End::Error),
+                    Tag::Obj => self.region.field(target, SIZE, fuel),
+                    Tag::Map => Value::number(self.region.map_size(target) as f64),
+                    _ => Value::UNDEFINED,
+                });
+            }
+            Op::Set(key) => {
+                let value = self.pop();
+                let target = self.pop();
+                match target.tag() {
+                    Tag::Obj => self.region.put(&mut self.meter, target, key, value, fuel)?,
+                    Tag::Arr | Tag::Map => return Err(self.unsupported(program, 7)),
+                    _ => return Err(End::Error),
+                }
+            }
+            Op::Index => {
+                let index = self.pop();
+                let array = self.pop();
+                let at = self.element(program, array, index)?;
+                let inside = at < self.region.array_len(array);
+                self.push(if inside {
+                    self.region.item(array, at)
+                } else {
+                    Value::UNDEFINED
+                });
+            }
+            Op::SetIndex => {
+                let value = self.pop();
+                let index = self.pop();
+                let array = self.pop();
+                if matches!(array.tag(), Tag::Number | Tag::True | Tag::False | Tag::Str) {
+                    return Err(End::Error);
+                }
+                let at = self.element(program, array, index)?;
+                match at.cmp(&self.region.array_len(array)) {
+                    Ordering::Less => self.region.set_item(array, at, value),
+                    Ordering::Equal => {
+                        let _ = self.region.push(&mut self.meter, array, value, fuel)?;
+                    }
+                    Ordering::Greater => return Err(self.unsupported(program, 6)),
+                }
+            }
+            Op::Receiver => {
+                if self.peek(0).is_nullish() {
+                    return Err(End::Error);
+                }
+            }
+            Op::Push => {
+                let item = self.pop();
+                let array = self.pop();
+                if array.tag() != Tag::Arr {
+                    return Err(End::Error);
+                }
+                let len = self.region.push(&mut self.meter, array, item, fuel)?;
+                self.push(Value::number(len as f64));
+            }
+            Op::Builtin(builtin, argc) => {
+                let out = self.builtin(program, names, builtin, argc, fuel)?;
+                self.push(out);
+            }
+            Op::Call(callee) => self.enter(program, callee)?,
+            Op::Return => {
+                if let Some(result) = self.leave(program) {
+                    return Ok(Some(result));
+                }
+            }
+            Op::Throw => unreachable!("invariant: Op::Throw is handled in execute()"),
+            Op::Jump(to) => self.pc = to,
+            Op::JumpIfNot(to) => {
+                let test = self.pop();
+                if !self.truthy(test) {
+                    self.pc = to;
+                }
+            }
+            Op::And(to) | Op::Or(to) => {
+                if self.truthy(self.peek(0)) == (op == Op::Or(to)) {
+                    self.pc = to;
+                } else {
+                    self.top -= 1;
+                }
+            }
+            Op::Not => {
+                let value = self.pop();
+                self.push(Value::boolean(!self.truthy(value)));
+            }
+            Op::Neg => {
+                let value = self.pop();
+                self.push(Value::number(
+                    -value
+                        .as_number()
+                        .ok_or_else(|| self.unsupported(program, 2))?,
+                ));
+            }
+            Op::Add => {
+                let b = self.pop();
+                let a = self.pop();
+                let sum = match (a.as_number(), b.as_number()) {
+                    (Some(x), Some(y)) => Value::number(x + y),
+                    _ => self.add(program, a, b, fuel)?,
+                };
+                self.push(sum);
+            }
+            Op::Sub => self.arithmetic(program, |x, y| x - y)?,
+            Op::Mul => self.arithmetic(program, |x, y| x * y)?,
+            Op::Div => self.arithmetic(program, |x, y| x / y)?,
+            Op::Rem => self.arithmetic(program, |x, y| x % y)?,
+            Op::Lt => self.ordered(program, fuel, Ordering::is_lt)?,
+            Op::Le => self.ordered(program, fuel, Ordering::is_le)?,
+            Op::Gt => self.ordered(program, fuel, Ordering::is_gt)?,
+            Op::Ge => self.ordered(program, fuel, Ordering::is_ge)?,
+            Op::Eq | Op::Ne => {
+                let b = self.pop();
+                let a = self.pop();
+                let same = self.equal(a, b, fuel);
+                self.push(Value::boolean(same == (op == Op::Eq)));
+            }
+        }
+        Ok(None)
     }
 }

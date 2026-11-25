@@ -318,7 +318,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 frame: inv_em.most_slots + 2 + inv_em.most_depth,
                 file: file_id,
                 spans: inv_em.spans,
-                handlers: Vec::new(),
+                handlers: inv_em.handlers,
             })
         })();
         self.context.arity = tmp_ctx.arity;

@@ -30,6 +30,15 @@ function twice(x) {
 
 function nothing(): undefined {
   "a directive is only a string";
+  try {
+    throw 1;
+  } catch (err) {
+    const seen: unknown = err;
+    if (typeof seen === "undefined") return;
+  } finally {
+    const ok: unknown = true;
+    if (typeof ok === "string") return;
+  }
   return;
 }
 
@@ -73,7 +82,15 @@ fn refused_constructs_are_named_with_their_position() {
         ("const f = () => 1;", "3:11: ArrowFunctionExpression"),
         ("const f = function () {};", "FunctionExpression"),
         ("class A {}", "ClassDeclaration"),
-        ("try { } catch { }", "TryStatement"),
+        (
+            "try { } catch ({ a }) { }",
+            "a catch parameter must be a plain identifier",
+        ),
+        (
+            "try { } catch (e: unknown) { }",
+            "a catch parameter may not have a type annotation",
+        ),
+        ("throw new Error('boom');", "NewExpression"),
         ("do {} while (false);", "DoWhileStatement"),
         ("while (true) { break outer; }", "labelled break"),
         ("while (true) { continue outer; }", "labelled continue"),

@@ -794,10 +794,35 @@ fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
                 }
             }
             Statement::ForStatement(f) => {
+                if let Some(init) = &f.init {
+                    match init {
+                        oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
+                            for v in &vd.declarations {
+                                if let Some(e) = &v.init
+                                    && let Some(s) = find_direct_call_expr(e, fn_name)
+                                {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression()
+                                && let Some(s) = find_direct_call_expr(e, fn_name)
+                            {
+                                return Some(s);
+                            }
+                        }
+                    }
+                }
                 if let Some(s) = f
                     .test
                     .as_ref()
                     .and_then(|t| find_direct_call_expr(t, fn_name))
+                    .or_else(|| {
+                        f.update
+                            .as_ref()
+                            .and_then(|u| find_direct_call_expr(u, fn_name))
+                    })
                     .or_else(|| find_direct_call(std::slice::from_ref(&f.body), fn_name))
                 {
                     return Some(s);
@@ -815,7 +840,12 @@ fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
                     return Some(s);
                 }
                 for c in &sw.cases {
-                    if let Some(s) = find_direct_call(&c.consequent, fn_name) {
+                    if let Some(s) = c
+                        .test
+                        .as_ref()
+                        .and_then(|t| find_direct_call_expr(t, fn_name))
+                        .or_else(|| find_direct_call(&c.consequent, fn_name))
+                    {
                         return Some(s);
                     }
                 }
@@ -823,6 +853,27 @@ fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
             Statement::ReturnStatement(r) => {
                 if let Some(arg) = &r.argument
                     && let Some(s) = find_direct_call_expr(arg, fn_name)
+                {
+                    return Some(s);
+                }
+            }
+            Statement::ThrowStatement(t) => {
+                if let Some(s) = find_direct_call_expr(&t.argument, fn_name) {
+                    return Some(s);
+                }
+            }
+            Statement::TryStatement(t) => {
+                if let Some(s) = find_direct_call(&t.block.body, fn_name)
+                    .or_else(|| {
+                        t.handler
+                            .as_ref()
+                            .and_then(|c| find_direct_call(&c.body.body, fn_name))
+                    })
+                    .or_else(|| {
+                        t.finalizer
+                            .as_ref()
+                            .and_then(|f| find_direct_call(&f.body, fn_name))
+                    })
                 {
                     return Some(s);
                 }

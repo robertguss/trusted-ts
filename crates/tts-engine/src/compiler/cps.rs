@@ -71,7 +71,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit_text_units(s.encode_utf16().collect());
     }
 
-    fn emit_runtime_error(&mut self) {
+    pub(super) fn emit_runtime_error(&mut self) {
         self.emit(Op::Null);
         self.emit(Op::Length);
         self.emit(Op::Return);
@@ -578,7 +578,12 @@ impl<'a> Emitter<'a, '_, '_> {
         self.expression(value)?;
         let ret_slot = self.scratch_slot();
         self.emit(Op::Store(ret_slot));
+        self.emit_terminal_return_slot(ret_slot);
+        self.slots = saved;
+        Ok(())
+    }
 
+    pub(super) fn emit_terminal_return_slot(&mut self, ret_slot: u32) {
         self.emit(Op::Load(ret_slot));
         self.emit(Op::Receiver);
         self.emit_number(0.0);
@@ -610,9 +615,6 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Index);
         self.emit(Op::Array(2));
         self.emit(Op::Return);
-
-        self.slots = saved;
-        Ok(())
     }
 
     pub(super) fn cps_declaration(
@@ -749,7 +751,7 @@ pub(super) fn compile_async_handle<'a>(
             frame: slots + 2 + em.most_depth,
             file: em.context.file_id,
             spans: em.spans,
-            handlers: Vec::new(),
+            handlers: em.handlers,
         });
     };
 
@@ -802,6 +804,6 @@ pub(super) fn compile_async_handle<'a>(
         frame: em.most_slots + 2 + em.most_depth,
         file: em.context.file_id,
         spans: em.spans,
-        handlers: Vec::new(),
+        handlers: em.handlers,
     })
 }

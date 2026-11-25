@@ -486,6 +486,71 @@ fn check_crossing_shape<'a>(
     Ok(())
 }
 
+fn check_no_unknown<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    visited: &mut HashSet<(usize, usize)>,
+    depth: usize,
+) -> Allowed<()> {
+    if depth > allow::MAX_NESTING {
+        return allow::too_deep(ty.span().start as usize);
+    }
+    let key = (mod_id, ty as *const TSType<'a> as usize);
+    if !visited.insert(key) {
+        return Ok(());
+    }
+    for item in flat_members(mod_id, ty, aliases)? {
+        match item {
+            FlatNode::Type(_, TSType::TSUnknownKeyword(u)) => {
+                return refuse(
+                    u.span,
+                    "unknown is not allowed in Caps capability signatures",
+                );
+            }
+            FlatNode::Type(m, TSType::TSArrayType(arr)) => {
+                check_no_unknown(m, &arr.element_type, aliases, visited, depth + 1)?;
+            }
+            FlatNode::Type(m, TSType::TSTupleType(tup)) => {
+                for el in &tup.element_types {
+                    if !matches!(
+                        el,
+                        TSTupleElement::TSOptionalType(_)
+                            | TSTupleElement::TSRestType(_)
+                            | TSTupleElement::TSNamedTupleMember(_)
+                    ) {
+                        check_no_unknown(m, el.to_ts_type(), aliases, visited, depth + 1)?;
+                    }
+                }
+            }
+            FlatNode::Type(m, TSType::TSTypeLiteral(lit)) => {
+                if allow::label_brand(lit)?.is_none() {
+                    for (_, _, fty) in message::object_props(lit)? {
+                        check_no_unknown(m, fty, aliases, visited, depth + 1)?;
+                    }
+                }
+            }
+            FlatNode::Iface(m, body) => {
+                let bkey = (m, body as *const TSInterfaceBody<'a> as usize);
+                if visited.insert(bkey) {
+                    for (_, _, fty) in message::object_signatures(&body.body)? {
+                        check_no_unknown(m, fty, aliases, visited, depth + 1)?;
+                    }
+                }
+            }
+            FlatNode::Type(m, TSType::TSTypeReference(r)) => {
+                if let Some(args) = &r.type_arguments {
+                    for arg in &args.params {
+                        check_no_unknown(m, arg, aliases, visited, depth + 1)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn plain_param<'a>(p: &'a FormalParameter<'a>) -> Allowed<(&'a str, Span)> {
     let modified = p.accessibility.is_some() || p.readonly || p.r#override;
     match &p.pattern {
@@ -754,6 +819,7 @@ fn validate_cap_member<'a>(
         }
         let pty = &p.type_annotation.as_ref().unwrap().type_annotation;
         allow::type_non_caps(pty, &local_types[sig_mod], sig_mod, aliases, caps_aliases)?;
+        check_no_unknown(sig_mod, pty, aliases, &mut HashSet::new(), 0)?;
         message::check_type_brands(sig_mod, pty, aliases, false, 0)?;
         param_tys.push(pty);
     }
@@ -875,6 +941,7 @@ fn validate_cap_member<'a>(
     }
     let ans_ty = &pr.type_arguments.as_ref().unwrap().params[0];
     allow::type_non_caps(ans_ty, &local_types[*pm], *pm, aliases, caps_aliases)?;
+    check_no_unknown(*pm, ans_ty, aliases, &mut HashSet::new(), 0)?;
     message::check_type_brands(*pm, ans_ty, aliases, false, 0)?;
 
     let ans_members = flat_members(*pm, ans_ty, aliases)?;
@@ -967,74 +1034,125 @@ fn validate_cap_member<'a>(
 }
 
 pub(super) fn stmt_has_await(stmt: &Statement<'_>) -> bool {
+    find_await_stmt(stmt).is_some()
+}
+
+pub(super) fn find_await_stmt(stmt: &Statement<'_>) -> Option<Span> {
     match stmt {
-        Statement::BlockStatement(b) => b.body.iter().any(stmt_has_await),
+        Statement::BlockStatement(b) => b.body.iter().find_map(find_await_stmt),
         Statement::VariableDeclaration(d) => d
             .declarations
             .iter()
-            .any(|v| v.init.as_ref().is_some_and(expr_has_await)),
-        Statement::ExpressionStatement(e) => expr_has_await(&e.expression),
-        Statement::IfStatement(i) => {
-            expr_has_await(&i.test)
-                || stmt_has_await(&i.consequent)
-                || i.alternate.as_ref().is_some_and(stmt_has_await)
+            .find_map(|v| v.init.as_ref().and_then(find_await_expr)),
+        Statement::ExpressionStatement(e) => find_await_expr(&e.expression),
+        Statement::IfStatement(i) => find_await_expr(&i.test)
+            .or_else(|| find_await_stmt(&i.consequent))
+            .or_else(|| i.alternate.as_ref().and_then(find_await_stmt)),
+        Statement::WhileStatement(w) => {
+            find_await_expr(&w.test).or_else(|| find_await_stmt(&w.body))
         }
-        Statement::WhileStatement(w) => expr_has_await(&w.test) || stmt_has_await(&w.body),
-        Statement::ForStatement(f) => {
-            f.init.as_ref().is_some_and(|init| match init {
+        Statement::ForStatement(f) => f
+            .init
+            .as_ref()
+            .and_then(|init| match init {
                 ForStatementInit::VariableDeclaration(vd) => vd
                     .declarations
                     .iter()
-                    .any(|v| v.init.as_ref().is_some_and(expr_has_await)),
-                other => other.as_expression().is_some_and(expr_has_await),
-            }) || f.test.as_ref().is_some_and(expr_has_await)
-                || f.update.as_ref().is_some_and(expr_has_await)
-                || stmt_has_await(&f.body)
+                    .find_map(|v| v.init.as_ref().and_then(find_await_expr)),
+                other => other.as_expression().and_then(find_await_expr),
+            })
+            .or_else(|| f.test.as_ref().and_then(find_await_expr))
+            .or_else(|| f.update.as_ref().and_then(find_await_expr))
+            .or_else(|| find_await_stmt(&f.body)),
+        Statement::ForOfStatement(fo) => {
+            find_await_expr(&fo.right).or_else(|| find_await_stmt(&fo.body))
         }
-        Statement::ForOfStatement(fo) => expr_has_await(&fo.right) || stmt_has_await(&fo.body),
-        Statement::SwitchStatement(sw) => {
-            expr_has_await(&sw.discriminant)
-                || sw.cases.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_has_await)
-                        || c.consequent.iter().any(stmt_has_await)
-                })
-        }
-        Statement::ReturnStatement(r) => r.argument.as_ref().is_some_and(expr_has_await),
-        _ => false,
+        Statement::SwitchStatement(sw) => find_await_expr(&sw.discriminant).or_else(|| {
+            sw.cases.iter().find_map(|c| {
+                c.test
+                    .as_ref()
+                    .and_then(find_await_expr)
+                    .or_else(|| c.consequent.iter().find_map(find_await_stmt))
+            })
+        }),
+        Statement::ReturnStatement(r) => r.argument.as_ref().and_then(find_await_expr),
+        Statement::ThrowStatement(t) => find_await_expr(&t.argument),
+        Statement::TryStatement(t) => t
+            .block
+            .body
+            .iter()
+            .find_map(find_await_stmt)
+            .or_else(|| {
+                t.handler
+                    .as_ref()
+                    .and_then(|c| c.body.body.iter().find_map(find_await_stmt))
+            })
+            .or_else(|| {
+                t.finalizer
+                    .as_ref()
+                    .and_then(|f| f.body.iter().find_map(find_await_stmt))
+            }),
+        _ => None,
     }
 }
 
-fn expr_has_await(expr: &Expression<'_>) -> bool {
+fn find_await_expr(expr: &Expression<'_>) -> Option<Span> {
     match expr {
-        Expression::AwaitExpression(_) => true,
-        Expression::ParenthesizedExpression(p) => expr_has_await(&p.expression),
-        Expression::AssignmentExpression(a) => expr_has_await(&a.right),
-        Expression::UnaryExpression(u) => expr_has_await(&u.argument),
-        Expression::BinaryExpression(b) => expr_has_await(&b.left) || expr_has_await(&b.right),
-        Expression::LogicalExpression(l) => expr_has_await(&l.left) || expr_has_await(&l.right),
-        Expression::ConditionalExpression(c) => {
-            expr_has_await(&c.test) || expr_has_await(&c.consequent) || expr_has_await(&c.alternate)
+        Expression::AwaitExpression(aw) => Some(aw.span),
+        Expression::ParenthesizedExpression(p) => find_await_expr(&p.expression),
+        Expression::AssignmentExpression(a) => find_await_expr(&a.right),
+        Expression::UnaryExpression(u) => find_await_expr(&u.argument),
+        Expression::BinaryExpression(b) => {
+            find_await_expr(&b.left).or_else(|| find_await_expr(&b.right))
         }
-        Expression::CallExpression(c) => {
-            expr_has_await(&c.callee)
-                || c.arguments
-                    .iter()
-                    .any(|a| a.as_expression().is_some_and(expr_has_await))
+        Expression::LogicalExpression(l) => {
+            find_await_expr(&l.left).or_else(|| find_await_expr(&l.right))
         }
-        Expression::StaticMemberExpression(m) => expr_has_await(&m.object),
+        Expression::ConditionalExpression(c) => find_await_expr(&c.test)
+            .or_else(|| find_await_expr(&c.consequent))
+            .or_else(|| find_await_expr(&c.alternate)),
+        Expression::CallExpression(c) => find_await_expr(&c.callee).or_else(|| {
+            c.arguments
+                .iter()
+                .find_map(|a| a.as_expression().and_then(find_await_expr))
+        }),
+        Expression::StaticMemberExpression(m) => find_await_expr(&m.object),
         Expression::ComputedMemberExpression(m) => {
-            expr_has_await(&m.object) || expr_has_await(&m.expression)
+            find_await_expr(&m.object).or_else(|| find_await_expr(&m.expression))
         }
+        Expression::ChainExpression(ch) => match &ch.expression {
+            oxc_ast::ast::ChainElement::CallExpression(c) => {
+                find_await_expr(&c.callee).or_else(|| {
+                    c.arguments
+                        .iter()
+                        .find_map(|a| a.as_expression().and_then(find_await_expr))
+                })
+            }
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => find_await_expr(&m.object),
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
+                find_await_expr(&m.object).or_else(|| find_await_expr(&m.expression))
+            }
+            _ => None,
+        },
         Expression::ArrayExpression(arr) => arr
             .elements
             .iter()
-            .any(|el| el.as_expression().is_some_and(expr_has_await)),
-        Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
-            ObjectPropertyKind::ObjectProperty(op) => expr_has_await(&op.value),
-            ObjectPropertyKind::SpreadProperty(sp) => expr_has_await(&sp.argument),
+            .find_map(|el| el.as_expression().and_then(find_await_expr)),
+        Expression::ObjectExpression(obj) => obj.properties.iter().find_map(|p| match p {
+            ObjectPropertyKind::ObjectProperty(op) => find_await_expr(&op.value),
+            ObjectPropertyKind::SpreadProperty(sp) => find_await_expr(&sp.argument),
         }),
-        Expression::TemplateLiteral(t) => t.expressions.iter().any(expr_has_await),
-        _ => false,
+        Expression::TemplateLiteral(t) => t.expressions.iter().find_map(find_await_expr),
+        Expression::ArrowFunctionExpression(arrow) => {
+            if let Some(e) = arrow.body.as_expression() {
+                find_await_expr(e)
+            } else if let Some(fb) = arrow.body.as_function_body() {
+                fb.statements.iter().find_map(find_await_stmt)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1046,11 +1164,24 @@ fn stmt_terminates_switch_clause(stmt: &Statement<'_>) -> bool {
     match stmt {
         Statement::BreakStatement(_)
         | Statement::ContinueStatement(_)
-        | Statement::ReturnStatement(_) => true,
+        | Statement::ReturnStatement(_)
+        | Statement::ThrowStatement(_) => true,
         Statement::BlockStatement(b) => stmts_terminate_switch_clause(&b.body),
         Statement::IfStatement(i) => i.alternate.as_ref().is_some_and(|alt| {
             stmt_terminates_switch_clause(&i.consequent) && stmt_terminates_switch_clause(alt)
         }),
+        Statement::TryStatement(t) => {
+            let try_terms = stmts_terminate_switch_clause(&t.block.body);
+            let catch_terms = t
+                .handler
+                .as_ref()
+                .is_none_or(|c| stmts_terminate_switch_clause(&c.body.body));
+            let fin_terms = t
+                .finalizer
+                .as_ref()
+                .is_some_and(|f| stmts_terminate_switch_clause(&f.body));
+            fin_terms || (try_terms && catch_terms)
+        }
         _ => false,
     }
 }
