@@ -12,6 +12,7 @@ import TtsProofs
 #print axioms TtsProofs.Crossing.checkTotal_fits_sound
 #print axioms TtsProofs.Crossing.check_fuel_schedule_equiv_and_sound
 #print axioms TtsProofs.StackSafety.emitter_frame_bound
+#print axioms TtsProofs.StackSafety.unwindFrames_preserves_inv
 #print axioms TtsProofs.StackSafety.stepMach_preserves_inv
 #print axioms TtsProofs.StackSafety.runMachTrace_stack_safe
 #print axioms TtsProofs.Preemption.schedule_observational_equiv

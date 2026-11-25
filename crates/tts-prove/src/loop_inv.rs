@@ -570,6 +570,7 @@ fn detect_auto_counter(
         slots: base_fn.slots,
         frame: base_fn.frame,
         file: base_fn.file,
+        handlers: Vec::new(),
     };
     let sub_st = PathState {
         frames: vec![make_custom_frame(

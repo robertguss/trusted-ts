@@ -62,6 +62,7 @@ def main : IO UInt32 := do
     (.receiver, (0, 0)),
     (.push, (2, 1)),
     (.call 0, (2, 1)),
+    (.throw, (1, 0)),
     (.and_ 5, (1, 0)),
     (.or_ 5, (1, 0)),
     (.add, (2, 1))
@@ -91,5 +92,45 @@ def main : IO UInt32 := do
       IO.eprintln s!"FAIL: checkInstrAt rejected valid And short-circuit at pc={pc}"
       return 1
 
-  IO.println "PASS · Lean 4 crossing, stack-safety, and preemption checks verified"
+  -- 4. Multi-frame `call` -> `throw` -> caller `catch` unwinding check
+  let callerSpec : FunctionSpec := {
+    code := #[.call 1, .return_, .return_]
+    params := 0
+    slots := 0
+    frame := 3
+    handlers := [{ start := 0, endPc := 2, target := 2, stackDepth := 0 }]
+  }
+  let calleeSpec : FunctionSpec := {
+    code := #[.true_, .throw]
+    params := 0
+    slots := 0
+    frame := 3
+  }
+  let exProg : ProgramSpec := {
+    functions := #[callerSpec, calleeSpec]
+    handle := 0
+    numNumbers := 0
+    numTexts := 0
+    shapes := #[]
+  }
+  let callerHeights : Array (Option Nat) := #[some 0, some 1, some 1]
+  let calleeHeights : Array (Option Nat) := #[some 0, some 1]
+  for pc in [0:3] do
+    if !checkInstrAt exProg callerSpec callerHeights pc (callerHeights[pc]!.getD 0) then
+      IO.eprintln s!"FAIL: checkInstrAt rejected valid caller handler at pc={pc}"
+      return 1
+  for pc in [0:2] do
+    if !checkInstrAt exProg calleeSpec calleeHeights pc (calleeHeights[pc]!.getD 0) then
+      IO.eprintln s!"FAIL: checkInstrAt rejected valid callee throw at pc={pc}"
+      return 1
+  let some m0 := startMach exProg 8
+    | IO.eprintln "FAIL: startMach returned none"; return 1
+  let envOk : StepEnv := { cond := true, canReserve := true, heapOk := true }
+  let some mf := runMachTrace exProg [envOk, envOk, envOk] m0
+    | IO.eprintln "FAIL: cross-frame throw -> catch trace did not reach catch return"; return 1
+  if mf.fnIdx != 0 || mf.pc != 2 || mf.top != 3 || mf.depth != 1 then
+    IO.eprintln s!"FAIL: unexpected post-unwind MachState: {repr mf}"
+    return 1
+
+  IO.println "PASS · Lean 4 crossing, stack-safety, exception-unwinding, and preemption checks verified"
   return 0

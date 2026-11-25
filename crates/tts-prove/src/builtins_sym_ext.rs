@@ -1015,6 +1015,7 @@ fn step_json_parse_str(
             frame: 4,
             file: 0,
             spans: Vec::new(),
+            handlers: Vec::new(),
         });
         if let Some(region) = Region::map(1024 * 1024, 4096) {
             let meter = Meter::new(1024 * 1024, 1024 * 1024);

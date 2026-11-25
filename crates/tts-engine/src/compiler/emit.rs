@@ -134,6 +134,7 @@ pub fn function<'a>(
         frame: emitter.most_slots + 2 + emitter.most_depth,
         file: emitter.context.file_id,
         spans: emitter.spans,
+        handlers: Vec::new(),
     })
 }
 

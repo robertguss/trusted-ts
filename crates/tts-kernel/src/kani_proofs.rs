@@ -1,5 +1,6 @@
-//! Kani bounded model-checking proofs for `Map`, `Array`, and multi-chunk `Object` invariants (`contract/contract.md` §3).
+//! Kani bounded model-checking proofs for `Map`, `Array`, multi-chunk `Object`, and exception-handler bytecode verifier invariants (`contract/contract.md` §3, §3.6).
 
+use super::bytecode::{Function, Handler, Op, Program};
 use super::map::{MAP, hash_units};
 use super::object::{header, pair, str_words, write_str};
 use super::region::Region;
@@ -352,4 +353,118 @@ fn kani_object_chunk_set_get_consistency() {
     assert_eq!(region.field(obj, keys[4], &mut fuel), vals[4]);
     assert_eq!(region.field(obj, keys[5], &mut fuel), vals[5]);
     assert_eq!(region.field(obj, missing_key, &mut fuel), Value::UNDEFINED);
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(4)]
+fn kani_verifier_handler_table_bounds_and_underflow() {
+    let params: u32 = kani::any();
+    let slots: u32 = kani::any();
+    let frame: u32 = kani::any();
+    let handler = Handler {
+        start: kani::any(),
+        end: kani::any(),
+        target: kani::any(),
+        stack_depth: kani::any(),
+    };
+
+    let func = Function {
+        name: String::new(),
+        code: vec![Op::Undefined, Op::Throw, Op::Return],
+        params,
+        slots,
+        frame,
+        file: 0,
+        spans: Vec::new(),
+        handlers: vec![handler],
+    };
+    let prog = Program::default();
+    let n = func.code.len();
+    let ok = prog.verify_function_stack(&func);
+
+    if ok {
+        assert!(params <= slots);
+        assert!(slots.checked_add(2).is_some_and(|min_f| min_f <= frame));
+        let max_depth = frame - (slots + 2);
+        assert!((handler.start as usize) < (handler.end as usize));
+        assert!((handler.end as usize) <= n);
+        assert!((handler.target as usize) < n);
+        assert!(
+            handler
+                .stack_depth
+                .checked_add(1)
+                .is_some_and(|d| d <= max_depth)
+        );
+        // pc=0 is reachable at h=0; pc=1 is reachable at h=1.
+        if handler.start == 0 {
+            assert_eq!(handler.stack_depth, 0);
+        }
+        if handler.start == 1 && handler.end >= 2 {
+            assert!(handler.stack_depth <= 1);
+        }
+        // Any handler covering a reachable PC (0 or 1) propagates catch_h >= 1,
+        // which conflicts with entry height 0 at pc=0.
+        if handler.start <= 1 {
+            assert_ne!(handler.target, 0);
+        }
+    } else if params <= slots
+        && slots.checked_add(3).is_some_and(|min_f| min_f <= frame)
+        && handler.start == 0
+        && handler.end == 2
+        && handler.target == 2
+        && handler.stack_depth == 0
+    {
+        unreachable!("valid try/throw/catch handler table must pass verify_function_stack");
+    }
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(6)]
+fn kani_verifier_rejects_catch_overflow_and_bad_throw() {
+    let slots: u32 = kani::any();
+    let extra_depth: u32 = kani::any();
+    kani::assume(slots <= 8 && extra_depth <= 4);
+    let frame = slots + 2 + extra_depth;
+    let prog = Program::default();
+
+    if kani::any() {
+        // 1. Catch-body overflow: catch target (pc=2) starts at stack_depth(0) + 1 = 1,
+        //    then `Op::Undefined` pushes to height 2 — valid iff `max_depth >= 2` (`extra_depth >= 2`)!
+        let catch_fn = Function {
+            name: String::new(),
+            code: vec![Op::Undefined, Op::Throw, Op::Undefined, Op::Pop, Op::Return],
+            params: 0,
+            slots,
+            frame,
+            file: 0,
+            spans: Vec::new(),
+            handlers: vec![Handler {
+                start: 0,
+                end: 2,
+                target: 2,
+                stack_depth: 0,
+            }],
+        };
+        assert_eq!(prog.verify_function_stack(&catch_fn), extra_depth >= 2);
+    } else {
+        // 2. Op::Throw on empty stack (`h == 0`) is always rejected regardless of handler table.
+        let bad_throw = Function {
+            name: String::new(),
+            code: vec![Op::Throw, Op::Return],
+            params: 0,
+            slots,
+            frame,
+            file: 0,
+            spans: Vec::new(),
+            handlers: vec![Handler {
+                start: kani::any(),
+                end: kani::any(),
+                target: kani::any(),
+                stack_depth: kani::any(),
+            }],
+        };
+        assert!(!prog.verify_function_stack(&bad_throw));
+    }
 }
