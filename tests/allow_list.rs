@@ -96,13 +96,16 @@ fn refused_constructs_are_named_with_their_position() {
         ("while (true) { continue outer; }", "labelled continue"),
         ("break;", "break is only allowed inside a loop or switch"),
         ("continue;", "continue is only allowed inside a loop"),
-        ("let x = 1; x **= 2;", "the operator **="),
+        ("const x = msg != 1;", "the operator !="),
         ("const x = msg == 1;", "the operator =="),
         ("const x = void msg;", "the operator void"),
         ("const x = String.raw`a`;", "TaggedTemplateExpression"),
         ("const x = Math.max(...[1, 2]);", "SpreadElement"),
         ("const x = [1, , 2];", "Elision"),
-        ("const [a = 1] = [1];", "default values in destructuring"),
+        (
+            "const { [msg]: a } = { a: 1 };",
+            "computed keys in destructuring",
+        ),
         ("const [, a] = [1, 2];", "holes in array destructuring"),
         ("const [...a] = [1, 2];", "rest destructuring"),
         (
@@ -222,8 +225,14 @@ fn top_level_rules_are_enforced() {
             "the parameter a is declared twice",
         ),
         (
-            format!("export const start = 0;\nfunction f(a = 1) {{}}\n{handle}"),
+            format!("export const start = 0;\nfunction f({{ a }}) {{}}\n{handle}"),
             "a parameter must be a plain name",
+        ),
+        (
+            String::from(
+                "export const start = 0;\nexport function handle(state = 0, msg: number) { return [state, msg]; }",
+            ),
+            "default parameter initialisers are not allowed on entry handle",
         ),
         (
             format!("export const start = 0;\nasync function f() {{}}\n{handle}"),

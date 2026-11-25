@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tts_kernel::bytecode::Program;
@@ -29,6 +30,7 @@ struct TestOptions {
     alloc: usize,
     depth: u32,
     fuel: i64,
+    jobs: usize,
     filter: Option<String>,
     typecheck: bool,
     compare_node: bool,
@@ -43,6 +45,7 @@ impl Default for TestOptions {
             alloc: DEFAULT_ALLOC,
             depth: DEFAULT_DEPTH,
             fuel: DEFAULT_FUEL,
+            jobs: 1,
             filter: None,
             typecheck: true,
             compare_node: false,
@@ -67,6 +70,7 @@ fn parse_pos_u64(raw: &str, flag: &str) -> Result<u64, String> {
 
 fn parse_args(arguments: &[OsString]) -> Result<TestOptions, String> {
     let mut opts = TestOptions::default();
+    let mut seen_jobs = false;
     for arg in arguments {
         let s = arg
             .to_str()
@@ -83,6 +87,18 @@ fn parse_args(arguments: &[OsString]) -> Result<TestOptions, String> {
         } else if let Some(v) = s.strip_prefix("--fuel=") {
             let n = parse_pos_u64(v, s)?;
             opts.fuel = i64::try_from(n).map_err(|_| format!("{s}: fuel out of range"))?;
+        } else if let Some(v) = s.strip_prefix("--jobs=") {
+            if seen_jobs {
+                return Err(format!("{s}: --jobs specified more than once"));
+            }
+            seen_jobs = true;
+            opts.jobs = v
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| {
+                    !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && (1..=64).contains(&n)
+                })
+                .ok_or_else(|| format!("{s}: --jobs must be an integer from 1 to 64"))?;
         } else if let Some(v) = s.strip_prefix("--filter=") {
             opts.filter = Some(v.to_string());
         } else if s == "--no-typecheck" {
@@ -99,7 +115,7 @@ fn parse_args(arguments: &[OsString]) -> Result<TestOptions, String> {
     }
     if opts.targets.is_empty() {
         return Err(
-            "usage: tts test [--cap=<bytes>] [--alloc=<bytes>] [--depth=<n>] [--fuel=<n>] [--filter=<substr>] [--no-typecheck] [--compare-node] [--json] <file.ts | dir>..."
+            "usage: tts test [--cap=<bytes>] [--alloc=<bytes>] [--depth=<n>] [--fuel=<n>] [--jobs=<n>] [--filter=<substr>] [--no-typecheck] [--compare-node] [--json] <file.ts | dir>..."
                 .to_string(),
         );
     }
@@ -235,22 +251,35 @@ fn execute_vm_case(
     fn_idx: u32,
     norm_file: &str,
     opts: &TestOptions,
-) -> VmOutcome {
+    deferred: &mut Vec<Machine>,
+) -> (VmOutcome, u128) {
     let spare = program.spare(opts.depth);
     let Some(region) = Region::map(opts.cap, spare) else {
-        return VmOutcome::Fault(
-            End::Memory,
-            format!("{norm_file}:1:1: runtime fault (memory)"),
+        return (
+            VmOutcome::Fault(
+                End::Memory,
+                format!("{norm_file}:1:1: runtime fault (memory)"),
+            ),
+            0,
         );
     };
     let meter = Meter::new(opts.cap, opts.alloc);
     let mut machine = Machine::new(region, meter, opts.depth);
     if let Err(end) = machine.start_fn(program, fn_idx, &[]) {
         let loc = format_fault_loc(&machine, program, norm_file);
-        return VmOutcome::Fault(end, format!("{loc}: runtime fault ({})", end_name(end)));
+        if deferred.len() < 128 {
+            deferred.push(machine);
+        }
+        return (
+            VmOutcome::Fault(end, format!("{loc}: runtime fault ({})", end_name(end))),
+            0,
+        );
     }
     let mut fuel = opts.fuel;
-    match machine.run_with_names(program, names, &mut fuel) {
+    let started = Instant::now();
+    let step = machine.run_with_names(program, names, &mut fuel);
+    let elapsed = started.elapsed().as_millis();
+    let outcome = match step {
         Step::Returned(v) => {
             if v == Value::boolean(true) {
                 VmOutcome::Pass(PassKind::True)
@@ -274,7 +303,11 @@ fn execute_vm_case(
             let loc = format_fault_loc(&machine, program, norm_file);
             VmOutcome::Fuel(format!("{loc}: exceeded --fuel={} limit", opts.fuel))
         }
+    };
+    if deferred.len() < 128 {
+        deferred.push(machine);
     }
+    (outcome, elapsed)
 }
 
 const NODE_COMPARE_SCRIPT: &str = r#"
@@ -382,14 +415,15 @@ fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn emit_summary(results: &[CaseResult], json: bool) -> (usize, usize) {
+fn emit_summary(results: &[CaseResult], suite_ok: bool, json: bool) -> (usize, usize) {
     let passed = results.iter().filter(|r| r.ok).count();
     let failed = results.len() - passed;
+    let ok = suite_ok && failed == 0;
     if json {
         let mut line = String::with_capacity(128 + results.len() * 96);
         let _ = write!(
             line,
-            "{{\"passed\":{passed},\"failed\":{failed},\"results\":["
+            "{{\"ok\":{ok},\"passed\":{passed},\"failed\":{failed},\"results\":["
         );
         for (idx, r) in results.iter().enumerate() {
             if idx > 0 {
@@ -431,8 +465,70 @@ struct CompiledSuite {
     abs_path: PathBuf,
     norm_file: String,
     program: Program,
-    names: Names,
+    name_table: Vec<Box<[u16]>>,
     test_fns: Vec<(String, u32)>,
+}
+
+fn rebuild_names(table: &[Box<[u16]>]) -> Names {
+    let mut names = Names::default();
+    for units in table {
+        names.intern(units);
+    }
+    names
+}
+
+fn run_single_case(
+    suite: &CompiledSuite,
+    names: &Names,
+    fn_name: &str,
+    fn_idx: u32,
+    opts: &TestOptions,
+    deferred: &mut Vec<Machine>,
+) -> CaseResult {
+    let (vm_out, mut duration_ms) = execute_vm_case(
+        &suite.program,
+        names,
+        fn_idx,
+        &suite.norm_file,
+        opts,
+        deferred,
+    );
+    let (mut ok, mut error) = match &vm_out {
+        VmOutcome::Pass(_) => (true, None),
+        VmOutcome::FailFalse => (false, Some("test returned false".to_string())),
+        VmOutcome::FailStr(units) => {
+            let s = String::from_utf16_lossy(units);
+            let msg = if s.is_empty() {
+                "test returned empty failure string".to_string()
+            } else {
+                s
+            };
+            (false, Some(msg))
+        }
+        VmOutcome::FailOther(kind) => (
+            false,
+            Some(format!(
+                "test returned invalid verdict ({kind}); expected boolean, string, null, or void"
+            )),
+        ),
+        VmOutcome::Fault(_, msg) | VmOutcome::Fuel(msg) => (false, Some(msg.clone())),
+    };
+    if opts.compare_node {
+        let node_started = Instant::now();
+        let cmp_res = compare_with_node(&suite.abs_path, fn_name, &vm_out);
+        duration_ms += node_started.elapsed().as_millis();
+        if let Err(parity_err) = cmp_res {
+            ok = false;
+            error = Some(parity_err);
+        }
+    }
+    CaseResult {
+        file: suite.norm_file.clone(),
+        name: fn_name.to_string(),
+        ok,
+        duration_ms,
+        error,
+    }
 }
 
 /// CLI entrypoint for `tts test` (`contract/contract.md` §10.3).
@@ -452,7 +548,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
         }
     };
     if files.is_empty() {
-        let _ = emit_summary(&[], opts.json);
+        let _ = emit_summary(&[], false, opts.json);
         if !opts.json {
             eprintln!("tts test: no test files discovered");
         }
@@ -470,6 +566,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
     }
     let cwd = env::current_dir().ok();
     let mut suites: Vec<CompiledSuite> = Vec::with_capacity(files.len());
+    let mut main_names: Vec<Names> = Vec::with_capacity(files.len());
     let mut total_tests = 0usize;
     for path in &files {
         let mut names = Names::default();
@@ -481,76 +578,111 @@ pub fn cli(arguments: &[OsString]) -> i32 {
             }
         };
         total_tests += test_fns.len();
+        let name_table: Vec<Box<[u16]>> = (0..names.count())
+            .map(|id| Box::from(names.units(id)))
+            .collect();
         let norm_file = display_path_from(path, cwd.as_deref());
         let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        main_names.push(names);
         suites.push(CompiledSuite {
             abs_path,
             norm_file,
             program,
-            names,
+            name_table,
             test_fns,
         });
     }
     if total_tests == 0 {
-        let _ = emit_summary(&[], opts.json);
+        let _ = emit_summary(&[], false, opts.json);
         if !opts.json {
             eprintln!("tts test: no test_* functions found");
         }
         return 1;
     }
 
-    let mut results: Vec<CaseResult> = Vec::new();
-    for suite in &suites {
-        for (fn_name, fn_idx) in &suite.test_fns {
+    let mut cases: Vec<(usize, usize)> = Vec::with_capacity(total_tests);
+    for (si, suite) in suites.iter().enumerate() {
+        for (ti, (fn_name, _)) in suite.test_fns.iter().enumerate() {
             if let Some(sub) = &opts.filter
                 && !fn_name.contains(sub.as_str())
             {
                 continue;
             }
-            let started = Instant::now();
-            let vm_out = execute_vm_case(
-                &suite.program,
-                &suite.names,
-                *fn_idx,
-                &suite.norm_file,
-                &opts,
-            );
-            let (mut ok, mut error) = match &vm_out {
-                VmOutcome::Pass(_) => (true, None),
-                VmOutcome::FailFalse => (false, Some("test returned false".to_string())),
-                VmOutcome::FailStr(units) => {
-                    let s = String::from_utf16_lossy(units);
-                    let msg = if s.is_empty() {
-                        "test returned empty failure string".to_string()
-                    } else {
-                        s
-                    };
-                    (false, Some(msg))
-                }
-                VmOutcome::FailOther(kind) => (
-                    false,
-                    Some(format!(
-                        "test returned invalid verdict ({kind}); expected boolean, string, null, or void"
-                    )),
-                ),
-                VmOutcome::Fault(_, msg) | VmOutcome::Fuel(msg) => (false, Some(msg.clone())),
-            };
-            if opts.compare_node
-                && let Err(parity_err) = compare_with_node(&suite.abs_path, fn_name, &vm_out)
-            {
-                ok = false;
-                error = Some(parity_err);
-            }
-            let duration_ms = started.elapsed().as_millis();
-            results.push(CaseResult {
-                file: suite.norm_file.clone(),
-                name: fn_name.clone(),
-                ok,
-                duration_ms,
-                error,
-            });
+            cases.push((si, ti));
         }
     }
-    let (_, failed) = emit_summary(&results, opts.json);
+
+    let workers = opts.jobs.clamp(1, 64).min(cases.len());
+    let results: Vec<CaseResult> = if workers <= 1 {
+        let mut out = Vec::with_capacity(cases.len());
+        let mut single_slot = Vec::new();
+        for &(si, ti) in &cases {
+            let (ref fn_name, fn_idx) = suites[si].test_fns[ti];
+            out.push(run_single_case(
+                &suites[si],
+                &main_names[si],
+                fn_name,
+                fn_idx,
+                &opts,
+                &mut single_slot,
+            ));
+            single_slot.clear();
+        }
+        out
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(workers);
+        let suites_ref = &suites;
+        let cases_ref = &cases;
+        let opts_ref = &opts;
+        let batches: Vec<Vec<(usize, CaseResult)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next_idx;
+                let bar_ref = &barrier;
+                handles.push(scope.spawn(move || {
+                    let local_names: Vec<Names> = suites_ref
+                        .iter()
+                        .map(|s| rebuild_names(&s.name_table))
+                        .collect();
+                    let mut local_out = Vec::new();
+                    let mut deferred = Vec::new();
+                    loop {
+                        let c_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if c_idx >= cases_ref.len() {
+                            break;
+                        }
+                        let (si, ti) = cases_ref[c_idx];
+                        let (ref fn_name, fn_idx) = suites_ref[si].test_fns[ti];
+                        let res = run_single_case(
+                            &suites_ref[si],
+                            &local_names[si],
+                            fn_name,
+                            fn_idx,
+                            opts_ref,
+                            &mut deferred,
+                        );
+                        local_out.push((c_idx, res));
+                    }
+                    bar_ref.wait();
+                    drop(deferred);
+                    local_out
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let mut ordered: Vec<Option<CaseResult>> = (0..cases.len()).map(|_| None).collect();
+        for batch in batches {
+            for (c_idx, res) in batch {
+                ordered[c_idx] = Some(res);
+            }
+        }
+        ordered.into_iter().flatten().collect()
+    };
+
+    let (_, failed) = emit_summary(&results, true, opts.json);
     i32::from(failed > 0)
 }

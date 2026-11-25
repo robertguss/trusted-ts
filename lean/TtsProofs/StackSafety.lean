@@ -77,6 +77,19 @@ inductive Builtin where
   | arrIsArray
   | objHasOwn
   | strFromCharCode
+  | pow
+  | bitAnd
+  | bitOr
+  | bitXor
+  | bitNot
+  | shl
+  | shr
+  | ushr
+  | arrReverse
+  | arrShift
+  | arrUnshift
+  | arrToSorted
+  | arrSort
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

@@ -11,6 +11,39 @@ use tts_kernel::value::Value;
 
 use super::allow::{self, Allowed, refuse};
 
+pub(super) fn find_direct_call_in_fn(
+    func: &oxc_ast::ast::Function<'_>,
+    fn_name: &str,
+) -> Option<Span> {
+    for param in &func.params.items {
+        if let Some((_, _, Some(init))) = allow::param_binding_and_init(param)
+            && let Some(s) = find_direct_call_expr(init, fn_name)
+        {
+            return Some(s);
+        }
+    }
+    func.body
+        .as_ref()
+        .and_then(|b| find_direct_call(&b.statements, fn_name))
+}
+
+fn find_direct_call_pat(pat: &BindingPattern<'_>, fn_name: &str) -> Option<Span> {
+    match pat {
+        BindingPattern::BindingIdentifier(_) => None,
+        BindingPattern::ObjectPattern(obj) => obj
+            .properties
+            .iter()
+            .find_map(|p| find_direct_call_pat(&p.value, fn_name)),
+        BindingPattern::ArrayPattern(arr) => arr
+            .elements
+            .iter()
+            .flatten()
+            .find_map(|el| find_direct_call_pat(el, fn_name)),
+        BindingPattern::AssignmentPattern(assign) => find_direct_call_expr(&assign.right, fn_name)
+            .or_else(|| find_direct_call_pat(&assign.left, fn_name)),
+    }
+}
+
 pub(super) fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
     for st in stmts {
         match st {
@@ -21,8 +54,11 @@ pub(super) fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option
             }
             Statement::VariableDeclaration(d) => {
                 for v in &d.declarations {
-                    if let Some(init) = &v.init
-                        && let Some(s) = find_direct_call_expr(init, fn_name)
+                    if let Some(s) = v
+                        .init
+                        .as_ref()
+                        .and_then(|init| find_direct_call_expr(init, fn_name))
+                        .or_else(|| find_direct_call_pat(&v.id, fn_name))
                     {
                         return Some(s);
                     }
@@ -57,8 +93,11 @@ pub(super) fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option
                     match init {
                         oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
                             for v in &vd.declarations {
-                                if let Some(e) = &v.init
-                                    && let Some(s) = find_direct_call_expr(e, fn_name)
+                                if let Some(s) = v
+                                    .init
+                                    .as_ref()
+                                    .and_then(|e| find_direct_call_expr(e, fn_name))
+                                    .or_else(|| find_direct_call_pat(&v.id, fn_name))
                                 {
                                     return Some(s);
                                 }
@@ -88,7 +127,15 @@ pub(super) fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option
                 }
             }
             Statement::ForOfStatement(fo) => {
+                let left_hit = match &fo.left {
+                    oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) => vd
+                        .declarations
+                        .iter()
+                        .find_map(|v| find_direct_call_pat(&v.id, fn_name)),
+                    _ => None,
+                };
                 if let Some(s) = find_direct_call_expr(&fo.right, fn_name)
+                    .or(left_hit)
                     .or_else(|| find_direct_call(std::slice::from_ref(&fo.body), fn_name))
                 {
                     return Some(s);

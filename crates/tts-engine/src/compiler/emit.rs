@@ -106,8 +106,14 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
 pub fn function<'a>(
     context: &mut Context<'a, '_>,
     function: &'a Function<'a>,
+    allow_defaults: bool,
 ) -> Allowed<bytecode::Function> {
-    let params = allow::signature(function, &context.aliases, &context.functions)?;
+    let params = allow::signature(
+        function,
+        &context.aliases,
+        &context.functions,
+        allow_defaults,
+    )?;
     for p in &function.params.items {
         if let Some(ann) = &p.type_annotation {
             allow::check_no_disallowed_alias(&ann.type_annotation, &context.disallowed_aliases, 0)?;
@@ -120,10 +126,39 @@ pub fn function<'a>(
         return refuse(function.span, "a function needs a body");
     };
     let mut emitter = Emitter::new(context, function.span);
-    for name in &params {
-        emitter.declare(name, false);
+    let body_decls = declared_in(&body.statements);
+    let mut init_later = body_decls.clone();
+    for &(name, _) in &params {
+        init_later.insert(name);
     }
-    emitter.scopes[0].later = declared_in(&body.statements);
+    emitter.scopes[0].later = init_later;
+    let mut param_slots = Vec::with_capacity(params.len());
+    for _ in &params {
+        param_slots.push(emitter.scratch_slot());
+    }
+    let base_slots = emitter.slots;
+    for (&(name, default_expr), &slot) in params.iter().zip(&param_slots) {
+        if let Some(init_expr) = default_expr {
+            emitter.current_span = init_expr.span();
+            emitter.emit(Op::Load(slot));
+            emitter.emit(Op::Undefined);
+            emitter.emit(Op::Eq);
+            let keep = emitter.jump(Op::JumpIfNot);
+            emitter.expression(init_expr)?;
+            emitter.emit(Op::Store(slot));
+            emitter.land(keep);
+            emitter.slots = base_slots;
+        }
+        emitter.scopes[0].later.remove(name);
+        emitter.scopes[0].declared.insert(
+            name,
+            Local {
+                slot,
+                constant: false,
+            },
+        );
+    }
+    emitter.scopes[0].later = body_decls;
     for statement in &body.statements {
         emitter.statement(statement)?;
     }
@@ -546,14 +581,8 @@ impl<'a> Emitter<'a, '_, '_> {
                     return refuse(rest.span, "rest destructuring is not allowed");
                 }
                 for prop in &obj.properties {
-                    if prop.computed
-                        || (prop.shorthand
-                            && matches!(prop.value, BindingPattern::AssignmentPattern(_)))
-                    {
-                        return refuse(
-                            prop.span,
-                            "computed keys and defaults in destructuring are not allowed",
-                        );
+                    if prop.computed {
+                        return refuse(prop.span, "computed keys in destructuring are not allowed");
                     }
                     let PropertyKey::StaticIdentifier(key_id) = &prop.key else {
                         return refuse(
@@ -580,10 +609,9 @@ impl<'a> Emitter<'a, '_, '_> {
                 }
                 Ok(())
             }
-            BindingPattern::AssignmentPattern(assign) => refuse(
-                assign.span,
-                "default values in destructuring are not allowed",
-            ),
+            BindingPattern::AssignmentPattern(assign) => {
+                self.validate_pattern(&assign.left, seen, depth + 1)
+            }
         }
     }
 
@@ -639,7 +667,22 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.emit_pattern_bind(inner, constant)?;
                 }
             }
-            BindingPattern::AssignmentPattern(_) => unreachable!(),
+            BindingPattern::AssignmentPattern(assign) => {
+                let val_slot = self.scratch_slot();
+                self.emit(Op::Store(val_slot));
+                self.emit(Op::Load(val_slot));
+                self.emit(Op::Undefined);
+                self.emit(Op::Eq);
+                let keep = self.jump(Op::JumpIfNot);
+                let prev_span = self.current_span;
+                self.current_span = assign.right.span();
+                self.expression(&assign.right)?;
+                self.current_span = prev_span;
+                self.emit(Op::Store(val_slot));
+                self.land(keep);
+                self.emit(Op::Load(val_slot));
+                self.emit_pattern_bind(&assign.left, constant)?;
+            }
         }
         Ok(())
     }
@@ -726,9 +769,11 @@ impl<'a> Emitter<'a, '_, '_> {
             Statement::BlockStatement(b) => b.body.as_slice(),
             single => std::slice::from_ref(single),
         };
+        let mut body_later = declared_in(body_stmts);
+        collect_pattern_names(&declarator.id, &mut body_later);
         self.scopes.push(Scope {
             declared: HashMap::new(),
-            later: declared_in(body_stmts),
+            later: body_later,
         });
         self.validate_pattern(&declarator.id, &mut HashSet::new(), 0)?;
         self.emit(Op::Load(items_slot));

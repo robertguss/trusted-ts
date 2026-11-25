@@ -2,9 +2,9 @@ use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, SimpleAssignmentTarget, UpdateExpression,
 };
 use oxc_syntax::operator::{AssignmentOperator, UpdateOperator};
-use tts_kernel::bytecode::Op;
+use tts_kernel::bytecode::{Builtin, Op};
 
-use super::allow::{self, Allowed, refuse, refuse_kind, refuse_operator};
+use super::allow::{self, Allowed, refuse, refuse_kind};
 use super::emit::Emitter;
 
 #[derive(Clone, Copy)]
@@ -61,10 +61,22 @@ impl<'a> Emitter<'a, '_, '_> {
             AssignmentOperator::Multiplication => AssignOpKind::Compound(Op::Mul),
             AssignmentOperator::Division => AssignOpKind::Compound(Op::Div),
             AssignmentOperator::Remainder => AssignOpKind::Compound(Op::Rem),
+            AssignmentOperator::Exponential => AssignOpKind::Compound(Op::Builtin(Builtin::Pow, 1)),
+            AssignmentOperator::BitwiseAnd => {
+                AssignOpKind::Compound(Op::Builtin(Builtin::BitAnd, 1))
+            }
+            AssignmentOperator::BitwiseOR => AssignOpKind::Compound(Op::Builtin(Builtin::BitOr, 1)),
+            AssignmentOperator::BitwiseXOR => {
+                AssignOpKind::Compound(Op::Builtin(Builtin::BitXor, 1))
+            }
+            AssignmentOperator::ShiftLeft => AssignOpKind::Compound(Op::Builtin(Builtin::Shl, 1)),
+            AssignmentOperator::ShiftRight => AssignOpKind::Compound(Op::Builtin(Builtin::Shr, 1)),
+            AssignmentOperator::ShiftRightZeroFill => {
+                AssignOpKind::Compound(Op::Builtin(Builtin::Ushr, 1))
+            }
             AssignmentOperator::LogicalOr => AssignOpKind::Logical(LogicalAssignKind::Or),
             AssignmentOperator::LogicalAnd => AssignOpKind::Logical(LogicalAssignKind::And),
             AssignmentOperator::LogicalNullish => AssignOpKind::Logical(LogicalAssignKind::Nullish),
-            other => return refuse_operator(assignment.span, other.as_str()),
         };
         match &assignment.left {
             AssignmentTarget::AssignmentTargetIdentifier(target) => {

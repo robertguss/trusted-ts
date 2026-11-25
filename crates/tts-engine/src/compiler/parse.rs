@@ -18,7 +18,7 @@ use super::cps_caps;
 use super::emit::{self, Context};
 use super::message::{self, AliasEntry, AliasTarget};
 use super::meta;
-use super::start_const::{constant, find_direct_call, starting_state};
+use super::start_const::{constant, find_direct_call_in_fn, starting_state};
 
 pub(super) fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
     allow::nesting(source)?;
@@ -591,8 +591,7 @@ fn translate_modules_inner<'a>(
                 }
                 if module.is_entry
                     && entry_async_handle.is_some()
-                    && let Some(body) = &function.body
-                    && let Some(call_span) = find_direct_call(&body.statements, "handle")
+                    && let Some(call_span) = find_direct_call_in_fn(function, "handle")
                 {
                     return Err(fail(
                         m_idx,
@@ -689,8 +688,12 @@ fn translate_modules_inner<'a>(
                         ));
                     }
                 }
-                let compiled =
-                    emit::function(&mut context, function).map_err(|r| fail(m_idx, r, raw_out))?;
+                let allow_defaults = !(module.is_entry
+                    && entry_mode == EntryMode::Actor
+                    && exported
+                    && entry_export);
+                let compiled = emit::function(&mut context, function, allow_defaults)
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
                 context.program.functions.push(compiled);
                 if module.is_entry && entry_mode == EntryMode::Actor && exported {
                     if name == "handle" {

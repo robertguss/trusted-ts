@@ -12,7 +12,7 @@ use tts_kernel::object::{object_words, write_object};
 use tts_kernel::region::Region;
 use tts_kernel::value::{Tag, Value};
 
-fn ecma_to_uint32(n: f64) -> u32 {
+pub(super) fn ecma_to_uint32(n: f64) -> u32 {
     if !n.is_finite() || n == 0.0 {
         0
     } else {
@@ -20,7 +20,7 @@ fn ecma_to_uint32(n: f64) -> u32 {
     }
 }
 
-fn ecma_to_int32(n: f64) -> i32 {
+pub(super) fn ecma_to_int32(n: f64) -> i32 {
     ecma_to_uint32(n) as i32
 }
 

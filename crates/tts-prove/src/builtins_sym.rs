@@ -7,6 +7,7 @@ use tts_kernel::message::{MessageType, Type};
 
 use super::builtins_sym_ext::{step_arr_slice, step_global_or_ns_builtin, step_map_builtin};
 use super::builtins_sym_s12::{step_arr_flat, step_at_builtin};
+use super::builtins_sym_s15::step_s15_builtin;
 use super::domain::{
     ElemOrigin, SymArr, SymCtx, SymField, SymMap, SymVal, flatten_choices, push_conds, smt_and_all,
     smt_not, smt_or_all,
@@ -141,6 +142,58 @@ fn msg_type_can_be_composite(mt: &MessageType, id: u32, seen: &mut HashSet<u32>)
             .iter()
             .any(|m| msg_type_can_be_composite(mt, m.ty, seen)),
         _ => false,
+    }
+}
+
+pub(super) fn check_arr_no_composite(
+    ctx: &SymCtx<'_>,
+    st: &PathState,
+    aid: usize,
+    q: &mut StepQueues<'_, '_>,
+) -> bool {
+    let emit_bad = |it: &SymVal, q: &mut StepQueues<'_, '_>| -> bool {
+        let mut uncond = false;
+        for (cs_i, leaf) in flatten_choices(it) {
+            if matches!(leaf, SymVal::Obj(_) | SymVal::Arr(_) | SymVal::Map(_)) {
+                let mut bst = st.clone();
+                if push_conds(&mut bst.conds, &cs_i) {
+                    q.unsupported(ctx.program, bst);
+                }
+                if cs_i.is_empty() {
+                    uncond = true;
+                }
+            }
+        }
+        uncond
+    };
+    match st.heap.arrays[aid].clone() {
+        SymArr::Exact(items) => !items.iter().any(|it| emit_bad(it, q)),
+        SymArr::Symbolic {
+            len_var,
+            origin,
+            writes,
+            pushed,
+        } => {
+            let origin_bad = match &origin {
+                ElemOrigin::StateSchema(ty) => {
+                    schema_can_be_composite(&ctx.meta.state_schema, *ty, &mut HashSet::new())
+                }
+                ElemOrigin::MsgType(ty) => {
+                    msg_type_can_be_composite(&ctx.program.message, *ty, &mut HashSet::new())
+                }
+                ElemOrigin::FreshString | ElemOrigin::FreshNumber => false,
+            };
+            if origin_bad {
+                let mut bst = st.clone();
+                if push_conds(&mut bst.conds, &[format!("(> {len_var} 0)")]) {
+                    q.unsupported(ctx.program, bst);
+                }
+            }
+            !pushed
+                .iter()
+                .chain(writes.iter().map(|(_, v)| v))
+                .any(|it| emit_bad(it, q))
+        }
     }
 }
 
@@ -586,74 +639,10 @@ pub(super) fn step_builtin(
                     sep_states.push(st);
                 }
                 for mut st_ok in sep_states {
-                    let arr_snap = st_ok.heap.arrays[aid].clone();
-                    match arr_snap {
-                        SymArr::Exact(items) => {
-                            let mut has_bad = false;
-                            for it in &items {
-                                for (cs_i, leaf) in flatten_choices(it) {
-                                    if matches!(
-                                        leaf,
-                                        SymVal::Obj(_) | SymVal::Arr(_) | SymVal::Map(_)
-                                    ) {
-                                        let mut bst = st_ok.clone();
-                                        if push_conds(&mut bst.conds, &cs_i) {
-                                            q.unsupported(ctx.program, bst);
-                                        }
-                                        if cs_i.is_empty() {
-                                            has_bad = true;
-                                        }
-                                    }
-                                }
-                            }
-                            if !has_bad {
-                                let out = ctx.fresh_str("join", false).0;
-                                st_ok.frames[f_idx].stack.push(out);
-                                q.worklist.push(st_ok);
-                            }
-                        }
-                        SymArr::Symbolic {
-                            len_var,
-                            origin,
-                            pushed,
-                            ..
-                        } => {
-                            let origin_bad = match &origin {
-                                ElemOrigin::StateSchema(ty) => schema_can_be_composite(
-                                    &ctx.meta.state_schema,
-                                    *ty,
-                                    &mut HashSet::new(),
-                                ),
-                                ElemOrigin::MsgType(ty) => msg_type_can_be_composite(
-                                    &ctx.program.message,
-                                    *ty,
-                                    &mut HashSet::new(),
-                                ),
-                                ElemOrigin::FreshString | ElemOrigin::FreshNumber => false,
-                            };
-                            if origin_bad {
-                                let mut bst = st_ok.clone();
-                                if push_conds(&mut bst.conds, &[format!("(> {len_var} 0)")]) {
-                                    q.unsupported(ctx.program, bst);
-                                }
-                            }
-                            for it in &pushed {
-                                for (cs_i, leaf) in flatten_choices(it) {
-                                    if matches!(
-                                        leaf,
-                                        SymVal::Obj(_) | SymVal::Arr(_) | SymVal::Map(_)
-                                    ) {
-                                        let mut bst = st_ok.clone();
-                                        if push_conds(&mut bst.conds, &cs_i) {
-                                            q.unsupported(ctx.program, bst);
-                                        }
-                                    }
-                                }
-                            }
-                            let out = ctx.fresh_str("join", false).0;
-                            st_ok.frames[f_idx].stack.push(out);
-                            q.worklist.push(st_ok);
-                        }
+                    if check_arr_no_composite(ctx, &st_ok, aid, q) {
+                        let out = ctx.fresh_str("join", false).0;
+                        st_ok.frames[f_idx].stack.push(out);
+                        q.worklist.push(st_ok);
                     }
                 }
             }
@@ -793,6 +782,19 @@ pub(super) fn step_builtin(
             Builtin::MapGet | Builtin::MapSet | Builtin::MapHas | Builtin::MapDelete => {
                 step_map_builtin(ctx, st, f_idx, builtin, recv, &args, q);
             }
+            Builtin::Pow
+            | Builtin::BitAnd
+            | Builtin::BitOr
+            | Builtin::BitXor
+            | Builtin::BitNot
+            | Builtin::Shl
+            | Builtin::Shr
+            | Builtin::Ushr
+            | Builtin::ArrReverse
+            | Builtin::ArrShift
+            | Builtin::ArrUnshift
+            | Builtin::ArrToSorted
+            | Builtin::ArrSort => step_s15_builtin(ctx, st, f_idx, builtin, recv, &args, q),
             Builtin::MapEntries => match recv {
                 SymVal::Arr(aid) => {
                     st.frames[f_idx].stack.push(SymVal::Arr(aid));

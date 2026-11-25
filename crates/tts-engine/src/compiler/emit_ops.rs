@@ -13,6 +13,9 @@ use tts_kernel::bytecode::{Builtin, Op};
 fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
     Some(match name {
         "pop" => (Builtin::Pop, 0, 0),
+        "shift" => (Builtin::ArrShift, 0, 0),
+        "unshift" => (Builtin::ArrUnshift, 1, 1),
+        "reverse" => (Builtin::ArrReverse, 0, 0),
         "join" => (Builtin::ArrJoin, 0, 1),
         "concat" => (Builtin::ArrConcat, 1, 1),
         "flat" => (Builtin::ArrFlat, 0, 1),
@@ -50,10 +53,15 @@ fn is_method_only_property(name: &str) -> bool {
     matches!(
         name,
         "pop"
+            | "shift"
+            | "unshift"
+            | "reverse"
             | "join"
             | "concat"
             | "flat"
             | "toReversed"
+            | "toSorted"
+            | "sort"
             | "at"
             | "slice"
             | "indexOf"
@@ -64,6 +72,7 @@ fn is_method_only_property(name: &str) -> bool {
             | "forEach"
             | "flatMap"
             | "reduce"
+            | "reduceRight"
             | "find"
             | "findIndex"
             | "findLast"
@@ -163,6 +172,23 @@ impl<'a> Emitter<'a, '_, '_> {
     ) -> Allowed<()> {
         if let Some(hof) = super::emit_hof::HofKind::parse(method_name) {
             return self.emit_array_hof(call_span, hof, arguments);
+        }
+        if matches!(method_name, "toSorted" | "sort") {
+            let in_place = method_name == "sort";
+            return match arguments {
+                [] => {
+                    self.emit(Op::Receiver);
+                    let b = if in_place {
+                        Builtin::ArrSort
+                    } else {
+                        Builtin::ArrToSorted
+                    };
+                    self.emit(Op::Builtin(b, 0));
+                    Ok(())
+                }
+                [arg] => self.emit_array_sort(call_span, method_name, in_place, arg),
+                _ => refuse(call_span, format!("{method_name} takes at most 1 argument")),
+            };
         }
         for argument in arguments {
             if argument.as_expression().is_none() {
@@ -649,6 +675,7 @@ impl<'a> Emitter<'a, '_, '_> {
                     let op = match unary.operator {
                         UnaryOperator::UnaryNegation => Op::Neg,
                         UnaryOperator::LogicalNot => Op::Not,
+                        UnaryOperator::BitwiseNot => Op::Builtin(Builtin::BitNot, 0),
                         other => return refuse_operator(unary.span, other.as_str()),
                     };
                     self.expression(&unary.argument)?;
@@ -677,6 +704,13 @@ impl<'a> Emitter<'a, '_, '_> {
                     BinaryOperator::Multiplication => Op::Mul,
                     BinaryOperator::Division => Op::Div,
                     BinaryOperator::Remainder => Op::Rem,
+                    BinaryOperator::Exponential => Op::Builtin(Builtin::Pow, 1),
+                    BinaryOperator::BitwiseAnd => Op::Builtin(Builtin::BitAnd, 1),
+                    BinaryOperator::BitwiseOR => Op::Builtin(Builtin::BitOr, 1),
+                    BinaryOperator::BitwiseXOR => Op::Builtin(Builtin::BitXor, 1),
+                    BinaryOperator::ShiftLeft => Op::Builtin(Builtin::Shl, 1),
+                    BinaryOperator::ShiftRight => Op::Builtin(Builtin::Shr, 1),
+                    BinaryOperator::ShiftRightZeroFill => Op::Builtin(Builtin::Ushr, 1),
                     BinaryOperator::LessThan => Op::Lt,
                     BinaryOperator::LessEqualThan => Op::Le,
                     BinaryOperator::GreaterThan => Op::Gt,

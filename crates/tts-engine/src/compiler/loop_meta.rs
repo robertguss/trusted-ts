@@ -14,8 +14,20 @@ use super::emit::{Emitter, Local, Scope};
 pub enum LoopKindMeta {
     While,
     For,
-    ForOf { idx_slot: u32, items_slot: u32 },
+    ForOf {
+        idx_slot: u32,
+        items_slot: u32,
+    },
     Hof,
+    Sort {
+        arr_slot: u32,
+        src_slot: u32,
+        left_val_slot: u32,
+        right_val_slot: u32,
+        cmp_start_pc: u32,
+        cmp_end_pc: u32,
+        in_place: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -186,7 +198,14 @@ fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<()> {
                 | Op::SetIndex
                 | Op::Push
                 | Op::Builtin(
-                    Builtin::Pop | Builtin::MapSet | Builtin::MapDelete | Builtin::ObjAssign,
+                    Builtin::Pop
+                        | Builtin::ArrReverse
+                        | Builtin::ArrShift
+                        | Builtin::ArrUnshift
+                        | Builtin::ArrSort
+                        | Builtin::MapSet
+                        | Builtin::MapDelete
+                        | Builtin::ObjAssign,
                     _
                 )
         ) || matches!(op, Op::Store(s) if *s < live_slots)

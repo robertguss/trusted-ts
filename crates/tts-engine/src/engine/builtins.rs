@@ -720,6 +720,19 @@ impl Machine {
             Builtin::ArrIsArray => Ok(Self::builtin_arr_is_array(args[0])),
             Builtin::ObjHasOwn => self.builtin_obj_has_own(program, names, args[0], args[1], fuel),
             Builtin::StrFromCharCode => self.builtin_str_from_char_code(program, args[0]),
+            Builtin::Pow
+            | Builtin::BitAnd
+            | Builtin::BitOr
+            | Builtin::BitXor
+            | Builtin::BitNot
+            | Builtin::Shl
+            | Builtin::Shr
+            | Builtin::Ushr
+            | Builtin::ArrReverse
+            | Builtin::ArrShift
+            | Builtin::ArrUnshift
+            | Builtin::ArrToSorted
+            | Builtin::ArrSort => self.builtin_s15(program, builtin, recv, args[0], fuel),
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),

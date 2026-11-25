@@ -524,7 +524,7 @@ fn tts_test_cli_discovery_verdicts_limits_and_refusals() {
     assert_eq!(zero_match.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&zero_match.stdout).trim(),
-        r#"{"passed":0,"failed":0,"results":[]}"#
+        r#"{"ok":true,"passed":0,"failed":0,"results":[]}"#
     );
 
     // Suite with 0 test_* functions exits 1

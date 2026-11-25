@@ -7,6 +7,7 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, ObjectPropertyKind, PropertyKey, Statement,
 };
 
+use super::allow;
 use super::bundle::{Module, line_col};
 use super::meta::{CrossingEffect, FnAst, HandleReturnSite, SanitizerCallSite, TaintVal};
 use super::meta_taint_expr::{extract_peer_target_prop, extract_string_prop};
@@ -146,11 +147,17 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             .map(|(k, tv)| (k.clone(), ValSummary::from_taint(tv.clone())))
             .collect();
         for (idx, param) in entry.func.params.items.iter().enumerate() {
-            if let BindingPattern::BindingIdentifier(id) = &param.pattern {
-                env.insert(
-                    id.name.to_string(),
-                    args.get(idx).cloned().unwrap_or_default(),
-                );
+            if let Some((pname, _, def_expr)) = allow::param_binding_and_init(param) {
+                let mut p_sv = args.get(idx).cloned().unwrap_or_default();
+                if let Some(init) = def_expr {
+                    let def_sv = self.eval_expr(entry.mod_idx, init, &mut env, call_stack);
+                    if idx >= args.len() {
+                        p_sv = def_sv;
+                    } else {
+                        p_sv.join(&def_sv);
+                    }
+                }
+                env.insert(pname.to_string(), p_sv);
             }
         }
         let mut ret_acc = ValSummary::default();
@@ -173,10 +180,12 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
     }
 
     fn bind_pattern(
-        &self,
+        &mut self,
+        mod_idx: usize,
         pat: &BindingPattern<'a>,
         val: &ValSummary,
         env: &mut HashMap<String, ValSummary>,
+        call_stack: &mut HashSet<usize>,
     ) {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
@@ -186,7 +195,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 for prop in &obj.properties {
                     if let PropertyKey::StaticIdentifier(k) = &prop.key {
                         let sub = ValSummary::from_taint(val.taint.get_field(k.name.as_str()));
-                        self.bind_pattern(&prop.value, &sub, env);
+                        self.bind_pattern(mod_idx, &prop.value, &sub, env, call_stack);
                     }
                 }
             }
@@ -199,11 +208,21 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                             .get(&i.to_string())
                             .cloned()
                             .unwrap_or_else(|| val.taint.get_elem());
-                        self.bind_pattern(p, &ValSummary::from_taint(sub_tv), env);
+                        self.bind_pattern(
+                            mod_idx,
+                            p,
+                            &ValSummary::from_taint(sub_tv),
+                            env,
+                            call_stack,
+                        );
                     }
                 }
             }
-            BindingPattern::AssignmentPattern(a) => self.bind_pattern(&a.left, val, env),
+            BindingPattern::AssignmentPattern(a) => {
+                let def_sv = self.eval_expr(mod_idx, &a.right, env, call_stack);
+                let merged = val.clone().joined(&def_sv);
+                self.bind_pattern(mod_idx, &a.left, &merged, env, call_stack);
+            }
         }
     }
 
@@ -285,7 +304,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     let sv = d.init.as_ref().map_or_else(ValSummary::default, |e| {
                         self.eval_expr(mod_idx, e, env, call_stack)
                     });
-                    self.bind_pattern(&d.id, &sv, env);
+                    self.bind_pattern(mod_idx, &d.id, &sv, env, call_stack);
                 }
             }
             Statement::ExpressionStatement(es) => {
@@ -347,7 +366,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                                 let sv = d.init.as_ref().map_or_else(ValSummary::default, |e| {
                                     self.eval_expr(mod_idx, e, &mut loop_env, call_stack)
                                 });
-                                self.bind_pattern(&d.id, &sv, &mut loop_env);
+                                self.bind_pattern(mod_idx, &d.id, &sv, &mut loop_env, call_stack);
                             }
                         }
                         other => {
@@ -400,7 +419,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     let mut body_env = env.clone();
                     if let ForStatementLeft::VariableDeclaration(vd) = &fos.left {
                         for d in &vd.declarations {
-                            self.bind_pattern(&d.id, &elem_sv, &mut body_env);
+                            self.bind_pattern(mod_idx, &d.id, &elem_sv, &mut body_env, call_stack);
                         }
                     }
                     self.eval_stmt(
@@ -454,7 +473,13 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     let mut catch_env = env.clone();
                     if let Some(param) = &catch_clause.param {
                         let caught_sv = ValSummary::from_taint(try_thrown);
-                        self.bind_pattern(&param.pattern, &caught_sv, &mut catch_env);
+                        self.bind_pattern(
+                            mod_idx,
+                            &param.pattern,
+                            &caught_sv,
+                            &mut catch_env,
+                            call_stack,
+                        );
                     }
                     for s in &catch_clause.body.body {
                         self.eval_stmt(mod_idx, s, &mut catch_env, ret_acc, is_handle, call_stack);

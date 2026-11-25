@@ -61,6 +61,19 @@ pub enum Builtin {
     ArrIsArray,
     ObjHasOwn,
     StrFromCharCode,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
+    Shl,
+    Shr,
+    Ushr,
+    ArrReverse,
+    ArrShift,
+    ArrUnshift,
+    ArrToSorted,
+    ArrSort,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -681,7 +681,8 @@ pub fn signature<'a>(
     function: &'a Function<'a>,
     aliases: &HashSet<&str>,
     functions: &HashMap<&str, (u32, u32)>,
-) -> Allowed<Vec<&'a str>> {
+    allow_defaults: bool,
+) -> Allowed<Vec<(&'a str, Option<&'a Expression<'a>>)>> {
     let plain = !function.r#async && !function.generator && !function.declare;
     if !plain
         || function.type_parameters.is_some()
@@ -693,35 +694,64 @@ pub fn signature<'a>(
             "async functions, generators, generics, this parameters and overloads are not allowed",
         );
     }
-    let mut names = Vec::new();
+    let mut params = Vec::with_capacity(function.params.items.len());
     for parameter in &function.params.items {
-        let (name, span) = parameter_name(parameter)?;
+        let Some((name, span, default_init)) = param_binding_and_init(parameter) else {
+            return refuse(
+                parameter.span,
+                "a parameter must be a plain name (destructuring and modifiers are not allowed)",
+            );
+        };
+        if default_init.is_some() {
+            if !allow_defaults {
+                return refuse(
+                    parameter.span,
+                    "default parameter initialisers are not allowed on entry handle or invariant",
+                );
+            }
+            if parameter.optional {
+                return refuse(
+                    parameter.span,
+                    "a parameter cannot be both optional and have a default initialiser",
+                );
+            }
+        }
         local(name, span, functions)?;
-        if names.contains(&name) {
+        if params.iter().any(|&(existing, _)| existing == name) {
             return refuse(span, format!("the parameter {name} is declared twice"));
         }
-        names.push(name);
+        params.push((name, default_init));
         annotation(&parameter.type_annotation, aliases)?;
     }
     if let Some(rest) = &function.params.rest {
         return refuse(rest.span, "a rest parameter is not allowed");
     }
     return_annotation(&function.return_type, aliases)?;
-    Ok(names)
+    Ok(params)
 }
 
-fn parameter_name<'a>(parameter: &'a FormalParameter<'a>) -> Allowed<(&'a str, Span)> {
+pub fn param_binding_and_init<'a>(
+    parameter: &'a FormalParameter<'a>,
+) -> Option<(&'a str, Span, Option<&'a Expression<'a>>)> {
     let modified = parameter.accessibility.is_some() || parameter.readonly || parameter.r#override;
+    if !parameter.decorators.is_empty() || modified {
+        return None;
+    }
     match &parameter.pattern {
-        BindingPattern::BindingIdentifier(name)
-            if parameter.initializer.is_none() && parameter.decorators.is_empty() && !modified =>
-        {
-            Ok((name.name.as_str(), name.span))
+        BindingPattern::BindingIdentifier(name) => Some((
+            name.name.as_str(),
+            name.span,
+            parameter.initializer.as_deref(),
+        )),
+        BindingPattern::AssignmentPattern(assign) if parameter.initializer.is_none() => {
+            match &assign.left {
+                BindingPattern::BindingIdentifier(name) => {
+                    Some((name.name.as_str(), name.span, Some(&assign.right)))
+                }
+                _ => None,
+            }
         }
-        _ => refuse(
-            parameter.span,
-            "a parameter must be a plain name (destructuring, defaults and modifiers are not allowed)",
-        ),
+        _ => None,
     }
 }
 
