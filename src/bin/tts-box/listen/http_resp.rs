@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use super::super::http::{is_header_token, is_header_value};
 use super::super::json::{Json, Kind, quoted};
 use super::super::peer::read;
+use super::cors::append_cors_headers;
 use super::http_wire::peek_request_line;
 use super::{ConnPhase, ListenHub};
 
@@ -98,10 +99,23 @@ pub(super) fn build_http_response(
 }
 
 pub(super) fn plain_response(status: u16, request_id: &str, keep_alive: bool) -> Vec<u8> {
+    plain_response_cors(status, request_id, keep_alive, None)
+}
+
+pub(super) fn plain_response_cors(
+    status: u16,
+    request_id: &str,
+    keep_alive: bool,
+    cors_origin: Option<&str>,
+) -> Vec<u8> {
+    let extra: &[(&str, &str)] = match cors_origin {
+        Some(orig) => &[("Access-Control-Allow-Origin", orig), ("Vary", "Origin")],
+        None => &[],
+    };
     build_http_response(
         status,
         request_id,
-        &[],
+        extra,
         &[],
         keep_alive && !status_forces_close(status),
         false,
@@ -113,15 +127,21 @@ pub(super) fn rate_limited_response(
     retry_after_secs: u64,
     keep_alive: bool,
     is_head: bool,
+    cors_origin: Option<&str>,
 ) -> Vec<u8> {
     let retry = retry_after_secs.max(1).to_string();
+    let mut extra = vec![
+        ("Content-Type", "application/json"),
+        ("Retry-After", retry.as_str()),
+    ];
+    if let Some(orig) = cors_origin {
+        extra.push(("Access-Control-Allow-Origin", orig));
+        extra.push(("Vary", "Origin"));
+    }
     build_http_response(
         429,
         request_id,
-        &[
-            ("Content-Type", "application/json"),
-            ("Retry-After", &retry),
-        ],
+        &extra,
         br#"{"error":"rate_limited"}"#,
         keep_alive,
         is_head,
@@ -140,8 +160,15 @@ pub(super) fn encode_actor_reply(
     depth: usize,
     is_head: bool,
     allow_keep_alive: bool,
+    cors_origin: Option<&str>,
 ) -> (u16, bool, Vec<u8>) {
-    let fail = || (502, false, plain_response(502, request_id, false));
+    let fail = || {
+        (
+            502,
+            false,
+            plain_response_cors(502, request_id, false, cors_origin),
+        )
+    };
     let Some(json) = Json::parse(value_raw, depth) else {
         return fail();
     };
@@ -206,6 +233,7 @@ pub(super) fn encode_actor_reply(
     {
         headers.push(("content-type".to_string(), "application/json".to_string()));
     }
+    append_cors_headers(&mut headers, cors_origin);
 
     let keep_alive = allow_keep_alive && !status_forces_close(status);
     let hdr_refs: Vec<(&str, &str)> = headers
@@ -284,34 +312,56 @@ pub(super) fn format_listen_envelope(
     )
 }
 
+pub(super) struct WaitingConn {
+    pub(super) request_id: String,
+    pub(super) is_head: bool,
+    pub(super) keep_alive: bool,
+    pub(super) leftover: Vec<u8>,
+    pub(super) cors_origin: Option<String>,
+}
+
 impl ListenHub {
+    pub(super) fn cors_origin_for(&self, conn_id: u64) -> Option<String> {
+        let conn = self.conns.get(&conn_id)?;
+        if let Some(ref orig) = conn.cors_origin {
+            return Some(orig.clone());
+        }
+        if let ConnPhase::Reading { buf } = &conn.phase
+            && let Some(ref cors) = self.listeners[conn.listener_idx].cors
+        {
+            return cors.peek_raw_origin(buf);
+        }
+        None
+    }
+
     pub(crate) fn respond_actor(&mut self, conn_id: u64, value_raw: &str, depth: usize) {
-        let Some((req_id, is_head, want_ka, leftover)) = self.take_waiting(conn_id) else {
+        let Some(w) = self.take_waiting(conn_id) else {
             return;
         };
         let (status, ka, bytes) = encode_actor_reply(
             value_raw,
-            &req_id,
+            &w.request_id,
             depth,
-            is_head,
-            want_ka && !self.draining,
+            w.is_head,
+            w.keep_alive && !self.draining,
+            w.cors_origin.as_deref(),
         );
         self.start_response(
             conn_id,
             status,
             bytes,
             ka,
-            leftover,
+            w.leftover,
             Instant::now() + Duration::from_secs(2),
         );
     }
 
     pub(crate) fn respond_status(&mut self, conn_id: u64, status: u16) {
-        if let Some((req_id, _, _, _)) = self.take_waiting(conn_id) {
+        if let Some(w) = self.take_waiting(conn_id) {
             self.start_response(
                 conn_id,
                 status,
-                plain_response(status, &req_id, false),
+                plain_response_cors(status, &w.request_id, false, w.cors_origin.as_deref()),
                 false,
                 Vec::new(),
                 Instant::now() + Duration::from_secs(2),
@@ -326,13 +376,13 @@ impl ListenHub {
         content_type: &str,
         body: &[u8],
     ) {
-        let Some((req_id, _, want_ka, leftover)) = self.take_waiting(conn_id) else {
+        let Some(w) = self.take_waiting(conn_id) else {
             return;
         };
-        let ka = want_ka && !self.draining && !status_forces_close(status);
+        let ka = w.keep_alive && !self.draining && !status_forces_close(status);
         let bytes = build_http_response(
             status,
-            &req_id,
+            &w.request_id,
             &[("Content-Type", content_type)],
             body,
             ka,
@@ -343,12 +393,13 @@ impl ListenHub {
             status,
             bytes,
             ka,
-            leftover,
+            w.leftover,
             Instant::now() + Duration::from_secs(2),
         );
     }
 
     pub(super) fn fail_parse(&mut self, conn_id: u64, status: u16, now: Instant) {
+        let cors_orig = self.cors_origin_for(conn_id);
         let req_id = if let Some(conn) = self.conns.get_mut(&conn_id) {
             if let ConnPhase::Reading { buf } = &conn.phase
                 && let Some((m, p)) = peek_request_line(buf)
@@ -363,26 +414,27 @@ impl ListenHub {
         self.start_response(
             conn_id,
             status,
-            plain_response(status, &req_id, false),
+            plain_response_cors(status, &req_id, false, cors_orig.as_deref()),
             false,
             Vec::new(),
             now + Duration::from_secs(1),
         );
     }
 
-    pub(super) fn take_waiting(&mut self, conn_id: u64) -> Option<(String, bool, bool, Vec<u8>)> {
+    pub(super) fn take_waiting(&mut self, conn_id: u64) -> Option<WaitingConn> {
         let conn = self.conns.get_mut(&conn_id)?;
         match &mut conn.phase {
             ConnPhase::WaitingActor {
                 is_head,
                 keep_alive,
                 leftover,
-            } => Some((
-                conn.request_id.clone(),
-                *is_head,
-                *keep_alive,
-                std::mem::take(leftover),
-            )),
+            } => Some(WaitingConn {
+                request_id: conn.request_id.clone(),
+                is_head: *is_head,
+                keep_alive: *keep_alive,
+                leftover: std::mem::take(leftover),
+                cors_origin: conn.cors_origin.clone(),
+            }),
             _ => None,
         }
     }
@@ -453,6 +505,7 @@ impl ListenHub {
                 conn.logged = false;
                 conn.method = None;
                 conn.path = None;
+                conn.cors_origin = None;
                 let tls_buf = conn
                     .tls
                     .as_mut()

@@ -62,6 +62,11 @@ fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
     Json::parse(text, depth)
 }
 
+struct StagedTls {
+    listen: Vec<(usize, std::sync::Arc<rustls::ServerConfig>)>,
+    http: Vec<(usize, std::sync::Arc<rustls::ClientConfig>)>,
+}
+
 impl Host {
     pub(super) fn emit_reply(&mut self, caller: u64, value_raw: &str) {
         match &mut self.mode {
@@ -461,6 +466,10 @@ impl Host {
                      tts_box_http_auth_failures_total {http_auth_fails}\n\
                      # TYPE tts_box_http_rate_limited_total counter\n\
                      tts_box_http_rate_limited_total {http_rate_limited}\n\
+                     # TYPE tts_box_http_outbound_requests_total counter\n\
+                     tts_box_http_outbound_requests_total {http_outbound_reqs}\n\
+                     # TYPE tts_box_http_outbound_errors_total counter\n\
+                     tts_box_http_outbound_errors_total {http_outbound_errs}\n\
                      # TYPE tts_box_mcp_calls_total counter\n\
                      tts_box_mcp_calls_total {mcp_calls}\n\
                      # TYPE tts_box_actors_live gauge\n\
@@ -479,6 +488,8 @@ impl Host {
                      tts_box_reloads_total {reloads}\n\
                      # TYPE tts_box_reload_failures_total counter\n\
                      tts_box_reload_failures_total {reload_failures}\n",
+                    http_outbound_reqs = self.http_outbound_requests_total,
+                    http_outbound_errs = self.http_outbound_errors_total,
                     mcp_calls = self.mcp_calls_total,
                     box_restarts = self.box_restarts_total,
                     reloads = self.reloads_total,
@@ -615,12 +626,29 @@ impl Host {
         }
     }
 
+    fn stage_all_tls(&self) -> Result<StagedTls, String> {
+        let listen = self.listen.stage_tls_reload()?;
+        let mut http = Vec::new();
+        for (idx, origin) in self.manifest.http.iter().enumerate() {
+            if let Some(loaded) = &origin.tls {
+                let cfg = listen::tls::load_client_config(&loaded.spec, &origin.name)?;
+                http.push((idx, cfg));
+            }
+        }
+        Ok(StagedTls { listen, http })
+    }
+
     fn check_reload(&mut self) {
         if listen::take_reload_signals() == 0 {
             return;
         }
-        match self.listen.reload_tls() {
-            Ok(count) => {
+        match self.stage_all_tls() {
+            Ok(staged) => {
+                let count = staged.listen.len() + staged.http.len();
+                self.listen.commit_tls_reload(staged.listen);
+                for (idx, cfg) in staged.http {
+                    self.http_tls.insert(idx, cfg);
+                }
                 self.reloads_total += 1;
                 listen::log::log_reload(self.log_format, count);
             }

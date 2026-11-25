@@ -1,6 +1,7 @@
 //! Non-blocking HTTP/1.1, TLS 1.2/1.3 & Streamable HTTP MCP inbound hub (`contract/boxes.md` §5, §6.1, §6.7, §7.2, §7.3).
 
 pub(crate) mod auth;
+pub(crate) mod cors;
 mod http_resp;
 mod http_wire;
 pub(crate) mod log;
@@ -19,6 +20,7 @@ use std::{env, fs};
 use super::json::quoted;
 use super::manifest::{ListenParse, ListenTarget, Manifest};
 use auth::InboundAuth;
+use cors::CorsSpec;
 use log::{LogFormat, Logger};
 use mcp_http::McpEndpoint;
 use rate_limit::RateLimiter;
@@ -118,6 +120,7 @@ struct BoundListener {
     name: String,
     kind: ListenerKind,
     auth: Option<InboundAuth>,
+    cors: Option<CorsSpec>,
     rate_limiter: Option<RateLimiter>,
     tls_spec: Option<TlsSpec>,
     tls: Option<Arc<rustls::ServerConfig>>,
@@ -157,6 +160,7 @@ struct Conn {
     requests_handled: usize,
     method: Option<String>,
     path: Option<String>,
+    cors_origin: Option<String>,
     phase: ConnPhase,
 }
 
@@ -223,6 +227,7 @@ impl ListenHub {
                 name: spec.name.clone(),
                 kind,
                 auth: spec.auth.clone(),
+                cors: spec.cors.clone(),
                 rate_limiter,
                 tls_spec,
                 tls,

@@ -255,9 +255,18 @@ pub struct BoxGrantSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct HttpTlsSpec {
+    pub ca: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
 pub struct HttpGrantSpec {
     pub name: String,
     pub origin: String,
+    pub timeout_ms: Option<u64>,
+    pub tls: Option<HttpTlsSpec>,
     pub allow_labels: Vec<String>,
 }
 
@@ -316,6 +325,127 @@ fn label_list(val: Option<&JsonVal>, place: &str) -> Result<Vec<String>, String>
         }
     }
     Ok(list)
+}
+
+fn is_header_token_spec(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_exact_origin_spec(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.bytes().any(|b| {
+            b <= b' ' || b == 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\' | b'/' | b'*')
+        })
+    {
+        return false;
+    }
+    let valid_port = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    };
+    if let Some(v6_rest) = rest.strip_prefix('[') {
+        let Some((v6_str, after)) = v6_rest.split_once(']') else {
+            return false;
+        };
+        if v6_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        after.is_empty() || after.strip_prefix(':').is_some_and(valid_port)
+    } else if let Some((h, port_str)) = rest.rsplit_once(':') {
+        !h.is_empty() && !h.contains([':', '[', ']']) && valid_port(port_str)
+    } else {
+        !rest.contains(['[', ']'])
+    }
+}
+
+fn validate_cors_spec(cors_val: &JsonVal, listener: &str) -> Result<(), String> {
+    let JsonVal::Obj(entries) = cors_val else {
+        return Err(format!("listen {listener}: cors must be an object"));
+    };
+    let allowed_keys = [
+        "allowedOrigins",
+        "allowedMethods",
+        "allowedHeaders",
+        "maxAgeSeconds",
+    ];
+    if let Some((unknown, _)) = entries
+        .iter()
+        .find(|(k, _)| !allowed_keys.contains(&k.as_str()))
+    {
+        return Err(format!("listen {listener}: cors has unknown key {unknown}"));
+    }
+    let origins = cors_val
+        .get("allowedOrigins")
+        .ok_or_else(|| format!("listen {listener}: cors missing allowedOrigins"))?;
+    let origins_list = string_list(
+        Some(origins),
+        &format!("listen {listener} cors.allowedOrigins"),
+    )?;
+    if origins_list.is_empty() || !origins_list.iter().all(|o| is_exact_origin_spec(o)) {
+        return Err(format!(
+            "listen {listener}: cors.allowedOrigins must hold one or more exact http(s) origins"
+        ));
+    }
+    if let Some(methods_val) = cors_val.get("allowedMethods") {
+        let methods = string_list(
+            Some(methods_val),
+            &format!("listen {listener} cors.allowedMethods"),
+        )?;
+        const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+        if methods.is_empty() || !methods.iter().all(|m| METHODS.contains(&m.as_str())) {
+            return Err(format!(
+                "listen {listener}: cors.allowedMethods must hold valid HTTP methods"
+            ));
+        }
+    }
+    if let Some(hdrs_val) = cors_val.get("allowedHeaders") {
+        let hdrs = string_list(
+            Some(hdrs_val),
+            &format!("listen {listener} cors.allowedHeaders"),
+        )?;
+        if !hdrs.iter().all(|h| is_header_token_spec(h)) {
+            return Err(format!(
+                "listen {listener}: cors.allowedHeaders must hold valid HTTP header tokens"
+            ));
+        }
+    }
+    if let Some(age_val) = cors_val.get("maxAgeSeconds")
+        && age_val.as_u64().is_none_or(|n| n > 86_400)
+    {
+        return Err(format!(
+            "listen {listener}: cors.maxAgeSeconds must be a whole number from 0 to 86400"
+        ));
+    }
+    Ok(())
 }
 
 pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
@@ -387,6 +517,61 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                 .and_then(JsonVal::as_str)
                 .ok_or("an http entry is missing origin")?
                 .to_string();
+            let timeout_ms = match h.get("timeoutMs") {
+                None => None,
+                Some(t_val) => Some(
+                    t_val
+                        .as_u64()
+                        .filter(|&n| (100..=300_000).contains(&n))
+                        .ok_or_else(|| {
+                            format!(
+                                "http {name}: timeoutMs must be a whole number from 100 to 300000"
+                            )
+                        })?,
+                ),
+            };
+            let tls = match h.get("tls") {
+                None => None,
+                Some(tls_val) => {
+                    if !origin.starts_with("https://") {
+                        return Err(format!(
+                            "http {name}: tls is only allowed on https:// origins"
+                        ));
+                    }
+                    let JsonVal::Obj(entries) = tls_val else {
+                        return Err(format!("http {name}: tls must be an object"));
+                    };
+                    if let Some((unknown, _)) = entries
+                        .iter()
+                        .find(|(k, _)| k != "ca" && k != "cert" && k != "key")
+                    {
+                        return Err(format!("http {name}: tls has unknown key {unknown}"));
+                    }
+                    let opt_p = |key: &str| -> Result<Option<PathBuf>, String> {
+                        let Some(v) = tls_val.get(key) else {
+                            return Ok(None);
+                        };
+                        let s = v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                            format!("http {name}: tls.{key} must be a non-empty string")
+                        })?;
+                        Ok(Some(base.join(s)))
+                    };
+                    let ca = opt_p("ca")?;
+                    let cert = opt_p("cert")?;
+                    let key = opt_p("key")?;
+                    if cert.is_some() != key.is_some() {
+                        return Err(format!(
+                            "http {name}: tls.cert and tls.key must be specified together"
+                        ));
+                    }
+                    if ca.is_none() && cert.is_none() {
+                        return Err(format!(
+                            "http {name}: tls must specify ca and/or cert and key"
+                        ));
+                    }
+                    Some(HttpTlsSpec { ca, cert, key })
+                }
+            };
             let allow_labels =
                 label_list(h.get("allowLabels"), &format!("http {name} allowLabels"))?;
             if http
@@ -395,6 +580,8 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                     HttpGrantSpec {
                         name,
                         origin,
+                        timeout_ms,
+                        tls,
                         allow_labels,
                     },
                 )
@@ -545,23 +732,33 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                 .to_string();
             let mode = l.get("mode").and_then(JsonVal::as_str).unwrap_or("http");
             let to = match mode {
-                "http" => l
+                "http" if l.get("path").is_none() && l.get("allowedOrigins").is_none() => l
                     .get("to")
                     .and_then(JsonVal::as_str)
                     .ok_or("listen missing to")?
                     .to_string(),
-                "mcp" if l.get("to").is_none() => String::new(),
+                "mcp"
+                    if l.get("to").is_none()
+                        && l.get("parse").is_none()
+                        && l.get("cors").is_none() =>
+                {
+                    String::new()
+                }
                 "admin"
                     if l.get("to").is_none()
                         && l.get("parse").is_none()
                         && l.get("path").is_none()
                         && l.get("allowedOrigins").is_none()
+                        && l.get("cors").is_none()
                         && l.get("rateLimit").is_none() =>
                 {
                     String::new()
                 }
                 _ => return Err("invalid listen mode or listener field".to_string()),
             };
+            if let Some(cors_val) = l.get("cors") {
+                validate_cors_spec(cors_val, &name)?;
+            }
             if let Some(rl_val) = l.get("rateLimit") {
                 let JsonVal::Obj(entries) = rl_val else {
                     return Err(format!("listen {name}: rateLimit must be an object"));
@@ -655,4 +852,45 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         http,
         listen,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_exact_origin_spec, parse_json, validate_cors_spec};
+
+    #[test]
+    fn validates_exact_origins_and_cors_spec() {
+        assert!(is_exact_origin_spec("https://app.example.com"));
+        assert!(is_exact_origin_spec("http://localhost:3000"));
+        assert!(is_exact_origin_spec("http://[::1]:8080"));
+        for bad in [
+            "*",
+            "http://*",
+            "https://*.example.com",
+            "https://app.example.com/",
+            "https://app.example.com?x=1",
+            "https://u@app.example.com",
+            "http://localhost:0",
+        ] {
+            assert!(!is_exact_origin_spec(bad), "expected {bad} to be rejected");
+        }
+
+        let ok = parse_json(
+            r#"{"allowedOrigins":["https://app.example.com"],"allowedMethods":["GET","POST"],"allowedHeaders":[],"maxAgeSeconds":600}"#,
+        )
+        .unwrap();
+        assert!(validate_cors_spec(&ok, "api").is_ok());
+
+        for bad_cors in [
+            r#"{}"#,
+            r#"{"allowedOrigins":[]}"#,
+            r#"{"allowedOrigins":["https://a.com"],"extra":1}"#,
+            r#"{"allowedOrigins":["https://a.com"],"allowedMethods":["TRACE"]}"#,
+            r#"{"allowedOrigins":["https://a.com"],"allowedHeaders":["bad hdr"]}"#,
+            r#"{"allowedOrigins":["https://a.com"],"maxAgeSeconds":86401}"#,
+        ] {
+            let v = parse_json(bad_cors).unwrap();
+            assert!(validate_cors_spec(&v, "api").is_err(), "{bad_cors}");
+        }
+    }
 }

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 
+use super::listen::tls::LoadedOutboundTls;
+
 pub struct HttpOrigin {
     pub name: String,
     pub https: bool,
@@ -14,6 +16,8 @@ pub struct HttpOrigin {
     pub port: u16,
     pub host_header: String,
     pub allow_private: bool,
+    pub timeout: Option<Duration>,
+    pub(crate) tls: Option<LoadedOutboundTls>,
     pub secret_headers: Vec<(String, String)>,
     pub secret_envs: Vec<String>,
     #[allow(dead_code)]
@@ -135,8 +139,8 @@ pub fn parse_origin_url(
         }
         (rest.to_string(), rest.to_string(), default_port)
     };
-    if https && ServerName::try_from(bare_host.clone()).is_err() {
-        return Err(format!("invalid TLS host name in origin {origin}"));
+    if bare_host.contains('*') || ServerName::try_from(bare_host.clone()).is_err() {
+        return Err(format!("invalid host name in origin {origin}"));
     }
     let host_header = if port == default_port {
         bracketed_host
@@ -230,7 +234,7 @@ pub fn check_resolved_ips(addrs: &[SocketAddr], allow_private: bool) -> Option<&
     Some(addrs)
 }
 
-pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn load_default_roots() -> Result<rustls::RootCertStore, String> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
     for cert in loaded.certs {
@@ -241,6 +245,11 @@ pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     {
         return Err(format!("TLS root certificates: {err}"));
     }
+    Ok(roots)
+}
+
+pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let roots = load_default_roots()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

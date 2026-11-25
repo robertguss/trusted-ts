@@ -4,14 +4,18 @@ use std::collections::HashSet;
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::http::{
     HttpOrigin, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
 };
 use super::json::{Json, Kind};
 use super::listen::auth::parse_listen_auth;
+use super::listen::cors::parse_listen_cors;
 use super::listen::rate_limit::RateLimitSpec;
-use super::listen::tls::{LoadedTls, TlsSpec, load_server_config};
+use super::listen::tls::{
+    LoadedOutboundTls, LoadedTls, OutboundTlsSpec, TlsSpec, load_client_config, load_server_config,
+};
 use super::manifest::{
     ListenParse, ListenTarget, Listener, Process, label_tags, list, object, text, texts, unique,
     whole,
@@ -25,7 +29,63 @@ enum ListenMode {
     Admin,
 }
 
-pub(crate) fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>, String> {
+fn parse_http_tls(
+    val: Option<&Json>,
+    https: bool,
+    base: &Path,
+    name: &str,
+) -> Result<Option<LoadedOutboundTls>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    if !https {
+        return Err(format!(
+            "http {name}: tls is only allowed on https:// origins"
+        ));
+    }
+    let tls_obj = object(
+        val,
+        &format!("http {name} tls"),
+        &[],
+        &["ca", "cert", "key"],
+    )?;
+    let opt_path = |key: &str| -> Result<Option<PathBuf>, String> {
+        let Some(v) = tls_obj.get(key) else {
+            return Ok(None);
+        };
+        let raw = text(v, &format!("http {name} tls.{key}"))?;
+        if raw.is_empty() {
+            return Err(format!("http {name}: tls.{key} must not be empty"));
+        }
+        Ok(Some(base.join(&raw)))
+    };
+    let ca = opt_path("ca")?;
+    let cert = opt_path("cert")?;
+    let key = opt_path("key")?;
+    let identity = match (cert, key) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => None,
+        _ => {
+            return Err(format!(
+                "http {name}: tls.cert and tls.key must be specified together"
+            ));
+        }
+    };
+    if ca.is_none() && identity.is_none() {
+        return Err(format!(
+            "http {name}: tls must specify ca and/or cert and key"
+        ));
+    }
+    let spec = OutboundTlsSpec { ca, identity };
+    let config = load_client_config(&spec, name)?;
+    Ok(Some(LoadedOutboundTls { spec, config }))
+}
+
+pub(crate) fn parse_http_origins(
+    json: Option<&Json>,
+    base: &Path,
+    guarded: &mut Vec<PathBuf>,
+) -> Result<Vec<HttpOrigin>, String> {
     let Some(json) = json else {
         return Ok(Vec::new());
     };
@@ -35,7 +95,7 @@ pub(crate) fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>,
             item,
             "an http entry",
             &["name", "origin"],
-            &["headers", "allowPrivate", "allowLabels"],
+            &["headers", "allowPrivate", "timeoutMs", "tls", "allowLabels"],
         )?;
         let name = text(
             item.get("name").ok_or("missing name")?,
@@ -49,6 +109,35 @@ pub(crate) fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>,
         let origin_raw = text(item.get("origin").ok_or("missing origin")?, "origin")?;
         let (https, host, port, host_header) = parse_origin_url(&origin_raw, allow_private)
             .map_err(|reason| format!("http {name}: {reason}"))?;
+
+        let timeout = match item.get("timeoutMs") {
+            None => None,
+            Some(t_val) => {
+                let ms = t_val
+                    .whole()
+                    .filter(|&n| (100..=300_000).contains(&n))
+                    .ok_or_else(|| {
+                        format!("http {name}: timeoutMs must be a whole number from 100 to 300000")
+                    })?;
+                Some(Duration::from_millis(ms))
+            }
+        };
+
+        let tls = parse_http_tls(item.get("tls"), https, base, &name)?;
+        if let Some(ref loaded) = tls {
+            let mut tls_paths: Vec<&PathBuf> = Vec::new();
+            if let Some(ref ca) = loaded.spec.ca {
+                tls_paths.push(ca);
+            }
+            if let Some((ref cert, ref key)) = loaded.spec.identity {
+                tls_paths.push(cert);
+                tls_paths.push(key);
+            }
+            for p in tls_paths {
+                links(p, guarded);
+                guarded.push(settled(p));
+            }
+        }
 
         let mut secret_headers = Vec::new();
         let mut secret_envs = Vec::new();
@@ -108,6 +197,8 @@ pub(crate) fn parse_http_origins(json: Option<&Json>) -> Result<Vec<HttpOrigin>,
             port,
             host_header,
             allow_private,
+            timeout,
+            tls,
             secret_headers,
             secret_envs,
             allow_labels,
@@ -226,6 +317,7 @@ pub(crate) fn parse_listen_entries(
                 "allowedOrigins",
                 "auth",
                 "tls",
+                "cors",
                 "rateLimit",
             ],
         )?;
@@ -275,9 +367,12 @@ pub(crate) fn parse_listen_entries(
                 ListenTarget::Http { to, parse }
             }
             ListenMode::Mcp => {
-                if found.get("to").is_some() || found.get("parse").is_some() {
+                if found.get("to").is_some()
+                    || found.get("parse").is_some()
+                    || found.get("cors").is_some()
+                {
                     return Err(format!(
-                        "listen {name}: to and parse are refused in \"mcp\" mode"
+                        "listen {name}: to, parse and cors are refused in \"mcp\" mode"
                     ));
                 }
                 let path = match found.get("path") {
@@ -295,6 +390,11 @@ pub(crate) fn parse_listen_entries(
                 let mut allowed_origins = Vec::new();
                 if let Some(origins_val) = found.get("allowedOrigins") {
                     for orig in texts(origins_val, &format!("listen {name} allowedOrigins"))? {
+                        if orig.contains('*') {
+                            return Err(format!(
+                                "listen {name} allowedOrigins: wildcard origin {orig:?} is not allowed"
+                            ));
+                        }
                         parse_origin_url(&orig, true)
                             .map_err(|reason| format!("listen {name} allowedOrigins: {reason}"))?;
                         allowed_origins.push(orig);
@@ -310,16 +410,18 @@ pub(crate) fn parse_listen_entries(
                     || found.get("parse").is_some()
                     || found.get("path").is_some()
                     || found.get("allowedOrigins").is_some()
+                    || found.get("cors").is_some()
                     || found.get("rateLimit").is_some()
                 {
                     return Err(format!(
-                        "listen {name}: to, parse, path, allowedOrigins and rateLimit are refused in \"admin\" mode"
+                        "listen {name}: to, parse, path, allowedOrigins, cors and rateLimit are refused in \"admin\" mode"
                     ));
                 }
                 ListenTarget::Admin
             }
         };
         let auth = parse_listen_auth(found.get("auth"), &name)?;
+        let cors = parse_listen_cors(found.get("cors"), &name)?;
         let rate_limit = parse_listen_rate_limit(found.get("rateLimit"), &name)?;
         let tls = parse_listen_tls(found.get("tls"), base, &name)?;
         if let Some(ref loaded) = tls {
@@ -337,6 +439,7 @@ pub(crate) fn parse_listen_entries(
             target,
             auth,
             tls,
+            cors,
             rate_limit,
         });
     }
