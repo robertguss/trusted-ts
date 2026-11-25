@@ -1,6 +1,6 @@
 //! Zero-opcode lowering of inline pure array higher-order methods (`contract/contract.md` §2.3, §3.3).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use oxc_ast::ast::{Argument, ArrowFunctionExpression, BindingPattern, Expression, Statement};
 use oxc_span::{GetSpan, Span};
@@ -16,6 +16,7 @@ pub(super) enum HofKind {
     ForEach,
     FlatMap,
     Reduce,
+    ReduceRight,
     Find,
     FindIndex,
     FindLast,
@@ -32,6 +33,7 @@ impl HofKind {
             "forEach" => Self::ForEach,
             "flatMap" => Self::FlatMap,
             "reduce" => Self::Reduce,
+            "reduceRight" => Self::ReduceRight,
             "find" => Self::Find,
             "findIndex" => Self::FindIndex,
             "findLast" => Self::FindLast,
@@ -49,6 +51,7 @@ impl HofKind {
             Self::ForEach => "forEach",
             Self::FlatMap => "flatMap",
             Self::Reduce => "reduce",
+            Self::ReduceRight => "reduceRight",
             Self::Find => "find",
             Self::FindIndex => "findIndex",
             Self::FindLast => "findLast",
@@ -59,14 +62,22 @@ impl HofKind {
     }
 
     fn is_reverse(self) -> bool {
-        matches!(self, Self::FindLast | Self::FindLastIndex)
+        matches!(
+            self,
+            Self::ReduceRight | Self::FindLast | Self::FindLastIndex
+        )
+    }
+
+    fn is_reduce(self) -> bool {
+        matches!(self, Self::Reduce | Self::ReduceRight)
     }
 }
 
 impl<'a> Emitter<'a, '_, '_> {
-    fn validate_hof_arrow(
+    pub(super) fn validate_inline_arrow(
         &self,
-        kind: HofKind,
+        label: &str,
+        max_params: usize,
         arrow: &'a ArrowFunctionExpression<'a>,
     ) -> Allowed<Vec<&'a str>> {
         if arrow.r#async {
@@ -81,14 +92,10 @@ impl<'a> Emitter<'a, '_, '_> {
         if let Some(rest) = &arrow.params.rest {
             return refuse(rest.span, "a rest parameter is not allowed");
         }
-        let max_params = if kind == HofKind::Reduce { 3 } else { 2 };
         if arrow.params.items.len() > max_params {
             return refuse(
                 arrow.params.span,
-                format!(
-                    "{} callback takes at most {max_params} parameters",
-                    kind.as_str()
-                ),
+                format!("{label} callback takes at most {max_params} parameters"),
             );
         }
         let mut param_names = Vec::with_capacity(arrow.params.items.len());
@@ -131,129 +138,26 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(param_names)
     }
 
-    pub(super) fn emit_array_hof(
-        &mut self,
-        call_span: Span,
-        kind: HofKind,
-        arguments: &'a [Argument<'a>],
-    ) -> Allowed<()> {
-        for arg in arguments {
-            if arg.as_expression().is_none() {
-                return refuse_kind(arg);
-            }
-        }
-        let expected_argc = if kind == HofKind::Reduce { 2 } else { 1 };
-        if arguments.len() != expected_argc {
-            return refuse(
-                call_span,
-                format!(
-                    "{} requires exactly {expected_argc} argument(s)",
-                    kind.as_str()
-                ),
-            );
-        }
-        let Some(Expression::ArrowFunctionExpression(arrow)) = arguments[0].as_expression() else {
-            return refuse(
-                arguments[0].span(),
-                format!(
-                    "{} requires an inline arrow function callback",
-                    kind.as_str()
-                ),
-            );
-        };
-        let param_names = self.validate_hof_arrow(kind, arrow)?;
-
-        let saved_slots = self.slots;
-        self.emit(Op::Receiver);
-        let arr_slot = self.scratch_slot();
-        self.emit(Op::Store(arr_slot));
-
-        let res_slot = self.scratch_slot();
-        if kind == HofKind::Reduce {
-            let Some(init_expr) = arguments[1].as_expression() else {
-                return refuse_kind(&arguments[1]);
-            };
-            self.expression(init_expr)?;
-            self.emit(Op::Store(res_slot));
-        }
-
-        // Verify `arr_slot` holds a genuine `Tag::Arr` (ending with `End::Error` on strings,
-        // plain objects, Maps, numbers, booleans, null, or undefined) in O(1) without mutating it.
+    pub(super) fn emit_check_array_receiver(&mut self, arr_slot: u32) {
+        self.emit(Op::Undefined);
         self.emit(Op::Load(arr_slot));
-        self.emit(Op::Builtin(Builtin::Typeof, 0));
-        self.emit_text_units("object".encode_utf16().collect());
-        self.emit(Op::Ne);
-        let is_obj_tag = self.jump(Op::JumpIfNot);
+        self.emit(Op::Builtin(Builtin::ArrIsArray, 1));
+        self.emit(Op::Not);
+        let is_arr = self.jump(Op::JumpIfNot);
         self.emit(Op::Null);
         self.emit(Op::Length);
         self.emit(Op::Pop);
-        self.land(is_obj_tag);
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Undefined);
-        self.emit_number(f64::NEG_INFINITY);
-        self.emit(Op::Builtin(Builtin::LastIndexOf, 2));
-        self.emit(Op::Pop);
+        self.land(is_arr);
+    }
 
-        match kind {
-            HofKind::Map | HofKind::Filter | HofKind::FlatMap => {
-                self.emit(Op::Array(0));
-                self.emit(Op::Store(res_slot));
-            }
-            HofKind::Reduce => {}
-            HofKind::ForEach | HofKind::Find | HofKind::FindLast => {
-                self.emit(Op::Undefined);
-                self.emit(Op::Store(res_slot));
-            }
-            HofKind::FindIndex | HofKind::FindLastIndex => {
-                self.emit_number(-1.0);
-                self.emit(Op::Store(res_slot));
-            }
-            HofKind::Some => {
-                self.emit(Op::False);
-                self.emit(Op::Store(res_slot));
-            }
-            HofKind::Every => {
-                self.emit(Op::True);
-                self.emit(Op::Store(res_slot));
-            }
-        }
-
-        let len_slot = self.scratch_slot();
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Length);
-        self.emit(Op::Store(len_slot));
-
-        let idx_slot = self.scratch_slot();
-        if kind.is_reverse() {
-            self.emit(Op::Load(len_slot));
-            self.emit_number(1.0);
-            self.emit(Op::Sub);
-        } else {
-            self.emit_number(0.0);
-        }
-        self.emit(Op::Store(idx_slot));
-
-        let elem_slot = self.scratch_slot();
-        let cb_res_slot = self.scratch_slot();
-
-        let head_pc = self.code.len() as u32;
-        let live_slots = self.slots;
-        self.emit(Op::Load(idx_slot));
-        if kind.is_reverse() {
-            self.emit_number(0.0);
-            self.emit(Op::Ge);
-        } else {
-            self.emit(Op::Load(len_slot));
-            self.emit(Op::Lt);
-        }
-        let exit_jump = self.jump(Op::JumpIfNot);
-        let body_pc = self.code.len() as u32;
-
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Load(idx_slot));
-        self.emit(Op::Index);
-        self.emit(Op::Store(elem_slot));
-
+    pub(super) fn emit_inline_arrow_to_slot(
+        &mut self,
+        arrow: &'a ArrowFunctionExpression<'a>,
+        param_names: &[&'a str],
+        arg_sources: &[u32],
+        cb_res_slot: u32,
+        expr_direct: bool,
+    ) -> Allowed<()> {
         let cb_min_slot = self.slots;
         let body_stmts: &[Statement<'a>] = arrow
             .body
@@ -263,11 +167,6 @@ impl<'a> Emitter<'a, '_, '_> {
             declared: HashMap::new(),
             later: declared_in(body_stmts),
         });
-        let arg_sources: [u32; 3] = if kind == HofKind::Reduce {
-            [res_slot, elem_slot, idx_slot]
-        } else {
-            [elem_slot, idx_slot, idx_slot]
-        };
         for (idx, &pname) in param_names.iter().enumerate() {
             let p_slot = self.declare(pname, false);
             self.emit(Op::Load(arg_sources[idx]));
@@ -284,8 +183,6 @@ impl<'a> Emitter<'a, '_, '_> {
             return_jumps: Vec::new(),
         });
 
-        let uses_cb_slot = matches!(kind, HofKind::Map | HofKind::FlatMap | HofKind::ForEach);
-        let expr_direct = !uses_cb_slot && arrow.body.as_expression().is_some();
         let body_res = if let Some(expr) = arrow.body.as_expression() {
             self.expression(expr).map(|()| {
                 if !expr_direct {
@@ -323,6 +220,139 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.land(rj);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn emit_array_hof(
+        &mut self,
+        call_span: Span,
+        kind: HofKind,
+        arguments: &'a [Argument<'a>],
+    ) -> Allowed<()> {
+        for arg in arguments {
+            if arg.as_expression().is_none() {
+                return refuse_kind(arg);
+            }
+        }
+        let expected_argc = if kind.is_reduce() { 2 } else { 1 };
+        if arguments.len() != expected_argc {
+            return refuse(
+                call_span,
+                format!(
+                    "{} requires exactly {expected_argc} argument(s)",
+                    kind.as_str()
+                ),
+            );
+        }
+        let Some(Expression::ArrowFunctionExpression(arrow)) = arguments[0].as_expression() else {
+            return refuse(
+                arguments[0].span(),
+                format!(
+                    "{} requires an inline arrow function callback",
+                    kind.as_str()
+                ),
+            );
+        };
+        let max_params = if kind.is_reduce() { 3 } else { 2 };
+        let param_names = self.validate_inline_arrow(kind.as_str(), max_params, arrow)?;
+
+        let saved_slots = self.slots;
+        self.emit(Op::Receiver);
+        let arr_slot = self.scratch_slot();
+        self.emit(Op::Store(arr_slot));
+
+        let res_slot = self.scratch_slot();
+        if kind.is_reduce() {
+            let Some(init_expr) = arguments[1].as_expression() else {
+                return refuse_kind(&arguments[1]);
+            };
+            self.expression(init_expr)?;
+            self.emit(Op::Store(res_slot));
+        }
+
+        self.emit_check_array_receiver(arr_slot);
+
+        match kind {
+            HofKind::Map | HofKind::Filter | HofKind::FlatMap => {
+                self.emit(Op::Array(0));
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::Reduce | HofKind::ReduceRight => {}
+            HofKind::ForEach | HofKind::Find | HofKind::FindLast => {
+                self.emit(Op::Undefined);
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::FindIndex | HofKind::FindLastIndex => {
+                self.emit_number(-1.0);
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::Some => {
+                self.emit(Op::False);
+                self.emit(Op::Store(res_slot));
+            }
+            HofKind::Every => {
+                self.emit(Op::True);
+                self.emit(Op::Store(res_slot));
+            }
+        }
+
+        let len_slot = self.scratch_slot();
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Length);
+        self.emit(Op::Store(len_slot));
+
+        let step_slot = self.scratch_slot();
+        self.emit_number(0.0);
+        self.emit(Op::Store(step_slot));
+
+        let idx_slot = if kind.is_reverse() {
+            let s = self.scratch_slot();
+            self.emit_number(0.0);
+            self.emit(Op::Store(s));
+            s
+        } else {
+            step_slot
+        };
+
+        let elem_slot = self.scratch_slot();
+        let cb_res_slot = self.scratch_slot();
+
+        let head_pc = self.code.len() as u32;
+        let live_slots = self.slots;
+        self.emit(Op::Load(step_slot));
+        self.emit(Op::Load(len_slot));
+        self.emit(Op::Lt);
+        let exit_jump = self.jump(Op::JumpIfNot);
+        let body_pc = self.code.len() as u32;
+
+        if kind.is_reverse() {
+            self.emit(Op::Load(len_slot));
+            self.emit_number(1.0);
+            self.emit(Op::Sub);
+            self.emit(Op::Load(step_slot));
+            self.emit(Op::Sub);
+            self.emit(Op::Store(idx_slot));
+        }
+
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Load(idx_slot));
+        self.emit(Op::Index);
+        self.emit(Op::Store(elem_slot));
+
+        let arg_sources: [u32; 3] = if kind.is_reduce() {
+            [res_slot, elem_slot, idx_slot]
+        } else {
+            [elem_slot, idx_slot, idx_slot]
+        };
+        let uses_cb_slot = matches!(kind, HofKind::Map | HofKind::FlatMap | HofKind::ForEach);
+        let expr_direct = !uses_cb_slot && arrow.body.as_expression().is_some();
+        self.emit_inline_arrow_to_slot(
+            arrow,
+            &param_names,
+            &arg_sources,
+            cb_res_slot,
+            expr_direct,
+        )?;
 
         let mut short_jump: Option<usize> = None;
         if !expr_direct && !uses_cb_slot {
@@ -361,7 +391,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit(Op::Pop);
                 self.land(skip);
             }
-            HofKind::Reduce => {
+            HofKind::Reduce | HofKind::ReduceRight => {
                 self.emit(Op::Store(res_slot));
             }
             HofKind::Find | HofKind::FindLast => {
@@ -395,14 +425,10 @@ impl<'a> Emitter<'a, '_, '_> {
             }
         }
 
-        self.emit(Op::Load(idx_slot));
+        self.emit(Op::Load(step_slot));
         self.emit_number(1.0);
-        if kind.is_reverse() {
-            self.emit(Op::Sub);
-        } else {
-            self.emit(Op::Add);
-        }
-        self.emit(Op::Store(idx_slot));
+        self.emit(Op::Add);
+        self.emit(Op::Store(step_slot));
         self.emit(Op::Jump(head_pc));
 
         self.land(exit_jump);
@@ -420,7 +446,6 @@ impl<'a> Emitter<'a, '_, '_> {
         );
         self.emit(Op::Load(res_slot));
         self.slots = saved_slots;
-        let _ = HashSet::<()>::new();
         Ok(())
     }
 }

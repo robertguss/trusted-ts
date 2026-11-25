@@ -143,7 +143,7 @@ usage: tts <command> [flags] [args]
 Commands:
   tts run [--flag=value]... <file.ts>...       Run strict TypeScript actors over JSON lines
   tts check [--json] <file.ts>...              Type-check and validate strict TypeScript files
-  tts test [flags] <file.ts | dir>...          Run native unit tests in isolated VM regions
+  tts test [--jobs=<n>] [flags] <file.ts | dir>...  Run native unit tests in isolated VM regions
   tts sim [flags] <file.ts | manifest.json>    Run deterministic simulation and fault schedules
   tts prove [--jobs=<n>] [--sarif=<file>] [flags] <file.ts | manifest.json>  Verify invariants and taint flows in Z3
   tts --help | -h                              Print this subcommand help summary

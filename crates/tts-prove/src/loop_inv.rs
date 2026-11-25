@@ -558,7 +558,14 @@ fn detect_auto_counter(
         | Op::Set(_)
         | Op::SetIndex
         | Op::Push
-        | Op::Builtin(Builtin::Pop, _) => true,
+        | Op::Builtin(
+            Builtin::Pop
+            | Builtin::ArrReverse
+            | Builtin::ArrShift
+            | Builtin::ArrUnshift
+            | Builtin::ArrSort,
+            _,
+        ) => true,
         _ => false,
     }) {
         return None;
@@ -861,6 +868,125 @@ pub(super) fn try_induct_loop(
     else {
         return InductOutcome::NotInducted(Box::new(entry));
     };
+
+    if let LoopKindMeta::Sort {
+        arr_slot,
+        src_slot,
+        left_val_slot,
+        right_val_slot,
+        cmp_start_pc,
+        cmp_end_pc,
+        in_place,
+    } = lm.kind
+    {
+        let f_idx = entry.frames.len() - 1;
+        let SymVal::Arr(src_aid) = entry.frames[f_idx].slots[src_slot as usize] else {
+            return InductOutcome::NotInducted(Box::new(entry));
+        };
+        let (src_len, origin, exact_pair) = match &entry.heap.arrays[src_aid] {
+            SymArr::Exact(items)
+                if items.len() <= 4
+                    || (items.len() <= 8
+                        && items.iter().all(
+                            |v| matches!(v, SymVal::Num(s) if parse_const_finite(s).is_some()),
+                        )) =>
+            {
+                return InductOutcome::NotInducted(Box::new(entry));
+            }
+            SymArr::Exact(items) => {
+                let mut pick = |tag: &str| {
+                    let mut acc = items[0].clone();
+                    for it in &items[1..] {
+                        let SymVal::Bool(cond) = ctx.fresh_bool(tag, false).0 else {
+                            unreachable!()
+                        };
+                        acc = SymVal::Choice {
+                            cond,
+                            then_val: Box::new(it.clone()),
+                            else_val: Box::new(acc),
+                        };
+                    }
+                    acc
+                };
+                let pair = (pick("sort_el"), pick("sort_er"));
+                let orig = if matches!(items.first(), Some(SymVal::Str(_))) {
+                    ElemOrigin::FreshString
+                } else {
+                    ElemOrigin::FreshNumber
+                };
+                (items.len().to_string(), orig, Some(pair))
+            }
+            SymArr::Symbolic {
+                len_var,
+                origin,
+                pushed,
+                ..
+            } => {
+                let sl = if pushed.is_empty() {
+                    len_var.clone()
+                } else {
+                    format!("(+ {len_var} {})", pushed.len())
+                };
+                (sl, origin.clone(), None)
+            }
+        };
+        let mut cmp_st = entry.clone();
+        if push_conds(&mut cmp_st.conds, &[format!("(>= {src_len} 2)")]) {
+            let (left_el, right_el) = exact_pair.unwrap_or_else(|| {
+                let (li, ri) = (ctx.fresh("sort_l"), ctx.fresh("sort_r"));
+                (
+                    ctx.symbolic_array_elem(src_aid, &origin, &li, &mut cmp_st.heap),
+                    ctx.symbolic_array_elem(src_aid, &origin, &ri, &mut cmp_st.heap),
+                )
+            });
+            cmp_st.frames[f_idx].slots[left_val_slot as usize] = left_el;
+            cmp_st.frames[f_idx].slots[right_val_slot as usize] = right_el;
+            cmp_st.frames[f_idx].stack.clear();
+            cmp_st.frames[f_idx].pc = cmp_start_pc;
+            let cmp_out = run_states(
+                ctx,
+                vec![cmp_st],
+                RunMode::LoopBody {
+                    target_depth: entry.frames.len(),
+                    fn_id: lm.fn_id,
+                    head_pc: u32::MAX,
+                    exit_pc: cmp_end_pc,
+                    dry_limit: None,
+                },
+                unwind,
+            );
+            faults.extend(cmp_out.faults);
+            unwinds.extend(cmp_out.unwinds);
+            returns.extend(cmp_out.returns);
+            worklist.extend(cmp_out.caller_returns);
+        }
+        let mut post = entry;
+        let lv = ctx.fresh("sort_len");
+        ctx.decl_const(&lv, "Int", false);
+        ctx.assert_global(&format!("(= {lv} {src_len})"));
+        let sorted = SymArr::Symbolic {
+            len_var: lv,
+            origin,
+            writes: Vec::new(),
+            pushed: Vec::new(),
+        };
+        let sorted_aid = post.heap.alloc_arr(sorted.clone());
+        post.frames[f_idx].slots[src_slot as usize] = SymVal::Arr(sorted_aid);
+        if in_place && let SymVal::Arr(orig_aid) = post.frames[f_idx].slots[arr_slot as usize] {
+            post.heap.arrays[orig_aid] = sorted;
+        }
+        post.frames[f_idx].stack.clear();
+        post.frames[f_idx].pc = lm.exit_pc;
+        post.inducted_pcs.insert((lm.fn_id, lm.head_pc));
+        record_cert(
+            ctx,
+            &lm.location,
+            "automatic (merge sort)",
+            "sorted.length == items.length",
+        );
+        worklist.push(post);
+        return InductOutcome::Handled;
+    }
 
     let mod_set = discover_mod_set(ctx, &entry, &lm);
     let auto_bound = if lm.inv_fn.is_none() {

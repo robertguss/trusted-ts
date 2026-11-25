@@ -73,4 +73,8 @@ impl Names {
     pub fn index(&self, id: u32) -> Option<u32> {
         self.list[id as usize].1
     }
+
+    pub fn count(&self) -> u32 {
+        self.list.len() as u32
+    }
 }

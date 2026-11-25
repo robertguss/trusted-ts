@@ -9,6 +9,7 @@ mod emit;
 mod emit_expr;
 mod emit_hof;
 mod emit_ops;
+mod emit_sort;
 mod emit_try;
 pub mod loop_meta;
 pub mod message;

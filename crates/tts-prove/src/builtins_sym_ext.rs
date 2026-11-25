@@ -241,6 +241,18 @@ pub(super) fn step_global_or_ns_builtin(
                         q.unsupported(ctx.program, st1);
                         continue;
                     };
+                    if let (Some(af), Some(bf)) = (parse_const_num(&a), parse_const_num(&b)) {
+                        let c = if builtin == Builtin::MathMin {
+                            af.min(bf)
+                        } else {
+                            af.max(bf)
+                        };
+                        st1.frames[f_idx]
+                            .stack
+                            .push(SymVal::Num(smt_real_literal(c)));
+                        q.worklist.push(st1);
+                        continue;
+                    }
                     let raw = if builtin == Builtin::MathMin {
                         format!("(num-min {a} {b})")
                     } else {

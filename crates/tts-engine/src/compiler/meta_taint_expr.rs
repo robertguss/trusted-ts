@@ -174,6 +174,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                         | "forEach"
                         | "flatMap"
                         | "reduce"
+                        | "reduceRight"
                         | "find"
                         | "findIndex"
                         | "findLast"
@@ -185,26 +186,50 @@ impl<'a> TaintAnalyzer<'a, '_> {
                         .eval_hof_call(mod_idx, method, recv_tv, call, &arg_svs, env, call_stack);
                     return ValSummary::from_taint(hof_tv);
                 }
-                if let Expression::Identifier(obj_id) = &mem.object
-                    && matches!(method, "push" | "set")
+                if matches!(method, "toSorted" | "sort")
+                    && let Some(Expression::ArrowFunctionExpression(arrow)) =
+                        call.arguments.first().and_then(|a| a.as_expression())
                 {
-                    let val_tv = arg_svs
-                        .get(if method == "set" { 1 } else { 0 })
-                        .map(|s| s.taint.clone())
-                        .unwrap_or_default();
-                    let entry = env.entry(obj_id.name.to_string()).or_default();
-                    match &mut entry.taint.elem {
-                        Some(el) => el.join(&val_tv),
-                        None => entry.taint.elem = Some(Box::new(val_tv.clone())),
+                    let elem_sv = ValSummary::from_taint(recv_tv.get_elem());
+                    let _ = self.eval_arrow(
+                        mod_idx,
+                        arrow,
+                        &[elem_sv.clone(), elem_sv],
+                        env,
+                        call_stack,
+                    );
+                }
+                if let Expression::Identifier(obj_id) = &mem.object {
+                    if matches!(method, "push" | "set") {
+                        let val_tv = arg_svs
+                            .get(if method == "set" { 1 } else { 0 })
+                            .map(|s| s.taint.clone())
+                            .unwrap_or_default();
+                        let entry = env.entry(obj_id.name.to_string()).or_default();
+                        match &mut entry.taint.elem {
+                            Some(el) => el.join(&val_tv),
+                            None => entry.taint.elem = Some(Box::new(val_tv.clone())),
+                        }
+                        recv_tv.join(&entry.taint);
+                    } else if matches!(method, "reverse" | "sort" | "shift" | "unshift") {
+                        let entry = env.entry(obj_id.name.to_string()).or_default();
+                        let mut elem = entry.taint.get_elem();
+                        if method == "unshift"
+                            && let Some(a0) = arg_svs.first()
+                        {
+                            elem.join(&a0.taint);
+                        }
+                        entry.taint.fields.clear();
+                        entry.taint.elem = Some(Box::new(elem));
+                        recv_tv.join(&entry.taint);
                     }
-                    recv_tv.join(&entry.taint);
                 }
                 let out_tv = match method {
                     "has" | "delete" | "startsWith" | "endsWith" | "indexOf" | "lastIndexOf"
-                    | "includes" => TaintVal::default(),
-                    "pop" | "get" | "at" => recv_tv.get_elem(),
+                    | "includes" | "unshift" => TaintVal::default(),
+                    "pop" | "shift" | "get" | "at" => recv_tv.get_elem(),
                     "slice" => recv_tv,
-                    "toReversed" => {
+                    "toReversed" | "reverse" | "toSorted" | "sort" => {
                         let elem = recv_tv.get_elem();
                         let mut tv = TaintVal::from_labels(recv_tv.direct);
                         tv.elem = Some(Box::new(elem));
@@ -324,7 +349,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 );
                 TaintVal::default()
             }
-            "reduce" => {
+            "reduce" | "reduceRight" => {
                 let mut acc_sv = arg_svs.get(1).cloned().unwrap_or_default();
                 for _ in 0..2 {
                     let step = self.eval_arrow(
