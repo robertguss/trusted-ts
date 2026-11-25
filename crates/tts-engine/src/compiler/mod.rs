@@ -8,10 +8,12 @@ mod emit;
 mod emit_expr;
 mod emit_hof;
 mod emit_ops;
+mod emit_try;
 pub mod loop_meta;
 pub mod message;
 pub mod meta;
 mod meta_taint;
+mod meta_taint_expr;
 mod parse;
 
 use std::env;

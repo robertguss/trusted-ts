@@ -3,6 +3,8 @@ use std::rc::Rc;
 
 pub const LENGTH: u32 = 0;
 pub const SIZE: u32 = 1;
+pub const NAME: u32 = 2;
+pub const MESSAGE: u32 = 3;
 const MAX_INDEX: u32 = 4_294_967_294;
 
 pub fn as_index(n: f64) -> Option<u32> {
@@ -38,6 +40,8 @@ impl Default for Names {
         };
         names.intern_str("length");
         names.intern_str("size");
+        names.intern_str("name");
+        names.intern_str("message");
         names
     }
 }

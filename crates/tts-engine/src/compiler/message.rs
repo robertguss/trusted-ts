@@ -915,7 +915,8 @@ pub fn check_type_brands<'a>(
         | TSType::TSStringKeyword(_)
         | TSType::TSBooleanKeyword(_)
         | TSType::TSNullKeyword(_)
-        | TSType::TSUndefinedKeyword(_) => Ok(()),
+        | TSType::TSUndefinedKeyword(_)
+        | TSType::TSUnknownKeyword(_) => Ok(()),
         TSType::TSTypeReference(reference) => {
             if let Some(args) = &reference.type_arguments {
                 for param in &args.params {

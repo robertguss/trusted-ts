@@ -249,6 +249,8 @@ impl<'a> Emitter<'a, '_, '_> {
 
         let saved_cps = self.cps.take();
         let saved_flows = std::mem::take(&mut self.flows);
+        let saved_finalizers = std::mem::take(&mut self.finalizers);
+        let saved_fn_ret_slot = self.fn_ret_slot.take();
         let saved_cb = self.callback.replace(CallbackCtx {
             min_mutable_slot: cb_min_slot,
             res_slot: cb_res_slot,
@@ -280,6 +282,8 @@ impl<'a> Emitter<'a, '_, '_> {
 
         let finished_cb = self.callback.take();
         self.callback = saved_cb;
+        self.fn_ret_slot = saved_fn_ret_slot;
+        self.finalizers = saved_finalizers;
         self.flows = saved_flows;
         self.cps = saved_cps;
         self.scopes.pop();

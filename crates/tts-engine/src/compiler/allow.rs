@@ -508,7 +508,8 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
         | TSType::TSStringKeyword(_)
         | TSType::TSBooleanKeyword(_)
         | TSType::TSNullKeyword(_)
-        | TSType::TSUndefinedKeyword(_) => Ok(()),
+        | TSType::TSUndefinedKeyword(_)
+        | TSType::TSUnknownKeyword(_) => Ok(()),
         TSType::TSLiteralType(literal) => match &literal.literal {
             TSLiteral::BooleanLiteral(_) | TSLiteral::StringLiteral(_) => Ok(()),
             TSLiteral::NumericLiteral(value) => number(value).map(drop),
