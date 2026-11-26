@@ -218,16 +218,10 @@ impl Machine {
                     len - (-t as usize)
                 };
                 *fuel -= (len as i64).max(1);
-                let out = self.region.new_array(&mut self.meter, len)?;
-                for i in 0..len {
-                    let v = if i == k {
-                        args[1]
-                    } else {
-                        self.region.item(recv, i)
-                    };
-                    self.region.set_item(out, i, v);
-                }
-                Ok(out)
+                self.alloc_array_from(
+                    len,
+                    |reg, i| if i == k { args[1] } else { reg.item(recv, i) },
+                )
             }
             Builtin::ArrFill => {
                 if recv.tag() != Tag::Arr {

@@ -710,8 +710,15 @@ impl Host {
             },
         );
 
+        let tls = self
+            .http_tls
+            .get(&origin_idx)
+            .cloned()
+            .or_else(|| self.tls.clone());
+        let tls_gen = self.http_pool.generation();
         let spec = HttpSpec {
             origin_idx,
+            tls_gen,
             https: origin.https,
             host: origin.host.clone(),
             port: origin.port,
@@ -728,11 +735,6 @@ impl Host {
             deadline,
             max_body: self.manifest.line,
         };
-        let tls = self
-            .http_tls
-            .get(&origin_idx)
-            .cloned()
-            .or_else(|| self.tls.clone());
         let pool = Arc::clone(&self.http_pool);
         let done = Arc::clone(&self.http_done);
         let wake = Arc::clone(&self.http_tx);

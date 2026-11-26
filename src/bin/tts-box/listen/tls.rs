@@ -230,37 +230,34 @@ pub(crate) fn new_server_conn(cfg: &Arc<rustls::ServerConfig>) -> Option<rustls:
     rustls::ServerConnection::new(Arc::clone(cfg)).ok()
 }
 
+fn retry_eintr(mut op: impl FnMut() -> isize) -> io::Result<usize> {
+    loop {
+        let n = op();
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 pub(crate) struct FdIo<'a>(pub(crate) &'a OwnedFd);
 
 impl Read for FdIo<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            // SAFETY: `self.0` is a live `OwnedFd` and `buf` is a valid mutable slice of `buf.len()` bytes.
-            let n = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
+        // SAFETY: `self.0` is a live `OwnedFd` and `buf` is a valid mutable slice of `buf.len()` bytes.
+        retry_eintr(|| unsafe {
+            libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+        })
     }
 }
 
 impl Write for FdIo<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        loop {
-            // SAFETY: `self.0` is a live `OwnedFd` and `buf` is a valid shared slice of `buf.len()` bytes.
-            let n = unsafe { libc::write(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
+        // SAFETY: `self.0` is a live `OwnedFd` and `buf` is a valid shared slice of `buf.len()` bytes.
+        retry_eintr(|| unsafe { libc::write(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len()) })
     }
 
     fn flush(&mut self) -> io::Result<()> {

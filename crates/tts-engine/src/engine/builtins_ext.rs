@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use super::builtins::{check_str_capacity, is_ecma_ws};
+use super::builtins::{check_str_capacity, is_ecma_ws, push_u16_checked};
 use super::interp::Machine;
 use super::number::units_of;
 use tts_kernel::End;
@@ -84,38 +84,20 @@ fn append_substitution(
     let mut i = 0;
     while i < repl.len() {
         if repl[i] == u16::from(b'$') && i + 1 < repl.len() {
-            match repl[i + 1] {
-                c if c == u16::from(b'$') => {
-                    check_str_capacity(out.len() + 1, max_alloc)?;
-                    out.push(u16::from(b'$'));
-                    i += 2;
-                    continue;
-                }
-                c if c == u16::from(b'&') => {
-                    check_str_capacity(out.len() + matched.len(), max_alloc)?;
-                    out.extend_from_slice(matched);
-                    i += 2;
-                    continue;
-                }
-                c if c == u16::from(b'`') => {
-                    let prefix = &full[..pos];
-                    check_str_capacity(out.len() + prefix.len(), max_alloc)?;
-                    out.extend_from_slice(prefix);
-                    i += 2;
-                    continue;
-                }
-                c if c == u16::from(b'\'') => {
-                    let suffix = &full[pos + matched.len()..];
-                    check_str_capacity(out.len() + suffix.len(), max_alloc)?;
-                    out.extend_from_slice(suffix);
-                    i += 2;
-                    continue;
-                }
-                _ => {}
+            let sub: Option<&[u16]> = match repl[i + 1] {
+                c if c == u16::from(b'$') => Some(&repl[i..=i]),
+                c if c == u16::from(b'&') => Some(matched),
+                c if c == u16::from(b'`') => Some(&full[..pos]),
+                c if c == u16::from(b'\'') => Some(&full[pos + matched.len()..]),
+                _ => None,
+            };
+            if let Some(seg) = sub {
+                push_u16_checked(out, seg, max_alloc)?;
+                i += 2;
+                continue;
             }
         }
-        check_str_capacity(out.len() + 1, max_alloc)?;
-        out.push(repl[i]);
+        push_u16_checked(out, &repl[i..=i], max_alloc)?;
         i += 1;
     }
     Ok(())
@@ -147,9 +129,7 @@ fn quote_json_units(units: &[u16], out: &mut Vec<u16>, max_alloc: usize) -> Resu
             }
             Ok(ch) => {
                 let mut buf = [0u16; 2];
-                let enc = ch.encode_utf16(&mut buf);
-                check_str_capacity(out.len() + enc.len(), max_alloc)?;
-                out.extend_from_slice(enc);
+                push_u16_checked(out, ch.encode_utf16(&mut buf), max_alloc)?;
             }
             Err(lone) => {
                 hex_buf.clear();
@@ -158,9 +138,7 @@ fn quote_json_units(units: &[u16], out: &mut Vec<u16>, max_alloc: usize) -> Resu
             }
         }
     }
-    check_str_capacity(out.len() + 1, max_alloc)?;
-    out.push(u16::from(b'"'));
-    Ok(())
+    push_u16_checked(out, &[u16::from(b'"')], max_alloc)
 }
 
 impl Machine {
@@ -275,14 +253,12 @@ impl Machine {
             if search.is_empty() {
                 if !all {
                     append_substitution(repl, search, hay, 0, &mut acc, max_alloc)?;
-                    check_str_capacity(acc.len() + hay.len(), max_alloc)?;
-                    acc.extend_from_slice(hay);
+                    push_u16_checked(&mut acc, hay, max_alloc)?;
                 } else {
                     for i in 0..hay.len() {
                         *fuel -= 1 + (repl.len() as i64 / 16);
                         append_substitution(repl, search, hay, i, &mut acc, max_alloc)?;
-                        check_str_capacity(acc.len() + 1, max_alloc)?;
-                        acc.push(hay[i]);
+                        push_u16_checked(&mut acc, &hay[i..=i], max_alloc)?;
                     }
                     *fuel -= 1 + (repl.len() as i64 / 16);
                     append_substitution(repl, search, hay, hay.len(), &mut acc, max_alloc)?;
@@ -300,14 +276,10 @@ impl Machine {
                         append_substitution(repl, search, hay, p, &mut acc, max_alloc)?;
                         p += search.len();
                         if !all {
-                            check_str_capacity(acc.len() + (hay.len() - p), max_alloc)?;
-                            acc.extend_from_slice(&hay[p..]);
-                            p = hay.len();
                             break;
                         }
                     } else {
-                        check_str_capacity(acc.len() + 1, max_alloc)?;
-                        acc.push(hay[p]);
+                        push_u16_checked(&mut acc, &hay[p..=p], max_alloc)?;
                         p += 1;
                     }
                 }
@@ -315,8 +287,7 @@ impl Machine {
                     return Ok(recv);
                 }
                 if p < hay.len() {
-                    check_str_capacity(acc.len() + (hay.len() - p), max_alloc)?;
-                    acc.extend_from_slice(&hay[p..]);
+                    push_u16_checked(&mut acc, &hay[p..], max_alloc)?;
                 }
             }
             *fuel -= acc.len() as i64 / 8;
@@ -457,24 +428,19 @@ impl Machine {
             for i in 0..len {
                 *fuel -= 1;
                 if i > 0 && !sep.is_empty() {
-                    check_str_capacity(acc.len() + sep.len(), max_alloc)?;
-                    acc.extend_from_slice(sep);
+                    push_u16_checked(&mut acc, sep, max_alloc)?;
                 }
                 let el = self.region.item(recv, i);
                 match el.tag() {
                     Tag::Undefined | Tag::Null => {}
                     Tag::True => push_ascii_to_u16("true", &mut acc, max_alloc)?,
                     Tag::False => push_ascii_to_u16("false", &mut acc, max_alloc)?,
-                    Tag::Number => {
-                        let d = units_of(el.as_number().unwrap_or(0.0), &mut digits);
-                        check_str_capacity(acc.len() + d.len(), max_alloc)?;
-                        acc.extend_from_slice(d);
-                    }
-                    Tag::Str => {
-                        let u = self.region.units(el);
-                        check_str_capacity(acc.len() + u.len(), max_alloc)?;
-                        acc.extend_from_slice(u);
-                    }
+                    Tag::Number => push_u16_checked(
+                        &mut acc,
+                        units_of(el.as_number().unwrap_or(0.0), &mut digits),
+                        max_alloc,
+                    )?,
+                    Tag::Str => push_u16_checked(&mut acc, self.region.units(el), max_alloc)?,
                     Tag::Obj | Tag::Arr | Tag::Map => return Err(self.unsupported(program, 9)),
                 }
             }

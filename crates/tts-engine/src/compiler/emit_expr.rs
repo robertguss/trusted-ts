@@ -75,6 +75,47 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
+    fn emit_member_compound_or_logical(
+        &mut self,
+        op_kind: AssignOpKind,
+        addr_slots: &[u32],
+        prop_or_idx: Option<&str>,
+        write_op: Op,
+        rhs: &'a oxc_ast::ast::Expression<'a>,
+    ) -> Allowed<()> {
+        let emit_addr = |em: &mut Self| {
+            for &s in addr_slots {
+                em.emit(Op::Load(s));
+            }
+        };
+        let emit_read = |em: &mut Self| {
+            emit_addr(em);
+            match (prop_or_idx, write_op) {
+                (Some(prop), Op::Set(key)) => em.emit_static_prop_read(prop, key),
+                _ => em.emit(Op::Index),
+            }
+        };
+        match op_kind {
+            AssignOpKind::Compound(op) => {
+                emit_addr(self);
+                emit_read(self);
+                self.expression(rhs)?;
+                self.emit(op);
+                self.emit(write_op);
+            }
+            AssignOpKind::Logical(lkind) => {
+                emit_read(self);
+                let done = self.emit_logical_assign_guard(lkind);
+                emit_addr(self);
+                self.expression(rhs)?;
+                self.emit(write_op);
+                self.land(done);
+            }
+            AssignOpKind::Simple => unreachable!(),
+        }
+        Ok(())
+    }
+
     fn emit_static_prop_read(&mut self, prop: &str, key: u32) {
         match prop {
             "length" => self.emit(Op::Length),
@@ -150,22 +191,13 @@ impl<'a> Emitter<'a, '_, '_> {
                     let key = self.context.names.intern_str(prop);
                     let obj_slot = self.scratch_slot();
                     self.emit(Op::Store(obj_slot));
-                    if let AssignOpKind::Compound(op) = op_kind {
-                        self.emit(Op::Load(obj_slot));
-                        self.emit(Op::Load(obj_slot));
-                        self.emit_static_prop_read(prop, key);
-                        self.expression(&assignment.right)?;
-                        self.emit(op);
-                        self.emit(Op::Set(key));
-                    } else if let AssignOpKind::Logical(lkind) = op_kind {
-                        self.emit(Op::Load(obj_slot));
-                        self.emit_static_prop_read(prop, key);
-                        let done = self.emit_logical_assign_guard(lkind);
-                        self.emit(Op::Load(obj_slot));
-                        self.expression(&assignment.right)?;
-                        self.emit(Op::Set(key));
-                        self.land(done);
-                    }
+                    self.emit_member_compound_or_logical(
+                        op_kind,
+                        &[obj_slot],
+                        Some(prop),
+                        Op::Set(key),
+                        &assignment.right,
+                    )?;
                     self.slots = saved;
                 }
             },
@@ -185,26 +217,13 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.expression(&member.expression)?;
                     let idx_slot = self.scratch_slot();
                     self.emit(Op::Store(idx_slot));
-                    if let AssignOpKind::Compound(op) = op_kind {
-                        self.emit(Op::Load(arr_slot));
-                        self.emit(Op::Load(idx_slot));
-                        self.emit(Op::Load(arr_slot));
-                        self.emit(Op::Load(idx_slot));
-                        self.emit(Op::Index);
-                        self.expression(&assignment.right)?;
-                        self.emit(op);
-                        self.emit(Op::SetIndex);
-                    } else if let AssignOpKind::Logical(lkind) = op_kind {
-                        self.emit(Op::Load(arr_slot));
-                        self.emit(Op::Load(idx_slot));
-                        self.emit(Op::Index);
-                        let done = self.emit_logical_assign_guard(lkind);
-                        self.emit(Op::Load(arr_slot));
-                        self.emit(Op::Load(idx_slot));
-                        self.expression(&assignment.right)?;
-                        self.emit(Op::SetIndex);
-                        self.land(done);
-                    }
+                    self.emit_member_compound_or_logical(
+                        op_kind,
+                        &[arr_slot, idx_slot],
+                        None,
+                        Op::SetIndex,
+                        &assignment.right,
+                    )?;
                     self.slots = saved;
                 }
             },

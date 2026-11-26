@@ -265,10 +265,9 @@ impl InboundAuth {
                     return false;
                 };
                 let ok_cur = ct_eq(token.as_bytes(), secret.as_bytes());
-                let ok_prev = match prev_secret {
-                    Some(prev) => ct_eq(token.as_bytes(), prev.as_bytes()),
-                    None => false,
-                };
+                let ok_prev = prev_secret
+                    .as_ref()
+                    .is_some_and(|p| ct_eq(token.as_bytes(), p.as_bytes()));
                 black_box(ok_cur) | black_box(ok_prev)
             }
             InboundAuth::HmacSha256 {
@@ -287,15 +286,10 @@ impl InboundAuth {
                 }) else {
                     return false;
                 };
-                let expected_cur = hmac_sha256(secret.as_bytes(), raw_body);
-                let ok_cur = ct_eq(&provided, &expected_cur);
-                let ok_prev = match prev_secret {
-                    Some(prev) => {
-                        let expected_prev = hmac_sha256(prev.as_bytes(), raw_body);
-                        ct_eq(&provided, &expected_prev)
-                    }
-                    None => false,
-                };
+                let ok_cur = ct_eq(&provided, &hmac_sha256(secret.as_bytes(), raw_body));
+                let ok_prev = prev_secret
+                    .as_ref()
+                    .is_some_and(|p| ct_eq(&provided, &hmac_sha256(p.as_bytes(), raw_body)));
                 black_box(ok_cur) | black_box(ok_prev)
             }
         }
@@ -414,90 +408,84 @@ pub(crate) fn parse_listen_auth(
         .to_string();
     let strip_header = read_strip_header(json.get("stripHeader"), listener)?;
 
-    match kind {
-        "bearer" => {
-            check_auth_keys(
-                json,
-                listener,
-                &["type", "env", "prevEnv", "header", "prefix", "stripHeader"],
-            )?;
-            let header = match json.get("header") {
-                None => "authorization".to_string(),
-                Some(v) => v
-                    .text()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("listen {listener}: auth header must be a string"))?,
-            };
-            if !is_header_token(&header) {
-                return Err(format!("listen {listener}: invalid auth header {header}"));
-            }
-            let prefix = read_prefix(json.get("prefix"), "Bearer ", listener)?;
-            let secret = read_secret_env(&env_name, listener)?;
-            let (prev_secret, prev_env_name) =
-                read_prev_secret_env(json.get("prevEnv"), &env_name, listener)?;
-            Ok(Some(InboundAuth::Bearer {
-                header,
-                prefix,
-                secret,
-                env_name,
-                prev_secret,
-                prev_env_name,
-                strip_header,
-            }))
+    let (allowed, default_hdr, default_prefix): (&[&str], Option<&str>, &str) = match kind {
+        "bearer" => (
+            &["type", "env", "prevEnv", "header", "prefix", "stripHeader"],
+            Some("authorization"),
+            "Bearer ",
+        ),
+        "hmac-sha256" => (
+            &[
+                "type",
+                "header",
+                "env",
+                "prevEnv",
+                "prefix",
+                "encoding",
+                "stripHeader",
+            ],
+            None,
+            "",
+        ),
+        _ => {
+            return Err(format!(
+                "listen {listener}: auth type must be \"bearer\" or \"hmac-sha256\""
+            ));
         }
-        "hmac-sha256" => {
-            check_auth_keys(
-                json,
-                listener,
-                &[
-                    "type",
-                    "header",
-                    "env",
-                    "prevEnv",
-                    "prefix",
-                    "encoding",
-                    "stripHeader",
-                ],
-            )?;
-            let header = json
-                .get("header")
-                .and_then(Json::text)
-                .ok_or_else(|| format!("listen {listener}: hmac-sha256 auth requires header"))?
-                .to_string();
-            if !is_header_token(&header) {
-                return Err(format!("listen {listener}: invalid auth header {header}"));
-            }
-            let prefix = read_prefix(json.get("prefix"), "", listener)?;
-            let encoding = match json.get("encoding") {
-                None => AuthEncoding::Hex,
-                Some(v) => match v.text() {
-                    Some("hex") => AuthEncoding::Hex,
-                    Some("base64") => AuthEncoding::Base64,
-                    _ => {
-                        return Err(format!(
-                            "listen {listener}: auth encoding must be \"hex\" or \"base64\""
-                        ));
-                    }
-                },
-            };
-            let secret = read_secret_env(&env_name, listener)?;
-            let (prev_secret, prev_env_name) =
-                read_prev_secret_env(json.get("prevEnv"), &env_name, listener)?;
-            Ok(Some(InboundAuth::HmacSha256 {
-                header,
-                prefix,
-                encoding,
-                secret,
-                env_name,
-                prev_secret,
-                prev_env_name,
-                strip_header,
-            }))
+    };
+    check_auth_keys(json, listener, allowed)?;
+    let header = match (json.get("header"), default_hdr) {
+        (Some(v), _) => v
+            .text()
+            .map(str::to_string)
+            .ok_or_else(|| format!("listen {listener}: auth header must be a string"))?,
+        (None, Some(def)) => def.to_string(),
+        (None, None) => {
+            return Err(format!(
+                "listen {listener}: hmac-sha256 auth requires header"
+            ));
         }
-        _ => Err(format!(
-            "listen {listener}: auth type must be \"bearer\" or \"hmac-sha256\""
-        )),
+    };
+    if !is_header_token(&header) {
+        return Err(format!("listen {listener}: invalid auth header {header}"));
     }
+    let prefix = read_prefix(json.get("prefix"), default_prefix, listener)?;
+    let secret = read_secret_env(&env_name, listener)?;
+    let (prev_secret, prev_env_name) =
+        read_prev_secret_env(json.get("prevEnv"), &env_name, listener)?;
+    if kind == "bearer" {
+        return Ok(Some(InboundAuth::Bearer {
+            header,
+            prefix,
+            secret,
+            env_name,
+            prev_secret,
+            prev_env_name,
+            strip_header,
+        }));
+    }
+    let encoding = match json.get("encoding") {
+        None => AuthEncoding::Hex,
+        Some(v) => match v.text() {
+            Some("hex") => AuthEncoding::Hex,
+            Some("base64") => AuthEncoding::Base64,
+            _ => {
+                return Err(format!(
+                    "listen {listener}: auth encoding must be \"hex\" or \"base64\""
+                ));
+            }
+        },
+    };
+    Ok(Some(InboundAuth::HmacSha256 {
+        header,
+        prefix,
+        encoding,
+        secret,
+        env_name,
+        prev_secret,
+        prev_env_name,
+        strip_header,
+    }))
 }
 
 #[cfg(test)]

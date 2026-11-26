@@ -141,6 +141,12 @@ pub struct PreservingCopier {
     pub root: Value,
 }
 
+fn restore_saved(saved: &mut Vec<(usize, u64)>, old: &mut Region) {
+    for (at, head) in saved.drain(..) {
+        old.set(at, head);
+    }
+}
+
 impl PreservingCopier {
     pub fn begin(
         old: &mut Region,
@@ -157,9 +163,7 @@ impl PreservingCopier {
                 root,
             }),
             Err(end) => {
-                for (at, head) in saved.drain(..) {
-                    old.set(at, head);
-                }
+                restore_saved(&mut saved, old);
                 Err(end)
             }
         }
@@ -172,26 +176,17 @@ impl PreservingCopier {
         meter: &mut Meter,
         fuel: &mut i64,
     ) -> Result<bool, End> {
-        match self
+        let res = self
             .copier
-            .scan_saving(old, new, meter, fuel, Some(&mut self.saved))
-        {
-            Ok(true) => {
-                self.restore(old);
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(end) => {
-                self.restore(old);
-                Err(end)
-            }
+            .scan_saving(old, new, meter, fuel, Some(&mut self.saved));
+        if !matches!(res, Ok(false)) {
+            self.restore(old);
         }
+        res
     }
 
     pub fn restore(&mut self, old: &mut Region) {
-        for (at, head) in self.saved.drain(..) {
-            old.set(at, head);
-        }
+        restore_saved(&mut self.saved, old);
     }
 }
 

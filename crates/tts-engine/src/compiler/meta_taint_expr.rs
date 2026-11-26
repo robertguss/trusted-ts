@@ -10,7 +10,7 @@ use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 
 use super::bundle::line_col;
 use super::meta::{CrossingEffect, HandleReturnSite, SanitizerCallSite, TaintVal};
-use super::meta_taint::{TaintAnalyzer, TurnReturnItem, ValSummary};
+use super::meta_taint::{TaintAnalyzer, ValSummary};
 
 fn arr_taint(direct: BTreeSet<String>, elem: TaintVal) -> TaintVal {
     TaintVal {
@@ -495,29 +495,18 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     }
                 }
                 tv.elem = Some(Box::new(elem_join));
-                let mut turn_sites = Vec::new();
-                if !saw_spread && arr.elements.len() == 2 {
-                    let s_tv = arr
-                        .elements
-                        .first()
-                        .and_then(|e| e.as_expression())
-                        .map_or_else(TaintVal::default, |e| {
-                            self.eval_expr(mod_idx, e, env, call_stack).taint
-                        });
-                    if let Some(eff_expr) = arr.elements.get(1).and_then(|e| e.as_expression()) {
-                        let (line, col) = line_col(self.modules[mod_idx].source, arr.span.start);
-                        let file = self.modules[mod_idx].shown.clone();
-                        for effect in self.classify_effects(mod_idx, eff_expr, env, call_stack) {
-                            turn_sites.push(TurnReturnItem {
-                                file: file.clone(),
-                                line,
-                                col,
-                                next_state_taint: s_tv.clone(),
-                                effect,
-                            });
-                        }
-                    }
-                }
+                let turn_sites = if !saw_spread && arr.elements.len() == 2 {
+                    self.collect_tuple_turn_sites(
+                        mod_idx,
+                        arr.span.start,
+                        arr,
+                        false,
+                        env,
+                        call_stack,
+                    )
+                } else {
+                    Vec::new()
+                };
                 ValSummary {
                     taint: tv,
                     effects: Vec::new(),

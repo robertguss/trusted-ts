@@ -2,7 +2,8 @@
 
 use super::super::http::{is_header_token, parse_origin_url};
 use super::super::json::Json;
-use super::super::manifest::{list, object, text, texts};
+use super::super::manifest::{list, object, opt_whole_range, text, texts};
+use super::http_resp::single_header_ci;
 
 const ALLOWED_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 const DEFAULT_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
@@ -95,15 +96,10 @@ pub(crate) fn parse_listen_cors(
         }
     };
 
-    let max_age_header = match obj.get("maxAgeSeconds") {
-        None => None,
-        Some(age_val) => {
-            let secs = age_val.whole().filter(|&n| n <= 86_400).ok_or_else(|| {
-                format!("{place}.maxAgeSeconds must be a whole number from 0 to 86400")
-            })?;
-            Some(secs.to_string())
-        }
-    };
+    let max_age_header = opt_whole_range(obj.get("maxAgeSeconds"), 0..=86_400, || {
+        format!("{place}.maxAgeSeconds must be a whole number from 0 to 86400")
+    })?
+    .map(|s| s.to_string());
 
     let methods_header = allowed_methods.join(", ");
     let headers_header = (!allowed_headers.is_empty()).then(|| allowed_headers.join(", "));
@@ -116,19 +112,6 @@ pub(crate) fn parse_listen_cors(
     }))
 }
 
-fn single_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
-    let mut found: Option<&'a str> = None;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case(target) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(v.as_str());
-        }
-    }
-    found
-}
-
 impl CorsSpec {
     pub(crate) fn is_preflight(method: &str, headers: &[(String, String)]) -> bool {
         method == "OPTIONS"
@@ -138,7 +121,7 @@ impl CorsSpec {
     }
 
     pub(crate) fn match_origin<'a>(&self, headers: &'a [(String, String)]) -> Option<&'a str> {
-        let orig = single_header(headers, "origin")?;
+        let orig = single_header_ci(headers, "origin")?;
         self.allowed_origins
             .iter()
             .any(|allowed| allowed == orig)
@@ -152,7 +135,7 @@ impl CorsSpec {
         let Some(origin) = self.match_origin(headers) else {
             return PreflightOutcome::Forbidden;
         };
-        let Some(req_method) = single_header(headers, "access-control-request-method") else {
+        let Some(req_method) = single_header_ci(headers, "access-control-request-method") else {
             return PreflightOutcome::Forbidden;
         };
         if !self.allowed_methods.iter().any(|m| m == req_method) {

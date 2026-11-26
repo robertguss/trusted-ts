@@ -67,7 +67,20 @@ enum EntryMode {
     Test,
 }
 
-fn top_type_alias<'a>(
+fn check_non_caps_brands<'a>(
+    mod_id: usize,
+    ty: &'a oxc_ast::ast::TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    disallowed: Option<&HashSet<&str>>,
+    root: bool,
+) -> Allowed<()> {
+    if let Some(dis) = disallowed {
+        allow::check_no_disallowed_alias(ty, dis, 0)?;
+    }
+    message::check_type_brands(mod_id, ty, aliases, root, 0)
+}
+
+pub(super) fn top_type_alias<'a>(
     statement: &'a Statement<'a>,
 ) -> Option<(&'a TSTypeAliasDeclaration<'a>, bool)> {
     match statement {
@@ -80,7 +93,7 @@ fn top_type_alias<'a>(
     }
 }
 
-fn top_interface<'a>(
+pub(super) fn top_interface<'a>(
     statement: &'a Statement<'a>,
 ) -> Option<(&'a TSInterfaceDeclaration<'a>, bool)> {
     match statement {
@@ -596,18 +609,18 @@ fn translate_modules_inner<'a>(
                 }
                 for param in &function.params.items {
                     if let Some(ann) = &param.type_annotation {
-                        message::check_type_brands(
+                        check_non_caps_brands(
                             m_idx,
                             &ann.type_annotation,
                             &alias_maps,
+                            None,
                             false,
-                            0,
                         )
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                     }
                 }
                 if let Some(ret) = &function.return_type {
-                    message::check_type_brands(m_idx, &ret.type_annotation, &alias_maps, false, 0)
+                    check_non_caps_brands(m_idx, &ret.type_annotation, &alias_maps, None, false)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                 }
                 if module.is_entry
@@ -664,14 +677,14 @@ fn translate_modules_inner<'a>(
                 if !caps_aliases.contains(&(m_idx, alias.id.name.as_str())) {
                     allow::alias_type(&alias.type_annotation, &context.aliases)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
-                    allow::check_no_disallowed_alias(
+                    check_non_caps_brands(
+                        m_idx,
                         &alias.type_annotation,
-                        &context.disallowed_aliases,
-                        0,
+                        &alias_maps,
+                        Some(&context.disallowed_aliases),
+                        true,
                     )
                     .map_err(|r| fail(m_idx, r, raw_out))?;
-                    message::check_type_brands(m_idx, &alias.type_annotation, &alias_maps, true, 0)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
                 }
                 continue;
             }
@@ -694,12 +707,14 @@ fn translate_modules_inner<'a>(
                     let props = message::flatten_interface_props(m_idx, iface, &alias_maps, 0)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                     for (pmod, _, _, fty) in props {
-                        if pmod == m_idx {
-                            allow::check_no_disallowed_alias(fty, &context.disallowed_aliases, 0)
-                                .map_err(|r| fail(m_idx, r, raw_out))?;
-                        }
-                        message::check_type_brands(pmod, fty, &alias_maps, false, 0)
-                            .map_err(|r| fail(m_idx, r, raw_out))?;
+                        check_non_caps_brands(
+                            pmod,
+                            fty,
+                            &alias_maps,
+                            (pmod == m_idx).then_some(&context.disallowed_aliases),
+                            false,
+                        )
+                        .map_err(|r| fail(pmod, r, raw_out))?;
                     }
                 }
                 continue;
@@ -712,18 +727,12 @@ fn translate_modules_inner<'a>(
                     allow::annotation(&declarator.type_annotation, &context.aliases)
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                     if let Some(ann) = &declarator.type_annotation {
-                        allow::check_no_disallowed_alias(
-                            &ann.type_annotation,
-                            &context.disallowed_aliases,
-                            0,
-                        )
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
-                        message::check_type_brands(
+                        check_non_caps_brands(
                             m_idx,
                             &ann.type_annotation,
                             &alias_maps,
+                            Some(&context.disallowed_aliases),
                             false,
-                            0,
                         )
                         .map_err(|r| fail(m_idx, r, raw_out))?;
                     }
@@ -751,27 +760,23 @@ fn translate_modules_inner<'a>(
                     mod_start = true;
                     let map_shadowed =
                         context.consts.contains_key("Map") || context.functions.contains_key("Map");
+                    let mut ignored_img = Image::default();
+                    let target_img = if module.is_entry {
+                        &mut context.program.start
+                    } else {
+                        &mut ignored_img
+                    };
+                    let root = constant(
+                        initialiser,
+                        target_img,
+                        context.names,
+                        &context.aliases,
+                        map_shadowed,
+                    )
+                    .map_err(|r| fail(m_idx, r, raw_out))?;
                     if module.is_entry {
-                        let root = constant(
-                            initialiser,
-                            &mut context.program.start,
-                            context.names,
-                            &context.aliases,
-                            map_shadowed,
-                        )
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
                         context.program.start.seal(root);
                         start = true;
-                    } else {
-                        let mut ignored_img = Image::default();
-                        let _ = constant(
-                            initialiser,
-                            &mut ignored_img,
-                            context.names,
-                            &context.aliases,
-                            map_shadowed,
-                        )
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
                     }
                 }
                 other => {

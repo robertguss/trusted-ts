@@ -156,10 +156,7 @@ impl<'a> Emitter<'a, '_, '_> {
             self.emit(Op::Index);
             self.emit(Op::Push);
             self.emit(Op::Pop);
-            self.emit(Op::Load(idx_s));
-            self.emit_number(1.0);
-            self.emit(Op::Add);
-            self.emit(Op::Store(idx_s));
+            self.emit_inc_slot(idx_s);
             self.emit(Op::Jump(rem_head));
             self.land(rem_exit);
         }
@@ -219,13 +216,7 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn emit_sort_take(&mut self, dst_slot: u32, val_slot: u32, idx_slot: u32) {
-        self.emit(Op::Load(dst_slot));
-        self.emit(Op::Load(val_slot));
-        self.emit(Op::Push);
-        self.emit(Op::Pop);
-        self.emit(Op::Load(idx_slot));
-        self.emit_number(1.0);
-        self.emit(Op::Add);
-        self.emit(Op::Store(idx_slot));
+        self.emit_arr_push_slot(dst_slot, val_slot);
+        self.emit_inc_slot(idx_slot);
     }
 }

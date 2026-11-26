@@ -258,6 +258,18 @@ pub struct HandleReturnSite {
     pub effect: CrossingEffect,
 }
 
+impl HandleReturnSite {
+    pub(super) fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
+        Self {
+            file: self.file.clone(),
+            line: self.line,
+            col: self.col,
+            next_state_taint: self.next_state_taint.strip_labels(stripped),
+            effect: self.effect.strip_labels(stripped),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProgramMeta {
     pub module_sources: Vec<(String, Vec<u8>)>,

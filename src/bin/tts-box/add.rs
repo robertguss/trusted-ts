@@ -86,22 +86,7 @@ fn check_spec(spec: &str, source: Option<&Path>) -> Result<Option<String>, Faile
 }
 
 fn format_utc(epoch_secs: u64) -> String {
-    let days = (epoch_secs / 86_400) as i64;
-    let rem = epoch_secs % 86_400;
-    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    super::listen::log::format_utc_iso8601(epoch_secs.saturating_mul(1000)).replace(".000Z", "Z")
 }
 
 fn digits(slice: &str) -> Option<u32> {
@@ -156,32 +141,23 @@ fn parse_whole(text: &str) -> Option<u64> {
 
 fn parse_cutoff(raw: Option<&str>, now_secs: u64) -> Result<Option<String>, Failed> {
     let Some(raw) = raw else {
-        let cutoff = now_secs.saturating_sub(DEFAULT_COOLDOWN_DAYS * 86_400);
-        return Ok(Some(format_utc(cutoff)));
+        return Ok(Some(format_utc(
+            now_secs.saturating_sub(DEFAULT_COOLDOWN_DAYS * 86_400),
+        )));
     };
-    if let Some(days) = raw.strip_suffix('d').and_then(parse_whole) {
-        if days == 0 {
-            return Ok(None);
+    for (sfx, unit) in [('d', 86_400u64), ('h', 3_600)] {
+        if let Some(n) = raw.strip_suffix(sfx).and_then(parse_whole) {
+            if n == 0 {
+                return Ok(None);
+            }
+            let delta = n
+                .checked_mul(unit)
+                .ok_or_else(|| Failed::Refused(format!("--before={raw}: out of range")))?;
+            let cutoff = now_secs
+                .checked_sub(delta)
+                .ok_or_else(|| Failed::Refused(format!("--before={raw}: precedes 1970-01-01")))?;
+            return Ok(Some(format_utc(cutoff)));
         }
-        let delta = days
-            .checked_mul(86_400)
-            .ok_or_else(|| Failed::Refused(format!("--before={raw}: out of range")))?;
-        let cutoff = now_secs
-            .checked_sub(delta)
-            .ok_or_else(|| Failed::Refused(format!("--before={raw}: precedes 1970-01-01")))?;
-        return Ok(Some(format_utc(cutoff)));
-    }
-    if let Some(hours) = raw.strip_suffix('h').and_then(parse_whole) {
-        if hours == 0 {
-            return Ok(None);
-        }
-        let delta = hours
-            .checked_mul(3_600)
-            .ok_or_else(|| Failed::Refused(format!("--before={raw}: out of range")))?;
-        let cutoff = now_secs
-            .checked_sub(delta)
-            .ok_or_else(|| Failed::Refused(format!("--before={raw}: precedes 1970-01-01")))?;
-        return Ok(Some(format_utc(cutoff)));
     }
     if valid_date(raw) || valid_timestamp(raw) {
         return Ok(Some(raw.to_string()));

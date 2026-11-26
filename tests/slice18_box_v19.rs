@@ -1253,3 +1253,300 @@ export function handle(state: number, msg: Msg): [number, unknown] {
             .any(|l| l.contains(r#""listener":"admin_denied""#))
     );
 }
+
+#[test]
+fn allow_cidrs_precedes_max_body_bytes_and_suppresses_cors_while_preserving_hsts_and_vary_merge() {
+    let tmp = TempDir::new("edge-precedence-191");
+    let certs = gen_certs(&tmp.0, "edge191");
+    let cert_name = certs.srv_cert.file_name().unwrap().to_str().unwrap();
+    let key_name = certs.srv_key.file_name().unwrap().to_str().unwrap();
+
+    fs::write(
+        tmp.0.join("hdr.ts"),
+        r#"
+interface ListenMsg {
+  readonly from: "listen";
+  readonly listener: string;
+  readonly method: string;
+  readonly path: string;
+  readonly headers: [string, string][];
+  readonly body: string;
+}
+export const start: number = 0;
+export function invariant(s: number): boolean { return s >= 0; }
+export function handle(state: number, _msg: ListenMsg): [number, unknown] {
+  return [state + 1, {
+    reply: {
+      status: 200,
+      headers: [
+        ["Strict-Transport-Security", "max-age=1"],
+        ["Vary", "Accept-Encoding"],
+        ["content-type", "application/json"]
+      ],
+      body: "{\"ok\":true}"
+    }
+  }];
+}
+"#,
+    )
+    .unwrap();
+
+    let manifest_path = tmp.0.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        format!(
+            r#"{{
+  "processes": [{{ "name": "hdr", "program": "hdr.ts" }}],
+  "boxes": [],
+  "listen": [
+    {{
+      "name": "denied_cap",
+      "bind": "127.0.0.1:0",
+      "to": "hdr",
+      "allowCidrs": ["10.0.0.0/8"],
+      "maxBodyBytes": 16,
+      "cors": {{ "allowedOrigins": ["https://app.example.com"] }},
+      "tls": {{ "cert": "{cert_name}", "key": "{key_name}" }},
+      "hsts": true
+    }},
+    {{
+      "name": "allowed_hdr",
+      "bind": "127.0.0.1:0",
+      "to": "hdr",
+      "allowCidrs": ["127.0.0.0/8"],
+      "cors": {{ "allowedOrigins": ["https://app.example.com"] }},
+      "tls": {{ "cert": "{cert_name}", "key": "{key_name}" }},
+      "hsts": true
+    }},
+    {{
+      "name": "admin",
+      "bind": "127.0.0.1:0",
+      "mode": "admin"
+    }}
+  ],
+  "limits": {{ "deadline": 5000, "waiting": 32 }}
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let listen_file = tmp.0.join("listen.json");
+    let child = ChildGuard::new(
+        Command::new(TTS_BOX)
+            .args([
+                "serve",
+                "--log-format=json",
+                manifest_path.to_str().unwrap(),
+            ])
+            .env("TTS_BOX_LISTEN_FILE", &listen_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let bound = wait_for_listen_file(&listen_file);
+    let tls_cfg = tls_client_config(&certs.ca_cert);
+
+    // 1. Oversized POST (64B > maxBodyBytes=16) from CIDR-denied IP gets 403 ip_denied (NOT 413),
+    //    with HSTS preserved and ZERO CORS headers leaked!
+    let big_body = "x".repeat(64);
+    let oversized_denied = tls_request(
+        bound["denied_cap"],
+        &tls_cfg,
+        format!(
+            "POST /big HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example.com\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{big_body}"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(oversized_denied.status, 403);
+    assert_eq!(oversized_denied.body, r#"{"error":"ip_denied"}"#);
+    assert_eq!(
+        oversized_denied
+            .headers
+            .get("strict-transport-security")
+            .map(String::as_str),
+        Some("max-age=31536000")
+    );
+    assert!(
+        !oversized_denied
+            .headers
+            .contains_key("access-control-allow-origin")
+    );
+    assert!(!oversized_denied.headers.contains_key("vary"));
+
+    // 2. Malformed HTTP version (400) from CIDR-denied IP also suppresses CORS headers while keeping HSTS!
+    let bad_ver_denied = tls_request(
+        bound["denied_cap"],
+        &tls_cfg,
+        b"GET /bad HTTP/2.0\r\nHost: localhost\r\nOrigin: https://app.example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(bad_ver_denied.status, 400);
+    assert_eq!(
+        bad_ver_denied
+            .headers
+            .get("strict-transport-security")
+            .map(String::as_str),
+        Some("max-age=31536000")
+    );
+    assert!(
+        !bad_ver_denied
+            .headers
+            .contains_key("access-control-allow-origin")
+    );
+    assert!(!bad_ver_denied.headers.contains_key("vary"));
+
+    // 3. Allowed peer: host-edge HSTS overrides duplicate actor HSTS, and Vary merges with Origin!
+    let ok_resp = tls_request(
+        bound["allowed_hdr"],
+        &tls_cfg,
+        b"GET /ok HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(ok_resp.status, 200);
+    assert_eq!(
+        ok_resp
+            .headers
+            .get("strict-transport-security")
+            .map(String::as_str),
+        Some("max-age=31536000")
+    );
+    assert_eq!(
+        ok_resp
+            .headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("https://app.example.com")
+    );
+    assert_eq!(
+        ok_resp.headers.get("vary").map(String::as_str),
+        Some("Accept-Encoding, Origin")
+    );
+
+    let met = plain_request(
+        bound["admin"],
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    let (_, vals) = parse_prometheus_metrics(&met.body);
+    assert_eq!(vals.get("tts_box_http_ip_denied_total"), Some(&1));
+
+    let (code, _, stderr) = child.finish_sigterm();
+    assert_eq!(code, Some(0), "serve exited non-zero: {stderr}");
+}
+
+#[test]
+fn wal_verify_and_recovery_handle_unpruned_turns_after_interrupted_online_compaction() {
+    let tmp = TempDir::new("wal-mid-prune-191");
+    fs::write(
+        tmp.0.join("cnt.ts"),
+        r#"
+export const start: number = 0;
+export function invariant(s: number): boolean { return s >= 0; }
+export function handle(state: number, msg: { readonly from: "caller"; readonly msg: number }): [number, unknown] {
+  const next = state + msg.msg;
+  return [next, { reply: next }];
+}
+"#,
+    )
+    .unwrap();
+
+    // `snapshotEvery: 2` without `compactEvery` leaves snapshots at seq 2 and seq 4 in `wal_snapshots`
+    // while retaining turns 1..=5 in `wal_turns` — matching the exact SQLite state if SIGKILL interrupts
+    // `prune_online` after `save_snapshot` commits and before `prune_online`'s transaction commits.
+    let manifest_path = tmp.0.join("manifest.json");
+    let db_path = tmp.0.join("state.db");
+    let db_flag = format!("--db={}", db_path.display());
+    fs::write(
+        &manifest_path,
+        r#"{
+  "processes": [{ "name": "cnt", "program": "cnt.ts" }],
+  "boxes": [],
+  "limits": { "snapshotEvery": 2 }
+}"#,
+    )
+    .unwrap();
+
+    let run_host_turns = |reqs: &[&str]| -> Vec<String> {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new(TTS_BOX)
+            .args(["host", &db_flag, manifest_path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut replies = Vec::new();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            for req in reqs {
+                writeln!(stdin, "{req}").unwrap();
+                stdin.flush().unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                replies.push(line);
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "host stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        replies
+    };
+
+    let replies1 = run_host_turns(&[
+        r#"{"id":1,"op":"send","to":"cnt","msg":1}"#,
+        r#"{"id":2,"op":"send","to":"cnt","msg":1}"#,
+        r#"{"id":3,"op":"send","to":"cnt","msg":1}"#,
+        r#"{"id":4,"op":"send","to":"cnt","msg":1}"#,
+        r#"{"id":5,"op":"send","to":"cnt","msg":1}"#,
+    ]);
+    assert!(
+        replies1.last().unwrap().contains(r#"{"id":5,"reply":5}"#),
+        "replies1: {replies1:?}"
+    );
+
+    let verify = Command::new(TTS_BOX)
+        .args([
+            "wal",
+            "verify",
+            "--json",
+            manifest_path.to_str().unwrap(),
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "wal verify failed: {} / {}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let verify_out = String::from_utf8_lossy(&verify.stdout);
+    assert!(verify_out.contains(r#""ok":true"#), "{verify_out}");
+    assert!(verify_out.contains(r#""turns":5"#), "{verify_out}");
+    assert!(verify_out.contains(r#""snapshots":2"#), "{verify_out}");
+
+    let replay = Command::new(TTS_BOX)
+        .args([
+            "replay",
+            manifest_path.to_str().unwrap(),
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        replay.status.success(),
+        "replay failed: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let replay_out = String::from_utf8_lossy(&replay.stdout);
+    assert!(replay_out.contains(r#""state":5"#), "{replay_out}");
+
+    let replies2 = run_host_turns(&[r#"{"id":6,"op":"send","to":"cnt","msg":10}"#]);
+    assert!(
+        replies2[0].contains(r#"{"id":6,"reply":15}"#),
+        "replies2: {replies2:?}"
+    );
+}

@@ -84,6 +84,35 @@ CREATE TABLE IF NOT EXISTS wal_snapshots (
 );
 ";
 
+fn map_snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRow> {
+    Ok(SnapshotRow {
+        process: r.get(0)?,
+        snap_seq: r.get::<_, i64>(1)? as u64,
+        kind: r.get(2)?,
+        cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
+        state_json: r.get(4)?,
+    })
+}
+
+fn map_turn_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRow> {
+    Ok(TurnRow {
+        seq: r.get::<_, i64>(0)? as u64,
+        workflow_id: r.get::<_, i64>(1)? as u64,
+        process: r.get(2)?,
+        kind: r.get(3)?,
+        cap: r.get::<_, Option<i64>>(4)?.map(|c| c as u64),
+        envelope_json: r.get(5)?,
+        effect_kind: r.get(6)?,
+        effect_json: r.get(7)?,
+    })
+}
+
+fn table_counts(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    let turns: i64 = conn.query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))?;
+    let snaps: i64 = conn.query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))?;
+    Ok((turns, snaps))
+}
+
 impl WalStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -126,14 +155,7 @@ impl WalStore {
     }
 
     pub(crate) fn counts(&self) -> (u64, u64) {
-        let turns: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))
-            .unwrap_or(0);
-        let snapshots: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
-            .unwrap_or(0);
+        let (turns, snapshots) = table_counts(&self.conn).unwrap_or((0, 0));
         (turns.max(0) as u64, snapshots.max(0) as u64)
     }
 
@@ -289,15 +311,7 @@ impl WalStore {
                     )
                     .map_err(|e| format!("{}: {e}", self.path.display()))?;
                 let rows = stmt
-                    .query_map([], |r| {
-                        Ok(SnapshotRow {
-                            process: r.get(0)?,
-                            snap_seq: r.get::<_, i64>(1)? as u64,
-                            kind: r.get(2)?,
-                            cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
-                            state_json: r.get(4)?,
-                        })
-                    })
+                    .query_map([], map_snapshot_row)
                     .map_err(|e| format!("{}: {e}", self.path.display()))?;
                 for row in rows {
                     let s = row.map_err(|e| format!("{}: {e}", self.path.display()))?;
@@ -365,12 +379,8 @@ impl WalStore {
                 }
             }
 
-            let retained_turns: i64 = tx
-                .query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))
-                .map_err(|e| format!("{}: {e}", self.path.display()))?;
-            let retained_snapshots: i64 = tx
-                .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
-                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            let (retained_turns, retained_snapshots) =
+                table_counts(&tx).map_err(|e| format!("{}: {e}", self.path.display()))?;
             tx.commit()
                 .map_err(|e| format!("{}: {e}", self.path.display()))?;
             (
@@ -454,24 +464,10 @@ pub(crate) fn query_all_turns(
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![limit], |r| {
-            Ok(TurnRow {
-                seq: r.get::<_, i64>(0)? as u64,
-                workflow_id: r.get::<_, i64>(1)? as u64,
-                process: r.get(2)?,
-                kind: r.get(3)?,
-                cap: r.get::<_, Option<i64>>(4)?.map(|c| c as u64),
-                envelope_json: r.get(5)?,
-                effect_kind: r.get(6)?,
-                effect_json: r.get(7)?,
-            })
-        })
+        .query_map(params![limit], map_turn_row)
         .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(out)
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 pub type ProcessPlan = (Option<SnapshotRow>, Vec<TurnRow>);
@@ -546,11 +542,8 @@ impl ReadOnlyWal {
         let rows = stmt
             .query_map(params![target_seq as i64], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
-        let mut names = Vec::new();
-        for r in rows {
-            names.push(r.map_err(|e| e.to_string())?);
-        }
-        Ok(names)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub fn process_plan(
@@ -567,15 +560,7 @@ impl ReadOnlyWal {
                  ORDER BY snap_seq DESC
                  LIMIT 1",
                 params![process, target_seq as i64],
-                |r| {
-                    Ok(SnapshotRow {
-                        process: r.get(0)?,
-                        snap_seq: r.get::<_, i64>(1)? as u64,
-                        kind: r.get(2)?,
-                        cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
-                        state_json: r.get(4)?,
-                    })
-                },
+                map_snapshot_row,
             )
             .optional()
             .map_err(|e| e.to_string())?;
@@ -590,24 +575,14 @@ impl ReadOnlyWal {
                  ORDER BY seq ASC",
             )
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![process, after_seq as i64, target_seq as i64], |r| {
-                Ok(TurnRow {
-                    seq: r.get::<_, i64>(0)? as u64,
-                    workflow_id: r.get::<_, i64>(1)? as u64,
-                    process: r.get(2)?,
-                    kind: r.get(3)?,
-                    cap: r.get::<_, Option<i64>>(4)?.map(|c| c as u64),
-                    envelope_json: r.get(5)?,
-                    effect_kind: r.get(6)?,
-                    effect_json: r.get(7)?,
-                })
-            })
+        let turns = stmt
+            .query_map(
+                params![process, after_seq as i64, target_seq as i64],
+                map_turn_row,
+            )
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        let mut turns = Vec::new();
-        for r in rows {
-            turns.push(r.map_err(|e| e.to_string())?);
-        }
         if snap.is_none() && turns.is_empty() {
             return Ok(None);
         }
@@ -708,14 +683,8 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
     drop(src_conn);
 
     let verify = ReadOnlyWal::open(dest_path)?;
-    let turns: i64 = verify
-        .conn
-        .query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))
-        .map_err(|e| format!("{}: {e}", dest_path.display()))?;
-    let snapshots: i64 = verify
-        .conn
-        .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
-        .map_err(|e| format!("{}: {e}", dest_path.display()))?;
+    let (turns, snapshots) =
+        table_counts(&verify.conn).map_err(|e| format!("{}: {e}", dest_path.display()))?;
     let bytes = fs::metadata(dest_path)
         .map_err(|e| format!("{}: {e}", dest_path.display()))?
         .len();

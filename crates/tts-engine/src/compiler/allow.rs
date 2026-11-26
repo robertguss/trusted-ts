@@ -376,29 +376,26 @@ fn annotation_at(
     })
 }
 
+fn unwrap_parens<'a>(mut ty: &'a TSType<'a>) -> &'a TSType<'a> {
+    while let TSType::TSParenthesizedType(paren) = ty {
+        ty = &paren.type_annotation;
+    }
+    ty
+}
+
 pub fn label_brand<'a>(literal: &'a TSTypeLiteral<'a>) -> Allowed<Option<&'a str>> {
     if let [TSSignature::TSPropertySignature(property)] = literal.members.as_slice()
         && !property.computed
         && property.readonly
         && matches!(&property.key, PropertyKey::StaticIdentifier(id) if id.name == "__label")
     {
-        if !property.optional {
-            return refuse(
-                property.span,
-                "a __label brand must write readonly __label?: \"<tag>\"",
-            );
-        }
-        let Some(annotation) = &property.type_annotation else {
+        let (true, Some(annotation)) = (property.optional, &property.type_annotation) else {
             return refuse(
                 property.span,
                 "a __label brand must write readonly __label?: \"<tag>\"",
             );
         };
-        let mut inner = &annotation.type_annotation;
-        while let TSType::TSParenthesizedType(paren) = inner {
-            inner = &paren.type_annotation;
-        }
-        if let TSType::TSLiteralType(lit) = inner
+        if let TSType::TSLiteralType(lit) = unwrap_parens(&annotation.type_annotation)
             && let TSLiteral::StringLiteral(tag) = &lit.literal
             && let Some(text) = tag.value.as_str()
             && !text.is_empty()
@@ -414,11 +411,7 @@ pub fn label_brand<'a>(literal: &'a TSTypeLiteral<'a>) -> Allowed<Option<&'a str
 }
 
 pub fn alias_type(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
-    let mut inner = ty;
-    while let TSType::TSParenthesizedType(paren) = inner {
-        inner = &paren.type_annotation;
-    }
-    if let TSType::TSTypeLiteral(literal) = inner
+    if let TSType::TSTypeLiteral(literal) = unwrap_parens(ty)
         && label_brand(literal)?.is_some()
     {
         return Ok(());
@@ -604,11 +597,7 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
             }
             type_at(&inter.types[0], aliases, depth + 1)?;
             for rhs in &inter.types[1..] {
-                let mut target = rhs;
-                while let TSType::TSParenthesizedType(paren) = target {
-                    target = &paren.type_annotation;
-                }
-                match target {
+                match unwrap_parens(rhs) {
                     TSType::TSTypeLiteral(literal) if label_brand(literal)?.is_some() => {}
                     TSType::TSTypeReference(reference)
                         if reference.type_arguments.is_none()

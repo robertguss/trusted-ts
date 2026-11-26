@@ -21,16 +21,32 @@ use super::listen::tls::{
     LoadedOutboundTls, LoadedTls, OutboundTlsSpec, TlsSpec, load_client_config, load_server_config,
 };
 use super::manifest::{
-    ListenParse, ListenTarget, Listener, Process, label_tags, list, object, text, texts, unique,
-    whole,
+    ListenParse, ListenTarget, Listener, Process, bool_opt, guard_settled, label_tags, list,
+    object, opt_whole_range, text, texts, unique, whole,
 };
-use super::path::{links, settled};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListenMode {
     Http,
     Mcp,
     Admin,
+}
+
+fn opt_tls_path(
+    tls_obj: &Json,
+    key: &str,
+    base: &Path,
+    scope: &str,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(v) = tls_obj.get(key) else {
+        return Ok(None);
+    };
+    let raw = text(v, &format!("{scope} {name} tls.{key}"))?;
+    if raw.is_empty() {
+        return Err(format!("{scope} {name}: tls.{key} must not be empty"));
+    }
+    Ok(Some(base.join(&raw)))
 }
 
 fn parse_http_tls(
@@ -53,19 +69,9 @@ fn parse_http_tls(
         &[],
         &["ca", "cert", "key"],
     )?;
-    let opt_path = |key: &str| -> Result<Option<PathBuf>, String> {
-        let Some(v) = tls_obj.get(key) else {
-            return Ok(None);
-        };
-        let raw = text(v, &format!("http {name} tls.{key}"))?;
-        if raw.is_empty() {
-            return Err(format!("http {name}: tls.{key} must not be empty"));
-        }
-        Ok(Some(base.join(&raw)))
-    };
-    let ca = opt_path("ca")?;
-    let cert = opt_path("cert")?;
-    let key = opt_path("key")?;
+    let ca = opt_tls_path(tls_obj, "ca", base, "http", name)?;
+    let cert = opt_tls_path(tls_obj, "cert", base, "http", name)?;
+    let key = opt_tls_path(tls_obj, "key", base, "http", name)?;
     let identity = match (cert, key) {
         (Some(c), Some(k)) => Some((c, k)),
         (None, None) => None,
@@ -105,29 +111,16 @@ pub(crate) fn parse_http_keep_alive(
                 &[],
                 &["maxIdle", "idleTimeoutMs"],
             )?;
-            let max_idle = match ka_obj.get("maxIdle") {
-                None => 4usize,
-                Some(v) => v
-                    .whole()
-                    .filter(|&n| (1..=32).contains(&n))
-                    .map(|n| n as usize)
-                    .ok_or_else(|| {
-                        format!(
-                            "http {name}: keepAlive.maxIdle must be a whole number from 1 to 32"
-                        )
-                    })?,
-            };
-            let idle_ms = match ka_obj.get("idleTimeoutMs") {
-                None => 30_000u64,
-                Some(v) => v
-                    .whole()
-                    .filter(|&n| (1000..=300_000).contains(&n))
-                    .ok_or_else(|| {
-                        format!(
-                            "http {name}: keepAlive.idleTimeoutMs must be a whole number from 1000 to 300000"
-                        )
-                    })?,
-            };
+            let max_idle = opt_whole_range(ka_obj.get("maxIdle"), 1..=32, || {
+                format!("http {name}: keepAlive.maxIdle must be a whole number from 1 to 32")
+            })?
+            .unwrap_or(4) as usize;
+            let idle_ms = opt_whole_range(ka_obj.get("idleTimeoutMs"), 1000..=300_000, || {
+                format!(
+                    "http {name}: keepAlive.idleTimeoutMs must be a whole number from 1000 to 300000"
+                )
+            })?
+            .unwrap_or(30_000);
             Ok(Some(KeepAliveSpec {
                 max_idle,
                 idle_timeout: Duration::from_millis(idle_ms),
@@ -152,28 +145,18 @@ pub(crate) fn parse_http_retry(
         &["maxAttempts"],
         &["initialBackoffMs", "maxBackoffMs", "retryStatuses"],
     )?;
-    let max_attempts = retry_obj
-        .get("maxAttempts")
-        .and_then(Json::whole)
-        .filter(|&n| (2..=5).contains(&n))
-        .map(|n| n as u8)
-        .ok_or_else(|| format!("http {name}: retry.maxAttempts must be from 2 to 5"))?;
-    let initial_backoff_ms = match retry_obj.get("initialBackoffMs") {
-        None => 50,
-        Some(v) => v
-            .whole()
-            .filter(|&n| (10..=5000).contains(&n))
-            .ok_or_else(|| {
-                format!("http {name}: retry.initialBackoffMs must be from 10 to 5000")
-            })?,
-    };
-    let max_backoff_ms = match retry_obj.get("maxBackoffMs") {
-        None => 2000,
-        Some(v) => v
-            .whole()
-            .filter(|&n| (10..=30_000).contains(&n))
-            .ok_or_else(|| format!("http {name}: retry.maxBackoffMs must be from 10 to 30000"))?,
-    };
+    let max_attempts = opt_whole_range(retry_obj.get("maxAttempts"), 2..=5, || {
+        format!("http {name}: retry.maxAttempts must be from 2 to 5")
+    })?
+    .unwrap() as u8;
+    let initial_backoff_ms = opt_whole_range(retry_obj.get("initialBackoffMs"), 10..=5000, || {
+        format!("http {name}: retry.initialBackoffMs must be from 10 to 5000")
+    })?
+    .unwrap_or(50);
+    let max_backoff_ms = opt_whole_range(retry_obj.get("maxBackoffMs"), 10..=30_000, || {
+        format!("http {name}: retry.maxBackoffMs must be from 10 to 30000")
+    })?
+    .unwrap_or(2000);
     if initial_backoff_ms > max_backoff_ms {
         return Err(format!(
             "http {name}: retry.initialBackoffMs must be at most retry.maxBackoffMs"
@@ -236,31 +219,18 @@ pub(crate) fn parse_http_circuit_breaker(
         &["failureThreshold", "resetTimeoutMs"],
         &["halfOpenMaxCalls"],
     )?;
-    let failure_threshold = cb_obj
-        .get("failureThreshold")
-        .and_then(Json::whole)
-        .filter(|&n| (1..=100).contains(&n))
-        .map(|n| n as u32)
-        .ok_or_else(|| {
-            format!("http {name}: circuitBreaker.failureThreshold must be from 1 to 100")
-        })?;
-    let reset_ms = cb_obj
-        .get("resetTimeoutMs")
-        .and_then(Json::whole)
-        .filter(|&n| (100..=300_000).contains(&n))
-        .ok_or_else(|| {
-            format!("http {name}: circuitBreaker.resetTimeoutMs must be from 100 to 300000")
-        })?;
-    let half_open_max_calls = match cb_obj.get("halfOpenMaxCalls") {
-        None => 1u32,
-        Some(v) => v
-            .whole()
-            .filter(|&n| (1..=10).contains(&n))
-            .map(|n| n as u32)
-            .ok_or_else(|| {
-                format!("http {name}: circuitBreaker.halfOpenMaxCalls must be from 1 to 10")
-            })?,
-    };
+    let failure_threshold = opt_whole_range(cb_obj.get("failureThreshold"), 1..=100, || {
+        format!("http {name}: circuitBreaker.failureThreshold must be from 1 to 100")
+    })?
+    .unwrap() as u32;
+    let reset_ms = opt_whole_range(cb_obj.get("resetTimeoutMs"), 100..=300_000, || {
+        format!("http {name}: circuitBreaker.resetTimeoutMs must be from 100 to 300000")
+    })?
+    .unwrap();
+    let half_open_max_calls = opt_whole_range(cb_obj.get("halfOpenMaxCalls"), 1..=10, || {
+        format!("http {name}: circuitBreaker.halfOpenMaxCalls must be from 1 to 10")
+    })?
+    .unwrap_or(1) as u32;
     Ok(Some(CircuitBreakerSpec {
         failure_threshold,
         reset_timeout: Duration::from_millis(reset_ms),
@@ -297,44 +267,30 @@ pub(crate) fn parse_http_origins(
             item.get("name").ok_or("missing name")?,
             "an http entry's name",
         )?;
-        let allow_private = match item.get("allowPrivate").map(|v| &v.kind) {
-            None => false,
-            Some(Kind::Bool(flag)) => *flag,
-            Some(_) => return Err("allowPrivate must be true or false".to_string()),
-        };
+        let allow_private = bool_opt(item.get("allowPrivate"), "allowPrivate", false)?;
         let origin_raw = text(item.get("origin").ok_or("missing origin")?, "origin")?;
         let (https, host, port, host_header) = parse_origin_url(&origin_raw, allow_private)
             .map_err(|reason| format!("http {name}: {reason}"))?;
 
-        let timeout = match item.get("timeoutMs") {
-            None => None,
-            Some(t_val) => {
-                let ms = t_val
-                    .whole()
-                    .filter(|&n| (100..=300_000).contains(&n))
-                    .ok_or_else(|| {
-                        format!("http {name}: timeoutMs must be a whole number from 100 to 300000")
-                    })?;
-                Some(Duration::from_millis(ms))
-            }
-        };
+        let timeout = opt_whole_range(item.get("timeoutMs"), 100..=300_000, || {
+            format!("http {name}: timeoutMs must be a whole number from 100 to 300000")
+        })?
+        .map(Duration::from_millis);
 
         let keep_alive = parse_http_keep_alive(item.get("keepAlive"), &name)?;
         let retry = parse_http_retry(item.get("retry"), &name)?;
         let circuit_breaker = parse_http_circuit_breaker(item.get("circuitBreaker"), &name)?;
         let tls = parse_http_tls(item.get("tls"), https, base, &name)?;
         if let Some(ref loaded) = tls {
-            let mut tls_paths: Vec<&PathBuf> = Vec::new();
-            if let Some(ref ca) = loaded.spec.ca {
-                tls_paths.push(ca);
-            }
-            if let Some((ref cert, ref key)) = loaded.spec.identity {
-                tls_paths.push(cert);
-                tls_paths.push(key);
-            }
-            for p in tls_paths {
-                links(p, guarded);
-                guarded.push(settled(p));
+            for p in loaded.spec.ca.iter().chain(
+                loaded
+                    .spec
+                    .identity
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|(c, k)| [c, k]),
+            ) {
+                guard_settled(p, guarded);
             }
         }
 
@@ -457,18 +413,10 @@ pub(crate) fn parse_listen_rate_limit(
         },
     };
     let key = if is_ip {
-        let max_keys = match rl_obj.get("maxKeys") {
-            None => 4096usize,
-            Some(v) => v
-                .whole()
-                .filter(|&n| (16..=65_536).contains(&n))
-                .map(|n| n as usize)
-                .ok_or_else(|| {
-                    format!(
-                        "listen {name}: rateLimit.maxKeys must be a whole number from 16 to 65536"
-                    )
-                })?,
-        };
+        let max_keys = opt_whole_range(rl_obj.get("maxKeys"), 16..=65_536, || {
+            format!("listen {name}: rateLimit.maxKeys must be a whole number from 16 to 65536")
+        })?
+        .unwrap_or(4096) as usize;
         RateLimitKey::Ip { max_keys }
     } else {
         if rl_obj.get("maxKeys").is_some() {
@@ -498,12 +446,11 @@ pub(crate) fn parse_listen_allow_cidrs(
             "listen {name}: allowCidrs must hold 1 to 64 CIDR entries"
         ));
     }
-    let mut nets = Vec::with_capacity(raw_list.len());
-    for raw in &raw_list {
-        let net = CidrNet::parse(raw).map_err(|reason| format!("listen {name}: {reason}"))?;
-        nets.push(net);
-    }
-    Ok(Some(nets))
+    raw_list
+        .iter()
+        .map(|raw| CidrNet::parse(raw).map_err(|reason| format!("listen {name}: {reason}")))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 fn parse_listen_tls(
@@ -520,32 +467,12 @@ fn parse_listen_tls(
         &["cert", "key"],
         &["clientCa"],
     )?;
-    let cert_raw = text(
-        tls_obj.get("cert").ok_or("missing tls.cert")?,
-        &format!("listen {name} tls.cert"),
-    )?;
-    let key_raw = text(
-        tls_obj.get("key").ok_or("missing tls.key")?,
-        &format!("listen {name} tls.key"),
-    )?;
-    if cert_raw.is_empty() || key_raw.is_empty() {
-        return Err(format!(
-            "listen {name}: tls.cert and tls.key must not be empty"
-        ));
-    }
-    let client_ca = match tls_obj.get("clientCa") {
-        None => None,
-        Some(ca_val) => {
-            let ca_raw = text(ca_val, &format!("listen {name} tls.clientCa"))?;
-            if ca_raw.is_empty() {
-                return Err(format!("listen {name}: tls.clientCa must not be empty"));
-            }
-            Some(base.join(&ca_raw))
-        }
-    };
+    let cert = opt_tls_path(tls_obj, "cert", base, "listen", name)?.unwrap();
+    let key = opt_tls_path(tls_obj, "key", base, "listen", name)?.unwrap();
+    let client_ca = opt_tls_path(tls_obj, "clientCa", base, "listen", name)?;
     let spec = TlsSpec {
-        cert: base.join(&cert_raw),
-        key: base.join(&key_raw),
+        cert,
+        key,
         client_ca,
     };
     let config = load_server_config(&spec, name)?;
@@ -576,24 +503,18 @@ pub(crate) fn parse_listen_hsts(
                 &["maxAgeSeconds"],
                 &["includeSubDomains"],
             )?;
-            let max_age_seconds = hsts_obj
-                .get("maxAgeSeconds")
-                .and_then(Json::whole)
-                .filter(|&n| n <= 63_072_000)
-                .ok_or_else(|| {
+            let max_age_seconds =
+                opt_whole_range(hsts_obj.get("maxAgeSeconds"), 0..=63_072_000, || {
                     format!(
                         "listen {name}: hsts.maxAgeSeconds must be a whole number from 0 to 63072000"
                     )
-                })?;
-            let include_sub_domains = match hsts_obj.get("includeSubDomains").map(|v| &v.kind) {
-                None => false,
-                Some(Kind::Bool(flag)) => *flag,
-                Some(_) => {
-                    return Err(format!(
-                        "listen {name}: hsts.includeSubDomains must be true or false"
-                    ));
-                }
-            };
+                })?
+                .unwrap();
+            let include_sub_domains = bool_opt(
+                hsts_obj.get("includeSubDomains"),
+                &format!("listen {name}: hsts.includeSubDomains"),
+                false,
+            )?;
             Ok(Some(HstsSpec {
                 max_age_seconds,
                 include_sub_domains,
@@ -736,21 +657,11 @@ pub(crate) fn parse_listen_entries(
                 ListenTarget::Admin
             }
         };
-        let max_body_bytes = match found.get("maxBodyBytes") {
-            None => None,
-            Some(v) => {
-                let max_u64 = max_line as u64;
-                let n = v
-                    .whole()
-                    .filter(|&n| (1..=max_u64).contains(&n))
-                    .ok_or_else(|| {
-                        format!(
-                            "listen {name}: maxBodyBytes must be a whole number from 1 to {max_line}"
-                        )
-                    })?;
-                Some(n as usize)
-            }
-        };
+        let max_body_bytes =
+            opt_whole_range(found.get("maxBodyBytes"), 1..=(max_line as u64), || {
+                format!("listen {name}: maxBodyBytes must be a whole number from 1 to {max_line}")
+            })?
+            .map(|n| n as usize);
         let auth = parse_listen_auth(found.get("auth"), &name)?;
         let allow_cidrs = parse_listen_allow_cidrs(found.get("allowCidrs"), &name)?;
         let cors = parse_listen_cors(found.get("cors"), &name)?;
@@ -762,8 +673,7 @@ pub(crate) fn parse_listen_entries(
                 .into_iter()
                 .chain(loaded.spec.client_ca.as_ref())
             {
-                links(p, guarded);
-                guarded.push(settled(p));
+                guard_settled(p, guarded);
             }
         }
         listen.push(Listener {

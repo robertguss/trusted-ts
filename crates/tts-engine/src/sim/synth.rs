@@ -97,6 +97,23 @@ fn is_leaf_type(mt: &MessageType, ty_id: u32) -> bool {
     )
 }
 
+fn units_eq_str(units: &[u16], s: &str) -> bool {
+    units.iter().copied().eq(s.encode_utf16())
+}
+
+fn gen_member(
+    mt: &MessageType,
+    names: &Names,
+    member: &Member,
+    rng: &mut Rng,
+    depth: usize,
+) -> Option<String> {
+    match mt.types.get(member.ty as usize) {
+        Some(Type::Object(obj)) => gen_object(mt, names, obj, Some(member), rng, depth),
+        _ => gen_at(mt, names, member.ty, rng, depth, None),
+    }
+}
+
 pub fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bool {
     let Some(Type::Object(obj)) = mt.types.get(ty_id as usize) else {
         return false;
@@ -105,16 +122,16 @@ pub fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bo
     let mut tag_str = false;
     for f in obj.fields.iter() {
         let u = names.units(f.key);
-        if u.iter().copied().eq("peer".encode_utf16()) {
+        if units_eq_str(u, "peer") {
             return false;
         }
-        if !f.optional && u.iter().copied().eq("from".encode_utf16()) {
+        if !f.optional && units_eq_str(u, "from") {
             if let Some(Type::Literal(Literal::Text(lit))) = mt.types.get(f.ty as usize) {
                 from_ok = ["box", "peer", "http", "timer"]
                     .iter()
-                    .any(|s| lit.iter().copied().eq(s.encode_utf16()));
+                    .any(|s| units_eq_str(lit, s));
             }
-        } else if !f.optional && u.iter().copied().eq("tag".encode_utf16()) {
+        } else if !f.optional && units_eq_str(u, "tag") {
             tag_str = matches!(mt.types.get(f.ty as usize), Some(Type::String));
         }
     }
@@ -137,18 +154,10 @@ pub(crate) fn gen_entry_json(
             .collect();
         if !entry_idxs.is_empty() {
             let start = step_hint % entry_idxs.len();
-            for off in 0..entry_idxs.len() {
-                let idx = entry_idxs[(start + off) % entry_idxs.len()];
-                let member = &members[idx];
-                let generated = match mt.types.get(member.ty as usize) {
-                    Some(Type::Object(obj)) => gen_object(mt, names, obj, Some(member), rng, 1),
-                    _ => gen_at(mt, names, member.ty, rng, 1, None),
-                };
-                if generated.is_some() {
-                    return generated;
-                }
-            }
-            return None;
+            return (0..entry_idxs.len()).find_map(|off| {
+                let member = &members[entry_idxs[(start + off) % entry_idxs.len()]];
+                gen_member(mt, names, member, rng, 1)
+            });
         }
     }
     gen_fitting_json(mt, names, rng, step_hint)
@@ -231,20 +240,10 @@ fn gen_at(
                 Some(h) => h % preferred.len(),
                 None => rng.below(preferred.len()),
             };
-            for offset in 0..preferred.len() {
-                let idx = preferred[(start + offset) % preferred.len()];
-                let member = &members[idx];
-                let generated = match mt.types.get(member.ty as usize) {
-                    Some(Type::Object(obj)) => {
-                        gen_object(mt, names, obj, Some(member), rng, depth + 1)
-                    }
-                    _ => gen_at(mt, names, member.ty, rng, depth + 1, None),
-                };
-                if generated.is_some() {
-                    return generated;
-                }
-            }
-            None
+            (0..preferred.len()).find_map(|offset| {
+                let member = &members[preferred[(start + offset) % preferred.len()]];
+                gen_member(mt, names, member, rng, depth + 1)
+            })
         }
     }
 }
@@ -330,14 +329,12 @@ pub fn gen_capability_reply_envelope(
         for (idx, member) in members.iter().enumerate() {
             if let Some(Type::Object(obj)) = mt.types.get(member.ty as usize) {
                 let has_from = obj.fields.iter().any(|f| {
-                    names.units(f.key)
-                        == effect_kind.encode_utf16().collect::<Vec<u16>>().as_slice()
-                        || (names.units(f.key)
-                            == "from".encode_utf16().collect::<Vec<u16>>().as_slice()
+                    let u = names.units(f.key);
+                    units_eq_str(u, effect_kind)
+                        || (units_eq_str(u, "from")
                             && matches!(
                                 mt.types.get(f.ty as usize),
-                                Some(Type::Literal(Literal::Text(t)))
-                                    if t.iter().copied().eq(effect_kind.encode_utf16())
+                                Some(Type::Literal(Literal::Text(t))) if units_eq_str(t, effect_kind)
                             ))
                 });
                 if has_from {

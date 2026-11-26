@@ -241,90 +241,109 @@ impl<'a> VerifyEngine<'a> {
     }
 }
 
+fn query_rows<T>(
+    conn: &Connection,
+    table: &str,
+    sql: &str,
+    errors: &mut Vec<String>,
+    map_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(format!("failed preparing {table} query: {e}"));
+            return out;
+        }
+    };
+    match stmt.query_map([], map_row) {
+        Ok(rows) => {
+            for row in rows {
+                match row {
+                    Ok(item) => out.push(item),
+                    Err(e) => errors.push(format!("failed reading {table} row: {e}")),
+                }
+            }
+        }
+        Err(e) => errors.push(format!("failed querying {table}: {e}")),
+    }
+    out
+}
+
+fn check_opt_cap(raw_cap: Option<i64>, ctx: &str, errors: &mut Vec<String>) -> Option<u64> {
+    match raw_cap {
+        None => None,
+        Some(c) if c >= 1 => Some(c as u64),
+        Some(c) => {
+            errors.push(format!("{ctx}: invalid cap {c}"));
+            None
+        }
+    }
+}
+
 fn read_turns_and_snapshots(
     conn: &Connection,
     errors: &mut Vec<String>,
 ) -> (Vec<TurnRow>, Vec<SnapshotRow>) {
-    let mut turns = Vec::new();
-    match conn.prepare(
+    let raw_turns = query_rows(
+        conn,
+        "wal_turns",
         "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json
          FROM wal_turns
          ORDER BY rowid ASC",
-    ) {
-        Ok(mut stmt) => {
-            let mut prev_seq: u64 = 0;
-            let iter_res = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            });
-            match iter_res {
-                Ok(rows) => {
-                    for row in rows {
-                        match row {
-                            Ok((raw_seq, raw_wf, process, kind, raw_cap, env_j, eff_k, eff_j)) => {
-                                if raw_seq < 1 {
-                                    errors.push(format!(
-                                        "invalid non-positive wal_turns.seq {raw_seq}"
-                                    ));
-                                    continue;
-                                }
-                                let seq = raw_seq as u64;
-                                if seq <= prev_seq {
-                                    errors.push(format!(
-                                        "non-monotonic wal_turns.seq {seq} after {prev_seq}"
-                                    ));
-                                } else {
-                                    prev_seq = seq;
-                                }
-                                if raw_wf < 1 {
-                                    errors.push(format!(
-                                        "turn seq {seq}: invalid workflow_id {raw_wf}"
-                                    ));
-                                }
-                                let cap = match raw_cap {
-                                    None => None,
-                                    Some(c) if c >= 1 => Some(c as u64),
-                                    Some(c) => {
-                                        errors.push(format!("turn seq {seq}: invalid cap {c}"));
-                                        None
-                                    }
-                                };
-                                turns.push(TurnRow {
-                                    seq,
-                                    workflow_id: raw_wf.max(0) as u64,
-                                    process,
-                                    kind,
-                                    cap,
-                                    envelope_json: env_j,
-                                    effect_kind: eff_k,
-                                    effect_json: eff_j,
-                                });
-                            }
-                            Err(e) => errors.push(format!("failed reading wal_turns row: {e}")),
-                        }
-                    }
-                }
-                Err(e) => errors.push(format!("failed querying wal_turns: {e}")),
-            }
+        errors,
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        },
+    );
+    let mut turns = Vec::new();
+    let mut prev_seq: u64 = 0;
+    for (raw_seq, raw_wf, process, kind, raw_cap, env_j, eff_k, eff_j) in raw_turns {
+        if raw_seq < 1 {
+            errors.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
+            continue;
         }
-        Err(e) => errors.push(format!("failed preparing wal_turns query: {e}")),
+        let seq = raw_seq as u64;
+        if seq <= prev_seq {
+            errors.push(format!(
+                "non-monotonic wal_turns.seq {seq} after {prev_seq}"
+            ));
+        } else {
+            prev_seq = seq;
+        }
+        if raw_wf < 1 {
+            errors.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
+        }
+        let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errors);
+        turns.push(TurnRow {
+            seq,
+            workflow_id: raw_wf.max(0) as u64,
+            process,
+            kind,
+            cap,
+            envelope_json: env_j,
+            effect_kind: eff_k,
+            effect_json: eff_j,
+        });
     }
 
-    let mut snapshots = Vec::new();
-    match conn.prepare(
+    let raw_snaps = query_rows(
+        conn,
+        "wal_snapshots",
         "SELECT process, snap_seq, kind, cap, state_json
          FROM wal_snapshots
          ORDER BY process ASC, snap_seq ASC",
-    ) {
-        Ok(mut stmt) => match stmt.query_map([], |r| {
+        errors,
+        |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -332,45 +351,87 @@ fn read_turns_and_snapshots(
                 r.get::<_, Option<i64>>(3)?,
                 r.get::<_, String>(4)?,
             ))
-        }) {
-            Ok(rows) => {
-                for row in rows {
-                    match row {
-                        Ok((process, raw_seq, kind, raw_cap, state_json)) => {
-                            if raw_seq < 0 {
-                                errors.push(format!(
-                                    "snapshot for {process:?} has negative snap_seq {raw_seq}"
-                                ));
-                                continue;
-                            }
-                            let cap = match raw_cap {
-                                None => None,
-                                Some(c) if c >= 1 => Some(c as u64),
-                                Some(c) => {
-                                    errors.push(format!(
-                                        "snapshot for {process:?} at seq {raw_seq}: invalid cap {c}"
-                                    ));
-                                    None
-                                }
-                            };
-                            snapshots.push(SnapshotRow {
-                                process,
-                                snap_seq: raw_seq as u64,
-                                kind,
-                                cap,
-                                state_json,
-                            });
-                        }
-                        Err(e) => errors.push(format!("failed reading wal_snapshots row: {e}")),
-                    }
-                }
-            }
-            Err(e) => errors.push(format!("failed querying wal_snapshots: {e}")),
         },
-        Err(e) => errors.push(format!("failed preparing wal_snapshots query: {e}")),
+    );
+    let mut snapshots = Vec::new();
+    for (process, raw_seq, kind, raw_cap, state_json) in raw_snaps {
+        if raw_seq < 0 {
+            errors.push(format!(
+                "snapshot for {process:?} has negative snap_seq {raw_seq}"
+            ));
+            continue;
+        }
+        let cap = check_opt_cap(
+            raw_cap,
+            &format!("snapshot for {process:?} at seq {raw_seq}"),
+            errors,
+        );
+        snapshots.push(SnapshotRow {
+            process,
+            snap_seq: raw_seq as u64,
+            kind,
+            cap,
+            state_json,
+        });
     }
 
     (turns, snapshots)
+}
+
+fn check_actor_spec(
+    manifest: &Manifest,
+    process: &str,
+    kind: &str,
+    cap: Option<u64>,
+    label: &str,
+    seq: u64,
+    errors: &mut Vec<String>,
+) {
+    match expected_actor_spec(manifest, process) {
+        Some((exp_kind, exp_cap, _)) if exp_kind == kind && exp_cap == cap => {}
+        Some((exp_kind, exp_cap, _)) => errors.push(format!(
+            "{label}: recorded kind/cap ({kind:?}, {cap:?}) != manifest ({exp_kind:?}, {exp_cap:?})"
+        )),
+        None => errors.push(format!(
+            "{} at seq {seq}: unknown process {process:?} in manifest",
+            if label.starts_with("turn") {
+                "turn"
+            } else {
+                "snapshot"
+            }
+        )),
+    }
+}
+
+fn drain_pending_snaps(
+    pending_snaps: &mut BTreeMap<(u64, String), &SnapshotRow>,
+    max_seq: u64,
+    inclusive: bool,
+    runner: &mut VerifyEngine<'_>,
+    verified_snapshots: &mut u64,
+    visited: &mut BTreeSet<(String, u64)>,
+    errors: &mut Vec<String>,
+) {
+    let keys: Vec<(u64, String)> = pending_snaps
+        .keys()
+        .take_while(|(s_seq, _)| {
+            if inclusive {
+                *s_seq <= max_seq
+            } else {
+                *s_seq < max_seq
+            }
+        })
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(snap) = pending_snaps.remove(&key) {
+            match runner.check_snapshot(snap) {
+                Ok(()) => *verified_snapshots += 1,
+                Err(e) => errors.push(e),
+            }
+            visited.insert((snap.process.clone(), snap.snap_seq));
+        }
+    }
 }
 
 fn replay_and_verify(
@@ -400,30 +461,25 @@ fn replay_and_verify(
                     ));
                 }
             }
-            "ended" => {
-                if t.effect_json.is_empty() {
-                    errors.push(format!(
-                        "turn seq {} on {:?}: empty ended reason",
-                        t.seq, t.process
-                    ));
-                }
-            }
+            "ended" if t.effect_json.is_empty() => errors.push(format!(
+                "turn seq {} on {:?}: empty ended reason",
+                t.seq, t.process
+            )),
+            "ended" => {}
             other => errors.push(format!(
                 "turn seq {} on {:?}: unknown effect_kind {other:?}",
                 t.seq, t.process
             )),
         }
-        match expected_actor_spec(manifest, &t.process) {
-            Some((exp_kind, exp_cap, _)) if exp_kind == t.kind && exp_cap == t.cap => {}
-            Some((exp_kind, exp_cap, _)) => errors.push(format!(
-                "turn seq {} on {:?}: recorded kind/cap ({:?}, {:?}) != manifest ({:?}, {:?})",
-                t.seq, t.process, t.kind, t.cap, exp_kind, exp_cap
-            )),
-            None => errors.push(format!(
-                "turn seq {}: unknown process {:?} in manifest",
-                t.seq, t.process
-            )),
-        }
+        check_actor_spec(
+            manifest,
+            &t.process,
+            &t.kind,
+            t.cap,
+            &format!("turn seq {} on {:?}", t.seq, t.process),
+            t.seq,
+            errors,
+        );
     }
 
     let mut snaps_by_proc: BTreeMap<String, Vec<&SnapshotRow>> = BTreeMap::new();
@@ -435,17 +491,15 @@ fn replay_and_verify(
                 s.process, s.snap_seq
             ));
         }
-        match expected_actor_spec(manifest, &s.process) {
-            Some((exp_kind, exp_cap, _)) if exp_kind == s.kind && exp_cap == s.cap => {}
-            Some((exp_kind, exp_cap, _)) => errors.push(format!(
-                "snapshot for {:?} at seq {}: recorded kind/cap ({:?}, {:?}) != manifest ({:?}, {:?})",
-                s.process, s.snap_seq, s.kind, s.cap, exp_kind, exp_cap
-            )),
-            None => errors.push(format!(
-                "snapshot at seq {}: unknown process {:?} in manifest",
-                s.snap_seq, s.process
-            )),
-        }
+        check_actor_spec(
+            manifest,
+            &s.process,
+            &s.kind,
+            s.cap,
+            &format!("snapshot for {:?} at seq {}", s.process, s.snap_seq),
+            s.snap_seq,
+            errors,
+        );
         snaps_by_proc.entry(s.process.clone()).or_default().push(s);
     }
 
@@ -513,20 +567,15 @@ fn replay_and_verify(
 
     // 3. Replay all turns in strictly increasing `seq` order and verify snapshots at each `snap_seq`.
     for turn in turns {
-        let earlier_keys: Vec<(u64, String)> = pending_snaps
-            .keys()
-            .take_while(|(s_seq, _)| *s_seq < turn.seq)
-            .cloned()
-            .collect();
-        for key in earlier_keys {
-            if let Some(snap) = pending_snaps.remove(&key) {
-                match runner.check_snapshot(snap) {
-                    Ok(()) => verified_snapshots += 1,
-                    Err(e) => errors.push(e),
-                }
-                visited.insert((snap.process.clone(), snap.snap_seq));
-            }
-        }
+        drain_pending_snaps(
+            &mut pending_snaps,
+            turn.seq,
+            false,
+            &mut runner,
+            &mut verified_snapshots,
+            &mut visited,
+            errors,
+        );
 
         if runner.alive.get(&turn.process) != Some(&true)
             && let Err(e) = runner.spawn_actor(&turn.process, &turn.kind, turn.cap, None)
@@ -598,20 +647,15 @@ fn replay_and_verify(
             ));
         }
 
-        let exact_keys: Vec<(u64, String)> = pending_snaps
-            .keys()
-            .take_while(|(s_seq, _)| *s_seq <= turn.seq)
-            .cloned()
-            .collect();
-        for key in exact_keys {
-            if let Some(snap) = pending_snaps.remove(&key) {
-                match runner.check_snapshot(snap) {
-                    Ok(()) => verified_snapshots += 1,
-                    Err(e) => errors.push(e),
-                }
-                visited.insert((snap.process.clone(), snap.snap_seq));
-            }
-        }
+        drain_pending_snaps(
+            &mut pending_snaps,
+            turn.seq,
+            true,
+            &mut runner,
+            &mut verified_snapshots,
+            &mut visited,
+            errors,
+        );
     }
 
     // 4. Verify any remaining snapshots (refusing `snap_seq > max_turn_seq` when uncompacted).

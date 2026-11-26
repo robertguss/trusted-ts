@@ -572,8 +572,7 @@ pub(super) fn num_to_smt_str(ctx: &mut super::domain::SymCtx<'_>, n: &str) -> St
         let units: Vec<u16> = format!("{}", f as i64).encode_utf16().collect();
         return smt_string_literal(&units);
     }
-    let fallback = ctx.fresh("n2s");
-    ctx.decl_const(&fallback, "String", false);
+    let fallback = ctx.fresh_decl("n2s", "String");
     ctx.assert_global(&format!("(not (= {fallback} \"\"))"));
     format!(
         "(ite (= (nkind {n}) 2) \"NaN\" \
@@ -588,8 +587,7 @@ pub(super) fn sym_rem(ctx: &mut super::domain::SymCtx<'_>, a: &str, b: &str) -> 
     if b == "(num-finite 1.0)" || b == "(num-finite (- 1.0))" {
         return format!("(num-rem1 {a})");
     }
-    let q = ctx.fresh("rem_q");
-    ctx.decl_const(&q, "Int", false);
+    let q = ctx.fresh_decl("rem_q", "Int");
     let r_expr = format!("(- (nval {a}) (* (to_real {q}) (nval {b})))");
     let abs_b = format!("(ite (>= (nval {b}) 0.0) (nval {b}) (- (nval {b})))");
     ctx.assert_global(&format!(
@@ -603,4 +601,108 @@ pub(super) fn sym_rem(ctx: &mut super::domain::SymCtx<'_>, a: &str, b: &str) -> 
          (ite (not (= (nkind {b}) 0)) {a} \
          (ite (= (nval {b}) 0.0) num-nan (mk-num 0 {r_expr}))))"
     )
+}
+
+fn sym_add_sub(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str, is_sub: bool) -> String {
+    match (
+        super::interp_sym::parse_const_finite(x),
+        super::interp_sym::parse_const_finite(y),
+    ) {
+        (Some(fx), Some(fy)) => return smt_real_literal(if is_sub { fx - fy } else { fx + fy }),
+        (Some(0.0), None) if !is_sub => return y.to_string(),
+        (_, Some(0.0)) => return x.to_string(),
+        _ => {}
+    }
+    let op = if is_sub { "num-sub" } else { "num-add" };
+    let out = format!("({op} {x} {y})");
+    if let (Some(fa), Some(fb)) = (ctx.lookup_frac(x), ctx.lookup_frac(y)) {
+        let (frac_smt, min_i, max_excl) = match (fa.frac_smt.as_str(), fb.frac_smt.as_str(), is_sub)
+        {
+            (_, "0.0", _) => (fa.frac_smt, fa.min_i, fa.max_excl),
+            ("0.0", _, true) => (format!("(- {})", fb.frac_smt), -fb.max_excl, 1 - fb.min_i),
+            ("0.0", _, false) => (fb.frac_smt, fb.min_i, fb.max_excl),
+            (_, _, true) => (
+                format!("(- {} {})", fa.frac_smt, fb.frac_smt),
+                fa.min_i - fb.max_excl,
+                fa.max_excl - fb.min_i,
+            ),
+            (_, _, false) => (
+                format!("(+ {} {})", fa.frac_smt, fb.frac_smt),
+                fa.min_i + fb.min_i,
+                fa.max_excl + fb.max_excl,
+            ),
+        };
+        ctx.insert_frac(
+            &out,
+            super::domain::smt_and_all(&[fa.kind_ok, fb.kind_ok]),
+            frac_smt,
+            min_i,
+            max_excl,
+        );
+    }
+    out
+}
+
+pub(super) fn sym_add(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str) -> String {
+    sym_add_sub(ctx, x, y, false)
+}
+
+pub(super) fn sym_sub(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str) -> String {
+    sym_add_sub(ctx, x, y, true)
+}
+
+pub(super) fn sym_mul(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str) -> String {
+    let fx = super::interp_sym::parse_const_finite(x);
+    let fy = super::interp_sym::parse_const_finite(y);
+    if let (Some(a), Some(b)) = (fx, fy) {
+        return smt_real_literal(a * b);
+    }
+    if let Some((c, other)) = fx.map(|c| (c, y)).or_else(|| fy.map(|c| (c, x))) {
+        if c == 0.0 {
+            return format!("(ite (= (nkind {other}) 0) (num-finite 0.0) num-nan)");
+        }
+        if c == 1.0 {
+            return other.to_string();
+        }
+        if c == -1.0 {
+            return format!("(num-neg {other})");
+        }
+        if let Some(c_real) = smt_real_literal(c)
+            .strip_prefix("(num-finite ")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            let inf_arm = if c > 0.0 {
+                other.to_string()
+            } else {
+                format!("(num-neg {other})")
+            };
+            let out = format!(
+                "(ite (= (nkind {other}) 0) (mk-num 0 (* {c_real} (nval {other}))) {inf_arm})"
+            );
+            if c.fract() == 0.0
+                && c.abs() <= 16.0
+                && let Some(fo) = ctx.lookup_frac(other)
+            {
+                let ci = c as i64;
+                let (frac_smt, min_i, max_excl) = if fo.frac_smt == "0.0" {
+                    ("0.0".to_string(), 0, 1)
+                } else if ci > 0 {
+                    (
+                        format!("(* {ci}.0 {})", fo.frac_smt),
+                        ci * fo.min_i,
+                        ci * fo.max_excl,
+                    )
+                } else {
+                    (
+                        format!("(* (- {}.0) {})", -ci, fo.frac_smt),
+                        ci * fo.max_excl,
+                        ci * fo.min_i + 1,
+                    )
+                };
+                ctx.insert_frac(&out, fo.kind_ok, frac_smt, min_i, max_excl);
+            }
+            return out;
+        }
+    }
+    format!("(num-mul {x} {y})")
 }

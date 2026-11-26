@@ -63,17 +63,21 @@ pub(super) fn is_valid_request_id(val: &str) -> bool {
             .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-pub(super) fn extract_request_id(headers: &[(String, String)]) -> Option<&str> {
+pub(super) fn single_header_ci<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     let mut found: Option<&str> = None;
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("x-request-id") {
+        if k.eq_ignore_ascii_case(name) {
             if found.is_some() {
                 return None;
             }
             found = Some(v.as_str());
         }
     }
-    found.filter(|val| is_valid_request_id(val))
+    found
+}
+
+pub(super) fn extract_request_id(headers: &[(String, String)]) -> Option<&str> {
+    single_header_ci(headers, "x-request-id").filter(|val| is_valid_request_id(val))
 }
 
 pub(crate) fn is_valid_traceparent(val: &str) -> bool {
@@ -81,9 +85,7 @@ pub(crate) fn is_valid_traceparent(val: &str) -> bool {
     if b.len() != 55 || &b[0..3] != b"00-" || b[35] != b'-' || b[52] != b'-' {
         return false;
     }
-    let trace_id = &b[3..35];
-    let parent_id = &b[36..52];
-    let flags = &b[53..55];
+    let (trace_id, parent_id, flags) = (&b[3..35], &b[36..52], &b[53..55]);
     let is_lower_hex = |s: &[u8]| s.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
     is_lower_hex(trace_id)
         && trace_id.iter().any(|&c| c != b'0')
@@ -93,16 +95,7 @@ pub(crate) fn is_valid_traceparent(val: &str) -> bool {
 }
 
 pub(super) fn extract_traceparent(headers: &[(String, String)]) -> Option<&str> {
-    let mut found: Option<&str> = None;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("traceparent") {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(v.as_str());
-        }
-    }
-    found.filter(|val| is_valid_traceparent(val))
+    single_header_ci(headers, "traceparent").filter(|val| is_valid_traceparent(val))
 }
 
 fn peek_raw_request_id(buf: &[u8]) -> Option<String> {
@@ -398,15 +391,41 @@ pub(super) struct WaitingConn {
 impl ListenHub {
     pub(super) fn cors_origin_for(&self, conn_id: u64) -> Option<String> {
         let conn = self.conns.get(&conn_id)?;
+        let listener = &self.listeners[conn.listener_idx];
+        if listener
+            .allow_cidrs
+            .as_ref()
+            .is_some_and(|cidrs| !super::cidr::cidr_list_allows(cidrs, conn.peer_ip))
+        {
+            return None;
+        }
         if let Some(ref orig) = conn.cors_origin {
             return Some(orig.clone());
         }
         if let ConnPhase::Reading { buf } = &conn.phase
-            && let Some(ref cors) = self.listeners[conn.listener_idx].cors
+            && let Some(ref cors) = listener.cors
         {
             return cors.peek_raw_origin(buf);
         }
         None
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal wire-response helper")]
+    pub(super) fn respond_built(
+        &mut self,
+        conn_id: u64,
+        status: u16,
+        req_id: &str,
+        extra: &[(&str, &str)],
+        body: &[u8],
+        ka: bool,
+        is_head: bool,
+        hsts: Option<&str>,
+        leftover: Vec<u8>,
+        deadline: Instant,
+    ) {
+        let wire = build_http_response(status, req_id, extra, body, ka, is_head, hsts);
+        self.start_response(conn_id, status, wire, ka, leftover, deadline);
     }
 
     pub(crate) fn respond_actor(&mut self, conn_id: u64, value_raw: &str, depth: usize) {

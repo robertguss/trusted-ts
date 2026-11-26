@@ -158,6 +158,41 @@ impl Manifest {
             .iter()
             .any(|l| matches!(l.target, ListenTarget::Mcp { .. }))
     }
+
+    pub(crate) fn unique_programs(&self) -> Vec<&Path> {
+        let mut programs: Vec<&Path> = Vec::new();
+        for p in self
+            .processes
+            .iter()
+            .map(|p| p.program.as_path())
+            .chain(self.pools.iter().map(|p| p.program.as_path()))
+        {
+            if !programs.contains(&p) {
+                programs.push(p);
+            }
+        }
+        programs
+    }
+}
+
+pub(super) fn guard_settled(path: &Path, guarded: &mut Vec<PathBuf>) {
+    links(path, guarded);
+    guarded.push(settled(path));
+}
+
+pub(super) fn opt_whole_range(
+    json: Option<&Json>,
+    range: std::ops::RangeInclusive<u64>,
+    err: impl FnOnce() -> String,
+) -> Result<Option<u64>, String> {
+    match json {
+        None => Ok(None),
+        Some(v) => v
+            .whole()
+            .filter(|n| range.contains(n))
+            .map(Some)
+            .ok_or_else(err),
+    }
 }
 
 pub(super) fn object<'j, 'a>(
@@ -425,7 +460,43 @@ fn parse_peer_grants(
     Ok(grants)
 }
 
-fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, String> {
+type CommonActorFields = (Vec<usize>, Vec<String>, bool, Vec<String>, Vec<String>);
+
+fn parse_common_actor(
+    found: &Json,
+    role: &str,
+    name: &str,
+    http: &[HttpOrigin],
+) -> Result<CommonActorFields, String> {
+    let mut granted_http = Vec::new();
+    if let Some(http_list) = found.get("http") {
+        for wanted in texts(http_list, &format!("a {role}'s http"))? {
+            let index = http
+                .iter()
+                .position(|origin| origin.name == wanted)
+                .ok_or_else(|| format!("{role} {name} names no http origin {wanted}"))?;
+            if granted_http.contains(&index) {
+                return Err(format!("{role} {name} lists http origin {wanted} twice"));
+            }
+            granted_http.push(index);
+        }
+    }
+    let raw_peers = found
+        .get("peers")
+        .map_or(Ok(Vec::new()), |p| texts(p, &format!("a {role}'s peers")))?;
+    let timer = bool_opt(found.get("timer"), &format!("{role} {name} timer"), false)?;
+    let allow_labels = label_tags(
+        found.get("allowLabels"),
+        &format!("{role} {name} allowLabels"),
+    )?;
+    let reply_labels = label_tags(
+        found.get("replyLabels"),
+        &format!("{role} {name} replyLabels"),
+    )?;
+    Ok((granted_http, raw_peers, timer, allow_labels, reply_labels))
+}
+
+pub(super) fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, String> {
     match json.map(|v| &v.kind) {
         None => Ok(default),
         Some(Kind::Bool(flag)) => Ok(*flag),
@@ -626,31 +697,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 held.push(index);
             }
         }
-        let mut granted_http = Vec::new();
-        if let Some(http_list) = found.get("http") {
-            for wanted in texts(http_list, "a process's http")? {
-                let index = http
-                    .iter()
-                    .position(|origin| origin.name == wanted)
-                    .ok_or_else(|| format!("process {name} names no http origin {wanted}"))?;
-                if granted_http.contains(&index) {
-                    return Err(format!("process {name} lists http origin {wanted} twice"));
-                }
-                granted_http.push(index);
-            }
-        }
-        let raw_peers = found
-            .get("peers")
-            .map_or(Ok(Vec::new()), |p| texts(p, "a process's peers"))?;
-        let timer = bool_opt(found.get("timer"), &format!("process {name} timer"), false)?;
-        let allow_labels = label_tags(
-            found.get("allowLabels"),
-            &format!("process {name} allowLabels"),
-        )?;
-        let reply_labels = label_tags(
-            found.get("replyLabels"),
-            &format!("process {name} replyLabels"),
-        )?;
+        let (granted_http, raw_peers, timer, allow_labels, reply_labels) =
+            parse_common_actor(found, "process", &name, &http)?;
         process_peer_raw.push(raw_peers);
         guarded.push(program.clone());
         processes.push(Process {
@@ -695,35 +743,12 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 .strip_suffix(".ts")
                 .unwrap_or(&file_name)
                 .to_string();
-            let cap = match found.get("cap") {
-                Some(c) => Some(whole(c, "a pool's cap")?),
-                None => None,
-            };
-            let mut granted_http = Vec::new();
-            if let Some(http_list) = found.get("http") {
-                for wanted in texts(http_list, "a pool's http")? {
-                    let index = http
-                        .iter()
-                        .position(|origin| origin.name == wanted)
-                        .ok_or_else(|| format!("pool {name} names no http origin {wanted}"))?;
-                    if granted_http.contains(&index) {
-                        return Err(format!("pool {name} lists http origin {wanted} twice"));
-                    }
-                    granted_http.push(index);
-                }
-            }
-            let raw_peers = found
-                .get("peers")
-                .map_or(Ok(Vec::new()), |p| texts(p, "a pool's peers"))?;
-            let timer = bool_opt(found.get("timer"), &format!("pool {name} timer"), false)?;
-            let allow_labels = label_tags(
-                found.get("allowLabels"),
-                &format!("pool {name} allowLabels"),
-            )?;
-            let reply_labels = label_tags(
-                found.get("replyLabels"),
-                &format!("pool {name} replyLabels"),
-            )?;
+            let cap = found
+                .get("cap")
+                .map(|c| whole(c, "a pool's cap"))
+                .transpose()?;
+            let (granted_http, raw_peers, timer, allow_labels, reply_labels) =
+                parse_common_actor(found, "pool", &name, &http)?;
             pool_peer_raw.push(raw_peers);
             guarded.push(program.clone());
             pools.push(Pool {

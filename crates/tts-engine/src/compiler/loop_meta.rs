@@ -292,40 +292,34 @@ impl<'a> Emitter<'a, '_, '_> {
                         )
                     })
                     .collect(),
-                later: sc.later.iter().copied().collect(),
+                later: sc.later.clone(),
             })
             .collect();
-        let live_slots = self.slots;
-        let file_id = self.context.file_id;
+        let (live_slots, caps_name) = (self.slots, self.caps_name);
         let lc = line_col(self.context.source, at);
-
         let mut tmp_ctx = super::emit::Context {
-            functions: self
-                .context
-                .functions
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            functions: self.context.functions.clone(),
             consts: self.context.consts.clone(),
             arity: std::mem::take(&mut self.context.arity),
-            aliases: self.context.aliases.iter().copied().collect(),
-            disallowed_aliases: self.context.disallowed_aliases.iter().copied().collect(),
-            names: &mut *self.context.names,
+            aliases: self.context.aliases.clone(),
+            disallowed_aliases: self.context.disallowed_aliases.clone(),
+            names: self.context.names,
             program: std::mem::take(&mut self.context.program),
             numbers: std::mem::take(&mut self.context.numbers),
             texts: std::mem::take(&mut self.context.texts),
             shapes: std::mem::take(&mut self.context.shapes),
-            source: self.context.source,
+            source: &inv_text,
             comments: &[],
-            file_id,
+            file_id: self.context.file_id,
             cur_fn_id: self.context.cur_fn_id,
             loop_invs: None,
             await_sites: None,
         };
+
         let emit_res = (|| -> Allowed<bytecode::Function> {
             let mut inv_em = Emitter::new(&mut tmp_ctx, Span::new(at, at));
             inv_em.scopes = frozen_scopes;
-            inv_em.caps_name = self.caps_name;
+            inv_em.caps_name = caps_name;
             inv_em.slots = live_slots;
             inv_em.most_slots = live_slots;
             inv_em
@@ -341,8 +335,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.context.numbers = tmp_ctx.numbers;
         self.context.texts = tmp_ctx.texts;
         self.context.shapes = tmp_ctx.shapes;
-        let func = emit_res?;
-        Ok(Some((at, inv_src, func)))
+        Ok(Some((at, inv_src, emit_res?)))
     }
 
     #[allow(clippy::too_many_arguments)]

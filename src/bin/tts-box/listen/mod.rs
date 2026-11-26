@@ -29,7 +29,9 @@ use rate_limit::RateLimiter;
 use tls::TlsSpec;
 
 pub(crate) use http_resp::{HstsSpec, is_body_bad_message};
-pub(crate) use mcp_http::{mcp_error_json, mcp_tool_result_json};
+pub(crate) use mcp_http::{
+    mcp_error_json, mcp_init_json, mcp_tool_result_json, parse_mcp_envelope,
+};
 
 static STOP_SIGNALS: AtomicUsize = AtomicUsize::new(0);
 static RELOAD_SIGNALS: AtomicUsize = AtomicUsize::new(0);

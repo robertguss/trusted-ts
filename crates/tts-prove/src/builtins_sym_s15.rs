@@ -6,13 +6,14 @@ use tts_engine::engine::number::{js_pow, units_of};
 use tts_kernel::bytecode::Builtin;
 
 use super::builtins_sym::check_arr_no_composite;
-use super::builtins_sym_ext::{parse_const_slice_bound, resolve_concrete_smt_str};
+use super::builtins_sym_ext::{
+    clamp_slice_bounds, for_each_slice_bounds, resolve_concrete_smt_str,
+};
 use super::domain::{
     ElemOrigin, SymArr, SymCtx, SymMap, SymVal, branch_choices, push_conds, smt_not, sym_equal,
-    sym_mul,
 };
 use super::interp_sym::{PathState, parse_const_finite};
-use super::smt::{smt_real_literal, smt_string_literal};
+use super::smt::{smt_real_literal, smt_string_literal, sym_mul};
 use super::unwind_sym::StepQueues;
 
 fn const_f64(s: &str) -> Option<f64> {
@@ -168,30 +169,25 @@ pub(super) fn step_s15_builtin(
                 q.catchable_error(ctx, st);
                 return;
             };
-            let src_arr = st.heap.arrays[aid].clone();
-            let next = match src_arr {
+            let next = match st.heap.arrays[aid].clone() {
                 SymArr::Exact(mut items) => {
                     items.reverse();
                     SymArr::Exact(items)
                 }
-                ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::Symbolic {
-                    len_var: ctx.fresh_int_eq("rev_len", &sym.sym_len_smt()),
-                    origin: origin.clone(),
-                    writes: Vec::new(),
-                    pushed: Vec::new(),
-                },
+                ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::symbolic(
+                    ctx.fresh_int_eq("rev_len", &sym.sym_len_smt()),
+                    origin.clone(),
+                ),
             };
             st.heap.arrays[aid] = next;
-            st.frames[f_idx].stack.push(SymVal::Arr(aid));
-            q.worklist.push(st);
+            q.push_val(st, f_idx, SymVal::Arr(aid));
         }
         Builtin::ArrShift => {
             let SymVal::Arr(aid) = recv else {
                 q.catchable_error(ctx, st);
                 return;
             };
-            let src_arr = st.heap.arrays[aid].clone();
-            match src_arr {
+            match st.heap.arrays[aid].clone() {
                 SymArr::Exact(mut items) => {
                     let out = if items.is_empty() {
                         SymVal::Undefined
@@ -199,8 +195,7 @@ pub(super) fn step_s15_builtin(
                         items.remove(0)
                     };
                     st.heap.arrays[aid] = SymArr::Exact(items);
-                    st.frames[f_idx].stack.push(out);
-                    q.worklist.push(st);
+                    q.push_val(st, f_idx, out);
                 }
                 ref sym @ SymArr::Symbolic {
                     ref origin,
@@ -212,8 +207,7 @@ pub(super) fn step_s15_builtin(
                     let mut st_empty = st.clone();
                     if push_conds(&mut st_empty.conds, &[format!("(= {sl} 0)")]) {
                         st_empty.heap.arrays[aid] = SymArr::Exact(Vec::new());
-                        st_empty.frames[f_idx].stack.push(SymVal::Undefined);
-                        q.worklist.push(st_empty);
+                        q.push_val(st_empty, f_idx, SymVal::Undefined);
                     }
                     if push_conds(&mut st.conds, &[format!("(> {sl} 0)")]) {
                         let idx_k = if writes.is_empty() && pushed.is_empty() {
@@ -223,14 +217,8 @@ pub(super) fn step_s15_builtin(
                         };
                         let first = ctx.symbolic_array_elem(aid, origin, &idx_k, &mut st.heap);
                         let lv = ctx.fresh_int_eq("shf_len", &format!("(- {sl} 1)"));
-                        st.heap.arrays[aid] = SymArr::Symbolic {
-                            len_var: lv,
-                            origin: origin.clone(),
-                            writes: Vec::new(),
-                            pushed: Vec::new(),
-                        };
-                        st.frames[f_idx].stack.push(first);
-                        q.worklist.push(st);
+                        st.heap.arrays[aid] = SymArr::symbolic(lv, origin.clone());
+                        q.push_val(st, f_idx, first);
                     }
                 }
             }
@@ -241,8 +229,7 @@ pub(super) fn step_s15_builtin(
                 return;
             };
             let val = args.first().cloned().unwrap_or(SymVal::Undefined);
-            let src_arr = st.heap.arrays[aid].clone();
-            let new_len = match src_arr {
+            let new_len = match st.heap.arrays[aid].clone() {
                 SymArr::Exact(mut items) => {
                     items.insert(0, val);
                     let n = smt_real_literal(items.len() as f64);
@@ -250,8 +237,7 @@ pub(super) fn step_s15_builtin(
                     n
                 }
                 ref sym @ SymArr::Symbolic { ref origin, .. } => {
-                    let sl = sym.sym_len_smt();
-                    let lv = ctx.fresh_int_eq("ush_len", &format!("(+ {sl} 1)"));
+                    let lv = ctx.fresh_int_eq("ush_len", &format!("(+ {} 1)", sym.sym_len_smt()));
                     st.heap.arrays[aid] = SymArr::Symbolic {
                         len_var: lv.clone(),
                         origin: origin.clone(),
@@ -261,8 +247,7 @@ pub(super) fn step_s15_builtin(
                     format!("(num-finite (to_real {lv}))")
                 }
             };
-            st.frames[f_idx].stack.push(SymVal::Num(new_len));
-            q.worklist.push(st);
+            q.push_val(st, f_idx, SymVal::Num(new_len));
         }
         Builtin::ArrToSorted | Builtin::ArrSort => {
             let SymVal::Arr(aid) = recv else {
@@ -272,8 +257,7 @@ pub(super) fn step_s15_builtin(
             if !check_arr_no_composite(ctx, &st, aid, q) {
                 return;
             }
-            let src_arr = st.heap.arrays[aid].clone();
-            let sorted = match src_arr {
+            let sorted = match st.heap.arrays[aid].clone() {
                 SymArr::Exact(items) if items.len() <= 1 => SymArr::Exact(items),
                 SymArr::Exact(items) => {
                     let keyed: Option<Vec<(Option<Vec<u16>>, SymVal)>> = items
@@ -290,29 +274,21 @@ pub(super) fn step_s15_builtin(
                         } else {
                             ElemOrigin::FreshNumber
                         };
-                        SymArr::Symbolic {
-                            len_var: lv,
-                            origin: orig,
-                            writes: Vec::new(),
-                            pushed: Vec::new(),
-                        }
+                        SymArr::symbolic(lv, orig)
                     }
                 }
-                ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::Symbolic {
-                    len_var: ctx.fresh_int_eq("srt_len", &sym.sym_len_smt()),
-                    origin: origin.clone(),
-                    writes: Vec::new(),
-                    pushed: Vec::new(),
-                },
+                ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::symbolic(
+                    ctx.fresh_int_eq("srt_len", &sym.sym_len_smt()),
+                    origin.clone(),
+                ),
             };
-            if builtin == Builtin::ArrSort {
+            let out_id = if builtin == Builtin::ArrSort {
                 st.heap.arrays[aid] = sorted;
-                st.frames[f_idx].stack.push(SymVal::Arr(aid));
+                aid
             } else {
-                let out_id = st.heap.alloc_arr(sorted);
-                st.frames[f_idx].stack.push(SymVal::Arr(out_id));
-            }
-            q.worklist.push(st);
+                st.heap.alloc_arr(sorted)
+            };
+            q.push_val(st, f_idx, SymVal::Arr(out_id));
         }
         Builtin::ObjOmit => match recv {
             SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
@@ -340,8 +316,7 @@ pub(super) fn step_s15_builtin(
                     .map(|(&k, v)| (k, v.clone()))
                     .collect();
                 let out = st.heap.alloc_obj(fields);
-                st.frames[f_idx].stack.push(SymVal::Obj(out));
-                q.worklist.push(st);
+                q.push_val(st, f_idx, SymVal::Obj(out));
             }
             _ => q.unsupported(ctx.program, st),
         },
@@ -350,13 +325,8 @@ pub(super) fn step_s15_builtin(
                 q.catchable_error(ctx, st);
                 return;
             };
-            st.heap.maps[mid] = SymMap {
-                entries: Vec::new(),
-                deleted: Vec::new(),
-                val_schema: None,
-            };
-            st.frames[f_idx].stack.push(SymVal::Undefined);
-            q.worklist.push(st);
+            st.heap.maps[mid] = SymMap::empty(None);
+            q.push_val(st, f_idx, SymVal::Undefined);
         }
         Builtin::ArrWith => step_arr_with(ctx, st, f_idx, recv, args, q),
         Builtin::ArrFill => step_arr_fill(ctx, st, f_idx, recv, args, q),
@@ -603,32 +573,18 @@ fn step_arr_fill(
     };
     let s_raw = b_items.first().cloned().unwrap_or(SymVal::Undefined);
     let e_raw = b_items.get(1).cloned().unwrap_or(SymVal::Undefined);
-    for (st0, v0) in branch_choices(&st, &s_raw) {
-        let start_i64 = match &v0 {
-            SymVal::Undefined => Some(0),
-            SymVal::Num(n) => parse_const_slice_bound(n),
-            _ => {
-                q.unsupported(ctx.program, st0);
-                continue;
-            }
-        };
-        for (mut st1, v1) in branch_choices(&st0, &e_raw) {
-            let end_opt: Option<Option<i64>> = match &v1 {
-                SymVal::Undefined => Some(None),
-                SymVal::Num(n) => parse_const_slice_bound(n).map(Some),
-                _ => {
-                    q.unsupported(ctx.program, st1);
-                    continue;
-                }
-            };
+    for_each_slice_bounds(
+        ctx.program,
+        &st,
+        &s_raw,
+        &e_raw,
+        q,
+        |mut st1, start_i64, end_opt, q| {
             let src_arr = st1.heap.arrays[aid].clone();
             let next_arr = match src_arr {
                 SymArr::Exact(mut items) => {
                     if let (Some(sr), Some(eo)) = (start_i64, end_opt) {
-                        let n = items.len() as i64;
-                        let s = if sr < 0 { (n + sr).max(0) } else { sr.min(n) } as usize;
-                        let er = eo.unwrap_or(n);
-                        let e = if er < 0 { (n + er).max(0) } else { er.min(n) } as usize;
+                        let (s, e) = clamp_slice_bounds(items.len(), sr, eo);
                         for it in items.iter_mut().take(e).skip(s) {
                             *it = val.clone();
                         }
@@ -637,16 +593,10 @@ fn step_arr_fill(
                         SymArr::Exact(
                             items
                                 .into_iter()
-                                .map(|old_v| {
-                                    let SymVal::Bool(cond) = ctx.fresh_bool("fill_c", false).0
-                                    else {
-                                        unreachable!()
-                                    };
-                                    SymVal::Choice {
-                                        cond,
-                                        then_val: Box::new(val.clone()),
-                                        else_val: Box::new(old_v),
-                                    }
+                                .map(|old_v| SymVal::Choice {
+                                    cond: ctx.fresh_decl("fill_c", "Bool"),
+                                    then_val: Box::new(val.clone()),
+                                    else_val: Box::new(old_v),
                                 })
                                 .collect(),
                         )
@@ -660,12 +610,7 @@ fn step_arr_fill(
                 } => {
                     let lv = ctx.fresh_int_eq("fill_len", &src_arr.sym_len_smt());
                     if start_i64 == Some(0) && end_opt == Some(None) {
-                        SymArr::Symbolic {
-                            len_var: lv,
-                            origin: ElemOrigin::Filled(Box::new(val.clone())),
-                            writes: Vec::new(),
-                            pushed: Vec::new(),
-                        }
+                        SymArr::symbolic(lv, ElemOrigin::Filled(Box::new(val.clone())))
                     } else if let (Some(s), Some(Some(e))) = (start_i64, end_opt)
                         && s >= 0
                         && e >= 0
@@ -697,20 +642,14 @@ fn step_arr_fill(
                             },
                             other => other.clone(),
                         };
-                        SymArr::Symbolic {
-                            len_var: lv,
-                            origin: next_origin,
-                            writes: Vec::new(),
-                            pushed: Vec::new(),
-                        }
+                        SymArr::symbolic(lv, next_origin)
                     }
                 }
             };
             st1.heap.arrays[aid] = next_arr;
-            st1.frames[f_idx].stack.push(SymVal::Arr(aid));
-            q.worklist.push(st1);
-        }
-    }
+            q.push_val(st1, f_idx, SymVal::Arr(aid));
+        },
+    );
 }
 
 fn step_arr_with(

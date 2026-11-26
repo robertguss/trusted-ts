@@ -115,103 +115,60 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     lock::enter(&grant, Path::new(program), rest)
 }
 
+fn err_exit(message: impl std::fmt::Display) -> i32 {
+    eprintln!("tts-box: {message}");
+    2
+}
+
+#[cfg(target_os = "linux")]
+fn exit_failed(failed: Failed) -> i32 {
+    match failed {
+        Failed::Refused(message) => err_exit(message),
+        Failed::Npm(error) => {
+            let _ = stderr().write_all(&error);
+            1
+        }
+    }
+}
+
 fn main() {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let status = match arguments.first().and_then(|command| command.to_str()) {
         #[cfg(target_os = "linux")]
         Some("run") => {
             let Err(message) = run(&arguments[1..]);
-            eprintln!("tts-box: {message}");
-            2
+            err_exit(message)
         }
-        Some("host") => match parse_host_args(&arguments[1..]) {
+        Some(cmd @ ("host" | "serve" | "mcp")) => match parse_host_args(&arguments[1..]) {
             Ok((manifest, db, log_fmt)) => {
-                let Err(message) = host::run(&manifest, db.as_deref(), log_fmt);
-                eprintln!("tts-box: {message}");
-                2
+                let res = match cmd {
+                    "host" => host::run(&manifest, db.as_deref(), log_fmt),
+                    "serve" => host::run_serve(&manifest, db.as_deref(), log_fmt),
+                    _ => host::run_mcp(&manifest, db.as_deref(), log_fmt),
+                };
+                let Err(message) = res;
+                err_exit(message)
             }
-            Err(message) => {
-                eprintln!("tts-box: {message}");
-                2
-            }
+            Err(message) => err_exit(message),
         },
-        Some("serve") => match parse_host_args(&arguments[1..]) {
-            Ok((manifest, db, log_fmt)) => {
-                let Err(message) = host::run_serve(&manifest, db.as_deref(), log_fmt);
-                eprintln!("tts-box: {message}");
-                2
-            }
-            Err(message) => {
-                eprintln!("tts-box: {message}");
-                2
-            }
-        },
-        Some("mcp") => match parse_host_args(&arguments[1..]) {
-            Ok((manifest, db, log_fmt)) => {
-                let Err(message) = host::run_mcp(&manifest, db.as_deref(), log_fmt);
-                eprintln!("tts-box: {message}");
-                2
-            }
-            Err(message) => {
-                eprintln!("tts-box: {message}");
-                2
-            }
-        },
-        Some("replay") => match replay::run_cli(&arguments[1..], USAGE) {
-            Ok(()) => 0,
-            Err(message) => {
-                eprintln!("tts-box: {message}");
-                2
-            }
-        },
-        Some("wal") => match replay::run_wal_cli(&arguments[1..], USAGE) {
-            Ok(code) => code,
-            Err(message) => {
-                eprintln!("tts-box: {message}");
-                2
-            }
-        },
+        Some("replay") => replay::run_cli(&arguments[1..], USAGE).map_or_else(err_exit, |()| 0),
+        Some("wal") => replay::run_wal_cli(&arguments[1..], USAGE).unwrap_or_else(err_exit),
         #[cfg(target_os = "linux")]
-        Some("add") => match add::add(&arguments[1..], USAGE) {
-            Ok(stamp) => {
-                println!("{stamp}");
-                0
-            }
-            Err(Failed::Refused(message)) => {
-                eprintln!("tts-box: {message}");
-                2
-            }
-            Err(Failed::Npm(error)) => {
-                let _ = stderr().write_all(&error);
-                1
-            }
-        },
+        Some("add") => add::add(&arguments[1..], USAGE).map_or_else(exit_failed, |stamp| {
+            println!("{stamp}");
+            0
+        }),
         #[cfg(target_os = "linux")]
         Some("install") if arguments.len() == 3 => {
-            match install::install(Path::new(&arguments[1]), Path::new(&arguments[2])) {
-                Ok(()) => 0,
-                Err(Failed::Refused(message)) => {
-                    eprintln!("tts-box: {message}");
-                    2
-                }
-                Err(Failed::Npm(error)) => {
-                    let _ = stderr().write_all(&error);
-                    1
-                }
-            }
+            install::install(Path::new(&arguments[1]), Path::new(&arguments[2]))
+                .map_or_else(exit_failed, |()| 0)
         }
         Some("audit") => audit::cli(&arguments[1..], USAGE),
         Some("doctor") => doctor::cli(&arguments[1..]),
-        Some("init") => match init::run_cli(&arguments[1..]) {
-            Ok(summary) => {
-                println!("{summary}");
-                0
-            }
-            Err(message) => {
-                eprintln!("tts-box: {message}");
-                2
-            }
-        },
+        Some("init") => init::run_cli(&arguments[1..]).map_or_else(err_exit, |summary| {
+            println!("{summary}");
+            0
+        }),
         Some("--help" | "-h") if arguments.len() == 1 => {
             println!("{HELP}");
             0
@@ -230,8 +187,7 @@ fn main() {
         }
         #[cfg(not(target_os = "linux"))]
         Some(cmd @ ("run" | "add" | "install" | "status")) => {
-            eprintln!("tts-box: {}", lockfile::linux_only_refusal(cmd));
-            2
+            err_exit(lockfile::linux_only_refusal(cmd))
         }
         _ => {
             eprintln!("{USAGE}");

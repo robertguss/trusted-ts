@@ -138,14 +138,7 @@ pub fn function<'a>(
     let base_slots = emitter.slots;
     for (&(name, default_expr), &slot) in params.iter().zip(&param_slots) {
         if let Some(init_expr) = default_expr {
-            emitter.current_span = init_expr.span();
-            emitter.emit(Op::Load(slot));
-            emitter.emit(Op::Undefined);
-            emitter.emit(Op::Eq);
-            let keep = emitter.jump(Op::JumpIfNot);
-            emitter.expression(init_expr)?;
-            emitter.emit(Op::Store(slot));
-            emitter.land(keep);
+            emitter.emit_undef_default(slot, init_expr)?;
             emitter.slots = base_slots;
         }
         emitter.scopes[0].later.remove(name);
@@ -351,17 +344,101 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn statement(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
+    pub(super) fn with_span_nesting(
+        &mut self,
+        span: Span,
+        f: impl FnOnce(&mut Self) -> Allowed<()>,
+    ) -> Allowed<()> {
         if self.nesting >= allow::MAX_NESTING {
-            return allow::too_deep(statement.span().start as usize);
+            return allow::too_deep(span.start as usize);
         }
         let prev_span = self.current_span;
-        self.current_span = statement.span();
+        self.current_span = span;
         self.nesting += 1;
-        let result = self.statement_inner(statement);
+        let result = f(self);
         self.nesting -= 1;
         self.current_span = prev_span;
         result
+    }
+
+    pub(super) fn emit_undef_default(
+        &mut self,
+        slot: u32,
+        init_expr: &'a Expression<'a>,
+    ) -> Allowed<()> {
+        let prev_span = self.current_span;
+        self.current_span = init_expr.span();
+        self.emit(Op::Load(slot));
+        self.emit(Op::Undefined);
+        self.emit(Op::Eq);
+        let keep = self.jump(Op::JumpIfNot);
+        self.expression(init_expr)?;
+        self.current_span = prev_span;
+        self.emit(Op::Store(slot));
+        self.land(keep);
+        Ok(())
+    }
+
+    pub(super) fn check_local_name(&self, name: &str, span: Span) -> Allowed<()> {
+        if self.caps_name == Some(name) {
+            return refuse(
+                span,
+                format!("the caps parameter {name} may not be shadowed"),
+            );
+        }
+        allow::local(name, span, &self.context.functions)
+    }
+
+    pub(super) fn emit_inc_slot(&mut self, slot: u32) {
+        self.emit(Op::Load(slot));
+        self.emit_number(1.0);
+        self.emit(Op::Add);
+        self.emit(Op::Store(slot));
+    }
+
+    pub(super) fn emit_arr_push_slot(&mut self, arr_slot: u32, val_slot: u32) {
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Load(val_slot));
+        self.emit(Op::Push);
+        self.emit(Op::Pop);
+    }
+
+    fn emit_for_step_expr(&mut self, expr: &'a Expression<'a>, err: &str) -> Allowed<()> {
+        match expr {
+            Expression::AssignmentExpression(assign) => self.assignment(assign),
+            Expression::UpdateExpression(upd) => self.update_expression(upd, false),
+            other => refuse(other.span(), err),
+        }
+    }
+
+    fn push_loop_flow(&mut self) {
+        self.flows.push(Flow {
+            kind: FlowKind::Loop {
+                continue_jumps: Vec::new(),
+            },
+            break_jumps: Vec::new(),
+        });
+    }
+
+    fn land_continues(flow: &Flow, emitter: &mut Self, target: u32) {
+        if let FlowKind::Loop { continue_jumps } = &flow.kind {
+            for &c in continue_jumps {
+                emitter.land_to(c, target);
+            }
+        }
+    }
+
+    fn land_breaks(&mut self, exit: Option<usize>, breaks: Vec<usize>) {
+        if let Some(e) = exit {
+            self.land(e);
+        }
+        for b in breaks {
+            self.land(b);
+        }
+    }
+
+    pub(super) fn statement(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
+        self.with_span_nesting(statement.span(), |this| this.statement_inner(statement))
     }
 
     fn statement_inner(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
@@ -410,24 +487,12 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.expression(&repeat.test)?;
                 let exit = self.jump(Op::JumpIfNot);
                 let body_pc = self.code.len() as u32;
-                self.flows.push(Flow {
-                    kind: FlowKind::Loop {
-                        continue_jumps: Vec::new(),
-                    },
-                    break_jumps: Vec::new(),
-                });
+                self.push_loop_flow();
                 self.block(std::slice::from_ref(&repeat.body))?;
                 let flow = self.flows.pop().unwrap();
-                if let FlowKind::Loop { continue_jumps } = flow.kind {
-                    for c in continue_jumps {
-                        self.land_to(c, again);
-                    }
-                }
+                Self::land_continues(&flow, self, again);
                 self.emit(Op::Jump(again));
-                self.land(exit);
-                for b in flow.break_jumps {
-                    self.land(b);
-                }
+                self.land_breaks(Some(exit), flow.break_jumps);
                 self.finish_loop_meta(
                     again,
                     Some(exit as u32),
@@ -442,27 +507,15 @@ impl<'a> Emitter<'a, '_, '_> {
                 let body_pc = self.code.len() as u32;
                 let live_slots = self.slots;
                 let inv = self.compile_loop_inv(repeat.span.start)?;
-                self.flows.push(Flow {
-                    kind: FlowKind::Loop {
-                        continue_jumps: Vec::new(),
-                    },
-                    break_jumps: Vec::new(),
-                });
+                self.push_loop_flow();
                 self.block(std::slice::from_ref(&repeat.body))?;
                 let flow = self.flows.pop().unwrap();
                 let test_pc = self.code.len() as u32;
-                if let FlowKind::Loop { continue_jumps } = flow.kind {
-                    for c in continue_jumps {
-                        self.land_to(c, test_pc);
-                    }
-                }
+                Self::land_continues(&flow, self, test_pc);
                 self.expression(&repeat.test)?;
                 let exit = self.jump(Op::JumpIfNot);
                 self.emit(Op::Jump(body_pc));
-                self.land(exit);
-                for b in flow.break_jumps {
-                    self.land(b);
-                }
+                self.land_breaks(Some(exit), flow.break_jumps);
                 self.finish_loop_meta(
                     body_pc,
                     None,
@@ -520,11 +573,11 @@ impl<'a> Emitter<'a, '_, '_> {
             match init {
                 ForStatementInit::VariableDeclaration(decl) => self.declaration(decl)?,
                 other => match other.as_expression() {
-                    Some(Expression::AssignmentExpression(assign)) => self.assignment(assign)?,
-                    Some(Expression::UpdateExpression(upd)) => {
-                        self.update_expression(upd, false)?
-                    }
-                    _ => {
+                    Some(expr) => self.emit_for_step_expr(
+                        expr,
+                        "for initialiser must be a const or let declaration, assignment or ++/-- update",
+                    )?,
+                    None => {
                         return refuse(
                             other.span(),
                             "for initialiser must be a const or let declaration, assignment or ++/-- update",
@@ -543,39 +596,16 @@ impl<'a> Emitter<'a, '_, '_> {
             None
         };
         let body_pc = self.code.len() as u32;
-        self.flows.push(Flow {
-            kind: FlowKind::Loop {
-                continue_jumps: Vec::new(),
-            },
-            break_jumps: Vec::new(),
-        });
+        self.push_loop_flow();
         self.block(std::slice::from_ref(&for_stmt.body))?;
         let flow = self.flows.pop().unwrap();
         let update_pc = self.code.len() as u32;
-        if let FlowKind::Loop { continue_jumps } = flow.kind {
-            for c in continue_jumps {
-                self.land_to(c, update_pc);
-            }
-        }
+        Self::land_continues(&flow, self, update_pc);
         if let Some(upd) = &for_stmt.update {
-            match upd {
-                Expression::AssignmentExpression(assign) => self.assignment(assign)?,
-                Expression::UpdateExpression(u) => self.update_expression(u, false)?,
-                other => {
-                    return refuse(
-                        other.span(),
-                        "for update must be an assignment or ++/-- update",
-                    );
-                }
-            }
+            self.emit_for_step_expr(upd, "for update must be an assignment or ++/-- update")?;
         }
         self.emit(Op::Jump(head));
-        if let Some(e) = exit {
-            self.land(e);
-        }
-        for b in flow.break_jumps {
-            self.land(b);
-        }
+        self.land_breaks(exit, flow.break_jumps);
         self.finish_loop_meta(
             head,
             exit.map(|e| e as u32),
@@ -627,13 +657,7 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         match pattern {
             BindingPattern::BindingIdentifier(name) => {
-                if self.caps_name == Some(name.name.as_str()) {
-                    return refuse(
-                        name.span,
-                        format!("the caps parameter {} may not be shadowed", name.name),
-                    );
-                }
-                allow::local(&name.name, name.span, &self.context.functions)?;
+                self.check_local_name(&name.name, name.span)?;
                 if !seen.insert(name.name.as_str())
                     || self
                         .scopes
@@ -768,16 +792,7 @@ impl<'a> Emitter<'a, '_, '_> {
             BindingPattern::AssignmentPattern(assign) => {
                 let val_slot = self.scratch_slot();
                 self.emit(Op::Store(val_slot));
-                self.emit(Op::Load(val_slot));
-                self.emit(Op::Undefined);
-                self.emit(Op::Eq);
-                let keep = self.jump(Op::JumpIfNot);
-                let prev_span = self.current_span;
-                self.current_span = assign.right.span();
-                self.expression(&assign.right)?;
-                self.current_span = prev_span;
-                self.emit(Op::Store(val_slot));
-                self.land(keep);
+                self.emit_undef_default(val_slot, &assign.right)?;
                 self.emit(Op::Load(val_slot));
                 self.emit_pattern_bind(&assign.left, constant)?;
             }
@@ -867,25 +882,20 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Load(items_slot));
         self.emit(Op::Load(idx_slot));
         self.emit(Op::Index);
-        match map_iter {
-            Some(super::emit_ops::MapIterKind::Keys) => {
-                self.emit_number(0.0);
-                self.emit(Op::Index);
-            }
-            Some(super::emit_ops::MapIterKind::Values) => {
-                self.emit_number(1.0);
-                self.emit(Op::Index);
-            }
-            Some(super::emit_ops::MapIterKind::Entries) | None => {}
+        if let Some(
+            k @ (super::emit_ops::MapIterKind::Keys | super::emit_ops::MapIterKind::Values),
+        ) = map_iter
+        {
+            self.emit_number(if k == super::emit_ops::MapIterKind::Keys {
+                0.0
+            } else {
+                1.0
+            });
+            self.emit(Op::Index);
         }
         self.emit_pattern_bind(&declarator.id, constant)?;
 
-        self.flows.push(Flow {
-            kind: FlowKind::Loop {
-                continue_jumps: Vec::new(),
-            },
-            break_jumps: Vec::new(),
-        });
+        self.push_loop_flow();
         for stmt in body_stmts {
             self.statement(stmt)?;
         }
@@ -894,21 +904,11 @@ impl<'a> Emitter<'a, '_, '_> {
         self.slots = iter_slots;
 
         let step_pc = self.code.len() as u32;
-        if let FlowKind::Loop { continue_jumps } = flow.kind {
-            for c in continue_jumps {
-                self.land_to(c, step_pc);
-            }
-        }
-        self.emit(Op::Load(idx_slot));
-        self.emit_number(1.0);
-        self.emit(Op::Add);
-        self.emit(Op::Store(idx_slot));
+        Self::land_continues(&flow, self, step_pc);
+        self.emit_inc_slot(idx_slot);
         self.emit(Op::Jump(head));
 
-        self.land(exit);
-        for b in flow.break_jumps {
-            self.land(b);
-        }
+        self.land_breaks(Some(exit), flow.break_jumps);
         self.finish_loop_meta(
             head,
             Some(exit as u32),

@@ -386,20 +386,20 @@ const MCP_MANIFEST: &str = r#"{
 }
 "#;
 
-fn render_readme(dir_display: &str, template: Template) -> String {
-    let run_cmd = match template {
+fn run_command(dir_display: &str, template: Template) -> String {
+    match template {
         Template::Basic => format!("tts-box host {dir_display}/manifest.json"),
-        Template::Webhook => {
-            format!(
-                "WEBHOOK_SECRET=change-me tts-box serve --db={dir_display}/state.db {dir_display}/manifest.json"
-            )
-        }
-        Template::Mcp => {
-            format!(
-                "MCP_TOKEN=change-me tts-box serve --db={dir_display}/state.db {dir_display}/manifest.json"
-            )
-        }
-    };
+        Template::Webhook => format!(
+            "WEBHOOK_SECRET=change-me tts-box serve --db={dir_display}/state.db {dir_display}/manifest.json"
+        ),
+        Template::Mcp => format!(
+            "MCP_TOKEN=change-me tts-box serve --db={dir_display}/state.db {dir_display}/manifest.json"
+        ),
+    }
+}
+
+fn render_readme(dir_display: &str, template: Template) -> String {
+    let run_cmd = run_command(dir_display, template);
     format!(
         "# trusted-ts ({tpl} template)\n\n\
          Generated files:\n\
@@ -465,17 +465,7 @@ pub(super) fn run_cli(args: &[OsString]) -> Result<String, String> {
         }
     }
 
-    let run_step = match template {
-        Template::Basic => format!("  tts-box host {disp}/manifest.json"),
-        Template::Webhook => {
-            format!(
-                "  WEBHOOK_SECRET=change-me tts-box serve --db={disp}/state.db {disp}/manifest.json"
-            )
-        }
-        Template::Mcp => {
-            format!("  MCP_TOKEN=change-me tts-box serve --db={disp}/state.db {disp}/manifest.json")
-        }
-    };
+    let run_step = format!("  {}", run_command(&disp, template));
     Ok(format!(
         "Created {tpl} project in {disp}:\n\
          \x20 {actor}\n\

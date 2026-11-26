@@ -12,28 +12,19 @@ use tts_kernel::{End, Meter};
 
 const HOST: u32 = u32::MAX;
 const RECORD: usize = 2;
-const ERR_NAME_UTF16: &[u16] = &[
-    b'E' as u16,
-    b'r' as u16,
-    b'r' as u16,
-    b'o' as u16,
-    b'r' as u16,
-];
-const ERR_MSG_UTF16: &[u16] = &[
-    b'r' as u16,
-    b'u' as u16,
-    b'n' as u16,
-    b't' as u16,
-    b'i' as u16,
-    b'm' as u16,
-    b'e' as u16,
-    b' ' as u16,
-    b'e' as u16,
-    b'r' as u16,
-    b'r' as u16,
-    b'o' as u16,
-    b'r' as u16,
-];
+
+const fn ascii_utf16<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const ERR_NAME_UTF16: [u16; 5] = ascii_utf16(b"Error");
+const ERR_MSG_UTF16: [u16; 13] = ascii_utf16(b"runtime error");
 
 pub enum Step {
     Paused,
@@ -86,14 +77,18 @@ impl Machine {
         self.start_fn(program, program.handle, &arguments)
     }
 
+    fn reset_turn_caches(&mut self) {
+        self.literals = HashMap::new();
+        self.typeof_strs = [None; 5];
+    }
+
     pub fn start_fn(
         &mut self,
         program: &Program,
         callee: u32,
         arguments: &[Value],
     ) -> Result<(), End> {
-        self.literals = HashMap::new();
-        self.typeof_strs = [None; 5];
+        self.reset_turn_caches();
         self.last_loc = Some((callee, 0));
         let params = program.functions[callee as usize].params as usize;
         self.reserve(params.max(arguments.len()), usize::MAX)?;
@@ -120,8 +115,7 @@ impl Machine {
             }
             Ok(None) => Step::Paused,
             Err(end) => {
-                self.literals = HashMap::new();
-                self.typeof_strs = [None; 5];
+                self.reset_turn_caches();
                 Step::Ended(end)
             }
         }
@@ -179,21 +173,29 @@ impl Machine {
         Ok(())
     }
 
+    fn caller_frame(
+        &self,
+        function: &tts_kernel::bytecode::Function,
+        base: usize,
+    ) -> (u32, u32, usize, usize) {
+        let record = base + function.slots as usize;
+        let (from, frame) = (self.region.slot(record), self.region.slot(record + 1));
+        (high(from) as u32, low(from) as u32, low(frame), high(frame))
+    }
+
     fn leave(&mut self, program: &Program) -> Option<Value> {
         let result = self.pop();
         let function = &program.functions[self.function as usize];
-        let record = self.base + function.slots as usize;
-        let (from, frame) = (self.region.slot(record), self.region.slot(record + 1));
+        let (caller_fn, caller_pc, caller_base, prev_res) = self.caller_frame(function, self.base);
         self.depth -= 1;
-        self.release(high(frame), bound(function));
-        if high(from) as u32 == HOST {
-            self.literals = HashMap::new();
-            self.typeof_strs = [None; 5];
+        self.release(prev_res, bound(function));
+        if caller_fn == HOST {
+            self.reset_turn_caches();
             self.release(0, usize::MAX);
             return Some(result);
         }
         self.top = self.base;
-        (self.function, self.pc, self.base) = (high(from) as u32, low(from) as u32, low(frame));
+        (self.function, self.pc, self.base) = (caller_fn, caller_pc, caller_base);
         self.push(result);
         None
     }
@@ -354,9 +356,7 @@ impl Machine {
     }
 
     fn has_handler(&self, program: &Program) -> bool {
-        let mut fn_id = self.function;
-        let mut fault_pc = self.pc - 1;
-        let mut base = self.base;
+        let (mut fn_id, mut fault_pc, mut base) = (self.function, self.pc - 1, self.base);
         loop {
             let func = &program.functions[fn_id as usize];
             if func
@@ -366,21 +366,17 @@ impl Machine {
             {
                 return true;
             }
-            let record = base + func.slots as usize;
-            let (from, frame) = (self.region.slot(record), self.region.slot(record + 1));
-            let caller_fn = high(from) as u32;
+            let (caller_fn, caller_pc, caller_base, _) = self.caller_frame(func, base);
             if caller_fn == HOST {
                 return false;
             }
-            fn_id = caller_fn;
-            fault_pc = (low(from) as u32) - 1;
-            base = low(frame);
+            (fn_id, fault_pc, base) = (caller_fn, caller_pc - 1, caller_base);
         }
     }
 
     fn alloc_runtime_error(&mut self) -> Result<Value, End> {
-        let name_str = self.region.new_string(&mut self.meter, ERR_NAME_UTF16)?;
-        let msg_str = self.region.new_string(&mut self.meter, ERR_MSG_UTF16)?;
+        let name_str = self.region.new_string(&mut self.meter, &ERR_NAME_UTF16)?;
+        let msg_str = self.region.new_string(&mut self.meter, &ERR_MSG_UTF16)?;
         let err_obj = self.region.new_object(&mut self.meter, &[NAME, MESSAGE])?;
         self.region.set_field(err_obj, 0, name_str);
         self.region.set_field(err_obj, 1, msg_str);
@@ -401,17 +397,15 @@ impl Machine {
                 self.pc = h.target;
                 return Ok(());
             }
-            let record = self.base + func.slots as usize;
-            let (from, frame) = (self.region.slot(record), self.region.slot(record + 1));
+            let (caller_fn, caller_pc, caller_base, prev_res) = self.caller_frame(func, self.base);
             self.depth -= 1;
-            self.release(high(frame), bound(func));
-            if high(from) as u32 == HOST {
-                self.literals = HashMap::new();
-                self.typeof_strs = [None; 5];
+            self.release(prev_res, bound(func));
+            if caller_fn == HOST {
+                self.reset_turn_caches();
                 self.release(0, usize::MAX);
                 return Err(End::Error);
             }
-            (self.function, self.pc, self.base) = (high(from) as u32, low(from) as u32, low(frame));
+            (self.function, self.pc, self.base) = (caller_fn, caller_pc, caller_base);
             fault_pc = self.pc - 1;
         }
     }

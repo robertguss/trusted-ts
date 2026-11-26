@@ -248,6 +248,14 @@ pub fn run_simulation(
         let mut trace: Vec<String> = Vec::new();
         let mut next_id = 1u64;
 
+        let mk_fail = |step: usize, actor: &str, reason: String, trace: Vec<String>| SimFailure {
+            seed,
+            step,
+            actor: actor.to_string(),
+            fuel,
+            reason,
+            trace,
+        };
         let mut exec_both = |line: String,
                              step: usize,
                              actor_name: &str,
@@ -256,35 +264,19 @@ pub fn run_simulation(
             trace.push(line.clone());
             let out_p = rt_preempt
                 .execute_line(line.as_bytes(), MAX_SLICES_PER_LINE)
-                .map_err(|reason| SimFailure {
-                    seed,
-                    step,
-                    actor: actor_name.to_string(),
-                    fuel,
-                    reason: reason.to_string(),
-                    trace: trace.clone(),
-                })?;
+                .map_err(|r| mk_fail(step, actor_name, r.to_string(), trace.clone()))?;
             let out_f = rt_full
                 .execute_line(line.as_bytes(), MAX_SLICES_PER_LINE)
-                .map_err(|reason| SimFailure {
-                    seed,
-                    step,
-                    actor: actor_name.to_string(),
-                    fuel,
-                    reason: reason.to_string(),
-                    trace: trace.clone(),
-                })?;
+                .map_err(|r| mk_fail(step, actor_name, r.to_string(), trace.clone()))?;
             if out_p != out_f || out_p.len() != 1 {
-                return Err(SimFailure {
-                    seed,
+                return Err(mk_fail(
                     step,
-                    actor: actor_name.to_string(),
-                    fuel,
-                    reason: format!(
+                    actor_name,
+                    format!(
                         "preemption mismatch: fuel={fuel} gave {out_p:?}, unpreempted gave {out_f:?}"
                     ),
-                    trace: trace.clone(),
-                });
+                    trace.clone(),
+                ));
             }
             Ok(out_p.into_iter().next().unwrap())
         };
@@ -309,14 +301,12 @@ pub fn run_simulation(
                 .and_then(|j| j.get("ok")?.as_bool())
                 .unwrap_or(false);
             if !ok {
-                return Ok(Err(SimFailure {
-                    seed,
-                    step: 0,
-                    actor: actor.instance_name.clone(),
-                    fuel,
-                    reason: format!("spawn failed: {reply}"),
+                return Ok(Err(mk_fail(
+                    0,
+                    &actor.instance_name,
+                    format!("spawn failed: {reply}"),
                     trace,
-                }));
+                )));
             }
         }
 
@@ -325,20 +315,17 @@ pub fn run_simulation(
             let actor_idx = (step_idx - 1 + (seed as usize)) % suite.actors.len();
             let actor = &suite.actors[actor_idx];
             let (_, prog) = &suite.programs[actor.program_idx];
-            let inject_misfit = rng.chance(15, 100);
-            let msg_json = if inject_misfit {
+            let msg_json = if rng.chance(15, 100) {
                 gen_misfit_json(&prog.message, &mut rng)
             } else {
-                match gen_entry_json(
+                gen_entry_json(
                     &prog.message,
                     &suite.names,
                     prog.async_handle,
                     &mut rng,
                     step_idx - 1,
-                ) {
-                    Some(m) => m,
-                    None => gen_misfit_json(&prog.message, &mut rng),
-                }
+                )
+                .unwrap_or_else(|| gen_misfit_json(&prog.message, &mut rng))
             };
 
             let send_line = format!(
@@ -362,20 +349,9 @@ pub fn run_simulation(
                 continue;
             }
             match check_reply_health(&reply) {
-                Ok(was_misfit) => {
-                    if was_misfit {
-                        total_misfits += 1;
-                    }
-                }
+                Ok(was_misfit) => total_misfits += u64::from(was_misfit),
                 Err(reason) => {
-                    return Ok(Err(SimFailure {
-                        seed,
-                        step: step_idx,
-                        actor: actor.instance_name.clone(),
-                        fuel,
-                        reason,
-                        trace,
-                    }));
+                    return Ok(Err(mk_fail(step_idx, &actor.instance_name, reason, trace)));
                 }
             }
 
@@ -407,14 +383,7 @@ pub fn run_simulation(
                         };
                     total_turns += 1;
                     if let Err(reason) = check_reply_health(&next_rep) {
-                        return Ok(Err(SimFailure {
-                            seed,
-                            step: step_idx,
-                            actor: actor.instance_name.clone(),
-                            fuel,
-                            reason,
-                            trace,
-                        }));
+                        return Ok(Err(mk_fail(step_idx, &actor.instance_name, reason, trace)));
                     }
                     cur_reply = next_rep;
                 }
