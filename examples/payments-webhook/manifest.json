@@ -1,0 +1,79 @@
+{
+  "flags": ["--cap=1048576"],
+  "processes": [
+    {
+      "name": "webhook",
+      "program": "actor.ts",
+      "description": "Durable idempotent Stripe-style payment webhook processor with ledger circuit-breaking.",
+      "http": ["ledger"]
+    }
+  ],
+  "listen": [
+    {
+      "name": "stripe",
+      "bind": "127.0.0.1:8800",
+      "mode": "http",
+      "to": "webhook",
+      "parse": "json",
+      "allowCidrs": ["127.0.0.0/8", "::1/128"],
+      "maxBodyBytes": 65536,
+      "rateLimit": {
+        "requestsPerSecond": 50,
+        "burst": 20,
+        "key": "ip",
+        "maxKeys": 1024
+      },
+      "auth": {
+        "type": "hmac-sha256",
+        "header": "X-Stripe-Signature-256",
+        "env": "STRIPE_WEBHOOK_SECRET",
+        "prevEnv": "STRIPE_WEBHOOK_PREV_SECRET",
+        "prefix": "sha256=",
+        "encoding": "hex",
+        "stripHeader": true
+      }
+    },
+    {
+      "name": "admin",
+      "bind": "127.0.0.1:8801",
+      "mode": "admin",
+      "allowCidrs": ["127.0.0.0/8", "::1/128"]
+    }
+  ],
+  "boxes": [],
+  "http": [
+    {
+      "name": "ledger",
+      "origin": "https://ledger.payments.example.com",
+      "timeoutMs": 2000,
+      "keepAlive": {
+        "maxIdle": 8,
+        "idleTimeoutMs": 30000
+      },
+      "retry": {
+        "maxAttempts": 3,
+        "initialBackoffMs": 25,
+        "maxBackoffMs": 250,
+        "retryStatuses": [429, 502, 503, 504]
+      },
+      "circuitBreaker": {
+        "failureThreshold": 2,
+        "resetTimeoutMs": 500,
+        "halfOpenMaxCalls": 1
+      },
+      "headers": {
+        "Authorization": {
+          "env": "LEDGER_API_TOKEN",
+          "prefix": "Bearer "
+        }
+      },
+      "allowPrivate": false
+    }
+  ],
+  "limits": {
+    "deadline": 5000,
+    "waiting": 64,
+    "snapshotEvery": 5,
+    "compactEvery": 10
+  }
+}

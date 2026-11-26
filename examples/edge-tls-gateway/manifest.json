@@ -1,0 +1,89 @@
+{
+  "flags": ["--cap=1048576"],
+  "processes": [
+    {
+      "name": "gateway",
+      "program": "gateway.ts",
+      "description": "Zero-downtime HTTPS/mTLS edge API gateway with HSTS, CORS, CIDR, and circuit-breaking.",
+      "http": ["backend"]
+    }
+  ],
+  "listen": [
+    {
+      "name": "https_edge",
+      "bind": "127.0.0.1:8820",
+      "mode": "http",
+      "to": "gateway",
+      "parse": "json",
+      "tls": {
+        "cert": "certs/gateway.crt",
+        "key": "certs/gateway.key",
+        "clientCa": "certs/client-ca.crt"
+      },
+      "hsts": {
+        "maxAgeSeconds": 63072000,
+        "includeSubDomains": true
+      },
+      "allowCidrs": ["127.0.0.0/8", "::1/128"],
+      "cors": {
+        "allowedOrigins": ["https://console.example.com"],
+        "allowedMethods": ["GET", "POST", "PUT", "OPTIONS"],
+        "allowedHeaders": ["Content-Type", "X-Request-Id", "traceparent"],
+        "maxAgeSeconds": 600
+      },
+      "rateLimit": {
+        "requestsPerSecond": 100,
+        "burst": 40,
+        "key": "ip",
+        "maxKeys": 2048
+      },
+      "maxBodyBytes": 65536
+    },
+    {
+      "name": "admin",
+      "bind": "127.0.0.1:8821",
+      "mode": "admin",
+      "tls": {
+        "cert": "certs/gateway.crt",
+        "key": "certs/gateway.key"
+      },
+      "hsts": true,
+      "allowCidrs": ["127.0.0.0/8", "::1/128"]
+    }
+  ],
+  "boxes": [],
+  "http": [
+    {
+      "name": "backend",
+      "origin": "https://backend.internal.example.com:8443",
+      "timeoutMs": 2000,
+      "tls": {
+        "ca": "certs/upstream-ca.crt",
+        "cert": "certs/gateway-client.crt",
+        "key": "certs/gateway-client.key"
+      },
+      "keepAlive": {
+        "maxIdle": 8,
+        "idleTimeoutMs": 30000
+      },
+      "retry": {
+        "maxAttempts": 3,
+        "initialBackoffMs": 20,
+        "maxBackoffMs": 200,
+        "retryStatuses": [502, 503, 504]
+      },
+      "circuitBreaker": {
+        "failureThreshold": 2,
+        "resetTimeoutMs": 400,
+        "halfOpenMaxCalls": 1
+      },
+      "allowPrivate": false
+    }
+  ],
+  "limits": {
+    "deadline": 5000,
+    "waiting": 64,
+    "snapshotEvery": 10,
+    "compactEvery": 20
+  }
+}

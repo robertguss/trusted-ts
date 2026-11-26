@@ -4,6 +4,28 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.19.0] - 2026-11-26
+
+**Slice 19 — Pre-1.0 Hardening, Differential Fuzzing, `SIGKILL` WAL Soak, `90%+` Coverage Gate & Reference Services**
+
+### Added
+
+- **Three cross-platform (`boxes: []`) production reference services (`examples/payments-webhook/`, `examples/tenant-mcp-hub/`, `examples/edge-tls-gateway/`) & live end-to-end suite (`tests/slice19_reference_apps.rs`)**:
+  - `examples/payments-webhook/`: Durable Stripe-style payment webhook service showcasing `export async function handle` + `try`/`catch`/`finally` across `await caps.http(…)`, `interface extends`, object & array rest destructuring, `Map` idempotent event deduplication, `__label` (`pci`) taint sanitization, dual-secret `hmac-sha256` (`env` + `prevEnv`), `allowCidrs`, per-IP `rateLimit`, `maxBodyBytes`, outbound `keepAlive` + idempotent `retry` + `circuitBreaker`, `--db` + online `limits.compactEvery`, and `"admin"` `/metrics`.
+  - `examples/tenant-mcp-hub/`: Multi-tenant AI tool-calling Streamable HTTP MCP (`2025-03-26`, `mode: "mcp"`) service dispatching to isolated on-demand `tenant:*` `pools`, showcasing `do … while`, `Map`, inline HOFs (`.map`, `.filter`, `.every`), proven `__label` (`tenant_raw`) crossing taint + explicit `sanitizeTenantSecret` sanitizer (`tts prove --sarif --cert`), dual-secret `bearer` (`env` + `prevEnv`), `allowCidrs`, bounded per-IP `rateLimit`, and `"admin"` `/metrics`.
+  - `examples/edge-tls-gateway/`: Zero-downtime HTTPS/mTLS API gateway showcasing inbound `listen[].tls` (`clientCa` mTLS) + `hsts` + `cors` + `allowCidrs`, W3C `traceparent` & `X-Request-Id` propagation, outbound `http[].tls` mTLS + `keepAlive` + `retry` + `circuitBreaker`, `Object.is` / `codePointAt` / `String.fromCodePoint` / `Math.clz32`, live `SIGHUP` certificate/CA rotation, and `/readyz` graceful `SIGTERM` drain.
+- **Engine differential fuzzing vs Node 24, `SIGKILL` WAL crash-recovery soak & edge chaos suites (`tests/slice19_fuzz_and_soak.rs`, `tests/slice19_coverage_hardening.rs`)**: Added deterministic seeded sync + async CPS differential VM fuzzing against `contract/node-driver.mjs` across `--fuel=200`, `--fuel=500`, and `--fuel=1000` (`0` divergences), Z3 `tts prove` soundness spot-checks, multi-cycle `SIGKILL` power-loss WAL crash-recovery soak across online `limits.compactEvery` boundaries (`wal verify --json` + `replay` zero-data-loss durability), malformed HTTP/1.1 wire & outbound mTLS/`SIGHUP`/circuit-breaker chaos soak, and `90%+` workspace line coverage (`90.77%` in `#67`, **`90.92%` lines / `89.88%` regions / `89.29%` functions** in `v0.19.0`).
+- **Reproducible `v0.19.0` hardening benchmarks, CI `90%` line-coverage gate & Slice 19 conformance**: Added `docs/benchmarks-v0.19.0.md`, raised `.github/workflows/ci.yml` coverage enforcement from `--fail-under-lines 85` to **`--fail-under-lines 90`**, wired `slice19_fuzz_and_soak`, `slice19_coverage_hardening`, and `slice19_reference_apps` into Linux and macOS CI, and verified `33/33` `slices/19/conformance.mjs` against `trusted-ts-checks` (`44cecc46548fad9232d9ec30f51ba373770a4461`; Engine Contract v17, Box Contract v19, and `41` VM opcodes unchanged).
+
+### Changed
+
+- **Core workspace architecture slimming (`49,141 → 48,076 / 50,500` core token-lines, `-1,065` reclaimed)**: Behavior-preserving deduplication across `crates/tts-engine`, `crates/tts-prove`, and `src/bin/tts-box` (`2,424` token-lines of headroom remaining) with **zero** `.config/architecture.toml` edits, **zero** `crates/tts-engine/src/runtime/` edits (`@tsmodel` `6/6` lock hashes preserved), and **zero** new Cargo dependencies (`#66`).
+
+### Fixed
+
+- **Outbound `keepAlive` + `retry` + `SIGHUP` TLS pool generation guard (`src/bin/tts-box/host/calls.rs`, `src/bin/tts-box/http.rs`)**: Captured `tls_gen = http_pool.generation()` when dispatching each outbound `HttpSpec` rather than per retry attempt so a worker retrying across a `SIGHUP` certificate reload can never insert a pre-reload TLS socket into the post-reload connection pool (`#66`).
+- **Host-edge `listen[].allowCidrs` header-stage precedence over `maxBodyBytes` & body buffering (`src/bin/tts-box/listen/http_wire.rs`)**: Evaluated `allowCidrs` immediately once HTTP request headers complete (`skip_body = ip_denied`), returning `403 Forbidden` (`{"error":"ip_denied"}`, `Connection: close`, `tts_box_http_ip_denied_total`) without buffering/decoding disallowed peers' request bodies or leaking `413` `maxBodyBytes` (`#66`).
+
 ## [0.18.0] - 2026-11-26
 
 **Slice 18 — Engine Contract v17 & Box Contract v19 (Pre-1.0)**
