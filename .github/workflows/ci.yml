@@ -60,7 +60,7 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - run: cargo test --workspace
       - run: cargo test --doc
-      - run: cargo llvm-cov --workspace --fail-under-lines 85
+      - run: cargo llvm-cov --workspace --fail-under-lines 90
       - run: rm -rf target/llvm-cov-target
       - run: cargo build --release --locked
       - run: target/release/tts --version
@@ -79,14 +79,21 @@ jobs:
           node -e 'const {spawn}=require("node:child_process");const p=spawn("target/release/tts-box",["host","--db=/tmp/ci-init-demo/wal.db","/tmp/ci-init-demo/manifest.json"],{stdio:["pipe","pipe","inherit"]});let n=0,b="";p.stdout.on("data",c=>{b+=c;const ls=b.split("\n");b=ls.pop();for(const l of ls)if(l){if(++n===2)p.stdin.end();else p.stdin.write("{\"id\":2,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"status\"}}\n");}});p.on("exit",code=>process.exit(code??1));p.stdin.write("{\"id\":1,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"inc\"}}\n");'
           target/release/tts-box wal verify --json /tmp/ci-init-demo/manifest.json /tmp/ci-init-demo/wal.db | jq -e '.ok == true and .integrity == "ok" and .turns == 2'
           rm -rf /tmp/ci-init-demo
-      - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts
+      - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts examples/payments-webhook/actor.ts examples/payments-webhook/actor.test.ts examples/tenant-mcp-hub/router.ts examples/tenant-mcp-hub/tenant.ts examples/tenant-mcp-hub/hub.test.ts examples/edge-tls-gateway/gateway.ts examples/edge-tls-gateway/gateway.test.ts
+      - run: target/release/tts test --jobs=4 --compare-node examples/payments-webhook/actor.test.ts examples/tenant-mcp-hub/hub.test.ts examples/edge-tls-gateway/gateway.test.ts
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
       - run: target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
       - run: target/release/tts sim --seeds=1..100 examples/webhook-relay/manifest.json
+      - run: target/release/tts sim --seeds=1..50 examples/payments-webhook/manifest.json
+      - run: target/release/tts sim --seeds=1..50 examples/tenant-mcp-hub/manifest.json
+      - run: target/release/tts sim --seeds=1..50 examples/edge-tls-gateway/manifest.json
       - run: target/release/tts prove --cert=/tmp/escrow-cert.md corpus/verified_escrow.ts
       - run: target/release/tts prove --cert=/tmp/loop-cert.md corpus/loop_invariant.ts
       - run: target/release/tts prove --cert=/tmp/ops-desk-cert.md examples/ops-desk/manifest.json
       - run: target/release/tts prove --cert=/tmp/relay-cert.md examples/webhook-relay/manifest.json
+      - run: target/release/tts prove --jobs=2 --sarif=/tmp/payments.sarif --cert=/tmp/payments-cert.md examples/payments-webhook/manifest.json
+      - run: target/release/tts prove --jobs=2 --sarif=/tmp/mcp-hub.sarif --cert=/tmp/mcp-hub-cert.md examples/tenant-mcp-hub/manifest.json
+      - run: target/release/tts prove --jobs=2 --sarif=/tmp/edge-gateway.sarif --cert=/tmp/edge-gateway-cert.md examples/edge-tls-gateway/manifest.json
       - run: |
           rm -rf /tmp/ci-prove-cache /tmp/ci-prove-cold.sarif /tmp/ci-prove-warm.sarif
           target/release/tts prove --jobs=2 --json --sarif=/tmp/ci-prove-cold.sarif --cache=/tmp/ci-prove-cache examples/ops-desk/manifest.json | jq -e '.ok == true and .cached == 0'
@@ -184,3 +191,6 @@ jobs:
       - run: cargo test --test slice17_box_v18
       - run: cargo test --test slice18_engine_v17
       - run: cargo test --test slice18_box_v19
+      - run: cargo test --test slice19_fuzz_and_soak
+      - run: cargo test --test slice19_coverage_hardening
+      - run: cargo test --test slice19_reference_apps

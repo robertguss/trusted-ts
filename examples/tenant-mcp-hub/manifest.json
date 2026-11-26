@@ -1,0 +1,54 @@
+{
+  "flags": ["--cap=1048576"],
+  "processes": [
+    {
+      "name": "hub",
+      "program": "router.ts",
+      "description": "Multi-tenant AI tool-calling router dispatching to isolated tenant:* pool actors.",
+      "peers": ["tenant:*"]
+    }
+  ],
+  "pools": [
+    {
+      "name": "tenant",
+      "program": "tenant.ts",
+      "cap": 524288,
+      "allowLabels": ["tenant_raw"]
+    }
+  ],
+  "listen": [
+    {
+      "name": "mcp",
+      "bind": "127.0.0.1:8810",
+      "mode": "mcp",
+      "path": "/mcp",
+      "allowCidrs": ["127.0.0.0/8", "::1/128"],
+      "maxBodyBytes": 65536,
+      "rateLimit": {
+        "requestsPerSecond": 50,
+        "burst": 20,
+        "key": "ip",
+        "maxKeys": 1024
+      },
+      "auth": {
+        "type": "bearer",
+        "env": "MCP_HUB_TOKEN",
+        "prevEnv": "MCP_HUB_PREV_TOKEN",
+        "stripHeader": true
+      }
+    },
+    {
+      "name": "admin",
+      "bind": "127.0.0.1:8811",
+      "mode": "admin",
+      "allowCidrs": ["127.0.0.0/8", "::1/128"]
+    }
+  ],
+  "boxes": [],
+  "limits": {
+    "deadline": 5000,
+    "waiting": 64,
+    "snapshotEvery": 10,
+    "compactEvery": 20
+  }
+}
