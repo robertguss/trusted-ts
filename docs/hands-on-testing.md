@@ -1,6 +1,6 @@
-# 15-Minute Hands-On v0.15.0 Evaluation Playbook
+# 15-Minute Hands-On v0.16.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.15.0` (Slice 15, pre-1.0) capability in **15 minutes** on a Linux host (Steps 1–2 and strict-only `tts-box` commands also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.16.0` (Slice 16, pre-1.0) capability in **15 minutes** on a Linux host (Steps 1–2 and strict-only `tts-box` commands also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
 
 ## Prerequisites (1 min)
 
@@ -174,7 +174,7 @@ curl -fsS -X POST http://127.0.0.1:8789/mcp \
   -H "Authorization: Bearer demo-mcp-token" -H "Mcp-Session-Id: $SID" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"relay","arguments":{"op":"history"}}}' && echo ""
 
-# 4d. Readiness probe + Prometheus telemetry (all 14 tts_box_* counters and gauges)
+# 4d. Readiness probe + Prometheus telemetry (all 16 tts_box_* counters and gauges)
 curl -fsS http://127.0.0.1:8790/readyz && echo ""
 curl -fsS http://127.0.0.1:8790/metrics
 ```
@@ -244,13 +244,13 @@ rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove.sarif /tmp/tts-broken.sarif
 
 ---
 
-## `v0.15.0` Hands-On Verification Checklist
+## `v0.16.0` Hands-On Verification Checklist
 
-Verify that every item below passes for `v0.15.0` (Slice 15):
+Verify that every item below passes for `v0.16.0` (Slice 16):
 
-- [ ] **CLI, `doctor`, 4-File Scaffolding, `tts check --json`, `tts test --jobs` & `--cache` / `--sarif`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), and `tts-box init` (`basic`, `webhook`, `mcp`) create `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md` passing `tts check --json` + `tts test --jobs=2 --compare-node` + `tts sim` + `tts prove --jobs=2 --json --sarif=... --cache=...` (`cached: 0` then `cached > 0`).
+- [ ] **CLI, `doctor`, 4-File Scaffolding, `tts check --json`, `tts test --jobs` & `--cache` / `--sarif`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), and `tts-box init` (`basic`, `webhook`, `mcp`) create `actor.ts`, `actor.test.ts`, `manifest.json`, and `README.md` passing `tts check --json` + `tts test --jobs=2 --compare-node` + `tts sim` + `tts prove --jobs=2 --json --sarif=... --cache=...` (`cached: 0` then `cached > 0`, `tts-prove-cache-v5`).
 - [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)`, uncaught `throw` / uncatchable `unsupported`-in-`try`, and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics and SARIF `TTS001`–`TTS005` findings (and never caches non-`VERIFIED` results).
 - [ ] **Supply-Chain & Box Sandbox**: `tts-box add`, `tts-box audit` (blocking `MAL-*` with `exit 1`), and `tts-box install` succeed under Landlock + seccomp.
-- [ ] **Live Daemon, Inbound/Outbound TLS & mTLS/`SIGHUP`, `cors`, `rateLimit`, `timeoutMs`, `X-Request-Id`, Auth, MCP & Admin**: `tts-box serve --db=... --log-format=json` handles `listen[].cors` preflight `OPTIONS` (`204`/`403`) before `auth` and `rateLimit`, enforces `401` on bad auth, `429` on `listen[].rateLimit` bursts without touching actors, `200` on valid HMAC/Bearer/inbound-or-outbound-mTLS calls, per-origin `http[].timeoutMs`, end-to-end `X-Request-Id` echo/generation, Streamable HTTP MCP `2025-03-26`, fail-closed `SIGHUP` inbound/outbound TLS reload, and accurate `/healthz`, `/readyz`, and 14-metric `/metrics`.
+- [ ] **Live Daemon, Inbound/Outbound TLS & mTLS/`SIGHUP`, `http[].keepAlive`, `prevEnv`, `cors`, `rateLimit`, `maxBodyBytes`, `timeoutMs`, `X-Request-Id`, `traceparent`, Auth, MCP & Admin**: `tts-box serve --db=... --log-format=json` handles `listen[].cors` preflight `OPTIONS` (`204`/`403`) before `auth` and `rateLimit`, enforces `413` on `listen[].maxBodyBytes`, `401` on bad auth vs `200` on dual-secret `env`/`prevEnv` HMAC/Bearer calls, `429` on `listen[].rateLimit` bursts without touching actors, per-origin `http[].keepAlive` connection pooling (`tts_box_http_outbound_pool_reuses_total`) with atomic `SIGHUP` pool flush, per-origin `http[].timeoutMs`, end-to-end `X-Request-Id` echo/generation and W3C `traceparent` correlation/forwarding, Streamable HTTP MCP `2025-03-26`, fail-closed `SIGHUP` inbound/outbound TLS reload, and accurate `/healthz`, `/readyz`, and 16-metric `/metrics` (`tts_box_wal_bytes`).
 - [ ] **Online Backup, `wal verify`, Crash Durability & Replay**: `tts-box wal backup` snapshots live state online (`VACUUM INTO`), `tts-box wal verify --json` validates `PRAGMA integrity_check` + deterministic replay + snapshots, `kill -9` + restart loses zero committed turns, and `wal status`, `wal compact`, and `replay` agree byte-for-byte on actor state.
-- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`14/14`), and external `trusted-ts-checks` `slices/15/conformance.mjs` (`22/22`) are 100% green.
+- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 85%` `llvm-cov`, `cargo atlas`, `@tsmodel` (`6/6`), Verus (`141` verified), Lean 4 (`0 sorryAx`), Kani (`14/14`), and external `trusted-ts-checks` `slices/16/conformance.mjs` (`25/25`) are 100% green.

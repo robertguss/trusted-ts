@@ -272,10 +272,23 @@ function parseModule(list, requireHandle) {
     } else if (token.text === "interface" && list[at]?.kind === "word") {
       const isExported = list[at - 2]?.text === "export";
       const name = word();
-      if (peek() !== "{") throw new Error("interface type parameters and extends are not allowed");
+      const parents = [];
+      if (eat("extends")) {
+        do {
+          const parentName = word();
+          if (peek() === "<" || peek() === ".") {
+            throw new Error("interface extends parent must be a plain interface name");
+          }
+          parents.push(parentName);
+        } while (eat(","));
+      }
+      if (peek() !== "{") throw new Error("interface type parameters are not allowed");
       at += 1;
       if (aliases.has(name)) twice.add(name);
-      aliases.set(name, objectFields());
+      const obj = objectFields();
+      obj.isInterface = true;
+      if (parents.length > 0) obj.extends = parents;
+      aliases.set(name, obj);
       if (isExported) exportedAliases.add(name);
     } else if (token.text === "function") {
       const fnAsync = list[at - 2]?.text === "async";
@@ -341,6 +354,8 @@ function cloneNode(node) {
     return {
       kind: "object",
       fault: node.fault,
+      isInterface: node.isInterface,
+      extends: node.extends ? [...node.extends] : undefined,
       keys: node.keys.map((k) => ({ name: k.name, optional: k.optional, type: cloneNode(k.type) })),
     };
   }
@@ -348,15 +363,18 @@ function cloneNode(node) {
 }
 
 function renameAliases(node, fromAliases, intoAliases, prefix) {
+  const renameRef = (name) => {
+    if (!fromAliases.has(name)) return name;
+    const mangled = `${prefix}::${name}`;
+    if (!intoAliases.has(mangled)) {
+      intoAliases.set(mangled, { kind: "null" });
+      intoAliases.set(mangled, copy(fromAliases.get(name)));
+    }
+    return mangled;
+  };
   const copy = (n) => {
     if (n.kind === "alias") {
-      if (!fromAliases.has(n.name)) return n;
-      const mangled = `${prefix}::${n.name}`;
-      if (!intoAliases.has(mangled)) {
-        intoAliases.set(mangled, { kind: "null" });
-        intoAliases.set(mangled, copy(fromAliases.get(n.name)));
-      }
-      return { kind: "alias", name: mangled };
+      return { kind: "alias", name: renameRef(n.name) };
     }
     if (n.kind === "array") return { kind: "array", element: copy(n.element) };
     if (n.kind === "tuple") return { kind: "tuple", elements: n.elements.map(copy) };
@@ -374,6 +392,8 @@ function renameAliases(node, fromAliases, intoAliases, prefix) {
       return {
         kind: "object",
         fault: n.fault,
+        isInterface: n.isInterface,
+        extends: n.extends ? n.extends.map(renameRef) : undefined,
         keys: n.keys.map((k) => ({ name: k.name, optional: k.optional, type: copy(k.type) })),
       };
     }
@@ -398,11 +418,46 @@ export function programSignature(source, filePath) {
     throw new Error("only __label brand intersections are allowed");
   }
 
+  function flattenInterface(obj, path) {
+    if (obj.kind !== "object" || !obj.extends || obj.extends.length === 0) return obj;
+    const mergedKeys = [];
+    const seenKeys = new Set();
+    let fault = obj.fault;
+    for (const parentName of obj.extends) {
+      if (path.includes(parentName)) throw new Error(`the interface ${parentName} extends itself`);
+      if (twice.has(parentName)) throw new Error(`the type ${parentName} is declared twice`);
+      if (!aliases.has(parentName)) throw new Error(`the type ${parentName} is not a declared alias`);
+      const rawParent = aliases.get(parentName);
+      if (rawParent.kind !== "object" || !rawParent.isInterface) {
+        throw new Error(`interface extends target ${parentName} must be an interface`);
+      }
+      const flatParent = flattenInterface(rawParent, [...path, parentName]);
+      if (flatParent.fault !== undefined) fault ??= flatParent.fault;
+      for (const key of flatParent.keys) {
+        if (seenKeys.has(key.name)) fault ??= `the key ${key.name} is declared twice`;
+        seenKeys.add(key.name);
+        mergedKeys.push({ name: key.name, optional: key.optional, type: key.type });
+      }
+    }
+    for (const key of obj.keys) {
+      if (seenKeys.has(key.name)) fault ??= `the key ${key.name} is declared twice`;
+      seenKeys.add(key.name);
+      mergedKeys.push(key);
+    }
+    obj.keys = mergedKeys;
+    obj.fault = fault;
+    obj.extends = undefined;
+    return obj;
+  }
+
   function members(node, seen, path) {
     if (node.kind === "union") return node.members.flatMap((member) => members(member, seen, path));
     if (node.kind === "intersection") {
       checkBrand(node.right, path);
       return members(node.left, seen, path);
+    }
+    if (node.kind === "object" && node.extends?.length) {
+      return [flattenInterface(node, path)];
     }
     if (node.kind !== "alias") return [node];
     if (path.includes(node.name)) throw new Error(`the type ${node.name} stands for itself`);
