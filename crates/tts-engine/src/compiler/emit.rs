@@ -438,6 +438,41 @@ impl<'a> Emitter<'a, '_, '_> {
                     inv,
                 );
             }
+            Statement::DoWhileStatement(repeat) => {
+                let body_pc = self.code.len() as u32;
+                let live_slots = self.slots;
+                let inv = self.compile_loop_inv(repeat.span.start)?;
+                self.flows.push(Flow {
+                    kind: FlowKind::Loop {
+                        continue_jumps: Vec::new(),
+                    },
+                    break_jumps: Vec::new(),
+                });
+                self.block(std::slice::from_ref(&repeat.body))?;
+                let flow = self.flows.pop().unwrap();
+                let test_pc = self.code.len() as u32;
+                if let FlowKind::Loop { continue_jumps } = flow.kind {
+                    for c in continue_jumps {
+                        self.land_to(c, test_pc);
+                    }
+                }
+                self.expression(&repeat.test)?;
+                let exit = self.jump(Op::JumpIfNot);
+                self.emit(Op::Jump(body_pc));
+                self.land(exit);
+                for b in flow.break_jumps {
+                    self.land(b);
+                }
+                self.finish_loop_meta(
+                    body_pc,
+                    None,
+                    body_pc,
+                    live_slots,
+                    super::loop_meta::LoopKindMeta::DoWhile,
+                    repeat.span.start,
+                    inv,
+                );
+            }
             Statement::ForStatement(for_stmt) => self.for_statement(for_stmt)?,
             Statement::ForOfStatement(for_of) => self.for_of(for_of)?,
             Statement::SwitchStatement(sw) => {

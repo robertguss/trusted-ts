@@ -490,9 +490,11 @@ pub(super) fn step_length(
                 q.worklist.push(st);
             }
             SymVal::Str(s) => {
-                st.frames[f_idx]
-                    .stack
-                    .push(SymVal::Num(format!("(num-finite (to_real (str.len {s})))")));
+                let n_expr = match resolve_concrete_smt_str(&s, &st.conds) {
+                    Some(u) => smt_real_literal(u.len() as f64),
+                    None => format!("(num-finite (to_real (str.len {s})))"),
+                };
+                st.frames[f_idx].stack.push(SymVal::Num(n_expr));
                 q.worklist.push(st);
             }
             _ => {

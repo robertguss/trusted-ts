@@ -1,5 +1,6 @@
 //! Slice 15 & 16 ECMA-262 / Node 24 builtins: `**`, bitwise/shift, `reverse`/`shift`/`unshift`, `toSorted`/`sort`, `ObjOmit`, `MapClear`, `ArrWith`, `MathSqrt`, `MathSign`.
 
+use super::builtins::check_str_capacity;
 use super::builtins_ext::{collect_obj_entries, ecma_to_int32, ecma_to_uint32, entry_key_units};
 use super::interp::Machine;
 use super::number::{js_pow, units_of};
@@ -267,6 +268,60 @@ impl Machine {
                     -1.0
                 };
                 Ok(Value::number(out))
+            }
+            Builtin::ObjIs => {
+                let same = match (recv.as_number(), arg0.as_number()) {
+                    (Some(x), Some(y)) => (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits(),
+                    _ => self.equal(recv, arg0, fuel),
+                };
+                Ok(Value::boolean(same))
+            }
+            Builtin::StrCodePointAt => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                let len = self.region.units(recv).len();
+                let Some(i) = self.indexed_pos(program, arg0, len, false)? else {
+                    return Ok(Value::UNDEFINED);
+                };
+                let units = self.region.units(recv);
+                let first = u32::from(units[i]);
+                let cp = if (0xD800..=0xDBFF).contains(&first)
+                    && let Some(&second) = units.get(i + 1)
+                    && (0xDC00..=0xDFFF).contains(&second)
+                {
+                    ((first - 0xD800) << 10) + (u32::from(second) - 0xDC00) + 0x10_000
+                } else {
+                    first
+                };
+                Ok(Value::number(f64::from(cp)))
+            }
+            Builtin::StrFromCodePoint => {
+                let Some(cp) = recv.as_number() else {
+                    return Err(self.unsupported(program, 10));
+                };
+                if !cp.is_finite() || cp.trunc() != cp || cp < 0.0 || cp > f64::from(0x10_FFFFu32) {
+                    return Err(End::Error);
+                }
+                let u = cp as u32;
+                if u <= 0xFFFF {
+                    check_str_capacity(1, self.meter.largest())?;
+                    self.region.new_string(&mut self.meter, &[u as u16])
+                } else {
+                    check_str_capacity(2, self.meter.largest())?;
+                    let off = u - 0x10_000;
+                    let pair = [
+                        (0xD800 + (off >> 10)) as u16,
+                        (0xDC00 + (off & 0x3FF)) as u16,
+                    ];
+                    self.region.new_string(&mut self.meter, &pair)
+                }
+            }
+            Builtin::MathClz32 => {
+                let Some(x) = recv.as_number() else {
+                    return Err(self.unsupported(program, 10));
+                };
+                Ok(Value::number(f64::from(ecma_to_uint32(x).leading_zeros())))
             }
             _ => unreachable!(),
         }

@@ -432,6 +432,21 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     join_env(env, &body_env);
                 }
             }
+            Statement::DoWhileStatement(dws) => {
+                for _ in 0..2 {
+                    let mut body_env = env.clone();
+                    self.eval_stmt(
+                        mod_idx,
+                        &dws.body,
+                        &mut body_env,
+                        ret_acc,
+                        is_handle,
+                        call_stack,
+                    );
+                    join_env(env, &body_env);
+                    let _ = self.eval_expr(mod_idx, &dws.test, env, call_stack);
+                }
+            }
             Statement::ForStatement(fs) => {
                 let mut loop_env = env.clone();
                 if let Some(init) = &fs.init {

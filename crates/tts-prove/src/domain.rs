@@ -1020,10 +1020,10 @@ pub(super) fn sym_truthy(val: &SymVal) -> String {
             }
         }
         SymVal::Num(n) => {
-            if n == "num-nan" || n == "(num-finite 0.0)" {
+            if n == "num-nan" {
                 "false".to_string()
-            } else if n.starts_with("(num-finite ") {
-                "true".to_string()
+            } else if let Some(f) = super::interp_sym::parse_const_finite(n) {
+                (f != 0.0).to_string()
             } else {
                 format!("(num-truthy {n})")
             }
@@ -1034,7 +1034,7 @@ pub(super) fn sym_truthy(val: &SymVal) -> String {
 
 pub(super) fn sym_equal(a: &SymVal, b: &SymVal) -> String {
     let rem1_int = |z: &str, rem: &str| {
-        (z == "(num-finite 0.0)")
+        (super::interp_sym::parse_const_finite(z) == Some(0.0))
             .then(|| rem.strip_prefix("(num-rem1 ")?.strip_suffix(')'))
             .flatten()
             .map(|inner| format!("(num-is-int {inner})"))
@@ -1067,8 +1067,11 @@ pub(super) fn sym_equal(a: &SymVal, b: &SymVal) -> String {
                 "false".to_string()
             } else if let Some(s) = rem1_int(y, x).or_else(|| rem1_int(x, y)) {
                 s
-            } else if x.starts_with("(num-finite ") && y.starts_with("(num-finite ") {
-                (x == y).to_string()
+            } else if let (Some(fx), Some(fy)) = (
+                super::interp_sym::parse_const_finite(x),
+                super::interp_sym::parse_const_finite(y),
+            ) {
+                (fx == fy).to_string()
             } else {
                 format!("(num-eq {x} {y})")
             }

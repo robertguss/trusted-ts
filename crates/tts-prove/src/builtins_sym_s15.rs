@@ -8,10 +8,11 @@ use tts_kernel::bytecode::Builtin;
 use super::builtins_sym::check_arr_no_composite;
 use super::builtins_sym_ext::{parse_const_slice_bound, resolve_concrete_smt_str};
 use super::domain::{
-    ElemOrigin, SymArr, SymCtx, SymMap, SymVal, branch_choices, push_conds, smt_not, sym_mul,
+    ElemOrigin, SymArr, SymCtx, SymMap, SymVal, branch_choices, push_conds, smt_not, sym_equal,
+    sym_mul,
 };
 use super::interp_sym::{PathState, parse_const_finite};
-use super::smt::smt_real_literal;
+use super::smt::{smt_real_literal, smt_string_literal};
 use super::unwind_sym::StepQueues;
 
 fn const_f64(s: &str) -> Option<f64> {
@@ -408,7 +409,174 @@ pub(super) fn step_s15_builtin(
             st.frames[f_idx].stack.push(out);
             q.worklist.push(st);
         }
+        Builtin::ObjIs => {
+            let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
+            for (mut st0, b) in branch_choices(&st, &arg0) {
+                let eq = match (&recv, &b) {
+                    (SymVal::Num(x), SymVal::Num(y)) => match (const_f64(x), const_f64(y)) {
+                        (Some(af), Some(bf)) => ((af.is_nan() && bf.is_nan())
+                            || af.to_bits() == bf.to_bits())
+                        .to_string(),
+                        _ if x == y => "true".to_string(),
+                        _ => format!("(= {x} {y})"),
+                    },
+                    _ => sym_equal(&recv, &b),
+                };
+                st0.frames[f_idx].stack.push(SymVal::Bool(eq));
+                q.worklist.push(st0);
+            }
+        }
+        Builtin::MathClz32 => {
+            let SymVal::Num(n) = recv else {
+                q.unsupported(ctx.program, st);
+                return;
+            };
+            let out = if let Some(f) = const_f64(&n) {
+                SymVal::Num(smt_real_literal(f64::from(to_u32(f).leading_zeros())))
+            } else {
+                let iv = ctx.fresh("clz_i");
+                ctx.decl_const(&iv, "Int", false);
+                ctx.assert_global(&format!(
+                    "(and (>= {iv} 0) (<= {iv} 32) \
+                     (=> (or (not (= (nkind {n}) 0)) (and (> (nval {n}) (- 1.0)) (< (nval {n}) 1.0))) (= {iv} 32)))"
+                ));
+                ctx.max_int_bounds.insert(iv.clone(), 32);
+                SymVal::Num(format!("(num-finite (to_real {iv}))"))
+            };
+            st.frames[f_idx].stack.push(out);
+            q.worklist.push(st);
+        }
+        Builtin::StrFromCodePoint => {
+            let SymVal::Num(n) = recv else {
+                q.unsupported(ctx.program, st);
+                return;
+            };
+            if let Some(f) = const_f64(&n) {
+                if !f.is_finite() || f.trunc() != f || f < 0.0 || f > f64::from(0x10_FFFFu32) {
+                    q.catchable_error(ctx, st);
+                } else {
+                    let u = f as u32;
+                    let s = if u <= 0xFFFF {
+                        smt_string_literal(&[u as u16])
+                    } else {
+                        let off = u - 0x10_000;
+                        smt_string_literal(&[
+                            (0xD800 + (off >> 10)) as u16,
+                            (0xDC00 + (off & 0x3FF)) as u16,
+                        ])
+                    };
+                    st.frames[f_idx].stack.push(SymVal::Str(s));
+                    q.worklist.push(st);
+                }
+                return;
+            }
+            let is_int = ctx
+                .lookup_frac(&n)
+                .map_or_else(|| format!("(num-is-int {n})"), |fi| fi.is_int_smt());
+            let valid = format!("(and {is_int} (>= (nval {n}) 0.0) (<= (nval {n}) 1114111.0))");
+            let mut err_st = st.clone();
+            if push_conds(&mut err_st.conds, &[smt_not(&valid)]) {
+                q.catchable_error(ctx, err_st);
+            }
+            if push_conds(&mut st.conds, &[valid]) {
+                let ch = ctx.fresh_str("sfcp", false).0;
+                if let SymVal::Str(ref cv) = ch {
+                    ctx.assert_global(&format!(
+                        "(and (>= (str.len {cv}) 1) (<= (str.len {cv}) 2))"
+                    ));
+                }
+                st.frames[f_idx].stack.push(ch);
+                q.worklist.push(st);
+            }
+        }
+        Builtin::StrCodePointAt => step_str_code_point_at(ctx, st, f_idx, recv, args, q),
         _ => unreachable!(),
+    }
+}
+
+fn step_str_code_point_at(
+    ctx: &mut SymCtx<'_>,
+    st: PathState,
+    f_idx: usize,
+    recv: SymVal,
+    args: &[SymVal],
+    q: &mut StepQueues<'_, '_>,
+) {
+    let SymVal::Str(s) = recv else {
+        q.catchable_error(ctx, st);
+        return;
+    };
+    let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
+    for (mut st0, idx_v) in branch_choices(&st, &arg0) {
+        let idx_f = match &idx_v {
+            SymVal::Undefined => Some(0.0),
+            SymVal::Num(n) => const_f64(n),
+            _ => {
+                q.unsupported(ctx.program, st0);
+                continue;
+            }
+        };
+        if let Some(f) = idx_f
+            && ((!f.is_finite() && !f.is_nan()) || (!f.is_nan() && f.trunc() < 0.0))
+        {
+            st0.frames[f_idx].stack.push(SymVal::Undefined);
+            q.worklist.push(st0);
+            continue;
+        }
+        if let (Some(units), Some(f)) = (resolve_concrete_smt_str(&s, &st0.conds), idx_f) {
+            let i = if f.is_nan() { 0 } else { f.trunc() as usize };
+            let out = if i >= units.len() {
+                SymVal::Undefined
+            } else {
+                let first = u32::from(units[i]);
+                let cp = if (0xD800..=0xDBFF).contains(&first)
+                    && let Some(&second) = units.get(i + 1)
+                    && (0xDC00..=0xDFFF).contains(&second)
+                {
+                    ((first - 0xD800) << 10) + (u32::from(second) - 0xDC00) + 0x10_000
+                } else {
+                    first
+                };
+                SymVal::Num(smt_real_literal(f64::from(cp)))
+            };
+            st0.frames[f_idx].stack.push(out);
+            q.worklist.push(st0);
+            continue;
+        }
+        let cp_i = ctx.fresh("cp_i");
+        ctx.decl_const(&cp_i, "Int", false);
+        ctx.assert_global(&format!("(and (>= {cp_i} 0) (<= {cp_i} 1114111))"));
+        ctx.max_int_bounds.insert(cp_i.clone(), 0x10_FFFF);
+        let cond = if let Some(f) = idx_f {
+            let k = if f.is_nan() { 0 } else { f.trunc() as i64 };
+            if k == 0 {
+                format!("(> (str.len {s}) 0)")
+            } else {
+                let ib = ctx.fresh("cp_ib");
+                ctx.decl_const(&ib, "Bool", false);
+                ctx.assert_global(&format!(
+                    "(and (=> (> (str.len {s}) {k}) {ib}) (=> {ib} (> (* 2 (str.len {s})) {k})))"
+                ));
+                ib
+            }
+        } else if let SymVal::Num(n) = &idx_v {
+            let ib = ctx.fresh("cp_ib");
+            ctx.decl_const(&ib, "Bool", false);
+            ctx.assert_global(&format!(
+                "(and (=> {ib} (and (> (str.len {s}) 0) (not (= (nkind {n}) 1)) (not (= (nkind {n}) (- 1))) \
+                                    (or (= (nkind {n}) 2) (> (nval {n}) (- 1.0))))) \
+                      (=> (and (> (str.len {s}) 0) (or (= (nkind {n}) 2) (and (= (nkind {n}) 0) (> (nval {n}) (- 1.0)) (< (nval {n}) 1.0)))) {ib}))"
+            ));
+            ib
+        } else {
+            unreachable!()
+        };
+        st0.frames[f_idx].stack.push(SymVal::Choice {
+            cond,
+            then_val: Box::new(SymVal::Num(format!("(num-finite (to_real {cp_i}))"))),
+            else_val: Box::new(SymVal::Undefined),
+        });
+        q.worklist.push(st0);
     }
 }
 

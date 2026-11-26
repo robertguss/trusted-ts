@@ -97,6 +97,10 @@ inductive Builtin where
   | mathSign
   | arrFill
   | mathImul
+  | objIs
+  | strCodePointAt
+  | strFromCodePoint
+  | mathClz32
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

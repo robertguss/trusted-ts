@@ -37,6 +37,7 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
         "endsWith" => (Builtin::EndsWith, 1, 2),
         "charAt" => (Builtin::StrCharAt, 1, 1),
         "charCodeAt" => (Builtin::CharCodeAt, 1, 1),
+        "codePointAt" => (Builtin::StrCodePointAt, 1, 1),
         "substring" => (Builtin::StrSubstring, 1, 2),
         "trim" => (Builtin::Trim, 0, 0),
         "trimStart" => (Builtin::TrimStart, 0, 0),
@@ -69,9 +70,29 @@ fn recv_namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, u8)> {
     Some(match (ns, prop) {
         ("Math", "sqrt") => (Builtin::MathSqrt, 0),
         ("Math", "sign") => (Builtin::MathSign, 0),
+        ("Math", "clz32") => (Builtin::MathClz32, 0),
         ("Math", "pow") => (Builtin::Pow, 1),
         ("Math", "imul") => (Builtin::MathImul, 1),
+        ("String", "fromCodePoint") => (Builtin::StrFromCodePoint, 0),
         ("Object", "assign") => (Builtin::ObjAssign, 1),
+        ("Object", "is") => (Builtin::ObjIs, 1),
+        _ => return None,
+    })
+}
+
+fn namespace_const(ns: &str, prop: &str) -> Option<f64> {
+    Some(match (ns, prop) {
+        ("Math", "PI") => std::f64::consts::PI,
+        ("Math", "E") => std::f64::consts::E,
+        ("Math", "LN2") => std::f64::consts::LN_2,
+        ("Math", "LN10") => std::f64::consts::LN_10,
+        ("Math", "SQRT2") => std::f64::consts::SQRT_2,
+        ("Number", "MAX_SAFE_INTEGER") => 9_007_199_254_740_991.0,
+        ("Number", "MIN_SAFE_INTEGER") => -9_007_199_254_740_991.0,
+        ("Number", "EPSILON") => f64::EPSILON,
+        ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
+        ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
+        ("Number", "NaN") => f64::NAN,
         _ => return None,
     })
 }
@@ -773,8 +794,19 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             Expression::ChainExpression(chain) => self.chain_expression(chain)?,
             Expression::StaticMemberExpression(member) if !member.optional => {
-                self.expression(&member.object)?;
-                self.emit_static_read_after_receiver(member)?;
+                if let Some(ns) = self.unshadowed_ns(&member.object)? {
+                    let prop = member.property.name.as_str();
+                    let Some(val) = namespace_const(ns, prop) else {
+                        return refuse(
+                            member.span,
+                            format!("{ns}.{prop} is not an allowed constant"),
+                        );
+                    };
+                    self.emit_number(val);
+                } else {
+                    self.expression(&member.object)?;
+                    self.emit_static_read_after_receiver(member)?;
+                }
             }
             Expression::StaticMemberExpression(member) => {
                 let key = self.member(member)?;

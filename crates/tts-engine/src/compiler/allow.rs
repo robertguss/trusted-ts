@@ -323,15 +323,12 @@ pub fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
 }
 
 pub fn number(literal: &NumericLiteral) -> Allowed<f64> {
-    let decimal = literal.raw.is_some_and(|raw| {
-        raw.bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+    let valid = literal.raw.is_some_and(|raw| {
+        let bytes = raw.as_bytes();
+        !(bytes.first() == Some(&b'0') && bytes.get(1).is_some_and(u8::is_ascii_digit))
     });
-    if !(decimal && literal.base.is_base_10()) {
-        return refuse(
-            literal.span,
-            "a number that is not written in decimal form is not allowed",
-        );
+    if !valid {
+        return refuse(literal.span, "legacy octal number literals are not allowed");
     }
     Ok(literal.value)
 }
