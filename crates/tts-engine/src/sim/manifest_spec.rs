@@ -533,6 +533,56 @@ fn validate_retry_spec(val: &JsonVal, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_circuit_breaker_spec(val: &JsonVal, name: &str) -> Result<(), String> {
+    check_obj_keys(
+        val,
+        &["failureThreshold", "resetTimeoutMs", "halfOpenMaxCalls"],
+        &format!("http {name}: circuitBreaker"),
+    )?;
+    if !val
+        .get("failureThreshold")
+        .and_then(JsonVal::as_u64)
+        .is_some_and(|n| (1..=100).contains(&n))
+        || !val
+            .get("resetTimeoutMs")
+            .and_then(JsonVal::as_u64)
+            .is_some_and(|n| (100..=300_000).contains(&n))
+        || val
+            .get("halfOpenMaxCalls")
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=10).contains(&n)))
+    {
+        return Err(format!("http {name}: invalid circuitBreaker"));
+    }
+    Ok(())
+}
+
+fn is_valid_cidr_spec(raw: &str) -> bool {
+    let Some((ip_str, prefix_str)) = raw.split_once('/') else {
+        return false;
+    };
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    if ip_str.parse::<std::net::Ipv4Addr>().is_ok() {
+        prefix <= 32
+    } else if ip_str.parse::<std::net::Ipv6Addr>().is_ok() {
+        prefix <= 128
+    } else {
+        false
+    }
+}
+
+fn validate_allow_cidrs_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
+    let cidrs = string_list(Some(val), &format!("listen {listener} allowCidrs"))?;
+    if cidrs.is_empty() || cidrs.len() > 64 || !cidrs.iter().all(|c| is_valid_cidr_spec(c)) {
+        return Err(format!("listen {listener}: invalid allowCidrs"));
+    }
+    Ok(())
+}
+
 fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<(), String> {
     if !has_tls {
         return Err(format!("listen {listener}: hsts requires tls"));
@@ -773,6 +823,9 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             if let Some(retry_val) = h.get("retry") {
                 validate_retry_spec(retry_val, &name)?;
             }
+            if let Some(cb_val) = h.get("circuitBreaker") {
+                validate_circuit_breaker_spec(cb_val, &name)?;
+            }
             let tls = match h.get("tls") {
                 None => None,
                 Some(tls_val) => {
@@ -879,15 +932,30 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             if let Some(auth_val) = l.get("auth") {
                 validate_auth_spec(auth_val, &name)?;
             }
+            if let Some(cidrs_val) = l.get("allowCidrs") {
+                validate_allow_cidrs_spec(cidrs_val, &name)?;
+            }
             if let Some(cors_val) = l.get("cors") {
                 validate_cors_spec(cors_val, &name)?;
             }
             if let Some(rl_val) = l.get("rateLimit") {
                 check_obj_keys(
                     rl_val,
-                    &["requestsPerSecond", "burst"],
+                    &["requestsPerSecond", "burst", "key", "maxKeys"],
                     &format!("listen {name}: rateLimit"),
                 )?;
+                let key = match rl_val.get("key") {
+                    None => "global",
+                    Some(v) => v
+                        .as_str()
+                        .filter(|&k| matches!(k, "global" | "ip"))
+                        .ok_or_else(|| format!("listen {name}: invalid rateLimit.key"))?,
+                };
+                let bad_max_keys = match (key, rl_val.get("maxKeys")) {
+                    (_, None) => false,
+                    ("ip", Some(mk)) => !mk.as_u64().is_some_and(|n| (16..=65_536).contains(&n)),
+                    _ => true,
+                };
                 if rl_val
                     .get("requestsPerSecond")
                     .and_then(JsonVal::as_u64)
@@ -896,6 +964,7 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                         .get("burst")
                         .and_then(JsonVal::as_u64)
                         .is_none_or(|n| n < 1)
+                    || bad_max_keys
                 {
                     return Err(format!("listen {name}: invalid rateLimit"));
                 }
@@ -944,8 +1013,8 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_exact_origin_spec, parse_json, validate_cors_spec, validate_hsts_spec,
-        validate_retry_spec,
+        is_exact_origin_spec, parse_json, validate_allow_cidrs_spec, validate_circuit_breaker_spec,
+        validate_cors_spec, validate_hsts_spec, validate_retry_spec,
     };
 
     #[test]
@@ -1022,6 +1091,46 @@ mod tests {
         ] {
             let v = parse_json(bad_hsts).unwrap();
             assert!(validate_hsts_spec(&v, true, "api").is_err(), "{bad_hsts}");
+        }
+
+        assert!(
+            validate_circuit_breaker_spec(
+                &parse_json(r#"{"failureThreshold":3,"resetTimeoutMs":250,"halfOpenMaxCalls":2}"#)
+                    .unwrap(),
+                "svc"
+            )
+            .is_ok()
+        );
+        for bad_cb in [
+            r#"{}"#,
+            r#"{"failureThreshold":0,"resetTimeoutMs":250}"#,
+            r#"{"failureThreshold":101,"resetTimeoutMs":250}"#,
+            r#"{"failureThreshold":2,"resetTimeoutMs":99}"#,
+            r#"{"failureThreshold":2,"resetTimeoutMs":300001}"#,
+            r#"{"failureThreshold":2,"resetTimeoutMs":250,"halfOpenMaxCalls":0}"#,
+            r#"{"failureThreshold":2,"resetTimeoutMs":250,"halfOpenMaxCalls":11}"#,
+            r#"{"failureThreshold":2,"resetTimeoutMs":250,"extra":1}"#,
+        ] {
+            let v = parse_json(bad_cb).unwrap();
+            assert!(
+                validate_circuit_breaker_spec(&v, "svc").is_err(),
+                "{bad_cb}"
+            );
+        }
+
+        assert!(
+            validate_allow_cidrs_spec(&parse_json(r#"["127.0.0.1/32","::1/128"]"#).unwrap(), "api")
+                .is_ok()
+        );
+        for bad_cidrs in [
+            r#"[]"#,
+            r#"["127.0.0.1"]"#,
+            r#"["999.0.0.1/24"]"#,
+            r#"["127.0.0.1/33"]"#,
+            r#"["::1/129"]"#,
+        ] {
+            let v = parse_json(bad_cidrs).unwrap();
+            assert!(validate_allow_cidrs_spec(&v, "api").is_err(), "{bad_cidrs}");
         }
     }
 }

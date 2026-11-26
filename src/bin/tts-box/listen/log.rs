@@ -127,6 +127,26 @@ pub(crate) fn format_rate_limited_json(
     )
 }
 
+pub(crate) fn format_ip_denied_json(
+    ts: &str,
+    listener: &str,
+    method: &str,
+    path: &str,
+    duration_ms: u64,
+    req_id: &str,
+    traceparent: Option<&str>,
+) -> String {
+    let tp = traceparent_field(traceparent);
+    format!(
+        r#"{{"ts":{},"level":"warn","event":"ip_denied","listener":{},"method":{},"path":{},"status":403,"durationMs":{duration_ms},"requestId":{}{tp}}}"#,
+        quoted(ts),
+        quoted(listener),
+        quoted(method),
+        quoted(path),
+        quoted(req_id),
+    )
+}
+
 pub(crate) struct Logger {
     format: LogFormat,
     log_http_plain: bool,
@@ -214,6 +234,74 @@ impl Logger {
             }
             LogFormat::Plain => {}
         }
+    }
+
+    pub(crate) fn log_ip_denied(
+        &self,
+        listener: &str,
+        method: &str,
+        path: &str,
+        duration_ms: u64,
+        req_id: &str,
+        traceparent: Option<&str>,
+    ) {
+        match self.format {
+            LogFormat::Json => {
+                let ts = now_iso8601();
+                emit_stderr_line(&format_ip_denied_json(
+                    &ts,
+                    listener,
+                    method,
+                    path,
+                    duration_ms,
+                    req_id,
+                    traceparent,
+                ));
+            }
+            LogFormat::Plain if self.log_http_plain => {
+                emit_stderr_line(&format!(
+                    "listen {listener} {method} {path} -> 403 {duration_ms}ms"
+                ));
+            }
+            LogFormat::Plain => {}
+        }
+    }
+}
+
+pub(crate) fn format_circuit_event_json(
+    ts: &str,
+    level: &str,
+    event: &str,
+    origin: &str,
+) -> String {
+    format!(
+        r#"{{"ts":{},"level":"{level}","event":"{event}","origin":{}}}"#,
+        quoted(ts),
+        quoted(origin),
+    )
+}
+
+pub(crate) fn log_circuit_open(format: LogFormat, origin: &str) {
+    if format == LogFormat::Json {
+        let ts = now_iso8601();
+        emit_stderr_line(&format_circuit_event_json(
+            &ts,
+            "warn",
+            "circuit_open",
+            origin,
+        ));
+    }
+}
+
+pub(crate) fn log_circuit_closed(format: LogFormat, origin: &str) {
+    if format == LogFormat::Json {
+        let ts = now_iso8601();
+        emit_stderr_line(&format_circuit_event_json(
+            &ts,
+            "info",
+            "circuit_closed",
+            origin,
+        ));
     }
 }
 
@@ -322,8 +410,8 @@ pub(crate) fn log_shutdown(format: LogFormat, status: i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        LogFormat, format_http_request_json, format_rate_limited_json, format_utc_iso8601,
-        format_wal_compact_json,
+        LogFormat, format_circuit_event_json, format_http_request_json, format_ip_denied_json,
+        format_rate_limited_json, format_utc_iso8601, format_wal_compact_json,
     };
     use crate::json::{DEPTH, Json};
 
@@ -403,5 +491,30 @@ mod tests {
             wc_parsed.get("retainedSnapshots").and_then(Json::whole),
             Some(1)
         );
+
+        let ipd = format_ip_denied_json(
+            "2026-11-26T00:00:00.000Z",
+            "edge",
+            "GET",
+            "/secret",
+            0,
+            "req-9",
+            None,
+        );
+        let ipd_parsed = Json::parse(&ipd, DEPTH).unwrap();
+        assert_eq!(
+            ipd_parsed.get("event").and_then(Json::text),
+            Some("ip_denied")
+        );
+        assert_eq!(ipd_parsed.get("status").and_then(Json::whole), Some(403));
+
+        let cbo =
+            format_circuit_event_json("2026-11-26T00:00:00.000Z", "warn", "circuit_open", "svc");
+        let cbo_parsed = Json::parse(&cbo, DEPTH).unwrap();
+        assert_eq!(
+            cbo_parsed.get("event").and_then(Json::text),
+            Some("circuit_open")
+        );
+        assert_eq!(cbo_parsed.get("origin").and_then(Json::text), Some("svc"));
     }
 }

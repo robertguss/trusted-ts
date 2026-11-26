@@ -10,6 +10,7 @@ mod grant;
 mod group;
 mod host;
 mod http;
+mod http_cb;
 mod http_pool;
 mod init;
 #[cfg(target_os = "linux")]

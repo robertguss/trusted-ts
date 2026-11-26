@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::http::HttpOutcome;
+use super::http_cb::CircuitBreaker;
 use super::http_pool::HttpPool;
 use super::listen::ListenHub;
 use super::listen::log::LogFormat;
@@ -164,6 +165,7 @@ pub(super) struct Host {
     pub(super) http_pool: Arc<HttpPool>,
     pub(super) http_open: BTreeMap<u64, PendingHttp>,
     pub(super) http_counts: Vec<usize>,
+    pub(super) http_breakers: Vec<Option<CircuitBreaker>>,
     pub(super) tls: Option<Arc<rustls::ClientConfig>>,
     pub(super) http_tls: BTreeMap<usize, Arc<rustls::ClientConfig>>,
     pub(super) chains: HashMap<u64, EngineOp>,
@@ -175,6 +177,7 @@ pub(super) struct Host {
     pub(super) http_outbound_errors_total: u64,
     pub(super) http_outbound_pool_reuses_total: u64,
     pub(super) http_outbound_retries_total: u64,
+    pub(super) http_outbound_circuit_open_total: u64,
     pub(super) turns_since_compact: u64,
     pub(super) wal_compactions_total: u64,
     pub(super) compact_armed: bool,

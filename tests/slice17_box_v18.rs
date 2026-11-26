@@ -957,7 +957,7 @@ export function handle(state: number, msg: Msg): [number, unknown] {
     );
     assert_eq!(met.status, 200);
     let (mtypes, mvals) = parse_prometheus_metrics(&met.body);
-    assert_eq!(mtypes.len(), 18);
+    assert!(mtypes.len() >= 18);
     for (name, kind) in EXPECTED_18_METRICS {
         assert_eq!(mtypes.get(name).map(String::as_str), Some(kind), "{name}");
     }

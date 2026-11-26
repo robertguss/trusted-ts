@@ -12,6 +12,7 @@ use super::http::HttpOrigin;
 use super::json::{DEPTH, Json, Kind};
 use super::listen::HstsSpec;
 use super::listen::auth::InboundAuth;
+use super::listen::cidr::CidrNet;
 use super::listen::cors::CorsSpec;
 use super::listen::rate_limit::RateLimitSpec;
 use super::listen::tls::LoadedTls;
@@ -107,6 +108,7 @@ pub struct Listener {
     pub(crate) auth: Option<InboundAuth>,
     pub(crate) tls: Option<LoadedTls>,
     pub(crate) hsts: Option<HstsSpec>,
+    pub(crate) allow_cidrs: Option<Vec<CidrNet>>,
     pub(crate) cors: Option<CorsSpec>,
     pub(crate) rate_limit: Option<RateLimitSpec>,
     pub(crate) max_body_bytes: Option<usize>,
@@ -808,8 +810,11 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
 
 #[cfg(test)]
 mod tests {
-    use super::super::listen::rate_limit::RateLimitSpec;
-    use super::super::manifest_net::{parse_listen_mode, parse_listen_rate_limit};
+    use super::super::listen::rate_limit::{RateLimitKey, RateLimitSpec};
+    use super::super::manifest_net::{
+        parse_http_circuit_breaker, parse_listen_allow_cidrs, parse_listen_mode,
+        parse_listen_rate_limit,
+    };
     use super::{ListenParse, parse_process_description};
     use crate::json::{DEPTH, Json};
 
@@ -861,6 +866,16 @@ mod tests {
             Some(RateLimitSpec {
                 requests_per_second: 5,
                 burst: 10,
+                key: RateLimitKey::Global,
+            })
+        );
+        let rl_ip = Json::parse(r#"{"requestsPerSecond":5,"burst":10,"key":"ip"}"#, DEPTH).unwrap();
+        assert_eq!(
+            parse_listen_rate_limit(Some(&rl_ip), "web").unwrap(),
+            Some(RateLimitSpec {
+                requests_per_second: 5,
+                burst: 10,
+                key: RateLimitKey::Ip { max_keys: 4096 },
             })
         );
         for bad_rl in [
@@ -869,6 +884,11 @@ mod tests {
             r#"{"requestsPerSecond":1.5,"burst":2}"#,
             r#"{"requestsPerSecond":1}"#,
             r#"{"requestsPerSecond":1,"burst":2,"extra":true}"#,
+            r#"{"requestsPerSecond":1,"burst":2,"key":"bogus"}"#,
+            r#"{"requestsPerSecond":1,"burst":2,"maxKeys":64}"#,
+            r#"{"requestsPerSecond":1,"burst":2,"key":"global","maxKeys":64}"#,
+            r#"{"requestsPerSecond":1,"burst":2,"key":"ip","maxKeys":15}"#,
+            r#"{"requestsPerSecond":1,"burst":2,"key":"ip","maxKeys":65537}"#,
             r#""fast""#,
         ] {
             let j = Json::parse(bad_rl, DEPTH).unwrap();
@@ -877,5 +897,25 @@ mod tests {
                 "expected refusal for rateLimit {bad_rl}"
             );
         }
+
+        let cidrs_ok = Json::parse(r#"["127.0.0.1/32","::1/128"]"#, DEPTH).unwrap();
+        assert_eq!(
+            parse_listen_allow_cidrs(Some(&cidrs_ok), "web")
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        for bad_cidrs in [r#"[]"#, r#"["127.0.0.1"]"#, r#"["999.0.0.1/24"]"#] {
+            let j = Json::parse(bad_cidrs, DEPTH).unwrap();
+            assert!(parse_listen_allow_cidrs(Some(&j), "web").is_err());
+        }
+
+        let cb_ok = Json::parse(r#"{"failureThreshold":3,"resetTimeoutMs":1000}"#, DEPTH).unwrap();
+        let cb = parse_http_circuit_breaker(Some(&cb_ok), "svc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cb.failure_threshold, 3);
+        assert_eq!(cb.half_open_max_calls, 1);
     }
 }

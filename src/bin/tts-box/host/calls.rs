@@ -10,7 +10,9 @@ use super::super::http::{
     self, HttpOutcome, HttpResult, HttpSpec, is_header_token, is_header_value, is_reserved_header,
     valid_path,
 };
+use super::super::http_cb::CircuitTransition;
 use super::super::json::{Json, Kind, fits, quoted};
+use super::super::listen;
 use super::super::peer::read;
 use super::super::router::{
     ActorId, ActorKind, ActorState, Frame, FrameId, MAX_PEER_DEPTH, Origin, TargetSpec,
@@ -212,6 +214,24 @@ impl Host {
         self.crossing_answer("http", frame, tag, body, from_http);
     }
 
+    fn apply_breaker_transition(&self, origin_idx: usize, tr: Option<CircuitTransition>) {
+        match tr {
+            Some(CircuitTransition::Opened) => {
+                listen::log::log_circuit_open(
+                    self.log_format,
+                    &self.manifest.http[origin_idx].name,
+                );
+            }
+            Some(CircuitTransition::Closed) => {
+                listen::log::log_circuit_closed(
+                    self.log_format,
+                    &self.manifest.http[origin_idx].name,
+                );
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn peer_answer(&mut self, frame: FrameId, tag: &str, body: &str) {
         self.crossing_answer("peer", frame, tag, body, false);
     }
@@ -328,6 +348,10 @@ impl Host {
         for id in late_http {
             let pending = self.http_open.remove(&id).unwrap();
             self.http_counts[pending.origin] -= 1;
+            let tr = self.http_breakers[pending.origin]
+                .as_mut()
+                .and_then(|cb| cb.on_failure(now));
+            self.apply_breaker_transition(pending.origin, tr);
             self.http_answer(pending.frame, &pending.tag, r#""error":"timeout""#, false);
         }
         for timer in self.timers.pop_expired(now) {
@@ -662,11 +686,18 @@ impl Host {
         if self.http_counts[origin_idx] >= self.manifest.waiting {
             return self.http_answer(frame, tag.raw, r#""error":"http_busy""#, false);
         }
+        let now = Instant::now();
+        if let Some(cb) = self.http_breakers[origin_idx].as_mut()
+            && !cb.allow(now)
+        {
+            self.http_outbound_circuit_open_total += 1;
+            return self.http_answer(frame, tag.raw, r#""error":"circuit_open""#, false);
+        }
 
         let call_id = self.next;
         self.next += 1;
         let timeout = origin.timeout.unwrap_or(self.manifest.deadline);
-        let deadline = Instant::now() + timeout;
+        let deadline = now + timeout;
         self.http_counts[origin_idx] += 1;
         self.http_open.insert(
             call_id,
@@ -718,6 +749,10 @@ impl Host {
         if spawned.is_err() {
             self.http_open.remove(&call_id);
             self.http_counts[origin_idx] -= 1;
+            let tr = self.http_breakers[origin_idx]
+                .as_mut()
+                .and_then(|cb| cb.on_failure(Instant::now()));
+            self.apply_breaker_transition(origin_idx, tr);
             self.http_answer(frame, tag.raw, r#""error":"network_error""#, false);
         }
     }
@@ -729,6 +764,10 @@ impl Host {
             return;
         };
         self.http_counts[pending.origin] -= 1;
+        let tr = self.http_breakers[pending.origin]
+            .as_mut()
+            .and_then(|cb| cb.on_result(&outcome.result, Instant::now()));
+        self.apply_breaker_transition(pending.origin, tr);
         match outcome.result {
             HttpResult::Err(code) => {
                 let err = format!(r#""error":"{code}""#);

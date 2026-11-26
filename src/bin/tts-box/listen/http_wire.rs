@@ -7,6 +7,7 @@ use super::super::http::{is_header_token, is_header_value};
 use super::super::json::{Json, quoted};
 use super::super::manifest::ListenParse;
 use super::super::peer::{read, unblock};
+use super::cidr::{cidr_list_allows, normalize_ip};
 use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
 use super::http_resp::{
     build_http_response, compact_validated_json, extract_request_id, extract_traceparent,
@@ -335,11 +336,12 @@ impl ListenHub {
             {
                 continue;
             }
-            while let Some(Ok((stream, _))) = self.listeners[idx]
+            while let Some(Ok((stream, peer_addr))) = self.listeners[idx]
                 .listener
                 .as_ref()
                 .map(std::net::TcpListener::accept)
             {
+                let peer_ip = normalize_ip(peer_addr.ip());
                 let fd: OwnedFd = stream.into();
                 unblock(&fd);
                 let tls = match &self.listeners[idx].tls {
@@ -398,6 +400,7 @@ impl ListenHub {
                         conn_id,
                         Conn {
                             listener_idx: idx,
+                            peer_ip,
                             fd,
                             tls,
                             request_id,
@@ -424,6 +427,7 @@ impl ListenHub {
                     conn_id,
                     Conn {
                         listener_idx: idx,
+                        peer_ip,
                         fd,
                         tls,
                         request_id,
@@ -617,9 +621,46 @@ impl ListenHub {
                 conn.method = Some(req.method.clone());
                 conn.path = Some(req.path.clone());
                 self.http_requests_total += 1;
+                let peer_ip = conn.peer_ip;
                 let allow_ka =
                     req.keep_alive && conn.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
                 let hsts = self.listeners[idx].hsts.clone();
+                if let Some(ref cidrs) = self.listeners[idx].allow_cidrs
+                    && !cidr_list_allows(cidrs, peer_ip)
+                {
+                    self.http_ip_denied_total += 1;
+                    if let Some(c) = self.conns.get_mut(&conn_id) {
+                        c.logged = true;
+                        let dur_ms = u64::try_from(c.req_started_at.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        self.logger.log_ip_denied(
+                            &self.listeners[idx].name,
+                            &req.method,
+                            &req.path,
+                            dur_ms,
+                            &req_id,
+                            c.traceparent.as_deref(),
+                        );
+                    }
+                    let wire = build_http_response(
+                        403,
+                        &req_id,
+                        &[("Content-Type", "application/json")],
+                        br#"{"error":"ip_denied"}"#,
+                        false,
+                        req.method == "HEAD",
+                        hsts.as_deref(),
+                    );
+                    self.start_response(
+                        conn_id,
+                        403,
+                        wire,
+                        false,
+                        Vec::new(),
+                        now + Duration::from_secs(1),
+                    );
+                    return None;
+                }
                 if let Some(cors) = &self.listeners[idx].cors {
                     if CorsSpec::is_preflight(&req.method, &req.headers) {
                         let (status, ka, rem, wire) = match cors.evaluate_preflight(&req.headers) {
@@ -715,7 +756,7 @@ impl ListenHub {
                     auth.strip_auth_headers(&mut req.headers);
                 }
                 if let Some(limiter) = self.listeners[idx].rate_limiter.as_mut()
-                    && let Err(retry_after) = limiter.check_and_take(now)
+                    && let Err(retry_after) = limiter.check_and_take(peer_ip, now)
                 {
                     self.http_rate_limited_total += 1;
                     if let Some(c) = self.conns.get_mut(&conn_id) {
