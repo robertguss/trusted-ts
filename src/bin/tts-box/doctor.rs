@@ -392,6 +392,24 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                         detail,
                     });
                 }
+                let auth_vars: usize = m
+                    .listen
+                    .iter()
+                    .filter_map(|l| l.auth.as_ref())
+                    .map(|a| 1 + usize::from(a.prev_env_name().is_some()))
+                    .sum();
+                let http_vars: usize = m.http.iter().map(|h| h.secret_envs.len()).sum();
+                if auth_vars + http_vars > 0 {
+                    checks.push(DoctorCheck {
+                        name: "secrets",
+                        ok: true,
+                        required: true,
+                        detail: format!(
+                            "validated {} secret environment variable(s)",
+                            auth_vars + http_vars
+                        ),
+                    });
+                }
             }
         }
     }

@@ -60,6 +60,55 @@ pub(super) fn extract_request_id(headers: &[(String, String)]) -> Option<&str> {
     found.filter(|val| is_valid_request_id(val))
 }
 
+pub(crate) fn is_valid_traceparent(val: &str) -> bool {
+    let b = val.as_bytes();
+    if b.len() != 55 || &b[0..3] != b"00-" || b[35] != b'-' || b[52] != b'-' {
+        return false;
+    }
+    let trace_id = &b[3..35];
+    let parent_id = &b[36..52];
+    let flags = &b[53..55];
+    let is_lower_hex = |s: &[u8]| s.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    is_lower_hex(trace_id)
+        && trace_id.iter().any(|&c| c != b'0')
+        && is_lower_hex(parent_id)
+        && parent_id.iter().any(|&c| c != b'0')
+        && is_lower_hex(flags)
+}
+
+pub(super) fn extract_traceparent(headers: &[(String, String)]) -> Option<&str> {
+    let mut found: Option<&str> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("traceparent") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v.as_str());
+        }
+    }
+    found.filter(|val| is_valid_traceparent(val))
+}
+
+fn peek_raw_request_id(buf: &[u8]) -> Option<String> {
+    let hdr_pos = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&buf[..hdr_pos]).ok()?;
+    let mut found: Option<&str> = None;
+    for line in head.split("\r\n").skip(1) {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("x-request-id") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v.trim_matches([' ', '\t']));
+        }
+    }
+    found
+        .filter(|val| is_valid_request_id(val))
+        .map(str::to_string)
+}
+
 pub(super) fn build_http_response(
     status: u16,
     request_id: &str,
@@ -401,11 +450,14 @@ impl ListenHub {
     pub(super) fn fail_parse(&mut self, conn_id: u64, status: u16, now: Instant) {
         let cors_orig = self.cors_origin_for(conn_id);
         let req_id = if let Some(conn) = self.conns.get_mut(&conn_id) {
-            if let ConnPhase::Reading { buf } = &conn.phase
-                && let Some((m, p)) = peek_request_line(buf)
-            {
-                conn.method = Some(m);
-                conn.path = Some(p);
+            if let ConnPhase::Reading { buf } = &conn.phase {
+                if let Some((m, p)) = peek_request_line(buf) {
+                    conn.method = Some(m);
+                    conn.path = Some(p);
+                }
+                if let Some(id) = peek_raw_request_id(buf) {
+                    conn.request_id = id;
+                }
             }
             conn.request_id.clone()
         } else {
@@ -461,6 +513,7 @@ impl ListenHub {
                 status,
                 dur_ms,
                 &conn.request_id,
+                conn.traceparent.as_deref(),
             );
         }
         let Some(conn) = self.conns.get_mut(&conn_id) else {
@@ -506,6 +559,7 @@ impl ListenHub {
                 conn.method = None;
                 conn.path = None;
                 conn.cors_origin = None;
+                conn.traceparent = None;
                 let tls_buf = conn
                     .tls
                     .as_mut()
@@ -552,10 +606,12 @@ impl ListenHub {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_request_id, is_valid_request_id};
+    use super::{
+        extract_request_id, extract_traceparent, is_valid_request_id, is_valid_traceparent,
+    };
 
     #[test]
-    fn validates_and_extracts_single_request_id_header() {
+    fn validates_and_extracts_single_request_id_and_w3c_traceparent() {
         assert!(is_valid_request_id("trace-abc_1.0"));
         assert!(is_valid_request_id(&"A".repeat(64)));
         assert!(!is_valid_request_id(""));
@@ -574,5 +630,31 @@ mod tests {
 
         let invalid = vec![("x-request-id".to_string(), "bad$char".to_string())];
         assert_eq!(extract_request_id(&invalid), None);
+
+        let good_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+        assert!(is_valid_traceparent(good_tp));
+        for bad_tp in [
+            "",
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902B7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-010",
+        ] {
+            assert!(!is_valid_traceparent(bad_tp), "expected {bad_tp} invalid");
+        }
+        assert_eq!(
+            extract_traceparent(&[("Traceparent".to_string(), good_tp.to_string())]),
+            Some(good_tp)
+        );
+        assert_eq!(
+            extract_traceparent(&[
+                ("traceparent".to_string(), good_tp.to_string()),
+                ("traceparent".to_string(), good_tp.to_string()),
+            ]),
+            None
+        );
     }
 }

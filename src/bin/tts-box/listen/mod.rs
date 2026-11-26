@@ -83,6 +83,7 @@ pub(crate) struct InboundRequest {
     pub(crate) conn_id: u64,
     pub(crate) to_process: usize,
     pub(crate) envelope: String,
+    pub(crate) traceparent: Option<String>,
 }
 
 pub(crate) struct InboundMcpCall {
@@ -92,6 +93,7 @@ pub(crate) struct InboundMcpCall {
     pub(crate) session_id: Option<String>,
     pub(crate) tool_name: String,
     pub(crate) arguments_raw: String,
+    pub(crate) traceparent: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +124,7 @@ struct BoundListener {
     auth: Option<InboundAuth>,
     cors: Option<CorsSpec>,
     rate_limiter: Option<RateLimiter>,
+    max_body_bytes: Option<usize>,
     tls_spec: Option<TlsSpec>,
     tls: Option<Arc<rustls::ServerConfig>>,
     listener: Option<TcpListener>,
@@ -161,6 +164,7 @@ struct Conn {
     method: Option<String>,
     path: Option<String>,
     cors_origin: Option<String>,
+    traceparent: Option<String>,
     phase: ConnPhase,
 }
 
@@ -229,6 +233,7 @@ impl ListenHub {
                 auth: spec.auth.clone(),
                 cors: spec.cors.clone(),
                 rate_limiter,
+                max_body_bytes: spec.max_body_bytes,
                 tls_spec,
                 tls,
                 listener: Some(listener),
@@ -266,24 +271,5 @@ impl ListenHub {
 
     pub(crate) fn is_draining(&self) -> bool {
         self.draining
-    }
-
-    pub(crate) fn is_json_conn(&self, conn_id: u64) -> bool {
-        self.conns.get(&conn_id).is_some_and(|c| {
-            matches!(
-                self.listeners[c.listener_idx].kind,
-                ListenerKind::Http {
-                    parse: ListenParse::Json,
-                    ..
-                }
-            )
-        })
-    }
-
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        if self.conns.values().any(|c| c.ready_buffered) {
-            return Some(Instant::now());
-        }
-        self.conns.values().map(|c| c.deadline).min()
     }
 }

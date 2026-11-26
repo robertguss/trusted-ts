@@ -494,7 +494,9 @@ impl super::ListenHub {
                 tool_name,
                 arguments_raw,
             } => {
-                self.conns.get_mut(&conn_id).unwrap().phase = super::ConnPhase::WaitingActor {
+                let conn = self.conns.get_mut(&conn_id).unwrap();
+                let traceparent = conn.traceparent.clone();
+                conn.phase = super::ConnPhase::WaitingActor {
                     is_head: false,
                     keep_alive: allow_ka,
                     leftover,
@@ -506,6 +508,7 @@ impl super::ListenHub {
                     session_id,
                     tool_name,
                     arguments_raw,
+                    traceparent,
                 }))
             }
         }

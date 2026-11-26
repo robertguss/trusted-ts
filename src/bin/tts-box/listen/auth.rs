@@ -197,6 +197,8 @@ pub(crate) enum InboundAuth {
         prefix: String,
         secret: String,
         env_name: String,
+        prev_secret: Option<String>,
+        prev_env_name: Option<String>,
         strip_header: bool,
     },
     HmacSha256 {
@@ -205,6 +207,8 @@ pub(crate) enum InboundAuth {
         encoding: AuthEncoding,
         secret: String,
         env_name: String,
+        prev_secret: Option<String>,
+        prev_env_name: Option<String>,
         strip_header: bool,
     },
 }
@@ -215,6 +219,13 @@ impl InboundAuth {
             InboundAuth::Bearer { env_name, .. } | InboundAuth::HmacSha256 { env_name, .. } => {
                 env_name
             }
+        }
+    }
+
+    pub(crate) fn prev_env_name(&self) -> Option<&str> {
+        match self {
+            InboundAuth::Bearer { prev_env_name, .. }
+            | InboundAuth::HmacSha256 { prev_env_name, .. } => prev_env_name.as_deref(),
         }
     }
 
@@ -244,16 +255,27 @@ impl InboundAuth {
             return false;
         };
         match self {
-            InboundAuth::Bearer { prefix, secret, .. } => {
+            InboundAuth::Bearer {
+                prefix,
+                secret,
+                prev_secret,
+                ..
+            } => {
                 let Some(token) = raw_val.strip_prefix(prefix.as_str()) else {
                     return false;
                 };
-                ct_eq(token.as_bytes(), secret.as_bytes())
+                let ok_cur = ct_eq(token.as_bytes(), secret.as_bytes());
+                let ok_prev = match prev_secret {
+                    Some(prev) => ct_eq(token.as_bytes(), prev.as_bytes()),
+                    None => false,
+                };
+                black_box(ok_cur) | black_box(ok_prev)
             }
             InboundAuth::HmacSha256 {
                 prefix,
                 encoding,
                 secret,
+                prev_secret,
                 ..
             } => {
                 let Some(digest_str) = raw_val.strip_prefix(prefix.as_str()) else {
@@ -265,8 +287,16 @@ impl InboundAuth {
                 }) else {
                     return false;
                 };
-                let expected = hmac_sha256(secret.as_bytes(), raw_body);
-                ct_eq(&provided, &expected)
+                let expected_cur = hmac_sha256(secret.as_bytes(), raw_body);
+                let ok_cur = ct_eq(&provided, &expected_cur);
+                let ok_prev = match prev_secret {
+                    Some(prev) => {
+                        let expected_prev = hmac_sha256(prev.as_bytes(), raw_body);
+                        ct_eq(&provided, &expected_prev)
+                    }
+                    None => false,
+                };
+                black_box(ok_cur) | black_box(ok_prev)
             }
         }
     }
@@ -339,6 +369,30 @@ fn read_strip_header(val: Option<&Json>, listener: &str) -> Result<bool, String>
     }
 }
 
+fn read_prev_secret_env(
+    val: Option<&Json>,
+    env_name: &str,
+    listener: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let Some(val) = val else {
+        return Ok((None, None));
+    };
+    let prev_name = val
+        .text()
+        .ok_or_else(|| format!("listen {listener}: auth prevEnv must be a string"))?
+        .to_string();
+    if prev_name.is_empty() {
+        return Err(format!("listen {listener}: auth prevEnv must not be empty"));
+    }
+    if prev_name == env_name {
+        return Err(format!(
+            "listen {listener}: auth prevEnv {prev_name} must differ from env"
+        ));
+    }
+    let prev_secret = read_secret_env(&prev_name, listener)?;
+    Ok((Some(prev_secret), Some(prev_name)))
+}
+
 pub(crate) fn parse_listen_auth(
     json: Option<&Json>,
     listener: &str,
@@ -365,7 +419,7 @@ pub(crate) fn parse_listen_auth(
             check_auth_keys(
                 json,
                 listener,
-                &["type", "env", "header", "prefix", "stripHeader"],
+                &["type", "env", "prevEnv", "header", "prefix", "stripHeader"],
             )?;
             let header = match json.get("header") {
                 None => "authorization".to_string(),
@@ -379,11 +433,15 @@ pub(crate) fn parse_listen_auth(
             }
             let prefix = read_prefix(json.get("prefix"), "Bearer ", listener)?;
             let secret = read_secret_env(&env_name, listener)?;
+            let (prev_secret, prev_env_name) =
+                read_prev_secret_env(json.get("prevEnv"), &env_name, listener)?;
             Ok(Some(InboundAuth::Bearer {
                 header,
                 prefix,
                 secret,
                 env_name,
+                prev_secret,
+                prev_env_name,
                 strip_header,
             }))
         }
@@ -391,7 +449,15 @@ pub(crate) fn parse_listen_auth(
             check_auth_keys(
                 json,
                 listener,
-                &["type", "header", "env", "prefix", "encoding", "stripHeader"],
+                &[
+                    "type",
+                    "header",
+                    "env",
+                    "prevEnv",
+                    "prefix",
+                    "encoding",
+                    "stripHeader",
+                ],
             )?;
             let header = json
                 .get("header")
@@ -415,12 +481,16 @@ pub(crate) fn parse_listen_auth(
                 },
             };
             let secret = read_secret_env(&env_name, listener)?;
+            let (prev_secret, prev_env_name) =
+                read_prev_secret_env(json.get("prevEnv"), &env_name, listener)?;
             Ok(Some(InboundAuth::HmacSha256 {
                 header,
                 prefix,
                 encoding,
                 secret,
                 env_name,
+                prev_secret,
+                prev_env_name,
                 strip_header,
             }))
         }
@@ -497,8 +567,11 @@ mod tests {
             encoding: AuthEncoding::Hex,
             secret: "whsec_test".to_string(),
             env_name: "WHSEC".to_string(),
+            prev_secret: Some("whsec_prev".to_string()),
+            prev_env_name: Some("WHSEC_PREV".to_string()),
             strip_header: true,
         };
+        let prev_mac_hex = to_hex(&hmac_sha256(b"whsec_prev", raw_pretty));
         let mut hdrs = vec![
             (
                 "x-hub-signature-256".to_string(),
@@ -507,6 +580,13 @@ mod tests {
             ("x-keep".to_string(), "1".to_string()),
         ];
         assert!(hex_auth.verify_request(&hdrs, raw_pretty));
+        assert!(hex_auth.verify_request(
+            &[(
+                "x-hub-signature-256".to_string(),
+                format!("sha256={prev_mac_hex}"),
+            )],
+            raw_pretty
+        ));
         assert!(!hex_auth.verify_request(&hdrs, compacted));
         // Wrong prefix & duplicate header rejected
         assert!(!hex_auth.verify_request(
@@ -523,6 +603,8 @@ mod tests {
             encoding: AuthEncoding::Base64,
             secret: "whsec_test".to_string(),
             env_name: "WHSEC".to_string(),
+            prev_secret: None,
+            prev_env_name: None,
             strip_header: false,
         };
         let mut b64_hdrs = vec![("x-sig".to_string(), format!("v1,{b64}"))];

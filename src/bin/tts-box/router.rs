@@ -32,6 +32,7 @@ pub struct Frame {
     pub actor: ActorId,
     pub depth: u8,
     pub workflow_id: u64,
+    pub traceparent: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -233,12 +234,19 @@ impl Router {
                 actor,
                 depth: 0,
                 workflow_id,
+                traceparent: None,
             },
         );
         id
     }
 
-    pub fn open_listen_frame(&mut self, conn_id: u64, actor: ActorId, workflow_id: u64) -> FrameId {
+    pub fn open_listen_frame(
+        &mut self,
+        conn_id: u64,
+        actor: ActorId,
+        workflow_id: u64,
+        traceparent: Option<String>,
+    ) -> FrameId {
         let id = self.next_frame;
         self.next_frame += 1;
         self.frames.insert(
@@ -248,6 +256,7 @@ impl Router {
                 actor,
                 depth: 0,
                 workflow_id,
+                traceparent,
             },
         );
         id
@@ -260,6 +269,7 @@ impl Router {
         session_id: Option<String>,
         actor: ActorId,
         workflow_id: u64,
+        traceparent: Option<String>,
     ) -> FrameId {
         let id = self.next_frame;
         self.next_frame += 1;
@@ -274,6 +284,7 @@ impl Router {
                 actor,
                 depth: 0,
                 workflow_id,
+                traceparent,
             },
         );
         id
@@ -289,6 +300,7 @@ impl Router {
                 actor,
                 depth: 0,
                 workflow_id,
+                traceparent: None,
             },
         );
         id
@@ -304,6 +316,7 @@ impl Router {
     ) -> FrameId {
         let id = self.next_frame;
         self.next_frame += 1;
+        let traceparent = self.frames.get(&parent).and_then(|f| f.traceparent.clone());
         self.actors[target].open_peers += 1;
         self.frames.insert(
             id,
@@ -312,6 +325,7 @@ impl Router {
                 actor: target,
                 depth,
                 workflow_id,
+                traceparent,
             },
         );
         id
