@@ -10,6 +10,13 @@ use super::allow::{self, Allowed, PrimConst, refuse, refuse_kind, refuse_operato
 use super::emit::Emitter;
 use tts_kernel::bytecode::{Builtin, Op};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MapIterKind {
+    Keys,
+    Values,
+    Entries,
+}
+
 fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
     Some(match name {
         "pop" => (Builtin::Pop, 0, 0),
@@ -20,6 +27,7 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
         "concat" => (Builtin::ArrConcat, 1, 1),
         "flat" => (Builtin::ArrFlat, 0, 1),
         "toReversed" => (Builtin::ArrToReversed, 0, 0),
+        "with" => (Builtin::ArrWith, 2, 2),
         "at" => (Builtin::At, 1, 1),
         "slice" => (Builtin::Slice, 0, 2),
         "indexOf" => (Builtin::IndexOf, 1, 2),
@@ -45,6 +53,7 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
         "set" => (Builtin::MapSet, 2, 2),
         "has" => (Builtin::MapHas, 1, 1),
         "delete" => (Builtin::MapDelete, 1, 1),
+        "clear" => (Builtin::MapClear, 0, 0),
         _ => return None,
     })
 }
@@ -62,6 +71,7 @@ fn is_method_only_property(name: &str) -> bool {
             | "toReversed"
             | "toSorted"
             | "sort"
+            | "with"
             | "at"
             | "slice"
             | "indexOf"
@@ -138,6 +148,30 @@ impl<'a> Emitter<'a, '_, '_> {
             && self.resolve(name, span)?.is_none()
             && !self.context.consts.contains_key(name)
             && !self.context.functions.contains_key(name))
+    }
+
+    fn unshadowed_ns(&self, expr: &'a Expression<'a>) -> Allowed<Option<&'a str>> {
+        if let Expression::Identifier(id) = expr
+            && matches!(
+                id.name.as_str(),
+                "Array" | "String" | "Math" | "Number" | "Object" | "JSON"
+            )
+            && self.is_unshadowed_global(id.name.as_str(), id.span)?
+        {
+            return Ok(Some(id.name.as_str()));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn emit_is_nullish(&mut self, slot: u32) {
+        self.emit(Op::Load(slot));
+        self.emit(Op::Null);
+        self.emit(Op::Eq);
+        let is_null = self.jump(Op::Or);
+        self.emit(Op::Load(slot));
+        self.emit(Op::Undefined);
+        self.emit(Op::Eq);
+        self.land(is_null);
     }
 
     fn check_argc(
@@ -271,17 +305,21 @@ impl<'a> Emitter<'a, '_, '_> {
                 )
             }
             Expression::StaticMemberExpression(member) if !member.optional => {
-                if let Expression::Identifier(ns_id) = &member.object
-                    && matches!(
-                        ns_id.name.as_str(),
-                        "Array" | "String" | "Math" | "Number" | "Object" | "JSON"
-                    )
-                    && self.is_unshadowed_global(ns_id.name.as_str(), ns_id.span)?
-                {
-                    let label = format!("{}.{}", ns_id.name, member.property.name);
-                    let Some((builtin, min_args, max_args)) =
-                        namespace_builtin(ns_id.name.as_str(), member.property.name.as_str())
-                    else {
+                if let Some(ns) = self.unshadowed_ns(&member.object)? {
+                    let prop = member.property.name.as_str();
+                    let label = format!("{ns}.{prop}");
+                    if ns == "Math" && matches!(prop, "sqrt" | "sign") {
+                        Self::check_argc(call.span, &label, call.arguments.len(), 1, 1)?;
+                        self.argument(&call.arguments[0])?;
+                        let b = if prop == "sqrt" {
+                            Builtin::MathSqrt
+                        } else {
+                            Builtin::MathSign
+                        };
+                        self.emit(Op::Builtin(b, 0));
+                        return Ok(());
+                    }
+                    let Some((builtin, min_args, max_args)) = namespace_builtin(ns, prop) else {
                         return refuse(
                             call.callee.span(),
                             format!("{label} is not an allowed built-in call"),
@@ -314,14 +352,7 @@ impl<'a> Emitter<'a, '_, '_> {
     fn emit_optional_guard(&mut self, short_jumps: &mut Vec<usize>) {
         let tmp = self.scratch_slot();
         self.emit(Op::Store(tmp));
-        self.emit(Op::Load(tmp));
-        self.emit(Op::Null);
-        self.emit(Op::Eq);
-        let is_null = self.jump(Op::Or);
-        self.emit(Op::Load(tmp));
-        self.emit(Op::Undefined);
-        self.emit(Op::Eq);
-        self.land(is_null);
+        self.emit_is_nullish(tmp);
         self.emit(Op::Not);
         let sc = self.jump(Op::JumpIfNot);
         short_jumps.push(sc);
@@ -402,13 +433,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 "only a declared function or built-in method may be called",
             );
         };
-        if let Expression::Identifier(ns_id) = &member.object
-            && matches!(
-                ns_id.name.as_str(),
-                "Array" | "String" | "Math" | "Number" | "Object" | "JSON"
-            )
-            && self.is_unshadowed_global(ns_id.name.as_str(), ns_id.span)?
-        {
+        if self.unshadowed_ns(&member.object)?.is_some() {
             return refuse(
                 call.callee.span(),
                 "optional chaining is not allowed on globals",
@@ -540,6 +565,51 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
+    pub(super) fn try_emit_map_iter_entries(
+        &mut self,
+        expr: &'a Expression<'a>,
+    ) -> Allowed<Option<MapIterKind>> {
+        let Expression::CallExpression(call) = expr else {
+            return Ok(None);
+        };
+        let Expression::StaticMemberExpression(member) = &call.callee else {
+            return Ok(None);
+        };
+        let kind = match member.property.name.as_str() {
+            "keys" => MapIterKind::Keys,
+            "values" => MapIterKind::Values,
+            "entries" => MapIterKind::Entries,
+            _ => return Ok(None),
+        };
+        if self.unshadowed_ns(&member.object)?.is_some() {
+            return Ok(None);
+        }
+        if call.optional || call.type_arguments.is_some() || member.optional {
+            return refuse(
+                call.span,
+                "optional calls and type arguments are not allowed",
+            );
+        }
+        if !call.arguments.is_empty() {
+            return refuse(
+                call.span,
+                format!("{} takes 0 arguments", member.property.name),
+            );
+        }
+        let saved = self.slots;
+        self.expression(&member.object)?;
+        let m_slot = self.scratch_slot();
+        self.emit(Op::Store(m_slot));
+        self.emit(Op::Load(m_slot));
+        self.emit_text_units(Box::from([]));
+        self.emit(Op::Builtin(Builtin::MapHas, 1));
+        self.emit(Op::Pop);
+        self.emit(Op::Load(m_slot));
+        self.emit(Op::Builtin(Builtin::MapEntries, 0));
+        self.slots = saved;
+        Ok(Some(kind))
+    }
+
     fn array_expression(&mut self, array: &'a ArrayExpression<'a>) -> Allowed<()> {
         let has_spread = array
             .elements
@@ -569,13 +639,67 @@ impl<'a> Emitter<'a, '_, '_> {
         for element in &array.elements {
             match element {
                 ArrayExpressionElement::SpreadElement(spread) => {
-                    self.emit(Op::Load(arr_slot));
-                    self.expression(&spread.argument)?;
-                    self.emit(Op::Builtin(Builtin::ArrSpread, 1));
-                    self.emit(Op::Pop);
+                    match self.try_emit_map_iter_entries(&spread.argument)? {
+                        None => {
+                            self.emit(Op::Load(arr_slot));
+                            self.expression(&spread.argument)?;
+                            self.emit(Op::Builtin(Builtin::ArrSpread, 1));
+                            self.emit(Op::Pop);
+                        }
+                        Some(MapIterKind::Entries) => {
+                            let entries_slot = self.scratch_slot();
+                            self.emit(Op::Store(entries_slot));
+                            self.emit(Op::Load(arr_slot));
+                            self.emit(Op::Load(entries_slot));
+                            self.emit(Op::Builtin(Builtin::ArrSpread, 1));
+                            self.emit(Op::Pop);
+                        }
+                        Some(kind @ (MapIterKind::Keys | MapIterKind::Values)) => {
+                            let loop_saved = self.slots;
+                            let entries_slot = self.scratch_slot();
+                            self.emit(Op::Store(entries_slot));
+                            let i_slot = self.scratch_slot();
+                            self.emit_number(0.0);
+                            self.emit(Op::Store(i_slot));
+                            let head = self.code.len() as u32;
+                            let live_slots = self.slots;
+                            self.emit(Op::Load(i_slot));
+                            self.emit(Op::Load(entries_slot));
+                            self.emit(Op::Length);
+                            self.emit(Op::Lt);
+                            let exit = self.jump(Op::JumpIfNot);
+                            let body_pc = self.code.len() as u32;
+                            self.emit(Op::Load(arr_slot));
+                            self.emit(Op::Load(entries_slot));
+                            self.emit(Op::Load(i_slot));
+                            self.emit(Op::Index);
+                            self.emit_number(if kind == MapIterKind::Keys { 0.0 } else { 1.0 });
+                            self.emit(Op::Index);
+                            self.emit(Op::Push);
+                            self.emit(Op::Pop);
+                            self.emit(Op::Load(i_slot));
+                            self.emit_number(1.0);
+                            self.emit(Op::Add);
+                            self.emit(Op::Store(i_slot));
+                            self.emit(Op::Jump(head));
+                            self.land(exit);
+                            self.finish_loop_meta(
+                                head,
+                                Some(exit as u32),
+                                body_pc,
+                                live_slots,
+                                super::loop_meta::LoopKindMeta::Hof,
+                                spread.span.start,
+                                None,
+                            );
+                            self.slots = loop_saved;
+                        }
+                    }
                 }
                 other => {
-                    let item = other.as_expression().unwrap();
+                    let item = other
+                        .as_expression()
+                        .expect("invariant: checked expression");
                     self.emit(Op::Load(arr_slot));
                     self.expression(item)?;
                     self.emit(Op::Push);
@@ -742,14 +866,7 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.expression(&logical.left)?;
                     let tmp = self.scratch_slot();
                     self.emit(Op::Store(tmp));
-                    self.emit(Op::Load(tmp));
-                    self.emit(Op::Null);
-                    self.emit(Op::Eq);
-                    let is_null = self.jump(Op::Or);
-                    self.emit(Op::Load(tmp));
-                    self.emit(Op::Undefined);
-                    self.emit(Op::Eq);
-                    self.land(is_null);
+                    self.emit_is_nullish(tmp);
                     let keep_left = self.jump(Op::JumpIfNot);
                     self.expression(&logical.right)?;
                     let to_end = self.jump(Op::Jump);

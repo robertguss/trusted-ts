@@ -33,161 +33,119 @@ fn find_direct_call_pat(pat: &BindingPattern<'_>, fn_name: &str) -> Option<Span>
         BindingPattern::ObjectPattern(obj) => obj
             .properties
             .iter()
-            .find_map(|p| find_direct_call_pat(&p.value, fn_name)),
+            .find_map(|p| find_direct_call_pat(&p.value, fn_name))
+            .or_else(|| {
+                obj.rest
+                    .as_ref()
+                    .and_then(|r| find_direct_call_pat(&r.argument, fn_name))
+            }),
         BindingPattern::ArrayPattern(arr) => arr
             .elements
             .iter()
             .flatten()
-            .find_map(|el| find_direct_call_pat(el, fn_name)),
+            .find_map(|el| find_direct_call_pat(el, fn_name))
+            .or_else(|| {
+                arr.rest
+                    .as_ref()
+                    .and_then(|r| find_direct_call_pat(&r.argument, fn_name))
+            }),
         BindingPattern::AssignmentPattern(assign) => find_direct_call_expr(&assign.right, fn_name)
             .or_else(|| find_direct_call_pat(&assign.left, fn_name)),
     }
 }
 
-pub(super) fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
-    for st in stmts {
-        match st {
-            Statement::BlockStatement(b) => {
-                if let Some(s) = find_direct_call(&b.body, fn_name) {
-                    return Some(s);
+fn find_call_in_decls(
+    decls: &[oxc_ast::ast::VariableDeclarator<'_>],
+    fn_name: &str,
+) -> Option<Span> {
+    decls.iter().find_map(|v| {
+        v.init
+            .as_ref()
+            .and_then(|e| find_direct_call_expr(e, fn_name))
+            .or_else(|| find_direct_call_pat(&v.id, fn_name))
+    })
+}
+
+fn find_call_stmt(st: &Statement<'_>, fn_name: &str) -> Option<Span> {
+    match st {
+        Statement::BlockStatement(b) => find_direct_call(&b.body, fn_name),
+        Statement::VariableDeclaration(d) => find_call_in_decls(&d.declarations, fn_name),
+        Statement::ExpressionStatement(e) => find_direct_call_expr(&e.expression, fn_name),
+        Statement::IfStatement(i) => find_direct_call_expr(&i.test, fn_name)
+            .or_else(|| find_call_stmt(&i.consequent, fn_name))
+            .or_else(|| {
+                i.alternate
+                    .as_ref()
+                    .and_then(|a| find_call_stmt(a, fn_name))
+            }),
+        Statement::WhileStatement(w) => {
+            find_direct_call_expr(&w.test, fn_name).or_else(|| find_call_stmt(&w.body, fn_name))
+        }
+        Statement::ForStatement(f) => f
+            .init
+            .as_ref()
+            .and_then(|init| match init {
+                oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
+                    find_call_in_decls(&vd.declarations, fn_name)
                 }
-            }
-            Statement::VariableDeclaration(d) => {
-                for v in &d.declarations {
-                    if let Some(s) = v
-                        .init
-                        .as_ref()
-                        .and_then(|init| find_direct_call_expr(init, fn_name))
-                        .or_else(|| find_direct_call_pat(&v.id, fn_name))
-                    {
-                        return Some(s);
-                    }
-                }
-            }
-            Statement::ExpressionStatement(e) => {
-                if let Some(s) = find_direct_call_expr(&e.expression, fn_name) {
-                    return Some(s);
-                }
-            }
-            Statement::IfStatement(i) => {
-                if let Some(s) = find_direct_call_expr(&i.test, fn_name)
-                    .or_else(|| find_direct_call(std::slice::from_ref(&i.consequent), fn_name))
-                    .or_else(|| {
-                        i.alternate
-                            .as_ref()
-                            .and_then(|a| find_direct_call(std::slice::from_ref(a), fn_name))
-                    })
-                {
-                    return Some(s);
-                }
-            }
-            Statement::WhileStatement(w) => {
-                if let Some(s) = find_direct_call_expr(&w.test, fn_name)
-                    .or_else(|| find_direct_call(std::slice::from_ref(&w.body), fn_name))
-                {
-                    return Some(s);
-                }
-            }
-            Statement::ForStatement(f) => {
-                if let Some(init) = &f.init {
-                    match init {
-                        oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
-                            for v in &vd.declarations {
-                                if let Some(s) = v
-                                    .init
-                                    .as_ref()
-                                    .and_then(|e| find_direct_call_expr(e, fn_name))
-                                    .or_else(|| find_direct_call_pat(&v.id, fn_name))
-                                {
-                                    return Some(s);
-                                }
-                            }
-                        }
-                        other => {
-                            if let Some(e) = other.as_expression()
-                                && let Some(s) = find_direct_call_expr(e, fn_name)
-                            {
-                                return Some(s);
-                            }
-                        }
-                    }
-                }
-                if let Some(s) = f
-                    .test
+                other => other
+                    .as_expression()
+                    .and_then(|e| find_direct_call_expr(e, fn_name)),
+            })
+            .or_else(|| {
+                f.test
                     .as_ref()
                     .and_then(|t| find_direct_call_expr(t, fn_name))
-                    .or_else(|| {
-                        f.update
-                            .as_ref()
-                            .and_then(|u| find_direct_call_expr(u, fn_name))
-                    })
-                    .or_else(|| find_direct_call(std::slice::from_ref(&f.body), fn_name))
-                {
-                    return Some(s);
+            })
+            .or_else(|| {
+                f.update
+                    .as_ref()
+                    .and_then(|u| find_direct_call_expr(u, fn_name))
+            })
+            .or_else(|| find_call_stmt(&f.body, fn_name)),
+        Statement::ForOfStatement(fo) => {
+            let left_hit = match &fo.left {
+                oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) => {
+                    find_call_in_decls(&vd.declarations, fn_name)
                 }
-            }
-            Statement::ForOfStatement(fo) => {
-                let left_hit = match &fo.left {
-                    oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) => vd
-                        .declarations
-                        .iter()
-                        .find_map(|v| find_direct_call_pat(&v.id, fn_name)),
-                    _ => None,
-                };
-                if let Some(s) = find_direct_call_expr(&fo.right, fn_name)
-                    .or(left_hit)
-                    .or_else(|| find_direct_call(std::slice::from_ref(&fo.body), fn_name))
-                {
-                    return Some(s);
-                }
-            }
-            Statement::SwitchStatement(sw) => {
-                if let Some(s) = find_direct_call_expr(&sw.discriminant, fn_name) {
-                    return Some(s);
-                }
-                for c in &sw.cases {
-                    if let Some(s) = c
-                        .test
+                _ => None,
+            };
+            find_direct_call_expr(&fo.right, fn_name)
+                .or(left_hit)
+                .or_else(|| find_call_stmt(&fo.body, fn_name))
+        }
+        Statement::SwitchStatement(sw) => {
+            find_direct_call_expr(&sw.discriminant, fn_name).or_else(|| {
+                sw.cases.iter().find_map(|c| {
+                    c.test
                         .as_ref()
                         .and_then(|t| find_direct_call_expr(t, fn_name))
                         .or_else(|| find_direct_call(&c.consequent, fn_name))
-                    {
-                        return Some(s);
-                    }
-                }
-            }
-            Statement::ReturnStatement(r) => {
-                if let Some(arg) = &r.argument
-                    && let Some(s) = find_direct_call_expr(arg, fn_name)
-                {
-                    return Some(s);
-                }
-            }
-            Statement::ThrowStatement(t) => {
-                if let Some(s) = find_direct_call_expr(&t.argument, fn_name) {
-                    return Some(s);
-                }
-            }
-            Statement::TryStatement(t) => {
-                if let Some(s) = find_direct_call(&t.block.body, fn_name)
-                    .or_else(|| {
-                        t.handler
-                            .as_ref()
-                            .and_then(|c| find_direct_call(&c.body.body, fn_name))
-                    })
-                    .or_else(|| {
-                        t.finalizer
-                            .as_ref()
-                            .and_then(|f| find_direct_call(&f.body, fn_name))
-                    })
-                {
-                    return Some(s);
-                }
-            }
-            _ => {}
+                })
+            })
         }
+        Statement::ReturnStatement(r) => r
+            .argument
+            .as_ref()
+            .and_then(|a| find_direct_call_expr(a, fn_name)),
+        Statement::ThrowStatement(t) => find_direct_call_expr(&t.argument, fn_name),
+        Statement::TryStatement(t) => find_direct_call(&t.block.body, fn_name)
+            .or_else(|| {
+                t.handler
+                    .as_ref()
+                    .and_then(|c| find_direct_call(&c.body.body, fn_name))
+            })
+            .or_else(|| {
+                t.finalizer
+                    .as_ref()
+                    .and_then(|f| find_direct_call(&f.body, fn_name))
+            }),
+        _ => None,
     }
-    None
+}
+
+pub(super) fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
+    stmts.iter().find_map(|st| find_call_stmt(st, fn_name))
 }
 
 fn find_direct_call_expr(expr: &Expression<'_>, fn_name: &str) -> Option<Span> {

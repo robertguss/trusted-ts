@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
-    BindingPattern, Expression, Function, PropertyKey, TSInterfaceBody, TSLiteral, TSSignature,
-    TSTupleElement, TSType, TSTypeLiteral, TSTypeName,
+    BindingPattern, Expression, Function, PropertyKey, TSInterfaceDeclaration, TSLiteral,
+    TSSignature, TSTupleElement, TSType, TSTypeLiteral, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
@@ -15,7 +15,7 @@ use tts_kernel::names::Names;
 #[derive(Clone, Copy)]
 pub enum AliasTarget<'a> {
     Type(&'a TSType<'a>),
-    Interface(&'a TSInterfaceBody<'a>),
+    Interface(&'a TSInterfaceDeclaration<'a>),
 }
 
 impl<'a> AliasTarget<'a> {
@@ -40,21 +40,21 @@ pub enum AliasEntry<'a> {
 #[derive(Clone, Copy)]
 enum ResolvedNode<'a> {
     Type(&'a TSType<'a>),
-    Interface(&'a TSInterfaceBody<'a>),
+    Interface(&'a TSInterfaceDeclaration<'a>),
 }
 
 impl<'a> ResolvedNode<'a> {
     fn ptr_key(self) -> usize {
         match self {
             ResolvedNode::Type(t) => t as *const TSType<'a> as usize,
-            ResolvedNode::Interface(b) => b as *const TSInterfaceBody<'a> as usize,
+            ResolvedNode::Interface(iface) => iface as *const TSInterfaceDeclaration<'a> as usize,
         }
     }
 
     fn span(self) -> Span {
         match self {
             ResolvedNode::Type(t) => t.span(),
-            ResolvedNode::Interface(b) => b.span,
+            ResolvedNode::Interface(iface) => iface.body.span,
         }
     }
 }
@@ -179,43 +179,139 @@ pub(super) fn object_props<'a>(
     object_signatures(&literal.members)
 }
 
+fn signature_prop<'a>(member: &'a TSSignature<'a>) -> Allowed<(&'a str, bool, &'a TSType<'a>)> {
+    let TSSignature::TSPropertySignature(property) = member else {
+        return refuse(
+            member.span(),
+            "only plain properties are allowed in an object type",
+        );
+    };
+    if property.computed {
+        return refuse(
+            property.span,
+            "only plain properties are allowed in an object type",
+        );
+    };
+    let PropertyKey::StaticIdentifier(id) = &property.key else {
+        return refuse(
+            property.span,
+            "only plain properties are allowed in an object type",
+        );
+    };
+    let name = id.name.as_str();
+    if property.readonly && name == "__label" {
+        return refuse(
+            property.span,
+            "a __label brand must hold one non-empty string literal",
+        );
+    }
+    let Some(annotation) = &property.type_annotation else {
+        return refuse(property.span, format!("the key {name} has no type"));
+    };
+    Ok((name, property.optional, &annotation.type_annotation))
+}
+
 pub(super) fn object_signatures<'a>(
     members: &'a [TSSignature<'a>],
 ) -> Allowed<Vec<(&'a str, bool, &'a TSType<'a>)>> {
-    let mut props = Vec::with_capacity(members.len());
+    let mut props: Vec<(&'a str, bool, &'a TSType<'a>)> = Vec::with_capacity(members.len());
     for member in members {
-        let TSSignature::TSPropertySignature(property) = member else {
-            return refuse(
-                member.span(),
-                "only plain properties are allowed in an object type",
-            );
-        };
-        if property.computed {
-            return refuse(
-                property.span,
-                "only plain properties are allowed in an object type",
-            );
-        }
-        let PropertyKey::StaticIdentifier(id) = &property.key else {
-            return refuse(
-                property.span,
-                "only plain properties are allowed in an object type",
-            );
-        };
-        let name = id.name.as_str();
-        if property.readonly && name == "__label" {
-            return refuse(
-                property.span,
-                "a __label brand must hold one non-empty string literal",
-            );
-        }
+        let (name, opt, fty) = signature_prop(member)?;
         if props.iter().any(|&(seen, _, _)| seen == name) {
-            return refuse(property.span, format!("the key {name} is declared twice"));
+            return refuse(member.span(), format!("the key {name} is declared twice"));
         }
-        let Some(annotation) = &property.type_annotation else {
-            return refuse(property.span, format!("the key {name} has no type"));
+        props.push((name, opt, fty));
+    }
+    Ok(props)
+}
+
+pub(super) fn flatten_interface_sigs<'a>(
+    mod_id: usize,
+    iface: &'a TSInterfaceDeclaration<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    depth: usize,
+) -> Allowed<Vec<(usize, &'a TSSignature<'a>)>> {
+    let mut out = Vec::new();
+    let mut path = vec![(mod_id, iface.id.name.as_str())];
+    flatten_iface_into(mod_id, iface, aliases, &mut path, &mut out, depth)?;
+    Ok(out)
+}
+
+fn flatten_iface_into<'a>(
+    mod_id: usize,
+    iface: &'a TSInterfaceDeclaration<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    path: &mut Vec<(usize, &'a str)>,
+    out: &mut Vec<(usize, &'a TSSignature<'a>)>,
+    depth: usize,
+) -> Allowed<()> {
+    if depth > allow::MAX_NESTING {
+        return allow::too_deep(iface.span.start as usize);
+    }
+    if iface.declare || iface.type_parameters.is_some() {
+        return refuse(iface.span, "interface type parameters are not allowed");
+    }
+    for h in &iface.extends {
+        if h.type_arguments.is_some() {
+            return refuse(
+                h.span,
+                "interface extends parent must be a plain interface name",
+            );
+        }
+        let TSTypeName::IdentifierReference(pid) = &h.type_name else {
+            return refuse(
+                h.span,
+                "interface extends parent must be a plain interface name",
+            );
         };
-        props.push((name, property.optional, &annotation.type_annotation));
+        let pname = pid.name.as_str();
+        let Some(entry) = aliases[mod_id].get(pname) else {
+            return refuse(
+                pid.span,
+                format!("the type {pname} is not a declared alias"),
+            );
+        };
+        let AliasEntry::Defined {
+            module: pmod,
+            target,
+        } = *entry
+        else {
+            return refuse(pid.span, format!("the type {pname} is declared twice"));
+        };
+        let AliasTarget::Interface(piface) = target else {
+            return refuse(
+                h.span,
+                format!("interface extends target {pname} must be an interface"),
+            );
+        };
+        let pkey = (pmod, piface.id.name.as_str());
+        if path.contains(&pkey) {
+            return refuse(h.span, format!("the interface {pname} extends itself"));
+        }
+        path.push(pkey);
+        flatten_iface_into(pmod, piface, aliases, path, out, depth + 1)?;
+        path.pop();
+    }
+    for sig in &iface.body.body {
+        out.push((mod_id, sig));
+    }
+    Ok(())
+}
+
+pub(super) fn flatten_interface_props<'a>(
+    mod_id: usize,
+    iface: &'a TSInterfaceDeclaration<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    depth: usize,
+) -> Allowed<Vec<(usize, &'a str, bool, &'a TSType<'a>)>> {
+    let sigs = flatten_interface_sigs(mod_id, iface, aliases, depth)?;
+    let mut props: Vec<(usize, &'a str, bool, &'a TSType<'a>)> = Vec::with_capacity(sigs.len());
+    for (smod, member) in sigs {
+        let (name, opt, fty) = signature_prop(member)?;
+        if props.iter().any(|&(_, seen, _, _)| seen == name) {
+            return refuse(member.span(), format!("the key {name} is declared twice"));
+        }
+        props.push((smod, name, opt, fty));
     }
     Ok(props)
 }
@@ -425,17 +521,22 @@ impl<'a> Builder<'a, '_, '_> {
                 TSType::TSTupleType(tuple) => {
                     return Ok(MemberInfo::Tuple(tuple.element_types.len()));
                 }
-                TSType::TSTypeLiteral(literal) => object_props(literal)?,
+                TSType::TSTypeLiteral(literal) => object_props(literal)?
+                    .into_iter()
+                    .map(|(n, o, t)| (mod_id, n, o, t))
+                    .collect(),
                 other => return refuse(other.span(), "this type is not allowed in a message type"),
             },
-            ResolvedNode::Interface(body) => object_signatures(&body.body)?,
+            ResolvedNode::Interface(iface) => {
+                flatten_interface_props(mod_id, iface, self.aliases, depth + 1)?
+            }
         };
         let mut props = Vec::with_capacity(raw.len());
-        for (name, optional, field_ty) in raw {
+        for (pmod, name, optional, field_ty) in raw {
             let literals = if optional {
                 None
             } else {
-                self.literals_of(mod_id, field_ty, depth + 1)?
+                self.literals_of(pmod, field_ty, depth + 1)?
             };
             props.push(Prop {
                 name,
@@ -445,31 +546,59 @@ impl<'a> Builder<'a, '_, '_> {
         }
         Ok(MemberInfo::Object(props))
     }
+}
 
+fn finish_object(fields: Vec<Field>) -> Type {
+    let required = fields.iter().filter(|f| !f.optional).count();
+    let mut by_key: Vec<(u32, u32)> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.key, i as u32))
+        .collect();
+    by_key.sort_unstable_by_key(|&(k, _)| k);
+    Type::Object(Object {
+        fields: fields.into_boxed_slice(),
+        by_key: by_key.into_boxed_slice(),
+        required,
+    })
+}
+
+fn union_member_tags(i: usize, infos: &[MemberInfo<'_>]) -> Box<[TagKey]> {
+    let MemberInfo::Object(props) = &infos[i] else {
+        return Box::new([]);
+    };
+    props
+        .iter()
+        .enumerate()
+        .filter_map(|(field, prop)| {
+            let values = prop.literals.as_ref()?;
+            let shared = infos.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && matches!(other, MemberInfo::Object(op) if op
+                        .iter()
+                        .any(|q| q.name == prop.name && q.literals.is_some()))
+            });
+            shared.then(|| TagKey {
+                field: field as u32,
+                values: values.clone().into_boxed_slice(),
+            })
+        })
+        .collect()
+}
+
+impl<'a> Builder<'a, '_, '_> {
     fn build_object(
         &mut self,
-        mod_id: usize,
-        raw: Vec<(&'a str, bool, &'a TSType<'a>)>,
+        raw: Vec<(usize, &'a str, bool, &'a TSType<'a>)>,
         depth: usize,
     ) -> Allowed<Type> {
         let mut fields = Vec::with_capacity(raw.len());
-        let mut by_key = Vec::with_capacity(raw.len());
-        let mut required = 0;
-        for (index, (name, optional, field_ty)) in raw.into_iter().enumerate() {
+        for (pmod, name, optional, field_ty) in raw {
             let key = self.names.intern_str(name);
-            let ty = self.prepare(mod_id, field_ty, depth + 1)?;
-            if !optional {
-                required += 1;
-            }
+            let ty = self.prepare(pmod, field_ty, depth + 1)?;
             fields.push(Field { key, optional, ty });
-            by_key.push((key, index as u32));
         }
-        by_key.sort_unstable_by_key(|&(key, _)| key);
-        Ok(Type::Object(Object {
-            fields: fields.into_boxed_slice(),
-            by_key: by_key.into_boxed_slice(),
-            required,
-        }))
+        Ok(finish_object(fields))
     }
 
     fn build_single(
@@ -479,9 +608,9 @@ impl<'a> Builder<'a, '_, '_> {
         depth: usize,
     ) -> Allowed<Type> {
         match node {
-            ResolvedNode::Interface(body) => {
-                let raw = object_signatures(&body.body)?;
-                self.build_object(mod_id, raw, depth)
+            ResolvedNode::Interface(iface) => {
+                let raw = flatten_interface_props(mod_id, iface, self.aliases, depth + 1)?;
+                self.build_object(raw, depth)
             }
             ResolvedNode::Type(ty) => Ok(match ty {
                 TSType::TSNumberKeyword(_) => Type::Number,
@@ -515,8 +644,11 @@ impl<'a> Builder<'a, '_, '_> {
                     Type::Tuple(elements.into_boxed_slice())
                 }
                 TSType::TSTypeLiteral(literal) => {
-                    let raw = object_props(literal)?;
-                    self.build_object(mod_id, raw, depth)?
+                    let raw = object_props(literal)?
+                        .into_iter()
+                        .map(|(n, o, t)| (mod_id, n, o, t))
+                        .collect();
+                    self.build_object(raw, depth)?
                 }
                 other => return refuse(other.span(), "this type is not allowed in a message type"),
             }),
@@ -600,30 +732,10 @@ impl<'a> Builder<'a, '_, '_> {
         self.ready.insert(key, id);
         let mut members = Vec::with_capacity(list.len());
         for (i, &(m_id, member)) in list.iter().enumerate() {
-            let mut tags = Vec::new();
-            if let MemberInfo::Object(props) = &infos[i] {
-                for (field, prop) in props.iter().enumerate() {
-                    let Some(values) = &prop.literals else {
-                        continue;
-                    };
-                    let shared = infos.iter().enumerate().any(|(j, other)| {
-                        j != i
-                            && matches!(other, MemberInfo::Object(other_props) if other_props
-                                .iter()
-                                .any(|q| q.name == prop.name && q.literals.is_some()))
-                    });
-                    if shared {
-                        tags.push(TagKey {
-                            field: field as u32,
-                            values: values.clone().into_boxed_slice(),
-                        });
-                    }
-                }
-            }
             let member_ty = self.prepare_node(m_id, member, depth + 1)?;
             members.push(Member {
                 ty: member_ty,
-                tags: tags.into_boxed_slice(),
+                tags: union_member_tags(i, &infos),
             });
         }
         self.types[id as usize] = Type::Union(members.into_boxed_slice());
@@ -708,26 +820,6 @@ impl<'a> Builder<'a, '_, '_> {
         let root_id = self.reserve();
         let mut members = Vec::with_capacity(total);
         for i in 0..total {
-            let mut tags = Vec::new();
-            if let MemberInfo::Object(props) = &infos[i] {
-                for (field, prop) in props.iter().enumerate() {
-                    let Some(values) = &prop.literals else {
-                        continue;
-                    };
-                    let shared = infos.iter().enumerate().any(|(j, other)| {
-                        j != i
-                            && matches!(other, MemberInfo::Object(other_props) if other_props
-                                .iter()
-                                .any(|q| q.name == prop.name && q.literals.is_some()))
-                    });
-                    if shared {
-                        tags.push(TagKey {
-                            field: field as u32,
-                            values: values.clone().into_boxed_slice(),
-                        });
-                    }
-                }
-            }
             let member_ty = if i < entry_list.len() {
                 let (m_id, member) = entry_list[i];
                 self.prepare_node(m_id, member, 1)?
@@ -736,7 +828,7 @@ impl<'a> Builder<'a, '_, '_> {
             };
             members.push(Member {
                 ty: member_ty,
-                tags: tags.into_boxed_slice(),
+                tags: union_member_tags(i, &infos),
             });
         }
         self.types[root_id as usize] = Type::Union(members.into_boxed_slice());
@@ -746,9 +838,7 @@ impl<'a> Builder<'a, '_, '_> {
     fn build_synth_envelope(&mut self, env: &SynthEnvelope<'a>) -> Allowed<u32> {
         let obj_id = self.reserve();
         let mut fields = Vec::with_capacity(env.fields.len());
-        let mut by_key = Vec::with_capacity(env.fields.len());
-        let mut required = 0usize;
-        for (index, &(fname, optional, sfield)) in env.fields.iter().enumerate() {
+        for &(fname, optional, sfield) in &env.fields {
             let key = self.names.intern_str(fname);
             let fty = match sfield {
                 SynthField::LiteralStr(s) => {
@@ -764,22 +854,13 @@ impl<'a> Builder<'a, '_, '_> {
                 }
                 SynthField::AstType(m, ast_ty) => self.prepare(m, ast_ty, 1)?,
             };
-            if !optional {
-                required += 1;
-            }
             fields.push(Field {
                 key,
                 optional,
                 ty: fty,
             });
-            by_key.push((key, index as u32));
         }
-        by_key.sort_unstable_by_key(|&(k, _)| k);
-        self.types[obj_id as usize] = Type::Object(Object {
-            fields: fields.into_boxed_slice(),
-            by_key: by_key.into_boxed_slice(),
-            required,
-        });
+        self.types[obj_id as usize] = finish_object(fields);
         Ok(obj_id)
     }
 }
@@ -875,21 +956,6 @@ pub fn is_boolean_annotation<'a>(
             _ => return false,
         }
     }
-}
-
-pub fn check_interface_brands<'a>(
-    mod_id: usize,
-    body: &'a TSInterfaceBody<'a>,
-    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
-) -> Allowed<()> {
-    for member in &body.body {
-        if let TSSignature::TSPropertySignature(prop) = member
-            && let Some(ann) = &prop.type_annotation
-        {
-            check_type_brands(mod_id, &ann.type_annotation, aliases, false, 0)?;
-        }
-    }
-    Ok(())
 }
 
 pub fn check_type_brands<'a>(

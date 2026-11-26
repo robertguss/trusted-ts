@@ -3,16 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
-    BindingPattern, Declaration, Expression, Function, PropertyKey, Statement, TSLiteral,
-    TSSignature, TSTupleElement, TSType, TSTypeName,
+    BindingPattern, Declaration, Function, PropertyKey, Statement, TSSignature, TSTupleElement,
+    TSType, TSTypeName,
 };
-use oxc_syntax::operator::UnaryOperator;
 use tts_kernel::message::Literal;
 use tts_kernel::names::Names;
 
-use super::allow;
 use super::bundle::{Module, line_col};
-use super::message::{AliasEntry, AliasTarget, verify_brand_rhs};
+use super::message::{AliasEntry, AliasTarget, literal_of, verify_brand_rhs};
 use super::meta_taint::TaintAnalyzer;
 
 #[derive(Clone, Debug)]
@@ -296,6 +294,27 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
         id
     }
 
+    fn build_fields(
+        &mut self,
+        props: impl IntoIterator<Item = (usize, &'a str, bool, &'a TSType<'a>)>,
+        key: (usize, usize),
+        depth: usize,
+    ) -> u32 {
+        let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
+        self.memo.insert(key, slot);
+        let fields = props
+            .into_iter()
+            .map(|(pmod, raw_name, optional, fty_ast)| ShapeField {
+                name: raw_name.to_string(),
+                key: self.names.intern_str(raw_name),
+                optional,
+                ty: self.build(pmod, fty_ast, depth + 1),
+            })
+            .collect();
+        self.nodes[slot as usize].kind = ShapeKind::Object(fields);
+        slot
+    }
+
     fn build_object_signatures(
         &mut self,
         mod_id: usize,
@@ -303,27 +322,29 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
         key: (usize, usize),
         depth: usize,
     ) -> u32 {
-        let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
-        self.memo.insert(key, slot);
-        let mut fields = Vec::new();
-        for member in members {
-            if let TSSignature::TSPropertySignature(prop) = member
-                && let PropertyKey::StaticIdentifier(id_key) = &prop.key
-                && let Some(ann) = &prop.type_annotation
+        let props = members.iter().filter_map(|m| {
+            if let TSSignature::TSPropertySignature(p) = m
+                && let PropertyKey::StaticIdentifier(k) = &p.key
+                && let Some(a) = &p.type_annotation
             {
-                let name = id_key.name.to_string();
-                let interned = self.names.intern_str(&name);
-                let fty = self.build(mod_id, &ann.type_annotation, depth + 1);
-                fields.push(ShapeField {
-                    name,
-                    key: interned,
-                    optional: prop.optional,
-                    ty: fty,
-                });
+                Some((mod_id, k.name.as_str(), p.optional, &a.type_annotation))
+            } else {
+                None
             }
-        }
-        self.nodes[slot as usize].kind = ShapeKind::Object(fields);
-        slot
+        });
+        self.build_fields(props, key, depth)
+    }
+
+    fn build_interface(
+        &mut self,
+        mod_id: usize,
+        iface: &'a oxc_ast::ast::TSInterfaceDeclaration<'a>,
+        key: (usize, usize),
+        depth: usize,
+    ) -> u32 {
+        let props = super::message::flatten_interface_props(mod_id, iface, self.aliases, 0)
+            .unwrap_or_default();
+        self.build_fields(props, key, depth)
     }
 
     fn build(&mut self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) -> u32 {
@@ -354,8 +375,15 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                         && let Some(targs) = &r.type_arguments
                         && targs.params.len() == 2
                     {
+                        let key_ty = self.build(mod_id, &targs.params[0], depth + 1);
                         let val_ty = self.build(mod_id, &targs.params[1], depth + 1);
-                        return self.alloc(ShapeKind::Map(val_ty), BTreeSet::new());
+                        let mut key_labels = BTreeSet::new();
+                        let tmp = ShapeSchema {
+                            root: key_ty,
+                            nodes: self.nodes.clone(),
+                        };
+                        tmp.reachable_labels(key_ty, &mut HashSet::new(), &mut key_labels);
+                        return self.alloc(ShapeKind::Map(val_ty), key_labels);
                     }
                     if r.type_arguments.is_none()
                         && let Some(AliasEntry::Defined {
@@ -369,17 +397,12 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                             AliasTarget::Type(target_ty) => {
                                 self.build(*target_mod, target_ty, depth + 1)
                             }
-                            AliasTarget::Interface(body) => {
-                                let ikey = (*target_mod, body as *const _ as usize);
+                            AliasTarget::Interface(iface) => {
+                                let ikey = (*target_mod, iface as *const _ as usize);
                                 if let Some(&existing) = self.memo.get(&ikey) {
                                     existing
                                 } else {
-                                    self.build_object_signatures(
-                                        *target_mod,
-                                        &body.body,
-                                        ikey,
-                                        depth + 1,
-                                    )
+                                    self.build_interface(*target_mod, iface, ikey, depth + 1)
                                 }
                             }
                         };
@@ -396,28 +419,10 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
             TSType::TSUndefinedKeyword(_) | TSType::TSVoidKeyword(_) => {
                 self.alloc(ShapeKind::Undefined, BTreeSet::new())
             }
-            TSType::TSLiteralType(lit) => {
-                let parsed = match &lit.literal {
-                    TSLiteral::BooleanLiteral(b) => Some(Literal::Bool(b.value)),
-                    TSLiteral::StringLiteral(s) => s
-                        .value
-                        .as_str()
-                        .map(|t| Literal::Text(t.encode_utf16().collect())),
-                    TSLiteral::NumericLiteral(n) => allow::number(n).ok().map(Literal::Number),
-                    TSLiteral::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-                        if let Expression::NumericLiteral(n) = &u.argument {
-                            allow::number(n).ok().map(|v| Literal::Number(-v))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                match parsed {
-                    Some(l) => self.alloc(ShapeKind::Literal(l), BTreeSet::new()),
-                    None => self.alloc(ShapeKind::Any, BTreeSet::new()),
-                }
-            }
+            TSType::TSLiteralType(lit) => match literal_of(&lit.literal) {
+                Ok(l) => self.alloc(ShapeKind::Literal(l), BTreeSet::new()),
+                Err(_) => self.alloc(ShapeKind::Any, BTreeSet::new()),
+            },
             TSType::TSArrayType(arr) => {
                 let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
                 self.memo.insert(key, slot);
@@ -510,6 +515,35 @@ pub(super) struct FnAst<'a> {
     pub sanitizer: Option<SanitizerInfo>,
 }
 
+fn build_schema<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    names: &mut Names,
+) -> ShapeSchema {
+    let mut sb = SchemaBuilder::new(aliases, names);
+    let root = sb.build(mod_id, ty, 0);
+    ShapeSchema {
+        root,
+        nodes: sb.nodes,
+    }
+}
+
+fn ann_taint<'a>(
+    mod_id: usize,
+    ann: Option<&'a oxc_ast::ast::TSTypeAnnotation<'a>>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    names: &mut Names,
+    labels_out: &mut BTreeSet<String>,
+) -> TaintVal {
+    let Some(a) = ann else {
+        return TaintVal::default();
+    };
+    let schema = build_schema(mod_id, &a.type_annotation, aliases, names);
+    schema.reachable_labels(schema.root, &mut HashSet::new(), labels_out);
+    schema_to_taint(&schema, schema.root, 0)
+}
+
 pub(crate) fn extract_meta<'a>(
     modules: &'a [Module<'a>],
     alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
@@ -557,23 +591,13 @@ pub(crate) fn extract_meta<'a>(
                         && let BindingPattern::BindingIdentifier(id) = &decl.id
                         && id.name != "start"
                     {
-                        let tv = match &decl.type_annotation {
-                            Some(ann) => {
-                                let mut sb = SchemaBuilder::new(alias_maps, names);
-                                let cid = sb.build(m_idx, &ann.type_annotation, 0);
-                                let schema = ShapeSchema {
-                                    root: cid,
-                                    nodes: sb.nodes,
-                                };
-                                schema.reachable_labels(
-                                    cid,
-                                    &mut HashSet::new(),
-                                    &mut const_labels,
-                                );
-                                schema_to_taint(&schema, cid, 0)
-                            }
-                            None => TaintVal::default(),
-                        };
+                        let tv = ann_taint(
+                            m_idx,
+                            decl.type_annotation.as_deref(),
+                            alias_maps,
+                            names,
+                            &mut const_labels,
+                        );
                         module_const_taints[m_idx].insert(id.name.to_string(), tv);
                     }
                 }
@@ -607,23 +631,13 @@ pub(crate) fn extract_meta<'a>(
                                     start_type_ann = Some(&ann.type_annotation);
                                 }
                             } else {
-                                let tv = match &decl.type_annotation {
-                                    Some(ann) => {
-                                        let mut sb = SchemaBuilder::new(alias_maps, names);
-                                        let cid = sb.build(m_idx, &ann.type_annotation, 0);
-                                        let schema = ShapeSchema {
-                                            root: cid,
-                                            nodes: sb.nodes,
-                                        };
-                                        schema.reachable_labels(
-                                            cid,
-                                            &mut HashSet::new(),
-                                            &mut const_labels,
-                                        );
-                                        schema_to_taint(&schema, cid, 0)
-                                    }
-                                    None => TaintVal::default(),
-                                };
+                                let tv = ann_taint(
+                                    m_idx,
+                                    decl.type_annotation.as_deref(),
+                                    alias_maps,
+                                    names,
+                                    &mut const_labels,
+                                );
                                 module_const_taints[m_idx].insert(id.name.to_string(), tv.clone());
                                 if !module.is_entry {
                                     exported_const_taints[m_idx].insert(id.name.as_str(), tv);
@@ -638,42 +652,24 @@ pub(crate) fn extract_meta<'a>(
         }
     }
 
-    let state_ty_ast = handle_ast
-        .and_then(|h| h.params.items.first())
-        .and_then(|p| p.type_annotation.as_ref().map(|a| &a.type_annotation))
-        .or_else(|| {
-            invariant_ast
-                .and_then(|inv| inv.params.items.first())
-                .and_then(|p| p.type_annotation.as_ref().map(|a| &a.type_annotation))
-        })
+    let param_ty = |f: Option<&'a Function<'a>>, i: usize| {
+        f?.params
+            .items
+            .get(i)?
+            .type_annotation
+            .as_ref()
+            .map(|a| &a.type_annotation)
+    };
+    let state_ty_ast = param_ty(handle_ast, 0)
+        .or_else(|| param_ty(invariant_ast, 0))
         .or(start_type_ann);
 
-    let state_schema = match state_ty_ast {
-        Some(ty) => {
-            let mut sb = SchemaBuilder::new(alias_maps, names);
-            let root = sb.build(entry_idx, ty, 0);
-            ShapeSchema {
-                root,
-                nodes: sb.nodes,
-            }
-        }
-        None => ShapeSchema::default(),
-    };
-
-    let msg_schema = match handle_ast
-        .and_then(|h| h.params.items.get(1))
-        .and_then(|p| p.type_annotation.as_ref().map(|a| &a.type_annotation))
-    {
-        Some(ty) => {
-            let mut sb = SchemaBuilder::new(alias_maps, names);
-            let root = sb.build(entry_idx, ty, 0);
-            ShapeSchema {
-                root,
-                nodes: sb.nodes,
-            }
-        }
-        None => ShapeSchema::default(),
-    };
+    let state_schema = state_ty_ast
+        .map(|ty| build_schema(entry_idx, ty, alias_maps, names))
+        .unwrap_or_default();
+    let msg_schema = param_ty(handle_ast, 1)
+        .map(|ty| build_schema(entry_idx, ty, alias_maps, names))
+        .unwrap_or_default();
 
     let mut declared_labels = const_labels;
     state_schema.reachable_labels(state_schema.root, &mut HashSet::new(), &mut declared_labels);
@@ -712,27 +708,17 @@ pub(crate) fn extract_meta<'a>(
         let mut param_labels = BTreeSet::new();
         for p in &f.params.items {
             if let Some(ann) = &p.type_annotation {
-                let mut sb = SchemaBuilder::new(alias_maps, names);
-                let pid = sb.build(entry.mod_idx, &ann.type_annotation, 0);
-                let schema = ShapeSchema {
-                    root: pid,
-                    nodes: sb.nodes,
-                };
-                schema.reachable_labels(pid, &mut HashSet::new(), &mut param_labels);
+                let schema = build_schema(entry.mod_idx, &ann.type_annotation, alias_maps, names);
+                schema.reachable_labels(schema.root, &mut HashSet::new(), &mut param_labels);
             }
         }
         declared_labels.extend(param_labels.iter().cloned());
         if !param_labels.is_empty()
             && let Some(ret_ann) = &f.return_type
         {
-            let mut sb = SchemaBuilder::new(alias_maps, names);
-            let rid = sb.build(entry.mod_idx, &ret_ann.type_annotation, 0);
-            let schema = ShapeSchema {
-                root: rid,
-                nodes: sb.nodes,
-            };
+            let schema = build_schema(entry.mod_idx, &ret_ann.type_annotation, alias_maps, names);
             let mut ret_labels = BTreeSet::new();
-            schema.reachable_labels(rid, &mut HashSet::new(), &mut ret_labels);
+            schema.reachable_labels(schema.root, &mut HashSet::new(), &mut ret_labels);
             declared_labels.extend(ret_labels.iter().cloned());
             let stripped: Vec<String> = param_labels.difference(&ret_labels).cloned().collect();
             if !stripped.is_empty() {
@@ -788,10 +774,10 @@ fn extract_caps_taint<'a>(
     schemas_out: &mut HashMap<String, ShapeSchema>,
 ) {
     let mut seen = HashSet::new();
-    let sigs: &'a [TSSignature<'a>] = loop {
+    let sigs: Vec<(usize, &'a TSSignature<'a>)> = loop {
         match ty {
             TSType::TSParenthesizedType(p) => ty = &p.type_annotation,
-            TSType::TSTypeLiteral(lit) => break &lit.members,
+            TSType::TSTypeLiteral(lit) => break lit.members.iter().map(|s| (mod_id, s)).collect(),
             TSType::TSTypeReference(r) if r.type_arguments.is_none() => {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else {
                     return;
@@ -809,10 +795,10 @@ fn extract_caps_taint<'a>(
                     }
                     Some(AliasEntry::Defined {
                         module: nm,
-                        target: AliasTarget::Interface(body),
+                        target: AliasTarget::Interface(iface),
                     }) => {
-                        mod_id = *nm;
-                        break &body.body;
+                        break super::message::flatten_interface_sigs(*nm, iface, alias_maps, 0)
+                            .unwrap_or_default();
                     }
                     _ => return,
                 }
@@ -820,7 +806,7 @@ fn extract_caps_taint<'a>(
             _ => return,
         }
     };
-    for sig in sigs {
+    for (smod, sig) in sigs {
         let (op_name, ret_ty) = match sig {
             TSSignature::TSMethodSignature(m) => {
                 let PropertyKey::StaticIdentifier(id) = &m.key else {
@@ -858,14 +844,12 @@ fn extract_caps_taint<'a>(
             && let Some(targs) = &pr.type_arguments
             && let Some(ans_ty) = targs.params.first()
         {
-            let mut sb = SchemaBuilder::new(alias_maps, names);
-            let aid = sb.build(mod_id, ans_ty, 0);
-            let schema = ShapeSchema {
-                root: aid,
-                nodes: sb.nodes,
-            };
-            schema.reachable_labels(aid, &mut HashSet::new(), declared_labels);
-            out.insert(op_name.to_string(), schema_to_taint(&schema, aid, 0));
+            let schema = build_schema(smod, ans_ty, alias_maps, names);
+            schema.reachable_labels(schema.root, &mut HashSet::new(), declared_labels);
+            out.insert(
+                op_name.to_string(),
+                schema_to_taint(&schema, schema.root, 0),
+            );
             schemas_out.insert(op_name.to_string(), schema);
         }
     }

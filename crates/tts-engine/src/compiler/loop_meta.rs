@@ -205,6 +205,7 @@ fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<()> {
                         | Builtin::ArrSort
                         | Builtin::MapSet
                         | Builtin::MapDelete
+                        | Builtin::MapClear
                         | Builtin::ObjAssign,
                     _
                 )

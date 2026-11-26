@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use super::builtins::check_str_capacity;
-use super::builtins_ext::entry_key_units;
+use super::builtins_ext::{collect_obj_entries, entry_key_units};
 use super::interp::Machine;
 use tts_kernel::End;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::{Names, key_index};
-use tts_kernel::object::{array_words, object_words, write_object};
+use tts_kernel::object::array_words;
 use tts_kernel::value::{Tag, Value};
 
 fn ecma_to_uint16(n: f64) -> u16 {
@@ -111,21 +111,9 @@ impl Machine {
         match obj.tag() {
             Tag::Null | Tag::Undefined => Err(End::Error),
             Tag::Obj => {
-                let mut raw_keys = Vec::new();
-                let mut at = obj.index();
-                loop {
-                    let (used, next) = self.region.chunk(at);
-                    *fuel -= used as i64;
-                    for idx in 0..used {
-                        raw_keys.push(self.region.entry(at, idx).0);
-                    }
-                    if next == 0 {
-                        break;
-                    }
-                    at = next;
-                }
-                let out = self.region.new_array(&mut self.meter, raw_keys.len())?;
-                for (i, ek) in raw_keys.into_iter().enumerate() {
+                let raw = collect_obj_entries(&self.region, obj, fuel);
+                let out = self.region.new_array(&mut self.meter, raw.len())?;
+                for (i, (ek, _)) in raw.into_iter().enumerate() {
                     let s = match u32::try_from(ek) {
                         Ok(id) => self.region.new_string(&mut self.meter, names.units(id))?,
                         Err(_) => Value::from_bits(ek),
@@ -147,21 +135,9 @@ impl Machine {
         match obj.tag() {
             Tag::Null | Tag::Undefined => Err(End::Error),
             Tag::Obj => {
-                let mut vals = Vec::new();
-                let mut at = obj.index();
-                loop {
-                    let (used, next) = self.region.chunk(at);
-                    *fuel -= used as i64;
-                    for idx in 0..used {
-                        vals.push(self.region.entry(at, idx).1);
-                    }
-                    if next == 0 {
-                        break;
-                    }
-                    at = next;
-                }
-                let out = self.region.new_array(&mut self.meter, vals.len())?;
-                for (i, v) in vals.into_iter().enumerate() {
+                let raw = collect_obj_entries(&self.region, obj, fuel);
+                let out = self.region.new_array(&mut self.meter, raw.len())?;
+                for (i, (_, v)) in raw.into_iter().enumerate() {
                     self.region.set_item(out, i, v);
                 }
                 Ok(out)
@@ -307,13 +283,7 @@ impl Machine {
                 });
                 let n = merged.len();
                 *fuel -= n as i64;
-                let at = self.region.alloc(&mut self.meter, object_words(n))?;
-                write_object(self.region.words_mut(at, 2), n);
-                for (i, it) in merged.into_iter().enumerate() {
-                    self.region.set(at + 2 + 2 * i, it.key);
-                    self.region.set(at + 3 + 2 * i, it.val.bits());
-                }
-                Ok(Value::reference(Tag::Obj, at))
+                self.alloc_obj_entries(merged.into_iter().map(|it| (it.key, it.val)), n)
             }
             _ => Err(self.unsupported(program, 10)),
         }
@@ -329,19 +299,7 @@ impl Machine {
         match obj.tag() {
             Tag::Null | Tag::Undefined => Err(End::Error),
             Tag::Obj => {
-                let mut raw = Vec::new();
-                let mut at = obj.index();
-                loop {
-                    let (used, next) = self.region.chunk(at);
-                    *fuel -= used as i64;
-                    for idx in 0..used {
-                        raw.push(self.region.entry(at, idx));
-                    }
-                    if next == 0 {
-                        break;
-                    }
-                    at = next;
-                }
+                let raw = collect_obj_entries(&self.region, obj, fuel);
                 let out = self.region.new_array(&mut self.meter, raw.len())?;
                 for (i, (ek, ev)) in raw.into_iter().enumerate() {
                     *fuel -= 1;

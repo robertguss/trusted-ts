@@ -9,7 +9,7 @@ use oxc_span::Span;
 use tts_kernel::bytecode::{self, Op};
 
 use super::allow::{self, Allowed, refuse};
-use super::cps_caps::find_await_stmt;
+use super::cps::find_await_stmt;
 use super::emit::{Emitter, FlowKind, Scope, declared_in};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,53 +138,34 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn route_break(&mut self, target_flow_idx: usize) {
-        if let Some((kind_slot, tag)) = self
+    fn try_route_to_finally(&mut self, min_flow: Option<usize>, exit: FinallyExit) -> bool {
+        let Some((kind_slot, tag)) = self
             .finalizers
             .last_mut()
-            .filter(|fin| fin.flow_depth > target_flow_idx)
-            .map(|fin| {
-                (
-                    fin.kind_slot,
-                    fin.register_exit(FinallyExit::Break(target_flow_idx)),
-                )
-            })
-        {
-            self.emit_number(tag);
-            self.emit(Op::Store(kind_slot));
-            let j = self.jump(Op::Jump);
-            self.finalizers
-                .last_mut()
-                .expect("invariant: checked active finally")
-                .to_finally_jumps
-                .push(j);
-        } else {
+            .filter(|fin| min_flow.is_none_or(|idx| fin.flow_depth > idx))
+            .map(|fin| (fin.kind_slot, fin.register_exit(exit)))
+        else {
+            return false;
+        };
+        self.emit_number(tag);
+        self.emit(Op::Store(kind_slot));
+        let j = self.jump(Op::Jump);
+        self.finalizers.last_mut().unwrap().to_finally_jumps.push(j);
+        true
+    }
+
+    fn route_break(&mut self, target_flow_idx: usize) {
+        if !self.try_route_to_finally(Some(target_flow_idx), FinallyExit::Break(target_flow_idx)) {
             let j = self.jump(Op::Jump);
             self.flows[target_flow_idx].break_jumps.push(j);
         }
     }
 
     fn route_continue(&mut self, target_flow_idx: usize) {
-        if let Some((kind_slot, tag)) = self
-            .finalizers
-            .last_mut()
-            .filter(|fin| fin.flow_depth > target_flow_idx)
-            .map(|fin| {
-                (
-                    fin.kind_slot,
-                    fin.register_exit(FinallyExit::Continue(target_flow_idx)),
-                )
-            })
-        {
-            self.emit_number(tag);
-            self.emit(Op::Store(kind_slot));
-            let j = self.jump(Op::Jump);
-            self.finalizers
-                .last_mut()
-                .expect("invariant: checked active finally")
-                .to_finally_jumps
-                .push(j);
-        } else {
+        if !self.try_route_to_finally(
+            Some(target_flow_idx),
+            FinallyExit::Continue(target_flow_idx),
+        ) {
             let j = self.jump(Op::Jump);
             if let FlowKind::Loop { continue_jumps } = &mut self.flows[target_flow_idx].kind {
                 continue_jumps.push(j);
@@ -193,35 +174,22 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn route_return_after_store(&mut self) {
-        if let Some((kind_slot, tag)) = self
-            .finalizers
-            .last_mut()
-            .map(|fin| (fin.kind_slot, fin.register_exit(FinallyExit::Return)))
-        {
-            self.emit_number(tag);
-            self.emit(Op::Store(kind_slot));
-            let j = self.jump(Op::Jump);
-            self.finalizers
-                .last_mut()
-                .expect("invariant: checked active finally")
-                .to_finally_jumps
-                .push(j);
-        } else if self.callback.is_some() {
+        if self.try_route_to_finally(None, FinallyExit::Return) {
+            return;
+        }
+        if self.callback.is_some() {
             let j = self.jump(Op::Jump);
             if let Some(cb) = self.callback.as_mut() {
                 cb.return_jumps.push(j);
             }
-        } else if self.cps.is_some() {
-            let ret_slot = self
-                .fn_ret_slot
-                .expect("invariant: fn_ret_slot allocated for finally return");
-            self.emit_terminal_return_slot(ret_slot);
         } else {
-            let ret_slot = self
-                .fn_ret_slot
-                .expect("invariant: fn_ret_slot allocated for finally return");
-            self.emit(Op::Load(ret_slot));
-            self.emit(Op::Return);
+            let ret_slot = self.fn_ret_slot.unwrap();
+            if self.cps.is_some() {
+                self.emit_terminal_return_slot(ret_slot);
+            } else {
+                self.emit(Op::Load(ret_slot));
+                self.emit(Op::Return);
+            }
         }
     }
 

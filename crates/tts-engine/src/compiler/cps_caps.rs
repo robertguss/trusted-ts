@@ -1,12 +1,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
-    BindingPattern, Expression, ForStatementInit, FormalParameter, Function, ObjectPropertyKind,
-    PropertyKey, Statement, TSFunctionType, TSInterfaceBody, TSLiteral, TSMethodSignatureKind,
-    TSSignature, TSTupleElement, TSType, TSTypeName,
+    BindingPattern, FormalParameter, Function, PropertyKey, TSFunctionType, TSInterfaceDeclaration,
+    TSLiteral, TSMethodSignatureKind, TSSignature, TSTupleElement, TSType, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::operator::UnaryOperator;
 
 use super::allow::{self, Allowed, refuse};
 use super::message::{self, AliasEntry, AliasTarget};
@@ -81,12 +79,32 @@ pub(super) struct CapsInfo<'a> {
 #[derive(Clone, Copy)]
 enum FlatNode<'a> {
     Type(usize, &'a TSType<'a>),
-    Iface(usize, &'a TSInterfaceBody<'a>),
+    Iface(usize, &'a TSInterfaceDeclaration<'a>),
 }
 
-const HTTP_KEYS: &[&str] = &[
-    "origin", "method", "path", "headers", "body", "json", "parse",
-];
+type FlatProp<'a> = (usize, &'a str, bool, &'a TSType<'a>);
+
+fn node_props<'a>(
+    item: FlatNode<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    err_span: Span,
+    err_msg: &str,
+) -> Allowed<(Span, Vec<FlatProp<'a>>)> {
+    match item {
+        FlatNode::Type(m, TSType::TSTypeLiteral(lit)) => Ok((
+            lit.span,
+            message::object_props(lit)?
+                .into_iter()
+                .map(|(k, o, t)| (m, k, o, t))
+                .collect(),
+        )),
+        FlatNode::Iface(m, iface) => Ok((
+            iface.body.span,
+            message::flatten_interface_props(m, iface, aliases, 0)?,
+        )),
+        _ => refuse(err_span, err_msg.to_string()),
+    }
+}
 
 pub(super) fn collect_caps_aliases<'a>(
     entry_mod: usize,
@@ -102,6 +120,73 @@ pub(super) fn collect_caps_aliases<'a>(
     };
     mark_caps_ty(entry_mod, &ann.type_annotation, aliases, &mut out, 0);
     out
+}
+
+fn mark_caps_sigs<'a>(
+    mod_id: usize,
+    sigs: &'a [TSSignature<'a>],
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    seen: &mut HashSet<(usize, &'a str)>,
+    depth: usize,
+) {
+    for sig in sigs {
+        match sig {
+            TSSignature::TSPropertySignature(ps) => {
+                if let Some(pa) = &ps.type_annotation {
+                    mark_caps_ty(mod_id, &pa.type_annotation, aliases, seen, depth + 1);
+                }
+            }
+            TSSignature::TSMethodSignature(ms) => {
+                if let Some(ra) = &ms.return_type {
+                    mark_caps_ty(mod_id, &ra.type_annotation, aliases, seen, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mark_caps_target<'a>(
+    mod_id: usize,
+    target: AliasTarget<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    seen: &mut HashSet<(usize, &'a str)>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    match target {
+        AliasTarget::Type(t) => mark_caps_ty(mod_id, t, aliases, seen, depth + 1),
+        AliasTarget::Interface(iface) => {
+            for h in &iface.extends {
+                if h.type_arguments.is_none()
+                    && let TSTypeName::IdentifierReference(pid) = &h.type_name
+                {
+                    mark_caps_ref(mod_id, pid.name.as_str(), aliases, seen, depth + 1);
+                }
+            }
+            mark_caps_sigs(mod_id, &iface.body.body, aliases, seen, depth);
+        }
+    }
+}
+
+fn mark_caps_ref<'a>(
+    mod_id: usize,
+    name: &'a str,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    seen: &mut HashSet<(usize, &'a str)>,
+    depth: usize,
+) {
+    if let Some(AliasEntry::Defined {
+        module: nm,
+        target: nt,
+    }) = aliases[mod_id].get(name)
+        && is_cap_bearing_target(*nm, *nt, aliases, 0)
+        && seen.insert((*nm, name))
+    {
+        mark_caps_target(*nm, *nt, aliases, seen, depth);
+    }
 }
 
 fn mark_caps_ty<'a>(
@@ -125,60 +210,10 @@ fn mark_caps_ty<'a>(
         }
         TSType::TSTypeReference(r) if r.type_arguments.is_none() => {
             if let TSTypeName::IdentifierReference(id) = &r.type_name {
-                let name = id.name.as_str();
-                if let Some(AliasEntry::Defined {
-                    module: next_mod,
-                    target,
-                }) = aliases[mod_id].get(name)
-                    && is_cap_bearing_target(*next_mod, *target, aliases, 0)
-                    && seen.insert((*next_mod, name))
-                {
-                    match *target {
-                        AliasTarget::Type(t) => {
-                            mark_caps_ty(*next_mod, t, aliases, seen, depth + 1);
-                        }
-                        AliasTarget::Interface(b) => {
-                            for sig in &b.body {
-                                if let TSSignature::TSPropertySignature(ps) = sig
-                                    && let Some(pa) = &ps.type_annotation
-                                {
-                                    mark_caps_ty(
-                                        *next_mod,
-                                        &pa.type_annotation,
-                                        aliases,
-                                        seen,
-                                        depth + 1,
-                                    );
-                                } else if let TSSignature::TSMethodSignature(ms) = sig
-                                    && let Some(ra) = &ms.return_type
-                                {
-                                    mark_caps_ty(
-                                        *next_mod,
-                                        &ra.type_annotation,
-                                        aliases,
-                                        seen,
-                                        depth + 1,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
+                mark_caps_ref(mod_id, id.name.as_str(), aliases, seen, depth + 1);
             }
         }
-        TSType::TSTypeLiteral(lit) => {
-            for sig in &lit.members {
-                if let TSSignature::TSPropertySignature(ps) = sig
-                    && let Some(pa) = &ps.type_annotation
-                {
-                    mark_caps_ty(mod_id, &pa.type_annotation, aliases, seen, depth + 1);
-                } else if let TSSignature::TSMethodSignature(ms) = sig
-                    && let Some(ra) = &ms.return_type
-                {
-                    mark_caps_ty(mod_id, &ra.type_annotation, aliases, seen, depth + 1);
-                }
-            }
-        }
+        TSType::TSTypeLiteral(lit) => mark_caps_sigs(mod_id, &lit.members, aliases, seen, depth),
         TSType::TSFunctionType(f) => {
             mark_caps_ty(
                 mod_id,
@@ -202,7 +237,18 @@ fn is_cap_bearing_target<'a>(
         return false;
     }
     match target {
-        AliasTarget::Interface(b) => sigs_have_cap(mod_id, &b.body, aliases, depth + 1),
+        AliasTarget::Interface(iface) => {
+            (iface.extends.is_empty() && iface.body.body.is_empty())
+                || (!iface.body.body.is_empty()
+                    && sigs_have_cap(mod_id, &iface.body.body, aliases, depth + 1))
+                || iface.extends.iter().any(|h| {
+                    h.type_arguments.is_none()
+                        && matches!(&h.type_name, TSTypeName::IdentifierReference(pid)
+                            if matches!(aliases[mod_id].get(pid.name.as_str()),
+                                Some(AliasEntry::Defined { module: pm, target: pt })
+                                if is_cap_bearing_target(*pm, *pt, aliases, depth + 1)))
+                })
+        }
         AliasTarget::Type(t) => ty_has_cap(mod_id, t, aliases, depth + 1),
     }
 }
@@ -366,8 +412,8 @@ fn is_string_or_lit<'a>(
     Ok(!list.is_empty()
         && list.iter().all(|m| match m {
             FlatNode::Type(_, TSType::TSStringKeyword(_)) => true,
-            FlatNode::Type(_, TSType::TSLiteralType(lit)) => {
-                matches!(lit.literal, TSLiteral::StringLiteral(_))
+            FlatNode::Type(_, TSType::TSLiteralType(l)) => {
+                matches!(l.literal, TSLiteral::StringLiteral(_))
             }
             _ => false,
         }))
@@ -385,22 +431,36 @@ fn is_number_or_lit<'a>(
     for m in list {
         match m {
             FlatNode::Type(_, TSType::TSNumberKeyword(_)) => {}
-            FlatNode::Type(_, TSType::TSLiteralType(lit)) => match &lit.literal {
-                TSLiteral::NumericLiteral(n) => {
-                    allow::number(n)?;
+            FlatNode::Type(_, TSType::TSLiteralType(lit)) => {
+                if !matches!(
+                    &lit.literal,
+                    TSLiteral::NumericLiteral(_) | TSLiteral::UnaryExpression(_)
+                ) || !matches!(
+                    message::literal_of(&lit.literal)?,
+                    tts_kernel::message::Literal::Number(_)
+                ) {
+                    return Ok(false);
                 }
-                TSLiteral::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-                    let Expression::NumericLiteral(n) = &u.argument else {
-                        return Ok(false);
-                    };
-                    allow::number(n)?;
-                }
-                _ => return Ok(false),
-            },
+            }
             _ => return Ok(false),
         }
     }
     Ok(true)
+}
+
+fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
+    let mut inner = ty;
+    while let TSType::TSParenthesizedType(p) = inner {
+        inner = &p.type_annotation;
+    }
+    let TSType::TSTypeReference(r) = inner else {
+        return None;
+    };
+    let TSTypeName::IdentifierReference(id) = &r.type_name else {
+        return None;
+    };
+    let args = r.type_arguments.as_ref()?;
+    (id.name == "Promise" && args.params.len() == 1).then(|| &args.params[0])
 }
 
 fn check_crossing_shape<'a>(
@@ -461,11 +521,13 @@ fn check_crossing_shape<'a>(
                     check_crossing_shape(m, fty, aliases, visited, depth + 1)?;
                 }
             }
-            FlatNode::Iface(m, body) => {
-                let bkey = (m, body as *const TSInterfaceBody<'a> as usize);
-                if visited.insert(bkey) {
-                    for (_, _, fty) in message::object_signatures(&body.body)? {
-                        check_crossing_shape(m, fty, aliases, visited, depth + 1)?;
+            FlatNode::Iface(m, iface) => {
+                let ikey = (m, iface as *const TSInterfaceDeclaration<'a> as usize);
+                if visited.insert(ikey) {
+                    for (pm, _, _, fty) in
+                        message::flatten_interface_props(m, iface, aliases, depth + 1)?
+                    {
+                        check_crossing_shape(pm, fty, aliases, visited, depth + 1)?;
                     }
                 }
             }
@@ -530,11 +592,13 @@ fn check_no_unknown<'a>(
                     }
                 }
             }
-            FlatNode::Iface(m, body) => {
-                let bkey = (m, body as *const TSInterfaceBody<'a> as usize);
-                if visited.insert(bkey) {
-                    for (_, _, fty) in message::object_signatures(&body.body)? {
-                        check_no_unknown(m, fty, aliases, visited, depth + 1)?;
+            FlatNode::Iface(m, iface) => {
+                let ikey = (m, iface as *const TSInterfaceDeclaration<'a> as usize);
+                if visited.insert(ikey) {
+                    for (pm, _, _, fty) in
+                        message::flatten_interface_props(m, iface, aliases, depth + 1)?
+                    {
+                        check_no_unknown(pm, fty, aliases, visited, depth + 1)?;
                     }
                 }
             }
@@ -621,21 +685,9 @@ pub(super) fn validate_async_handle<'a>(
     }
 
     if let Some(ret) = &function.return_type {
-        let mut inner = &ret.type_annotation;
-        while let TSType::TSParenthesizedType(p) = inner {
-            inner = &p.type_annotation;
-        }
-        let TSType::TSTypeReference(r) = inner else {
+        let Some(inner_ty) = promise_inner(&ret.type_annotation) else {
             return refuse(ret.span, "return type of async handle must be Promise<T>");
         };
-        let is_promise = matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "Promise")
-            && r.type_arguments
-                .as_ref()
-                .is_some_and(|a| a.params.len() == 1);
-        if !is_promise {
-            return refuse(ret.span, "return type of async handle must be Promise<T>");
-        }
-        let inner_ty = &r.type_arguments.as_ref().unwrap().params[0];
         allow::type_non_caps(
             inner_ty,
             &local_types[entry_mod],
@@ -663,14 +715,14 @@ pub(super) fn validate_async_handle<'a>(
     info.caps_name = Some(cname);
 
     let caps_flat = flat_members(entry_mod, &caps_ann.type_annotation, aliases)?;
-    let (caps_mod, sigs) = match caps_flat.as_slice() {
+    let sigs: Vec<(usize, &'a TSSignature<'a>)> = match caps_flat.as_slice() {
         [FlatNode::Type(m, TSType::TSTypeLiteral(lit))] => {
             if allow::label_brand(lit)?.is_some() {
                 return refuse(lit.span, "Caps must be an interface or object type");
             }
-            (*m, lit.members.as_slice())
+            lit.members.iter().map(|s| (*m, s)).collect()
         }
-        [FlatNode::Iface(m, body)] => (*m, body.body.as_slice()),
+        [FlatNode::Iface(m, iface)] => message::flatten_interface_sigs(*m, iface, aliases, 0)?,
         _ => return refuse(caps_ann.span, "Caps must be an interface or object type"),
     };
     if sigs.is_empty() {
@@ -678,10 +730,10 @@ pub(super) fn validate_async_handle<'a>(
     }
 
     let mut seen_keys = HashSet::new();
-    for member in sigs {
+    for (smod, member) in sigs {
         validate_cap_member(
             sources,
-            caps_mod,
+            smod,
             member,
             local_types,
             aliases,
@@ -866,6 +918,9 @@ fn validate_cap_member<'a>(
             message::validate_crossing_type(sources, sig_mod, param_tys[1], aliases, names)?;
         }
         CapOp::Http => {
+            const HTTP_KEYS: &[&str] = &[
+                "origin", "method", "path", "headers", "body", "json", "parse",
+            ];
             if param_tys.len() != 1 {
                 return refuse(span, "Caps.http must take (req)");
             }
@@ -876,24 +931,18 @@ fn validate_cap_member<'a>(
                     "Caps.http req parameter must be an object type",
                 );
             }
-            for item in &req_list {
-                let (rm, props) = match item {
-                    FlatNode::Type(m, TSType::TSTypeLiteral(lit)) => {
-                        (*m, message::object_props(lit)?)
-                    }
-                    FlatNode::Iface(m, body) => (*m, message::object_signatures(&body.body)?),
-                    _ => {
-                        return refuse(
-                            param_tys[0].span(),
-                            "Caps.http req parameter must be an object type",
-                        );
-                    }
-                };
+            for &item in &req_list {
+                let (_, props) = node_props(
+                    item,
+                    aliases,
+                    param_tys[0].span(),
+                    "Caps.http req parameter must be an object type",
+                )?;
                 for req_key in ["origin", "method", "path"] {
                     let ok = props
                         .iter()
-                        .find(|&&(k, opt, _)| k == req_key && !opt)
-                        .map(|&(_, _, kt)| is_string_or_lit(rm, kt, aliases))
+                        .find(|&&(_, k, opt, _)| k == req_key && !opt)
+                        .map(|&(pm, _, _, kt)| is_string_or_lit(pm, kt, aliases))
                         .transpose()?
                         .unwrap_or(false);
                     if !ok {
@@ -903,7 +952,7 @@ fn validate_cap_member<'a>(
                         );
                     }
                 }
-                for &(k, _, _) in &props {
+                for &(_, k, _, _) in &props {
                     if !HTTP_KEYS.contains(&k) {
                         return refuse(
                             param_tys[0].span(),
@@ -922,24 +971,18 @@ fn validate_cap_member<'a>(
     }
 
     let ret_list = flat_members(sig_mod, ret_ty, aliases)?;
-    let [FlatNode::Type(pm, TSType::TSTypeReference(pr))] = ret_list.as_slice() else {
+    let [FlatNode::Type(pm, pr_ty)] = ret_list.as_slice() else {
         return refuse(
             ret_ty.span(),
             format!("Caps.{op_name} must return Promise<Ans>"),
         );
     };
-    let is_promise = matches!(&pr.type_name, TSTypeName::IdentifierReference(id) if id.name == "Promise")
-        && pr
-            .type_arguments
-            .as_ref()
-            .is_some_and(|a| a.params.len() == 1);
-    if !is_promise {
+    let Some(ans_ty) = promise_inner(pr_ty) else {
         return refuse(
             ret_ty.span(),
             format!("Caps.{op_name} must return Promise<Ans>"),
         );
-    }
-    let ans_ty = &pr.type_arguments.as_ref().unwrap().params[0];
+    };
     allow::type_non_caps(ans_ty, &local_types[*pm], *pm, aliases, caps_aliases)?;
     check_no_unknown(*pm, ans_ty, aliases, &mut HashSet::new(), 0)?;
     message::check_type_brands(*pm, ans_ty, aliases, false, 0)?;
@@ -955,21 +998,19 @@ fn validate_cap_member<'a>(
     let from_lit = SynthField::LiteralStr(cap_op.envelope_from());
 
     for ans in ans_members {
-        let (am, aspan, props) = match ans {
-            FlatNode::Type(m, TSType::TSTypeLiteral(lit)) => {
-                (m, lit.span, message::object_props(lit)?)
-            }
-            FlatNode::Iface(m, body) => (m, body.span, message::object_signatures(&body.body)?),
-            FlatNode::Type(_, other) => {
-                return refuse(
-                    other.span(),
-                    format!("Caps.{op_name} answer member must be an object type"),
-                );
-            }
+        let err_sp = match ans {
+            FlatNode::Type(_, t) => t.span(),
+            FlatNode::Iface(_, i) => i.span,
         };
-        if let [("ok", false, ok_ty)] = props.as_slice() {
+        let (aspan, props) = node_props(
+            ans,
+            aliases,
+            err_sp,
+            &format!("Caps.{op_name} answer member must be an object type"),
+        )?;
+        if let [(am, "ok", false, ok_ty)] = props.as_slice() {
             if cap_op == CapOp::Timer {
-                let ok_flat = flat_members(am, ok_ty, aliases)?;
+                let ok_flat = flat_members(*am, ok_ty, aliases)?;
                 let is_true = matches!(
                     ok_flat.as_slice(),
                     [FlatNode::Type(_, TSType::TSLiteralType(lit))]
@@ -986,23 +1027,23 @@ fn validate_cap_member<'a>(
                     ],
                 });
             } else {
-                check_crossing_shape(am, ok_ty, aliases, &mut HashSet::new(), 0)?;
+                check_crossing_shape(*am, ok_ty, aliases, &mut HashSet::new(), 0)?;
                 info.envelopes.push(SynthEnvelope {
                     span: aspan,
                     fields: vec![
                         ("from", false, from_lit),
                         ("tag", false, SynthField::AnyString),
-                        ("ok", false, SynthField::AstType(am, ok_ty)),
+                        ("ok", false, SynthField::AstType(*am, ok_ty)),
                     ],
                 });
             }
-        } else if props.iter().any(|&(k, opt, _)| k == "error" && !opt) {
-            for &(k, _, kty) in &props {
+        } else if props.iter().any(|&(_, k, opt, _)| k == "error" && !opt) {
+            for &(pm, k, _, kty) in &props {
                 let allowed_key = match cap_op {
                     CapOp::Ask => matches!(k, "error" | "code" | "text"),
                     _ => k == "error",
                 };
-                if !allowed_key || !is_string_or_lit(am, kty, aliases)? {
+                if !allowed_key || !is_string_or_lit(pm, kty, aliases)? {
                     return refuse(
                         aspan,
                         format!("Caps.{op_name} error member has invalid key {k}"),
@@ -1016,8 +1057,8 @@ fn validate_cap_member<'a>(
                 ("from", false, from_lit),
                 ("tag", false, SynthField::AnyString),
             ];
-            for (k, opt, kty) in props {
-                env_fields.push((k, opt, SynthField::AstType(am, kty)));
+            for (pm, k, opt, kty) in props {
+                env_fields.push((k, opt, SynthField::AstType(pm, kty)));
             }
             info.envelopes.push(SynthEnvelope {
                 span: aspan,
@@ -1031,157 +1072,4 @@ fn validate_cap_member<'a>(
         }
     }
     Ok(())
-}
-
-pub(super) fn stmt_has_await(stmt: &Statement<'_>) -> bool {
-    find_await_stmt(stmt).is_some()
-}
-
-pub(super) fn find_await_stmt(stmt: &Statement<'_>) -> Option<Span> {
-    match stmt {
-        Statement::BlockStatement(b) => b.body.iter().find_map(find_await_stmt),
-        Statement::VariableDeclaration(d) => d
-            .declarations
-            .iter()
-            .find_map(|v| v.init.as_ref().and_then(find_await_expr)),
-        Statement::ExpressionStatement(e) => find_await_expr(&e.expression),
-        Statement::IfStatement(i) => find_await_expr(&i.test)
-            .or_else(|| find_await_stmt(&i.consequent))
-            .or_else(|| i.alternate.as_ref().and_then(find_await_stmt)),
-        Statement::WhileStatement(w) => {
-            find_await_expr(&w.test).or_else(|| find_await_stmt(&w.body))
-        }
-        Statement::ForStatement(f) => f
-            .init
-            .as_ref()
-            .and_then(|init| match init {
-                ForStatementInit::VariableDeclaration(vd) => vd
-                    .declarations
-                    .iter()
-                    .find_map(|v| v.init.as_ref().and_then(find_await_expr)),
-                other => other.as_expression().and_then(find_await_expr),
-            })
-            .or_else(|| f.test.as_ref().and_then(find_await_expr))
-            .or_else(|| f.update.as_ref().and_then(find_await_expr))
-            .or_else(|| find_await_stmt(&f.body)),
-        Statement::ForOfStatement(fo) => {
-            find_await_expr(&fo.right).or_else(|| find_await_stmt(&fo.body))
-        }
-        Statement::SwitchStatement(sw) => find_await_expr(&sw.discriminant).or_else(|| {
-            sw.cases.iter().find_map(|c| {
-                c.test
-                    .as_ref()
-                    .and_then(find_await_expr)
-                    .or_else(|| c.consequent.iter().find_map(find_await_stmt))
-            })
-        }),
-        Statement::ReturnStatement(r) => r.argument.as_ref().and_then(find_await_expr),
-        Statement::ThrowStatement(t) => find_await_expr(&t.argument),
-        Statement::TryStatement(t) => t
-            .block
-            .body
-            .iter()
-            .find_map(find_await_stmt)
-            .or_else(|| {
-                t.handler
-                    .as_ref()
-                    .and_then(|c| c.body.body.iter().find_map(find_await_stmt))
-            })
-            .or_else(|| {
-                t.finalizer
-                    .as_ref()
-                    .and_then(|f| f.body.iter().find_map(find_await_stmt))
-            }),
-        _ => None,
-    }
-}
-
-fn find_await_expr(expr: &Expression<'_>) -> Option<Span> {
-    match expr {
-        Expression::AwaitExpression(aw) => Some(aw.span),
-        Expression::ParenthesizedExpression(p) => find_await_expr(&p.expression),
-        Expression::AssignmentExpression(a) => find_await_expr(&a.right),
-        Expression::UnaryExpression(u) => find_await_expr(&u.argument),
-        Expression::BinaryExpression(b) => {
-            find_await_expr(&b.left).or_else(|| find_await_expr(&b.right))
-        }
-        Expression::LogicalExpression(l) => {
-            find_await_expr(&l.left).or_else(|| find_await_expr(&l.right))
-        }
-        Expression::ConditionalExpression(c) => find_await_expr(&c.test)
-            .or_else(|| find_await_expr(&c.consequent))
-            .or_else(|| find_await_expr(&c.alternate)),
-        Expression::CallExpression(c) => find_await_expr(&c.callee).or_else(|| {
-            c.arguments
-                .iter()
-                .find_map(|a| a.as_expression().and_then(find_await_expr))
-        }),
-        Expression::StaticMemberExpression(m) => find_await_expr(&m.object),
-        Expression::ComputedMemberExpression(m) => {
-            find_await_expr(&m.object).or_else(|| find_await_expr(&m.expression))
-        }
-        Expression::ChainExpression(ch) => match &ch.expression {
-            oxc_ast::ast::ChainElement::CallExpression(c) => {
-                find_await_expr(&c.callee).or_else(|| {
-                    c.arguments
-                        .iter()
-                        .find_map(|a| a.as_expression().and_then(find_await_expr))
-                })
-            }
-            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => find_await_expr(&m.object),
-            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
-                find_await_expr(&m.object).or_else(|| find_await_expr(&m.expression))
-            }
-            _ => None,
-        },
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .find_map(|el| el.as_expression().and_then(find_await_expr)),
-        Expression::ObjectExpression(obj) => obj.properties.iter().find_map(|p| match p {
-            ObjectPropertyKind::ObjectProperty(op) => find_await_expr(&op.value),
-            ObjectPropertyKind::SpreadProperty(sp) => find_await_expr(&sp.argument),
-        }),
-        Expression::TemplateLiteral(t) => t.expressions.iter().find_map(find_await_expr),
-        Expression::ArrowFunctionExpression(arrow) => {
-            if let Some(e) = arrow.body.as_expression() {
-                find_await_expr(e)
-            } else if let Some(fb) = arrow.body.as_function_body() {
-                fb.statements.iter().find_map(find_await_stmt)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn stmts_terminate_switch_clause(stmts: &[Statement<'_>]) -> bool {
-    stmts.iter().any(stmt_terminates_switch_clause)
-}
-
-fn stmt_terminates_switch_clause(stmt: &Statement<'_>) -> bool {
-    match stmt {
-        Statement::BreakStatement(_)
-        | Statement::ContinueStatement(_)
-        | Statement::ReturnStatement(_)
-        | Statement::ThrowStatement(_) => true,
-        Statement::BlockStatement(b) => stmts_terminate_switch_clause(&b.body),
-        Statement::IfStatement(i) => i.alternate.as_ref().is_some_and(|alt| {
-            stmt_terminates_switch_clause(&i.consequent) && stmt_terminates_switch_clause(alt)
-        }),
-        Statement::TryStatement(t) => {
-            let try_terms = stmts_terminate_switch_clause(&t.block.body);
-            let catch_terms = t
-                .handler
-                .as_ref()
-                .is_none_or(|c| stmts_terminate_switch_clause(&c.body.body));
-            let fin_terms = t
-                .finalizer
-                .as_ref()
-                .is_some_and(|f| stmts_terminate_switch_clause(&f.body));
-            fin_terms || (try_terms && catch_terms)
-        }
-        _ => false,
-    }
 }

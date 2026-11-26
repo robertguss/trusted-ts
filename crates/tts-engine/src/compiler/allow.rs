@@ -668,11 +668,17 @@ pub fn interface_declaration(
     iface: &TSInterfaceDeclaration,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
-    if iface.declare || iface.type_parameters.is_some() || !iface.extends.is_empty() {
-        return refuse(
-            iface.span,
-            "interface type parameters and extends are not allowed",
-        );
+    if iface.declare || iface.type_parameters.is_some() {
+        return refuse(iface.span, "interface type parameters are not allowed");
+    }
+    for h in &iface.extends {
+        if h.type_arguments.is_some() || !matches!(&h.type_name, TSTypeName::IdentifierReference(_))
+        {
+            return refuse(
+                h.span,
+                "interface extends parent must be a plain interface name",
+            );
+        }
     }
     object_members(&iface.body.body, aliases, 0)
 }

@@ -20,8 +20,8 @@ use super::symexec::{
 use super::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
 use super::z3_session::Z3Session;
 
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 4;
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v4";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 5;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v5";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],

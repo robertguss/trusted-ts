@@ -192,10 +192,16 @@ pub(super) fn collect_pattern_names<'a>(
             for prop in &obj.properties {
                 collect_pattern_names(&prop.value, out);
             }
+            if let Some(rest) = &obj.rest {
+                collect_pattern_names(&rest.argument, out);
+            }
         }
         BindingPattern::ArrayPattern(arr) => {
             for elem in arr.elements.iter().flatten() {
                 collect_pattern_names(elem, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_pattern_names(&rest.argument, out);
             }
         }
         BindingPattern::AssignmentPattern(assign) => {
@@ -545,6 +551,17 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
+    fn validate_rest(
+        &self,
+        rest: &'a oxc_ast::ast::BindingRestElement<'a>,
+        seen: &mut HashSet<&'a str>,
+        depth: usize,
+    ) -> Allowed<()> {
+        if !matches!(&rest.argument, BindingPattern::BindingIdentifier(_)) {
+            return refuse(rest.span, "rest destructuring must bind a plain identifier");
+        }
+        self.validate_pattern(&rest.argument, seen, depth + 1)
+    }
     pub(super) fn validate_pattern(
         &self,
         pattern: &'a BindingPattern<'a>,
@@ -577,9 +594,6 @@ impl<'a> Emitter<'a, '_, '_> {
                 Ok(())
             }
             BindingPattern::ObjectPattern(obj) => {
-                if let Some(rest) = &obj.rest {
-                    return refuse(rest.span, "rest destructuring is not allowed");
-                }
                 for prop in &obj.properties {
                     if prop.computed {
                         return refuse(prop.span, "computed keys in destructuring are not allowed");
@@ -595,17 +609,20 @@ impl<'a> Emitter<'a, '_, '_> {
                     }
                     self.validate_pattern(&prop.value, seen, depth + 1)?;
                 }
+                if let Some(rest) = &obj.rest {
+                    self.validate_rest(rest, seen, depth)?;
+                }
                 Ok(())
             }
             BindingPattern::ArrayPattern(arr) => {
-                if let Some(rest) = &arr.rest {
-                    return refuse(rest.span, "rest destructuring is not allowed");
-                }
                 for elem in &arr.elements {
                     let Some(inner) = elem else {
                         return refuse(arr.span, "holes in array destructuring are not allowed");
                     };
                     self.validate_pattern(inner, seen, depth + 1)?;
+                }
+                if let Some(rest) = &arr.rest {
+                    self.validate_rest(rest, seen, depth)?;
                 }
                 Ok(())
             }
@@ -626,19 +643,24 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit(Op::Store(slot));
             }
             BindingPattern::ObjectPattern(obj) => {
-                if obj.properties.is_empty() {
+                if obj.properties.is_empty() && obj.rest.is_none() {
                     self.emit(Op::Receiver);
                     self.emit(Op::Pop);
                     return Ok(());
                 }
                 let tmp = self.scratch_slot();
                 self.emit(Op::Store(tmp));
+                let mut omitted: Vec<&'a str> = Vec::new();
                 for prop in &obj.properties {
                     let PropertyKey::StaticIdentifier(key_id) = &prop.key else {
                         unreachable!()
                     };
+                    let kname = key_id.name.as_str();
+                    if obj.rest.is_some() && !omitted.contains(&kname) {
+                        omitted.push(kname);
+                    }
                     self.emit(Op::Load(tmp));
-                    match key_id.name.as_str() {
+                    match kname {
                         "length" => self.emit(Op::Length),
                         "size" => self.emit(Op::Size),
                         other => {
@@ -648,23 +670,45 @@ impl<'a> Emitter<'a, '_, '_> {
                     }
                     self.emit_pattern_bind(&prop.value, constant)?;
                 }
+                if let Some(rest) = &obj.rest {
+                    self.emit(Op::Load(tmp));
+                    for kname in &omitted {
+                        self.emit_text_units(kname.encode_utf16().collect());
+                    }
+                    self.emit(Op::Array(omitted.len() as u32));
+                    self.emit(Op::Builtin(Builtin::ObjOmit, 1));
+                    self.emit_pattern_bind(&rest.argument, constant)?;
+                }
             }
             BindingPattern::ArrayPattern(arr) => {
                 let tmp = self.scratch_slot();
                 self.emit(Op::Store(tmp));
                 if arr.elements.is_empty() {
-                    self.emit(Op::Load(tmp));
-                    self.emit_number(0.0);
-                    self.emit(Op::Index);
-                    self.emit(Op::Pop);
+                    if let Some(rest) = &arr.rest {
+                        self.emit(Op::Array(0));
+                        self.emit(Op::Load(tmp));
+                        self.emit(Op::Builtin(Builtin::ArrSpread, 1));
+                        self.emit_pattern_bind(&rest.argument, constant)?;
+                    } else {
+                        self.emit(Op::Load(tmp));
+                        self.emit_number(0.0);
+                        self.emit(Op::Index);
+                        self.emit(Op::Pop);
+                    }
                     return Ok(());
                 }
                 for (idx, elem) in arr.elements.iter().enumerate() {
-                    let inner = elem.as_ref().unwrap();
+                    let inner = elem.as_ref().expect("invariant: validated non-hole");
                     self.emit(Op::Load(tmp));
                     self.emit_number(idx as f64);
                     self.emit(Op::Index);
                     self.emit_pattern_bind(inner, constant)?;
+                }
+                if let Some(rest) = &arr.rest {
+                    self.emit(Op::Load(tmp));
+                    self.emit_number(arr.elements.len() as f64);
+                    self.emit(Op::Builtin(Builtin::Slice, 1));
+                    self.emit_pattern_bind(&rest.argument, constant)?;
                 }
             }
             BindingPattern::AssignmentPattern(assign) => {
@@ -746,8 +790,11 @@ impl<'a> Emitter<'a, '_, '_> {
         self.check_annotation(&declarator.type_annotation)?;
 
         let saved_slots = self.slots;
-        self.expression(&for_of.right)?;
-        self.emit(Op::Builtin(Builtin::MapEntries, 0));
+        let map_iter = self.try_emit_map_iter_entries(&for_of.right)?;
+        if map_iter.is_none() {
+            self.expression(&for_of.right)?;
+            self.emit(Op::Builtin(Builtin::MapEntries, 0));
+        }
         let items_slot = self.scratch_slot();
         self.emit(Op::Store(items_slot));
         let idx_slot = self.scratch_slot();
@@ -779,6 +826,17 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Load(items_slot));
         self.emit(Op::Load(idx_slot));
         self.emit(Op::Index);
+        match map_iter {
+            Some(super::emit_ops::MapIterKind::Keys) => {
+                self.emit_number(0.0);
+                self.emit(Op::Index);
+            }
+            Some(super::emit_ops::MapIterKind::Values) => {
+                self.emit_number(1.0);
+                self.emit(Op::Index);
+            }
+            Some(super::emit_ops::MapIterKind::Entries) | None => {}
+        }
         self.emit_pattern_bind(&declarator.id, constant)?;
 
         self.flows.push(Flow {

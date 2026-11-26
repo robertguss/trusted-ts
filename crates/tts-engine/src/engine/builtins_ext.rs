@@ -31,6 +31,26 @@ pub(super) fn entry_key_units<'a>(region: &'a Region, names: &'a Names, key: u64
     }
 }
 
+pub(super) fn collect_obj_entries(
+    region: &Region,
+    obj: Value,
+    fuel: &mut i64,
+) -> Vec<(u64, Value)> {
+    let mut out = Vec::new();
+    let mut at = obj.index();
+    loop {
+        let (used, next) = region.chunk(at);
+        *fuel -= used as i64;
+        for idx in 0..used {
+            out.push(region.entry(at, idx));
+        }
+        if next == 0 {
+            return out;
+        }
+        at = next;
+    }
+}
+
 fn append_substitution(
     repl: &[u16],
     matched: &[u16],
@@ -442,6 +462,20 @@ impl Machine {
         self.region.new_string(&mut self.meter, &out)
     }
 
+    pub(super) fn alloc_obj_entries(
+        &mut self,
+        items: impl IntoIterator<Item = (u64, Value)>,
+        n: usize,
+    ) -> Result<Value, End> {
+        let at = self.region.alloc(&mut self.meter, object_words(n))?;
+        write_object(self.region.words_mut(at, 2), n);
+        for (i, (k, v)) in items.into_iter().enumerate() {
+            self.region.set(at + 2 + 2 * i, k);
+            self.region.set(at + 3 + 2 * i, v.bits());
+        }
+        Ok(Value::reference(Tag::Obj, at))
+    }
+
     pub(super) fn builtin_obj_assign(
         &mut self,
         program: &Program,
@@ -453,23 +487,7 @@ impl Machine {
         match src.tag() {
             Tag::Null | Tag::Undefined => Ok(target),
             Tag::Obj => {
-                let collect_entries = |reg: &Region, obj: Value| -> Vec<(u64, Value)> {
-                    let mut out = Vec::new();
-                    let mut at = obj.index();
-                    loop {
-                        let (used, next) = reg.chunk(at);
-                        for idx in 0..used {
-                            out.push(reg.entry(at, idx));
-                        }
-                        if next == 0 {
-                            break;
-                        }
-                        at = next;
-                    }
-                    out
-                };
-                let src_entries = collect_entries(&self.region, src);
-                *fuel -= src_entries.len() as i64;
+                let src_entries = collect_obj_entries(&self.region, src, fuel);
                 if src_entries.is_empty() {
                     return Ok(target);
                 }
@@ -507,8 +525,7 @@ impl Machine {
                         return Ok(target);
                     }
                 }
-                let dst_entries = collect_entries(&self.region, target);
-                *fuel -= dst_entries.len() as i64;
+                let dst_entries = collect_obj_entries(&self.region, target, fuel);
                 struct PropItem {
                     key: u64,
                     units: Vec<u16>,
@@ -545,13 +562,7 @@ impl Machine {
                     None => (1usize, it.pos),
                 });
                 let n = merged.len();
-                let at = self.region.alloc(&mut self.meter, object_words(n))?;
-                write_object(self.region.words_mut(at, 2), n);
-                for (i, it) in merged.into_iter().enumerate() {
-                    self.region.set(at + 2 + 2 * i, it.key);
-                    self.region.set(at + 3 + 2 * i, it.val.bits());
-                }
-                Ok(Value::reference(Tag::Obj, at))
+                self.alloc_obj_entries(merged.into_iter().map(|it| (it.key, it.val)), n)
             }
             _ => Err(self.unsupported(program, 9)),
         }

@@ -1,79 +1,24 @@
-//! Slice 15 ECMA-262 / Node 24 builtins: `**`, 32-bit bitwise/shift, `reverse`/`shift`/`unshift`, and 0-arg `toSorted`/`sort`.
+//! Slice 15 & 16 ECMA-262 / Node 24 builtins: `**`, bitwise/shift, `reverse`/`shift`/`unshift`, `toSorted`/`sort`, `ObjOmit`, `MapClear`, `ArrWith`, `MathSqrt`, `MathSign`.
 
-use std::cmp::Ordering;
-
-use super::builtins_ext::{ecma_to_int32, ecma_to_uint32};
+use super::builtins_ext::{collect_obj_entries, ecma_to_int32, ecma_to_uint32, entry_key_units};
 use super::interp::Machine;
-use super::number::units_of;
+use super::number::{js_pow, units_of};
 use tts_kernel::End;
 use tts_kernel::bytecode::{Builtin, Program};
+use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
-
-pub(crate) fn js_pow(base: f64, exp: f64) -> f64 {
-    if exp.is_nan() {
-        return f64::NAN;
-    }
-    if exp == 0.0 {
-        return 1.0;
-    }
-    if base.is_nan() {
-        return f64::NAN;
-    }
-    let is_odd_int = exp.is_finite() && exp.trunc() == exp && (exp % 2.0).abs() == 1.0;
-    if base == f64::INFINITY {
-        return if exp > 0.0 { f64::INFINITY } else { 0.0 };
-    }
-    if base == f64::NEG_INFINITY {
-        return if exp > 0.0 {
-            if is_odd_int {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            }
-        } else if is_odd_int {
-            -0.0
-        } else {
-            0.0
-        };
-    }
-    if base == 0.0 {
-        return if base.is_sign_positive() {
-            if exp > 0.0 { 0.0 } else { f64::INFINITY }
-        } else if exp > 0.0 {
-            if is_odd_int { -0.0 } else { 0.0 }
-        } else if is_odd_int {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    if exp.is_infinite() {
-        let ab = base.abs();
-        return if ab > 1.0 {
-            if exp > 0.0 { f64::INFINITY } else { 0.0 }
-        } else if ab == 1.0 {
-            f64::NAN
-        } else if exp > 0.0 {
-            0.0
-        } else {
-            f64::INFINITY
-        };
-    }
-    if base < 0.0 && exp.trunc() != exp {
-        return f64::NAN;
-    }
-    base.powf(exp)
-}
 
 impl Machine {
     pub(super) fn builtin_s15(
         &mut self,
         program: &Program,
+        names: &Names,
         builtin: Builtin,
         recv: Value,
-        arg0: Value,
+        args: [Value; 2],
         fuel: &mut i64,
     ) -> Result<Value, End> {
+        let arg0 = args[0];
         match builtin {
             Builtin::BitNot => {
                 let Some(x) = recv.as_number() else {
@@ -185,24 +130,122 @@ impl Machine {
                     };
                     keyed.push((key, el));
                 }
-                keyed.sort_by(|(ka, _), (kb, _)| match (ka, kb) {
-                    (Some(a), Some(b)) => a.cmp(b),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => Ordering::Equal,
-                });
-                if builtin == Builtin::ArrSort {
-                    for (i, (_, val)) in keyed.into_iter().enumerate() {
-                        self.region.set_item(recv, i, val);
-                    }
-                    Ok(recv)
+                keyed.sort_by(|(ka, _), (kb, _)| (ka.is_none(), ka).cmp(&(kb.is_none(), kb)));
+                let target = if builtin == Builtin::ArrSort {
+                    recv
                 } else {
-                    let out = self.region.new_array(&mut self.meter, len)?;
-                    for (i, (_, val)) in keyed.into_iter().enumerate() {
-                        self.region.set_item(out, i, val);
-                    }
-                    Ok(out)
+                    self.region.new_array(&mut self.meter, len)?
+                };
+                for (i, (_, val)) in keyed.into_iter().enumerate() {
+                    self.region.set_item(target, i, val);
                 }
+                Ok(target)
+            }
+            Builtin::ObjOmit => {
+                if recv.is_nullish() {
+                    return Err(End::Error);
+                }
+                if recv.tag() != Tag::Obj || arg0.tag() != Tag::Arr {
+                    return Err(self.unsupported(program, 9));
+                }
+                let omit_len = self.region.array_len(arg0);
+                let mut omit_keys: Vec<Box<[u16]>> = Vec::with_capacity(omit_len);
+                for i in 0..omit_len {
+                    let kv = self.region.item(arg0, i);
+                    if kv.tag() != Tag::Str {
+                        return Err(self.unsupported(program, 9));
+                    }
+                    omit_keys.push(self.region.units(kv).into());
+                }
+                let kept: Vec<(u64, Value)> = collect_obj_entries(&self.region, recv, fuel)
+                    .into_iter()
+                    .filter(|&(ek, _)| {
+                        let eu = entry_key_units(&self.region, names, ek);
+                        !omit_keys.iter().any(|ok| ok.as_ref() == eu)
+                    })
+                    .collect();
+                *fuel -= kept.len().max(1) as i64;
+                let n = kept.len();
+                self.alloc_obj_entries(kept, n)
+            }
+            Builtin::MapClear => {
+                if recv.tag() != Tag::Map {
+                    return Err(End::Error);
+                }
+                let used = self.region.map_used(recv);
+                if used > 0 {
+                    let cap = self.region.map_cap(recv);
+                    *fuel -= (used + cap / 4) as i64;
+                    for i in 0..used {
+                        self.region
+                            .set_map_entry(recv, i, Value::UNDEFINED, Value::UNDEFINED);
+                    }
+                    for b in 0..cap {
+                        self.region.set_map_bucket(recv, b, 0);
+                    }
+                    self.region.set_map_counts(recv, 0, 0);
+                }
+                Ok(Value::UNDEFINED)
+            }
+            Builtin::ArrWith => {
+                if recv.tag() != Tag::Arr {
+                    return Err(End::Error);
+                }
+                let len = self.region.array_len(recv);
+                let raw_n = if arg0 == Value::UNDEFINED {
+                    0.0
+                } else if let Some(n) = arg0.as_number() {
+                    n
+                } else {
+                    return Err(self.unsupported(program, 8));
+                };
+                if raw_n.is_infinite() {
+                    return Err(End::Error);
+                }
+                let t = if raw_n.is_nan() { 0.0 } else { raw_n.trunc() };
+                let k = if t >= 0.0 {
+                    if t >= len as f64 {
+                        return Err(End::Error);
+                    }
+                    t as usize
+                } else {
+                    if -t > len as f64 {
+                        return Err(End::Error);
+                    }
+                    len - (-t as usize)
+                };
+                *fuel -= (len as i64).max(1);
+                let out = self.region.new_array(&mut self.meter, len)?;
+                for i in 0..len {
+                    let v = if i == k {
+                        args[1]
+                    } else {
+                        self.region.item(recv, i)
+                    };
+                    self.region.set_item(out, i, v);
+                }
+                Ok(out)
+            }
+            Builtin::MathSqrt | Builtin::MathSign => {
+                let Some(x) = recv.as_number() else {
+                    return Err(self.unsupported(program, 10));
+                };
+                let out = if builtin == Builtin::MathSqrt {
+                    if x == 0.0 {
+                        x
+                    } else if x < 0.0 {
+                        f64::NAN
+                    } else {
+                        x.sqrt()
+                    }
+                } else if x.is_nan() || x == 0.0 {
+                    x
+                } else if x > 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                Ok(Value::number(out))
             }
             _ => unreachable!(),
         }

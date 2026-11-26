@@ -794,7 +794,12 @@ pub(super) fn step_builtin(
             | Builtin::ArrShift
             | Builtin::ArrUnshift
             | Builtin::ArrToSorted
-            | Builtin::ArrSort => step_s15_builtin(ctx, st, f_idx, builtin, recv, &args, q),
+            | Builtin::ArrSort
+            | Builtin::ObjOmit
+            | Builtin::MapClear
+            | Builtin::ArrWith
+            | Builtin::MathSqrt
+            | Builtin::MathSign => step_s15_builtin(ctx, st, f_idx, builtin, recv, &args, q),
             Builtin::MapEntries => match recv {
                 SymVal::Arr(aid) => {
                     st.frames[f_idx].stack.push(SymVal::Arr(aid));
