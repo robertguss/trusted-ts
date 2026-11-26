@@ -180,3 +180,5 @@ jobs:
       - run: cargo test --test slice15_box_v16
       - run: cargo test --test slice16_engine_v15
       - run: cargo test --test slice16_box_v17
+      - run: cargo test --test slice17_engine_v16
+      - run: cargo test --test slice17_box_v18

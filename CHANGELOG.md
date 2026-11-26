@@ -4,6 +4,22 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.17.0] - 2026-11-26
+
+**Slice 17 — Architecture Slimming, Engine Contract v16 & Box Contract v18 (Pre-1.0)**
+
+### Added
+
+- **Engine Contract v16 `try`/`catch`/`finally` across `await`, `Array.prototype.fill`, `Object.assign`, and `Math.pow` / `Math.imul` (`41` VM opcodes preserved)**: Lifted the `await`-in-`try`/`catch`/`finally` restriction inside `export async function handle(state, msg, caps)` so CPS continuation frames preserve active exception handlers, `catch` bindings, return-value slots, and `finally` completion state across capability suspensions while keeping `memory`, `stack`, `unsupported`, and fuel preemption strictly non-catchable; added ECMA-262 `a.fill(value, start?, end?)` (`Builtin::ArrFill`), 2-argument prototype-free `Object.assign(target, source)`, `Math.pow(a, b)`, and 32-bit signed `Math.imul(a, b)` (`Builtin::MathImul`) with byte-for-byte Node 24 parity, Lean 4 `StackSafety.lean` coverage (`0 sorryAx`), crossing `__label` taint propagation across `a.fill`, `Object.assign`, and async `throw` → `catch`, Z3 symbolic verification (`ElemOrigin::Filled`, `builtins_sym_s15.rs`), and proof cache format bump to `tts-prove-cache-v6` (`#60`).
+- **Bounded idempotent outbound HTTP retries (`http[].retry`, Box Contract v18 §5, §6.5, §7.3)**: Added optional per-origin `http[].retry` (`{"maxAttempts":2..=5,"initialBackoffMs"?:10..=5000,"maxBackoffMs"?:10..=30000,"retryStatuses"?:[408|429|500|502|503|504,...]}`) retrying strictly idempotent HTTP methods (`GET`, `HEAD`, `PUT`, `DELETE` — never `POST` or `PATCH`) on transient `network_error` or configured status codes with exponential backoff bounded within the call's effective deadline (`http[].timeoutMs` or `limits.deadline`), compatible with `http[].keepAlive` pooling, and incrementing `tts_box_http_outbound_retries_total` (`#61`).
+- **Online non-blocking SQLite WAL auto-compaction (`limits.compactEvery`, Box Contract v18 §5, §6.9, §7.3, §8.2)**: Added optional `limits.compactEvery` (`10..=1_000_000`) under `--db=<file>`, periodically ensuring fresh snapshots on eligible idle JSON-snapshottable actors, pruning superseded `wal_turns` outside open pending workflows and older `wal_snapshots` (while retaining all turns for `Map`-state actors), running non-blocking `PRAGMA wal_checkpoint(PASSIVE)`, incrementing `tts_box_wal_compactions_total`, emitting `"event":"wal_compact"` in `--log-format=json` stderr logs, and preserving exact `tts-box wal verify` and `tts-box replay` equivalence (`#61`).
+- **TLS-only host-edge HSTS (`listen[].hsts`) & 18-metric `/metrics` (Box Contract v18 §5, §6.7, §7.3)**: Added optional `listen[].hsts` (`false` default, `true` for `max-age=31536000`, or `{"maxAgeSeconds":0..=63072000,"includeSubDomains"?:bool}`; allowed on `"http"`, `"mcp"`, and `"admin"` listeners only when `listen[].tls` is configured) emitting `Strict-Transport-Security` on every HTTPS response including CORS and host-edge errors, and expanded `GET /metrics` to `18` typed Prometheus metrics (`tts_box_http_outbound_retries_total` and `tts_box_wal_compactions_total`, `#61`).
+- **Reproducible `v0.17.0` benchmarks, verbatim contract sync & CI gates**: Synced `contract/contract.md` (v16) and `contract/boxes.md` (v18) verbatim with `trusted-ts-checks` (`28/28` Slice 17 black-box conformance), added `docs/benchmarks-v0.17.0.md` measuring outbound `http[].retry` recovery latency, online `limits.compactEvery` WAL auto-compaction & `PRAGMA wal_checkpoint(PASSIVE)` tail latency, and Engine Contract v16 async `try`/`catch`/`finally` & pure stdlib hot loops vs Node 24, and wired `slice17_engine_v16` and `slice17_box_v18` into CI.
+
+### Changed
+
+- **Core workspace slimming (`48,507 → 48,202 / 50,500` core token-lines)**: Behavior-preserving deduplication across `crates/tts-engine` and `crates/tts-prove` (`-1,033` core token-lines in `#60`, `-305` net across `v0.17.0` after `+728` for Box Contract v18 in `#61`) with zero `.config/architecture.toml` changes, zero new Cargo dependencies, and all Verus (`141`), Lean 4 (`0 sorryAx`), Kani (`14/14`), and `@tsmodel` (`6/6`) proofs intact.
+
 ## [0.16.0] - 2026-11-26
 
 **Slice 16 — Engine Contract v15 & Box Contract v17 (Pre-1.0)**
