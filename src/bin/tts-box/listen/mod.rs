@@ -26,7 +26,7 @@ use mcp_http::McpEndpoint;
 use rate_limit::RateLimiter;
 use tls::TlsSpec;
 
-pub(crate) use http_resp::is_body_bad_message;
+pub(crate) use http_resp::{HstsSpec, is_body_bad_message};
 pub(crate) use mcp_http::{mcp_error_json, mcp_tool_result_json};
 
 static STOP_SIGNALS: AtomicUsize = AtomicUsize::new(0);
@@ -123,6 +123,7 @@ struct BoundListener {
     kind: ListenerKind,
     auth: Option<InboundAuth>,
     cors: Option<CorsSpec>,
+    hsts: Option<String>,
     rate_limiter: Option<RateLimiter>,
     max_body_bytes: Option<usize>,
     tls_spec: Option<TlsSpec>,
@@ -227,11 +228,13 @@ impl ListenHub {
                 None => (None, None),
             };
             let rate_limiter = spec.rate_limit.map(|rl| RateLimiter::new(rl, now));
+            let hsts = spec.hsts.map(HstsSpec::header_value);
             listeners.push(BoundListener {
                 name: spec.name.clone(),
                 kind,
                 auth: spec.auth.clone(),
                 cors: spec.cors.clone(),
+                hsts,
                 rate_limiter,
                 max_body_bytes: spec.max_body_bytes,
                 tls_spec,

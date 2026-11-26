@@ -477,6 +477,87 @@ fn validate_keep_alive_spec(val: &JsonVal, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_retry_spec(val: &JsonVal, name: &str) -> Result<(), String> {
+    check_obj_keys(
+        val,
+        &[
+            "maxAttempts",
+            "initialBackoffMs",
+            "maxBackoffMs",
+            "retryStatuses",
+        ],
+        &format!("http {name}: retry"),
+    )?;
+    if !val
+        .get("maxAttempts")
+        .and_then(JsonVal::as_u64)
+        .is_some_and(|n| (2..=5).contains(&n))
+    {
+        return Err(format!("http {name}: invalid retry.maxAttempts"));
+    }
+    let init_ms = match val.get("initialBackoffMs") {
+        None => 50,
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| (10..=5000).contains(&n))
+            .ok_or_else(|| format!("http {name}: invalid retry.initialBackoffMs"))?,
+    };
+    let max_ms = match val.get("maxBackoffMs") {
+        None => 2000,
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| (10..=30_000).contains(&n))
+            .ok_or_else(|| format!("http {name}: invalid retry.maxBackoffMs"))?,
+    };
+    if init_ms > max_ms {
+        return Err(format!(
+            "http {name}: retry.initialBackoffMs exceeds maxBackoffMs"
+        ));
+    }
+    if let Some(st_val) = val.get("retryStatuses") {
+        let arr = st_val
+            .as_arr()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| format!("http {name}: retryStatuses must be a non-empty array"))?;
+        let mut seen = HashSet::new();
+        for item in arr {
+            let code = item
+                .as_u64()
+                .filter(|&c| matches!(c, 408 | 429 | 500 | 502 | 503 | 504))
+                .ok_or_else(|| format!("http {name}: invalid status in retryStatuses"))?;
+            if !seen.insert(code) {
+                return Err(format!("http {name}: duplicate status in retryStatuses"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<(), String> {
+    if !has_tls {
+        return Err(format!("listen {listener}: hsts requires tls"));
+    }
+    if matches!(val, JsonVal::Bool(_)) {
+        return Ok(());
+    }
+    check_obj_keys(
+        val,
+        &["maxAgeSeconds", "includeSubDomains"],
+        &format!("listen {listener}: hsts"),
+    )?;
+    if !val
+        .get("maxAgeSeconds")
+        .and_then(JsonVal::as_u64)
+        .is_some_and(|n| n <= 63_072_000)
+        || val
+            .get("includeSubDomains")
+            .is_some_and(|v| v.as_bool().is_none())
+    {
+        return Err(format!("listen {listener}: invalid hsts"));
+    }
+    Ok(())
+}
+
 fn validate_auth_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
     let allowed: &[&str] = match val.get("type").and_then(JsonVal::as_str) {
         Some("bearer") => &["type", "env", "prevEnv", "header", "prefix", "stripHeader"],
@@ -614,6 +695,28 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             .set(flag)
             .ok_or_else(|| format!("flags: {flag} is not a flag of tts run"))?;
     }
+    if let Some(limits_val) = root.get("limits") {
+        check_obj_keys(
+            limits_val,
+            &[
+                "deadline",
+                "waiting",
+                "snapshotEvery",
+                "compactEvery",
+                "memory",
+                "tasks",
+                "cpuWeight",
+                "addressSpace",
+                "descriptors",
+            ],
+            "limits",
+        )?;
+        if let Some(ce) = limits_val.get("compactEvery")
+            && !ce.as_u64().is_some_and(|n| (10..=1_000_000).contains(&n))
+        {
+            return Err("limits.compactEvery must be from 10 to 1000000".to_string());
+        }
+    }
 
     let mut boxes = BTreeMap::new();
     let boxes_arr: &[JsonVal] = match root.get("boxes") {
@@ -666,6 +769,9 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             };
             if let Some(ka_val) = h.get("keepAlive") {
                 validate_keep_alive_spec(ka_val, &name)?;
+            }
+            if let Some(retry_val) = h.get("retry") {
+                validate_retry_spec(retry_val, &name)?;
             }
             let tls = match h.get("tls") {
                 None => None,
@@ -811,6 +917,9 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                     })
                 }
             };
+            if let Some(hsts_val) = l.get("hsts") {
+                validate_hsts_spec(hsts_val, tls.is_some(), &name)?;
+            }
             listen.push(ListenGrantSpec {
                 name,
                 bind,
@@ -834,10 +943,13 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_exact_origin_spec, parse_json, validate_cors_spec};
+    use super::{
+        is_exact_origin_spec, parse_json, validate_cors_spec, validate_hsts_spec,
+        validate_retry_spec,
+    };
 
     #[test]
-    fn validates_exact_origins_and_cors_spec() {
+    fn validates_exact_origins_cors_retry_and_hsts_specs() {
         assert!(is_exact_origin_spec("https://app.example.com"));
         assert!(is_exact_origin_spec("http://localhost:3000"));
         assert!(is_exact_origin_spec("http://[::1]:8080"));
@@ -869,6 +981,47 @@ mod tests {
         ] {
             let v = parse_json(bad_cors).unwrap();
             assert!(validate_cors_spec(&v, "api").is_err(), "{bad_cors}");
+        }
+
+        let ok_retry = parse_json(
+            r#"{"maxAttempts":4,"initialBackoffMs":20,"maxBackoffMs":500,"retryStatuses":[408,429,500,502,503,504]}"#,
+        )
+        .unwrap();
+        assert!(validate_retry_spec(&ok_retry, "up").is_ok());
+        for bad_retry in [
+            r#"true"#,
+            r#"{}"#,
+            r#"{"maxAttempts":1}"#,
+            r#"{"maxAttempts":6}"#,
+            r#"{"maxAttempts":3,"initialBackoffMs":9}"#,
+            r#"{"maxAttempts":3,"maxBackoffMs":20}"#,
+            r#"{"maxAttempts":3,"retryStatuses":[]}"#,
+            r#"{"maxAttempts":3,"retryStatuses":[503,503]}"#,
+            r#"{"maxAttempts":3,"retryStatuses":[200]}"#,
+            r#"{"maxAttempts":3,"extra":1}"#,
+        ] {
+            let v = parse_json(bad_retry).unwrap();
+            assert!(validate_retry_spec(&v, "up").is_err(), "{bad_retry}");
+        }
+
+        assert!(validate_hsts_spec(&parse_json("true").unwrap(), true, "api").is_ok());
+        assert!(validate_hsts_spec(&parse_json("false").unwrap(), false, "api").is_err());
+        assert!(
+            validate_hsts_spec(
+                &parse_json(r#"{"maxAgeSeconds":0,"includeSubDomains":true}"#).unwrap(),
+                true,
+                "api"
+            )
+            .is_ok()
+        );
+        for bad_hsts in [
+            r#"{}"#,
+            r#"{"maxAgeSeconds":63072001}"#,
+            r#"{"maxAgeSeconds":10,"includeSubDomains":1}"#,
+            r#"{"maxAgeSeconds":10,"preload":true}"#,
+        ] {
+            let v = parse_json(bad_hsts).unwrap();
+            assert!(validate_hsts_spec(&v, true, "api").is_err(), "{bad_hsts}");
         }
     }
 }

@@ -10,6 +10,31 @@ use rustls::pki_types::ServerName;
 use super::http_pool::{HttpPool, KeepAliveSpec, PooledStream};
 use super::listen::tls::LoadedOutboundTls;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetrySpec {
+    pub(crate) max_attempts: u8,
+    pub(crate) initial_backoff_ms: u64,
+    pub(crate) max_backoff_ms: u64,
+    pub(crate) statuses: [u16; 6],
+    pub(crate) statuses_len: u8,
+}
+
+impl RetrySpec {
+    pub(crate) fn contains_status(&self, status: u16) -> bool {
+        self.statuses[..usize::from(self.statuses_len)].contains(&status)
+    }
+
+    pub(crate) fn backoff_for_attempt(&self, attempt: u8) -> Duration {
+        let shift = u32::from(attempt.saturating_sub(1));
+        let mult = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+        let ms = self
+            .initial_backoff_ms
+            .saturating_mul(mult)
+            .min(self.max_backoff_ms);
+        Duration::from_millis(ms)
+    }
+}
+
 pub struct HttpOrigin {
     pub name: String,
     pub https: bool,
@@ -19,6 +44,7 @@ pub struct HttpOrigin {
     pub allow_private: bool,
     pub timeout: Option<Duration>,
     pub(crate) keep_alive: Option<KeepAliveSpec>,
+    pub(crate) retry: Option<RetrySpec>,
     pub(crate) tls: Option<LoadedOutboundTls>,
     pub secret_headers: Vec<(String, String)>,
     pub secret_envs: Vec<String>,
@@ -34,6 +60,7 @@ pub struct HttpSpec {
     pub host_header: String,
     pub allow_private: bool,
     pub(crate) keep_alive: Option<KeepAliveSpec>,
+    pub(crate) retry: Option<RetrySpec>,
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
@@ -57,7 +84,8 @@ pub enum HttpResult {
 
 pub(crate) struct HttpOutcome {
     pub(crate) result: HttpResult,
-    pub(crate) reused: bool,
+    pub(crate) pool_reuses: u64,
+    pub(crate) retries: u64,
 }
 
 const RESERVED_HEADERS: [&str; 4] = ["host", "content-length", "transfer-encoding", "connection"];
@@ -652,41 +680,35 @@ fn connect_fresh(
     }
 }
 
-pub(crate) fn execute(
-    spec: HttpSpec,
+fn execute_attempt(
+    spec: &HttpSpec,
+    wire: &[u8],
     tls: Option<&Arc<rustls::ClientConfig>>,
     pool: &HttpPool,
-) -> HttpOutcome {
+) -> (HttpResult, bool) {
     if Instant::now() >= spec.deadline {
-        return HttpOutcome {
-            result: HttpResult::Err("timeout"),
-            reused: false,
-        };
+        return (HttpResult::Err("timeout"), false);
     }
-    let wire = build_request_wire(&spec);
     if let Some(ka) = spec.keep_alive
         && let (start_gen, Some(mut pooled)) = pool.take(spec.origin_idx, ka, Instant::now())
     {
         let Some(io_wait) = remaining(spec.deadline) else {
-            return HttpOutcome {
-                result: HttpResult::Err("timeout"),
-                reused: false,
-            };
+            return (HttpResult::Err("timeout"), false);
         };
         pooled.set_timeouts(io_wait);
-        match exchange(&mut pooled, &spec, &wire) {
+        match exchange(&mut pooled, spec, wire) {
             Ok(ok) => {
                 if ok.can_pool {
                     pool.put(spec.origin_idx, start_gen, ka, pooled, Instant::now());
                 }
-                return HttpOutcome {
-                    result: HttpResult::Ok {
+                return (
+                    HttpResult::Ok {
                         status: ok.status,
                         headers: ok.headers,
                         body: ok.body,
                     },
-                    reused: true,
-                };
+                    true,
+                );
             }
             Err(ExchangeErr::PreStatus(_))
                 if is_idempotent_method(&spec.method) && Instant::now() < spec.deadline =>
@@ -694,10 +716,7 @@ pub(crate) fn execute(
                 drop(pooled);
             }
             Err(ExchangeErr::PreStatus(code) | ExchangeErr::AfterStart(code)) => {
-                return HttpOutcome {
-                    result: HttpResult::Err(code),
-                    reused: false,
-                };
+                return (HttpResult::Err(code), false);
             }
         }
     }
@@ -707,35 +726,97 @@ pub(crate) fn execute(
     } else {
         0
     };
-    let mut fresh = match connect_fresh(&spec, tls) {
+    let mut fresh = match connect_fresh(spec, tls) {
         Ok(s) => s,
-        Err(code) => {
-            return HttpOutcome {
-                result: HttpResult::Err(code),
-                reused: false,
-            };
-        }
+        Err(code) => return (HttpResult::Err(code), false),
     };
-    match exchange(&mut fresh, &spec, &wire) {
+    match exchange(&mut fresh, spec, wire) {
         Ok(ok) => {
             if let Some(ka) = spec.keep_alive
                 && ok.can_pool
             {
                 pool.put(spec.origin_idx, start_gen, ka, fresh, Instant::now());
             }
-            HttpOutcome {
-                result: HttpResult::Ok {
+            (
+                HttpResult::Ok {
                     status: ok.status,
                     headers: ok.headers,
                     body: ok.body,
                 },
-                reused: false,
-            }
+                false,
+            )
         }
-        Err(ExchangeErr::PreStatus(code) | ExchangeErr::AfterStart(code)) => HttpOutcome {
-            result: HttpResult::Err(code),
-            reused: false,
-        },
+        Err(ExchangeErr::PreStatus(code) | ExchangeErr::AfterStart(code)) => {
+            (HttpResult::Err(code), false)
+        }
+    }
+}
+
+pub(crate) fn execute(
+    spec: HttpSpec,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    pool: &HttpPool,
+) -> HttpOutcome {
+    if Instant::now() >= spec.deadline {
+        return HttpOutcome {
+            result: HttpResult::Err("timeout"),
+            pool_reuses: 0,
+            retries: 0,
+        };
+    }
+    let wire = build_request_wire(&spec);
+    let retry_cfg = spec.retry.filter(|_| is_idempotent_method(&spec.method));
+    let max_attempts = retry_cfg.map_or(1, |r| r.max_attempts);
+    let mut pool_reuses = 0u64;
+    let mut retries = 0u64;
+
+    let mut attempt = 1u8;
+    loop {
+        let (result, reused) = execute_attempt(&spec, &wire, tls, pool);
+        if reused {
+            pool_reuses += 1;
+        }
+        let should_retry = attempt < max_attempts
+            && retry_cfg.is_some_and(|rcfg| match &result {
+                HttpResult::Err("network_error") => true,
+                HttpResult::Ok { status, .. } => rcfg.contains_status(*status),
+                HttpResult::Err(_) => false,
+            });
+        if !should_retry {
+            return HttpOutcome {
+                result,
+                pool_reuses,
+                retries,
+            };
+        }
+        let backoff = retry_cfg
+            .expect("retry_cfg checked above")
+            .backoff_for_attempt(attempt);
+        let Some(rem) = remaining(spec.deadline) else {
+            return HttpOutcome {
+                result: HttpResult::Err("timeout"),
+                pool_reuses,
+                retries,
+            };
+        };
+        if backoff >= rem {
+            std::thread::sleep(rem);
+            return HttpOutcome {
+                result: HttpResult::Err("timeout"),
+                pool_reuses,
+                retries,
+            };
+        }
+        std::thread::sleep(backoff);
+        if Instant::now() >= spec.deadline {
+            return HttpOutcome {
+                result: HttpResult::Err("timeout"),
+                pool_reuses,
+                retries,
+            };
+        }
+        retries += 1;
+        attempt += 1;
     }
 }
 

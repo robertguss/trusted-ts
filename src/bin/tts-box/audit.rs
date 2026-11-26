@@ -339,6 +339,7 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                 host_header,
                 allow_private,
                 keep_alive: None,
+                retry: None,
                 method: "POST".to_string(),
                 path,
                 headers: Vec::new(),

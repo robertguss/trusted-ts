@@ -157,6 +157,10 @@ impl Router {
             .any(|(&id, f)| id != except && f.actor == actor)
     }
 
+    pub(crate) fn actor_has_frames(&self, actor: ActorId) -> bool {
+        self.frames.values().any(|f| f.actor == actor)
+    }
+
     pub fn resolve_peer_target(
         &self,
         manifest: &Manifest,

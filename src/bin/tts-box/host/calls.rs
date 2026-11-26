@@ -76,10 +76,7 @@ impl Host {
         self.fail_frame_detail(frame_id, &detail, peer_code);
     }
 
-    pub(super) fn complete_frame(&mut self, frame_id: FrameId, value_raw: &str) {
-        let Some(frame) = self.router.take_frame(frame_id) else {
-            return;
-        };
+    pub(super) fn finish_frame_reply(&mut self, frame: Frame, value_raw: &str) {
         match frame.origin {
             Origin::Caller(caller) => self.emit_reply(caller, value_raw),
             Origin::Listen { conn_id } => {
@@ -100,6 +97,19 @@ impl Host {
                 let ok_body = format!(r#""ok":{value_raw}"#);
                 self.crossing_answer("peer", parent, &tag, &ok_body, true);
             }
+        }
+    }
+
+    pub(super) fn complete_frame(&mut self, frame_id: FrameId, value_raw: &str) {
+        let Some(frame) = self.router.take_frame(frame_id) else {
+            let _ = self.start_online_compact_if_due();
+            return;
+        };
+        if matches!(frame.origin, Origin::Peer { .. }) || !self.start_online_compact_if_due() {
+            self.finish_frame_reply(frame, value_raw);
+            let _ = self.start_online_compact_if_due();
+        } else {
+            self.deferred_frames.push((frame, value_raw.to_string()));
         }
     }
 
@@ -677,6 +687,7 @@ impl Host {
             host_header: origin.host_header.clone(),
             allow_private: origin.allow_private,
             keep_alive: origin.keep_alive,
+            retry: origin.retry,
             method: method.to_string(),
             path: path.to_string(),
             headers: req_headers,
@@ -712,12 +723,11 @@ impl Host {
     }
 
     pub(super) fn http_answered(&mut self, call_id: u64, outcome: HttpOutcome) {
+        self.http_outbound_pool_reuses_total += outcome.pool_reuses;
+        self.http_outbound_retries_total += outcome.retries;
         let Some(pending) = self.http_open.remove(&call_id) else {
             return;
         };
-        if outcome.reused {
-            self.http_outbound_pool_reuses_total += 1;
-        }
         self.http_counts[pending.origin] -= 1;
         match outcome.result {
             HttpResult::Err(code) => {
