@@ -67,22 +67,8 @@ struct CompiledSuite {
 
 impl CompiledSuite {
     fn build_runtime(&self, fuel: i64) -> Runtime {
-        let mut cfg = Config {
-            cap: self.base_config.cap,
-            total: self.base_config.total,
-            mailbox: self.base_config.mailbox,
-            line: self.base_config.line,
-            poll_lines: self.base_config.poll_lines,
-            poll_bytes: self.base_config.poll_bytes,
-            alloc: self.base_config.alloc,
-            depth: self.base_config.depth,
-            json_depth: self.base_config.json_depth,
-            names: self.base_config.names,
-            fuel,
-        };
-        if cfg.fuel <= 0 {
-            cfg.fuel = 1;
-        }
+        let mut cfg = self.base_config.clone();
+        cfg.fuel = fuel.max(1);
         let kinds = self
             .programs
             .iter()
@@ -93,6 +79,16 @@ impl CompiledSuite {
             .collect();
         Runtime::headless(cfg, kinds, self.names.clone())
     }
+}
+
+fn kind_of_path(file: &Path) -> Result<(String, Vec<u16>), String> {
+    let stem = file
+        .file_name()
+        .ok_or_else(|| format!("{}: invalid file name", file.display()))?
+        .to_string_lossy();
+    let kind_str = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
+    let kind_u16 = kind_str.encode_utf16().collect();
+    Ok((kind_str, kind_u16))
 }
 
 fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, String> {
@@ -120,12 +116,7 @@ fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, Strin
         let mut names = Names::default();
         let mut programs: Vec<(Vec<u16>, Program)> = Vec::new();
         for file in &unique_files {
-            let stem = file
-                .file_name()
-                .ok_or_else(|| format!("{}: invalid file name", file.display()))?
-                .to_string_lossy();
-            let kind_str = stem.strip_suffix(".ts").unwrap_or(&stem);
-            let kind_u16: Vec<u16> = kind_str.encode_utf16().collect();
+            let (kind_str, kind_u16) = kind_of_path(file)?;
             if programs.iter().any(|(k, _)| k == &kind_u16) {
                 return Err(format!(
                     "{}: the kind {kind_str} is defined twice",
@@ -166,12 +157,7 @@ fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, Strin
             return Err("type-checking failed".to_string());
         }
         let mut names = Names::default();
-        let stem = target
-            .file_name()
-            .ok_or_else(|| format!("{}: invalid file name", target.display()))?
-            .to_string_lossy();
-        let kind_str = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
-        let kind_u16: Vec<u16> = kind_str.encode_utf16().collect();
+        let (kind_str, kind_u16) = kind_of_path(target)?;
         let program = compile_file(target, &mut names)?;
         let async_h = program.async_handle;
         Ok(CompiledSuite {

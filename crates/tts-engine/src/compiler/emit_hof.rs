@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use oxc_ast::ast::{Argument, ArrowFunctionExpression, BindingPattern, Expression, Statement};
+use oxc_ast::ast::{Argument, ArrowFunctionExpression, Expression, Statement};
 use oxc_span::{GetSpan, Span};
 use tts_kernel::bytecode::{Builtin, Op};
 
@@ -100,29 +100,16 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         let mut param_names = Vec::with_capacity(arrow.params.items.len());
         for param in &arrow.params.items {
-            let modified = param.accessibility.is_some() || param.readonly || param.r#override;
-            let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-                return refuse(
-                    param.span,
-                    "a parameter must be a plain name (destructuring, defaults and modifiers are not allowed)",
-                );
-            };
-            if param.initializer.is_some() || !param.decorators.is_empty() || modified {
-                return refuse(
-                    param.span,
-                    "a parameter must be a plain name (destructuring, defaults and modifiers are not allowed)",
-                );
-            }
-            let name = id.name.as_str();
+            let (name, span) = allow::plain_param(param)?;
             if self.caps_name == Some(name) {
                 return refuse(
-                    id.span,
+                    span,
                     format!("the caps parameter {name} may not be shadowed"),
                 );
             }
-            allow::local(name, id.span, &self.context.functions)?;
+            allow::local(name, span, &self.context.functions)?;
             if param_names.contains(&name) {
-                return refuse(id.span, format!("the parameter {name} is declared twice"));
+                return refuse(span, format!("the parameter {name} is declared twice"));
             }
             self.check_annotation(&param.type_annotation)?;
             param_names.push(name);
@@ -272,28 +259,16 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.emit_check_array_receiver(arr_slot);
 
-        match kind {
-            HofKind::Map | HofKind::Filter | HofKind::FlatMap => {
-                self.emit(Op::Array(0));
-                self.emit(Op::Store(res_slot));
+        if !kind.is_reduce() {
+            match kind {
+                HofKind::Map | HofKind::Filter | HofKind::FlatMap => self.emit(Op::Array(0)),
+                HofKind::ForEach | HofKind::Find | HofKind::FindLast => self.emit(Op::Undefined),
+                HofKind::FindIndex | HofKind::FindLastIndex => self.emit_number(-1.0),
+                HofKind::Some => self.emit(Op::False),
+                HofKind::Every => self.emit(Op::True),
+                HofKind::Reduce | HofKind::ReduceRight => unreachable!(),
             }
-            HofKind::Reduce | HofKind::ReduceRight => {}
-            HofKind::ForEach | HofKind::Find | HofKind::FindLast => {
-                self.emit(Op::Undefined);
-                self.emit(Op::Store(res_slot));
-            }
-            HofKind::FindIndex | HofKind::FindLastIndex => {
-                self.emit_number(-1.0);
-                self.emit(Op::Store(res_slot));
-            }
-            HofKind::Some => {
-                self.emit(Op::False);
-                self.emit(Op::Store(res_slot));
-            }
-            HofKind::Every => {
-                self.emit(Op::True);
-                self.emit(Op::Store(res_slot));
-            }
+            self.emit(Op::Store(res_slot));
         }
 
         let len_slot = self.scratch_slot();

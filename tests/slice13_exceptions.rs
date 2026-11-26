@@ -238,16 +238,16 @@ export function handle(state: number, msg: number): [number, number] {
             "e is not declared",
         ),
         (
-            "interface Caps { timer(ms: number): Promise<{ ok: true } | { error: 'cancelled' }>; }\nexport const start = 0;\nexport async function handle(s: number, m: number, caps: Caps): Promise<[number, number]> { try { const _t = await caps.timer(1); } catch {} return [s, m]; }",
-            "await is not allowed inside try, catch, or finally",
+            "interface Caps { timer(ms: number): Promise<{ ok: true } | { error: 'cancelled' }>; }\nexport const start = 0;\nexport async function handle(s: number, m: number, caps: Caps): Promise<[number, number]> { try { const _t = 1 + (await caps.timer(1)).ok; } catch {} return [s, m]; }",
+            "await is only allowed as a direct statement",
         ),
         (
-            "interface Caps { timer(ms: number): Promise<{ ok: true } | { error: 'cancelled' }>; }\nexport const start = 0;\nexport async function handle(s: number, m: number, caps: Caps): Promise<[number, number]> { try {} catch { const _t = await caps.timer(1); } return [s, m]; }",
-            "await is not allowed inside try, catch, or finally",
+            "interface Caps { timer(ms: number): Promise<{ ok: true } | { error: 'cancelled' }>; }\nexport const start = 0;\nexport async function handle(s: number, m: number, caps: Caps): Promise<[number, number]> { try {} catch { const _t = [await caps.timer(1)]; } return [s, m]; }",
+            "await is only allowed as a direct statement",
         ),
         (
-            "interface Caps { timer(ms: number): Promise<{ ok: true } | { error: 'cancelled' }>; }\nexport const start = 0;\nexport async function handle(s: number, m: number, caps: Caps): Promise<[number, number]> { try {} finally { const _t = await caps.timer(1); } return [s, m]; }",
-            "await is not allowed inside try, catch, or finally",
+            "interface Caps { timer(ms: number): Promise<{ ok: true } | { error: 'cancelled' }>; }\nexport const start = 0;\nexport async function handle(s: number, m: number, caps: Caps): Promise<[number, number]> { try {} finally { throw await caps.timer(1); } return [s, m]; }",
+            "await is only allowed as a direct statement",
         ),
     ];
 

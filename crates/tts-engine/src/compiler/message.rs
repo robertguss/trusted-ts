@@ -38,7 +38,7 @@ pub enum AliasEntry<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum ResolvedNode<'a> {
+pub(super) enum ResolvedNode<'a> {
     Type(&'a TSType<'a>),
     Interface(&'a TSInterfaceDeclaration<'a>),
 }
@@ -348,6 +348,168 @@ fn apart(left: &MemberInfo, right: &MemberInfo) -> bool {
     }
 }
 
+#[derive(Default)]
+struct FlattenWalk<'a> {
+    seen: HashSet<(usize, &'a str)>,
+    path: Vec<(usize, &'a str)>,
+    out: Vec<(usize, ResolvedNode<'a>)>,
+}
+
+pub(super) fn flatten_union_nodes<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    allow_generic_leaf: bool,
+    depth: usize,
+) -> Allowed<Vec<(usize, ResolvedNode<'a>)>> {
+    let mut walk = FlattenWalk::default();
+    flatten_into(mod_id, ty, aliases, allow_generic_leaf, &mut walk, depth)?;
+    Ok(walk.out)
+}
+
+fn flatten_into<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    allow_generic_leaf: bool,
+    walk: &mut FlattenWalk<'a>,
+    depth: usize,
+) -> Allowed<()> {
+    if depth > allow::MAX_NESTING {
+        return allow::too_deep(ty.span().start as usize);
+    }
+    match ty {
+        TSType::TSParenthesizedType(inner) => flatten_into(
+            mod_id,
+            &inner.type_annotation,
+            aliases,
+            allow_generic_leaf,
+            walk,
+            depth + 1,
+        ),
+        TSType::TSUnionType(union) => {
+            for member in &union.types {
+                flatten_into(mod_id, member, aliases, allow_generic_leaf, walk, depth + 1)?;
+            }
+            Ok(())
+        }
+        TSType::TSIntersectionType(inter) => {
+            if inter.types.len() < 2 {
+                return refuse(inter.span, "only __label brand intersections are allowed");
+            }
+            for rhs in &inter.types[1..] {
+                verify_brand_rhs(mod_id, rhs, aliases, &mut walk.path, depth + 1)?;
+            }
+            flatten_into(
+                mod_id,
+                &inter.types[0],
+                aliases,
+                allow_generic_leaf,
+                walk,
+                depth + 1,
+            )
+        }
+        TSType::TSTypeReference(reference) if reference.type_arguments.is_some() => {
+            if allow_generic_leaf {
+                walk.out.push((mod_id, ResolvedNode::Type(ty)));
+                Ok(())
+            } else {
+                refuse(
+                    reference.span,
+                    "Map and generic types are not allowed in a message type",
+                )
+            }
+        }
+        TSType::TSTypeReference(reference) => {
+            let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+                return refuse(reference.span, "this type reference is not allowed");
+            };
+            let name = id.name.as_str();
+            let Some(entry) = aliases[mod_id].get(name) else {
+                return refuse(id.span, format!("the type {name} is not a declared alias"));
+            };
+            let AliasEntry::Defined {
+                module: target_mod,
+                target,
+            } = *entry
+            else {
+                return refuse(id.span, format!("the type {name} is declared twice"));
+            };
+            let key = (target_mod, name);
+            if walk.path.contains(&key) {
+                return refuse(reference.span, format!("the type {name} stands for itself"));
+            }
+            if !walk.seen.insert(key) {
+                return Ok(());
+            }
+            match target {
+                AliasTarget::Type(target_ty) => {
+                    walk.path.push(key);
+                    let result = flatten_into(
+                        target_mod,
+                        target_ty,
+                        aliases,
+                        allow_generic_leaf,
+                        walk,
+                        depth + 1,
+                    );
+                    walk.path.pop();
+                    result
+                }
+                AliasTarget::Interface(body) => {
+                    walk.out.push((target_mod, ResolvedNode::Interface(body)));
+                    Ok(())
+                }
+            }
+        }
+        other => {
+            walk.out.push((mod_id, ResolvedNode::Type(other)));
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn unwrap_alias_node<'a>(
+    mut mod_id: usize,
+    mut ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    unwrap_inter: bool,
+) -> (usize, ResolvedNode<'a>) {
+    let mut seen = HashSet::new();
+    loop {
+        match ty {
+            TSType::TSParenthesizedType(inner) => ty = &inner.type_annotation,
+            TSType::TSIntersectionType(inter) if unwrap_inter && !inter.types.is_empty() => {
+                ty = &inter.types[0];
+            }
+            TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
+                if let TSTypeName::IdentifierReference(id) = &reference.type_name {
+                    let name = id.name.as_str();
+                    if seen.insert((mod_id, name))
+                        && let Some(AliasEntry::Defined {
+                            module: next_mod,
+                            target,
+                        }) = aliases[mod_id].get(name)
+                    {
+                        match *target {
+                            AliasTarget::Type(next_ty) => {
+                                mod_id = *next_mod;
+                                ty = next_ty;
+                                continue;
+                            }
+                            AliasTarget::Interface(body) => {
+                                return (*next_mod, ResolvedNode::Interface(body));
+                            }
+                        }
+                    }
+                }
+                return (mod_id, ResolvedNode::Type(ty));
+            }
+            _ => return (mod_id, ResolvedNode::Type(ty)),
+        }
+    }
+}
+
 impl<'a> Builder<'a, '_, '_> {
     fn reserve(&mut self) -> u32 {
         let id = self.types.len() as u32;
@@ -355,120 +517,8 @@ impl<'a> Builder<'a, '_, '_> {
         id
     }
 
-    fn unwrap_key(&self, mut mod_id: usize, mut ty: &'a TSType<'a>) -> (usize, ResolvedNode<'a>) {
-        let mut seen = HashSet::new();
-        loop {
-            match ty {
-                TSType::TSParenthesizedType(inner) => ty = &inner.type_annotation,
-                TSType::TSIntersectionType(inter) if !inter.types.is_empty() => {
-                    ty = &inter.types[0];
-                }
-                TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
-                    if let TSTypeName::IdentifierReference(id) = &reference.type_name {
-                        let name = id.name.as_str();
-                        if seen.insert((mod_id, name))
-                            && let Some(AliasEntry::Defined {
-                                module: next_mod,
-                                target,
-                            }) = self.aliases[mod_id].get(name)
-                        {
-                            match *target {
-                                AliasTarget::Type(next_ty) => {
-                                    mod_id = *next_mod;
-                                    ty = next_ty;
-                                    continue;
-                                }
-                                AliasTarget::Interface(body) => {
-                                    return (*next_mod, ResolvedNode::Interface(body));
-                                }
-                            }
-                        }
-                    }
-                    return (mod_id, ResolvedNode::Type(ty));
-                }
-                _ => return (mod_id, ResolvedNode::Type(ty)),
-            }
-        }
-    }
-
-    fn flatten(
-        &self,
-        mod_id: usize,
-        ty: &'a TSType<'a>,
-        seen: &mut HashSet<(usize, &'a str)>,
-        path: &mut Vec<(usize, &'a str)>,
-        out: &mut Vec<(usize, ResolvedNode<'a>)>,
-        depth: usize,
-    ) -> Allowed<()> {
-        if depth > allow::MAX_NESTING {
-            return allow::too_deep(ty.span().start as usize);
-        }
-        match ty {
-            TSType::TSParenthesizedType(inner) => {
-                self.flatten(mod_id, &inner.type_annotation, seen, path, out, depth + 1)
-            }
-            TSType::TSUnionType(union) => {
-                for member in &union.types {
-                    self.flatten(mod_id, member, seen, path, out, depth + 1)?;
-                }
-                Ok(())
-            }
-            TSType::TSIntersectionType(inter) => {
-                if inter.types.len() < 2 {
-                    return refuse(inter.span, "only __label brand intersections are allowed");
-                }
-                for rhs in &inter.types[1..] {
-                    verify_brand_rhs(mod_id, rhs, self.aliases, path, depth + 1)?;
-                }
-                self.flatten(mod_id, &inter.types[0], seen, path, out, depth + 1)
-            }
-            TSType::TSTypeReference(reference) => {
-                if reference.type_arguments.is_some() {
-                    return refuse(
-                        reference.span,
-                        "Map and generic types are not allowed in a message type",
-                    );
-                }
-                let TSTypeName::IdentifierReference(id) = &reference.type_name else {
-                    return refuse(reference.span, "this type reference is not allowed");
-                };
-                let name = id.name.as_str();
-                let Some(entry) = self.aliases[mod_id].get(name) else {
-                    return refuse(id.span, format!("the type {name} is not a declared alias"));
-                };
-                let AliasEntry::Defined {
-                    module: target_mod,
-                    target,
-                } = *entry
-                else {
-                    return refuse(id.span, format!("the type {name} is declared twice"));
-                };
-                let key = (target_mod, name);
-                if path.contains(&key) {
-                    return refuse(reference.span, format!("the type {name} stands for itself"));
-                }
-                if !seen.insert(key) {
-                    return Ok(());
-                }
-                match target {
-                    AliasTarget::Type(target_ty) => {
-                        path.push(key);
-                        let result =
-                            self.flatten(target_mod, target_ty, seen, path, out, depth + 1);
-                        path.pop();
-                        result
-                    }
-                    AliasTarget::Interface(body) => {
-                        out.push((target_mod, ResolvedNode::Interface(body)));
-                        Ok(())
-                    }
-                }
-            }
-            other => {
-                out.push((mod_id, ResolvedNode::Type(other)));
-                Ok(())
-            }
-        }
+    fn unwrap_key(&self, mod_id: usize, ty: &'a TSType<'a>) -> (usize, ResolvedNode<'a>) {
+        unwrap_alias_node(mod_id, ty, self.aliases, true)
     }
 
     fn literals_of(
@@ -477,15 +527,7 @@ impl<'a> Builder<'a, '_, '_> {
         ty: &'a TSType<'a>,
         depth: usize,
     ) -> Allowed<Option<Vec<Literal>>> {
-        let mut flat = Vec::new();
-        self.flatten(
-            mod_id,
-            ty,
-            &mut HashSet::new(),
-            &mut Vec::new(),
-            &mut flat,
-            depth + 1,
-        )?;
+        let flat = flatten_union_nodes(mod_id, ty, self.aliases, false, depth + 1)?;
         let mut values = Vec::new();
         for (_, member) in flat {
             match member {
@@ -686,15 +728,7 @@ impl<'a> Builder<'a, '_, '_> {
         if let Some(&id) = self.ready.get(&key) {
             return Ok(id);
         }
-        let mut list = Vec::new();
-        self.flatten(
-            mod_id,
-            ty,
-            &mut HashSet::new(),
-            &mut Vec::new(),
-            &mut list,
-            depth,
-        )?;
+        let list = flatten_union_nodes(mod_id, ty, self.aliases, false, depth)?;
         if let [(only_mod, only)] = list.as_slice() {
             let only_key = (*only_mod, only.ptr_key());
             if let Some(&id) = self.ready.get(&only_key) {
@@ -748,15 +782,7 @@ impl<'a> Builder<'a, '_, '_> {
         entry_ty: &'a TSType<'a>,
         envelopes: &[SynthEnvelope<'a>],
     ) -> Allowed<u32> {
-        let mut entry_list = Vec::new();
-        self.flatten(
-            entry_mod,
-            entry_ty,
-            &mut HashSet::new(),
-            &mut Vec::new(),
-            &mut entry_list,
-            0,
-        )?;
+        let entry_list = flatten_union_nodes(entry_mod, entry_ty, self.aliases, false, 0)?;
         let total = entry_list.len() + envelopes.len();
         let mut infos: Vec<MemberInfo<'a>> = Vec::with_capacity(total);
         let mut labels: Vec<String> = Vec::with_capacity(total);
@@ -926,36 +952,14 @@ pub fn verify_brand_rhs<'a>(
 }
 
 pub fn is_boolean_annotation<'a>(
-    mut mod_id: usize,
-    mut ty: &'a TSType<'a>,
+    mod_id: usize,
+    ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
 ) -> bool {
-    let mut seen = HashSet::new();
-    loop {
-        match ty {
-            TSType::TSParenthesizedType(paren) => ty = &paren.type_annotation,
-            TSType::TSBooleanKeyword(_) => return true,
-            TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
-                let TSTypeName::IdentifierReference(id) = &reference.type_name else {
-                    return false;
-                };
-                let name = id.name.as_str();
-                if !seen.insert((mod_id, name)) {
-                    return false;
-                }
-                let Some(AliasEntry::Defined {
-                    module: next_mod,
-                    target: AliasTarget::Type(target_ty),
-                }) = aliases[mod_id].get(name)
-                else {
-                    return false;
-                };
-                mod_id = *next_mod;
-                ty = target_ty;
-            }
-            _ => return false,
-        }
-    }
+    matches!(
+        unwrap_alias_node(mod_id, ty, aliases, false).1,
+        ResolvedNode::Type(TSType::TSBooleanKeyword(_))
+    )
 }
 
 pub fn check_type_brands<'a>(
@@ -988,40 +992,12 @@ pub fn check_type_brands<'a>(
                 for param in &args.params {
                     check_type_brands(mod_id, param, aliases, false, depth + 1)?;
                 }
-            } else if let TSTypeName::IdentifierReference(id) = &reference.type_name
-                && !allow_bare_brand
+            } else if !allow_bare_brand
+                && let ResolvedNode::Type(TSType::TSTypeLiteral(lit)) =
+                    unwrap_alias_node(mod_id, ty, aliases, false).1
+                && allow::label_brand(lit)?.is_some()
             {
-                let mut cur_mod = mod_id;
-                let mut cur_name = id.name.as_str();
-                let mut seen = HashSet::new();
-                while seen.insert((cur_mod, cur_name))
-                    && let Some(AliasEntry::Defined {
-                        module: next_mod,
-                        target: AliasTarget::Type(target),
-                    }) = aliases[cur_mod].get(cur_name)
-                {
-                    let mut inner = *target;
-                    while let TSType::TSParenthesizedType(p) = inner {
-                        inner = &p.type_annotation;
-                    }
-                    if let TSType::TSTypeLiteral(lit) = inner
-                        && allow::label_brand(lit)?.is_some()
-                    {
-                        return refuse(
-                            reference.span,
-                            "a __label brand must intersect a base type",
-                        );
-                    }
-                    if let TSType::TSTypeReference(next_ref) = inner
-                        && next_ref.type_arguments.is_none()
-                        && let TSTypeName::IdentifierReference(next_id) = &next_ref.type_name
-                    {
-                        cur_mod = *next_mod;
-                        cur_name = next_id.name.as_str();
-                        continue;
-                    }
-                    break;
-                }
+                return refuse(reference.span, "a __label brand must intersect a base type");
             }
             Ok(())
         }

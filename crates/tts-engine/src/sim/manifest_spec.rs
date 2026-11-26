@@ -587,6 +587,13 @@ fn parse_actor_entry(
     })
 }
 
+fn req_str(val: &JsonVal, key: &str, err: &str) -> Result<String, String> {
+    val.get(key)
+        .and_then(JsonVal::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| err.to_string())
+}
+
 pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     let raw_bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let content = std::str::from_utf8(&raw_bytes)
@@ -616,11 +623,7 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             .ok_or_else(|| format!("{}: boxes must be an array", path.display()))?,
     };
     for b in boxes_arr {
-        let name = b
-            .get("name")
-            .and_then(JsonVal::as_str)
-            .ok_or("a box is missing name")?
-            .to_string();
+        let name = req_str(b, "name", "a box is missing name")?;
         let lockfile = b
             .get("lockfile")
             .and_then(JsonVal::as_str)
@@ -646,16 +649,8 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     if let Some(http_arr) = root.get("http").map(JsonVal::as_arr) {
         let http_arr = http_arr.ok_or("http must be an array")?;
         for h in http_arr {
-            let name = h
-                .get("name")
-                .and_then(JsonVal::as_str)
-                .ok_or("an http entry is missing name")?
-                .to_string();
-            let origin = h
-                .get("origin")
-                .and_then(JsonVal::as_str)
-                .ok_or("an http entry is missing origin")?
-                .to_string();
+            let name = req_str(h, "name", "an http entry is missing name")?;
+            let origin = req_str(h, "origin", "an http entry is missing origin")?;
             let timeout_ms = match h.get("timeoutMs") {
                 None => None,
                 Some(t_val) => Some(
@@ -713,18 +708,10 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
 
     let mut actors = Vec::new();
     let procs_entries: Vec<(String, &JsonVal)> = match root.get("processes") {
-        Some(JsonVal::Arr(procs_arr)) => {
-            let mut out = Vec::with_capacity(procs_arr.len());
-            for p in procs_arr {
-                let name = p
-                    .get("name")
-                    .and_then(JsonVal::as_str)
-                    .ok_or("a process is missing name")?
-                    .to_string();
-                out.push((name, p));
-            }
-            out
-        }
+        Some(JsonVal::Arr(procs_arr)) => procs_arr
+            .iter()
+            .map(|p| Ok((req_str(p, "name", "a process is missing name")?, p)))
+            .collect::<Result<_, String>>()?,
         Some(JsonVal::Obj(procs_map)) => procs_map.iter().map(|(k, v)| (k.clone(), v)).collect(),
         _ => return Err(format!("{}: missing processes array", path.display())),
     };
@@ -741,11 +728,7 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
 
     if let Some(pools_val) = root.get("pools") {
         for p in pools_val.as_arr().ok_or("pools must be an array")? {
-            let name = p
-                .get("name")
-                .and_then(JsonVal::as_str)
-                .ok_or("a pool is missing name")?
-                .to_string();
+            let name = req_str(p, "name", "a pool is missing name")?;
             actors.push(parse_actor_entry(name, p, true, base, &boxes, &http)?);
         }
     }
@@ -753,23 +736,13 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     let mut listen = Vec::new();
     if let Some(listen_val) = root.get("listen") {
         for l in listen_val.as_arr().ok_or("listen must be an array")? {
-            let name = l
-                .get("name")
-                .and_then(JsonVal::as_str)
-                .ok_or("listen missing name")?
-                .to_string();
-            let bind = l
-                .get("bind")
-                .and_then(JsonVal::as_str)
-                .ok_or("listen missing bind")?
-                .to_string();
+            let name = req_str(l, "name", "listen missing name")?;
+            let bind = req_str(l, "bind", "listen missing bind")?;
             let mode = l.get("mode").and_then(JsonVal::as_str).unwrap_or("http");
             let to = match mode {
-                "http" if l.get("path").is_none() && l.get("allowedOrigins").is_none() => l
-                    .get("to")
-                    .and_then(JsonVal::as_str)
-                    .ok_or("listen missing to")?
-                    .to_string(),
+                "http" if l.get("path").is_none() && l.get("allowedOrigins").is_none() => {
+                    req_str(l, "to", "listen missing to")?
+                }
                 "mcp"
                     if l.get("to").is_none()
                         && l.get("parse").is_none()

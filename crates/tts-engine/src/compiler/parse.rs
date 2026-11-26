@@ -50,7 +50,7 @@ pub(super) fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Progra
         .map_err(|msg| single_err.unwrap_or(Refused { at: 0, what: msg }))
 }
 
-fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, bool)> {
+pub(super) fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, bool)> {
     match statement {
         Statement::FunctionDeclaration(function) => Some((function, false)),
         Statement::ExportDeclaration(export) => match &export.declaration {
@@ -93,7 +93,9 @@ fn top_interface<'a>(
     }
 }
 
-fn top_var_decl<'a>(statement: &'a Statement<'a>) -> Option<(&'a VariableDeclaration<'a>, bool)> {
+pub(super) fn top_var_decl<'a>(
+    statement: &'a Statement<'a>,
+) -> Option<(&'a VariableDeclaration<'a>, bool)> {
     match statement {
         Statement::VariableDeclaration(v)
             if !v.declare && v.kind == VariableDeclarationKind::Const =>
@@ -172,6 +174,16 @@ fn translate_modules_inner<'a>(
         *raw = Some(r);
         msg
     };
+    let fail_at = |mod_idx: usize, at: u32, what: &str, raw: &mut Option<Refused>| -> String {
+        fail(
+            mod_idx,
+            Refused {
+                at,
+                what: what.to_string(),
+            },
+            raw,
+        )
+    };
 
     let n_mods = modules.len();
     let entry_idx = n_mods - 1;
@@ -193,13 +205,10 @@ fn translate_modules_inner<'a>(
         let ast_prog = &module.program;
         let first = ast_prog.hashbang.as_ref().map(|h| h.span);
         if let Some(span) = first.or(ast_prog.directives.first().map(|d| d.span)) {
-            return Err(fail(
+            return Err(fail_at(
                 m_idx,
-                Refused {
-                    at: span.start,
-                    what: "a top-level statement that is not allowed: directive or hashbang"
-                        .to_string(),
-                },
+                span.start,
+                "a top-level statement that is not allowed: directive or hashbang",
                 raw_out,
             ));
         }
@@ -213,32 +222,26 @@ fn translate_modules_inner<'a>(
                     && entry_mode == EntryMode::Actor
                     && (imp.local == "handle" || imp.local == "invariant"))
             {
-                return Err(fail(
+                return Err(fail_at(
                     m_idx,
-                    Refused {
-                        at: imp.local_span.start,
-                        what: format!("may not import under the reserved name {}", imp.local),
-                    },
+                    imp.local_span.start,
+                    &format!("may not import under the reserved name {}", imp.local),
                     raw_out,
                 ));
             }
             if !seen_import_locals.insert(imp.local) {
-                return Err(fail(
+                return Err(fail_at(
                     m_idx,
-                    Refused {
-                        at: imp.local_span.start,
-                        what: format!("the imported name {} is declared twice", imp.local),
-                    },
+                    imp.local_span.start,
+                    &format!("the imported name {} is declared twice", imp.local),
                     raw_out,
                 ));
             }
             if !imp.type_only && exported_async_fns[imp.target_module].contains(imp.imported) {
-                return Err(fail(
+                return Err(fail_at(
                     m_idx,
-                    Refused {
-                        at: imp.local_span.start,
-                        what: format!("importing async function {} is not allowed", imp.imported),
-                    },
+                    imp.local_span.start,
+                    &format!("importing async function {} is not allowed", imp.imported),
                     raw_out,
                 ));
             }
@@ -254,15 +257,13 @@ fn translate_modules_inner<'a>(
                 .flatten();
             let found_ty = exported_types[imp.target_module].get(imp.imported).copied();
             if found_fn.is_none() && found_const.is_none() && found_ty.is_none() {
-                return Err(fail(
+                return Err(fail_at(
                     m_idx,
-                    Refused {
-                        at: imp.local_span.start,
-                        what: format!(
-                            "module {} does not export {}",
-                            modules[imp.target_module].shown, imp.imported
-                        ),
-                    },
+                    imp.local_span.start,
+                    &format!(
+                        "module {} does not export {}",
+                        modules[imp.target_module].shown, imp.imported
+                    ),
                     raw_out,
                 ));
             }
@@ -283,12 +284,10 @@ fn translate_modules_inner<'a>(
             if let Some((function, is_exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
                 if seen_import_locals.contains(name) || local_consts[m_idx].contains_key(name) {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: function.span.start,
-                            what: format!("the function {name} is declared twice"),
-                        },
+                        function.span.start,
+                        &format!("the function {name} is declared twice"),
                         raw_out,
                     ));
                 }
@@ -314,53 +313,42 @@ fn translate_modules_inner<'a>(
                 }
             } else if let Some((vdecl, is_exported)) = top_var_decl(statement) {
                 if vdecl.declare || vdecl.kind != VariableDeclarationKind::Const {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: vdecl.span.start,
-                            what: "only primitive const declarations are allowed at top level"
-                                .to_string(),
-                        },
+                        vdecl.span.start,
+                        "only primitive const declarations are allowed at top level",
                         raw_out,
                     ));
                 }
                 let [declarator] = vdecl.declarations.as_slice() else {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: vdecl.span.start,
-                            what: "two names in one declaration are not allowed".to_string(),
-                        },
+                        vdecl.span.start,
+                        "two names in one declaration are not allowed",
                         raw_out,
                     ));
                 };
                 if declarator.definite {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: declarator.span.start,
-                            what: "declare and definite declarations are not allowed".to_string(),
-                        },
+                        declarator.span.start,
+                        "declare and definite declarations are not allowed",
                         raw_out,
                     ));
                 }
                 let BindingPattern::BindingIdentifier(id) = &declarator.id else {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: declarator.id.span().start,
-                            what: "top-level const binding must be a plain identifier".to_string(),
-                        },
+                        declarator.id.span().start,
+                        "top-level const binding must be a plain identifier",
                         raw_out,
                     ));
                 };
                 let Some(init) = &declarator.init else {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: declarator.span.start,
-                            what: "a declaration without an initialiser is not allowed".to_string(),
-                        },
+                        declarator.span.start,
+                        "a declaration without an initialiser is not allowed",
                         raw_out,
                     ));
                 };
@@ -370,12 +358,10 @@ fn translate_modules_inner<'a>(
                         && ((module.is_entry && entry_mode == EntryMode::Actor)
                             || !module.is_entry);
                     if !allow_start {
-                        return Err(fail(
+                        return Err(fail_at(
                             m_idx,
-                            Refused {
-                                at: id.span.start,
-                                what: "a constant may not be named start here".to_string(),
-                            },
+                            id.span.start,
+                            "a constant may not be named start here",
                             raw_out,
                         ));
                     }
@@ -386,12 +372,10 @@ fn translate_modules_inner<'a>(
                         && entry_mode == EntryMode::Actor
                         && (name == "handle" || name == "invariant"))
                 {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: id.span.start,
-                            what: format!("a constant may not be named {name} here"),
-                        },
+                        id.span.start,
+                        &format!("a constant may not be named {name} here"),
                         raw_out,
                     ));
                 }
@@ -399,12 +383,10 @@ fn translate_modules_inner<'a>(
                     || local_fns[m_idx].contains_key(name)
                     || local_consts[m_idx].contains_key(name)
                 {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: id.span.start,
-                            what: format!("the constant {name} is declared twice"),
-                        },
+                        id.span.start,
+                        &format!("the constant {name} is declared twice"),
                         raw_out,
                     ));
                 }
@@ -416,12 +398,10 @@ fn translate_modules_inner<'a>(
             } else if let Some((alias, is_exported)) = top_type_alias(statement) {
                 let name = alias.id.name.as_str();
                 if seen_interfaces.contains(name) {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: alias.id.span.start,
-                            what: format!("the type {name} is declared twice"),
-                        },
+                        alias.id.span.start,
+                        &format!("the type {name} is declared twice"),
                         raw_out,
                     ));
                 }
@@ -442,12 +422,10 @@ fn translate_modules_inner<'a>(
             } else if let Some((iface, is_exported)) = top_interface(statement) {
                 let name = iface.id.name.as_str();
                 if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: iface.id.span.start,
-                            what: format!("the type {name} is declared twice"),
-                        },
+                        iface.id.span.start,
+                        &format!("the type {name} is declared twice"),
                         raw_out,
                     ));
                 }
@@ -499,24 +477,8 @@ fn translate_modules_inner<'a>(
         context.functions = local_fns[m_idx].clone();
         context.consts = local_consts[m_idx].clone();
         context.aliases = local_types[m_idx].clone();
-        context.disallowed_aliases = alias_maps[m_idx]
-            .iter()
-            .filter_map(|(&lname, entry)| match *entry {
-                AliasEntry::Defined { module: tm, target } => caps_aliases
-                    .iter()
-                    .any(|&(cm, cn)| {
-                        cm == tm
-                            && alias_maps[cm].get(cn).is_some_and(|ce| {
-                                matches!(
-                                    *ce,
-                                    AliasEntry::Defined { target: ct, .. } if ct.ptr_eq(target)
-                                )
-                            })
-                    })
-                    .then_some(lname),
-                AliasEntry::Duplicate => None,
-            })
-            .collect();
+        context.disallowed_aliases =
+            allow::disallowed_caps_aliases(m_idx, &alias_maps, &caps_aliases);
         context.source = module.source;
         context.comments = &module.program.comments;
         context.file_id = m_idx as u32;
@@ -540,12 +502,10 @@ fn translate_modules_inner<'a>(
                         && !exported
                         && entry_export);
                 if bad_name {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: function.span.start,
-                            what: format!("a function may not be named {name} here"),
-                        },
+                        function.span.start,
+                        &format!("a function may not be named {name} here"),
                         raw_out,
                     ));
                 }
@@ -555,22 +515,18 @@ fn translate_modules_inner<'a>(
                     && name.starts_with("test_")
                 {
                     if function.r#async {
-                        return Err(fail(
+                        return Err(fail_at(
                             m_idx,
-                            Refused {
-                                at: function.span.start,
-                                what: "test functions may not be async".to_string(),
-                            },
+                            function.span.start,
+                            "test functions may not be async",
                             raw_out,
                         ));
                     }
                     if !function.params.items.is_empty() || function.params.rest.is_some() {
-                        return Err(fail(
+                        return Err(fail_at(
                             m_idx,
-                            Refused {
-                                at: function.params.span.start,
-                                what: "test functions must take zero parameters".to_string(),
-                            },
+                            function.params.span.start,
+                            "test functions must take zero parameters",
                             raw_out,
                         ));
                     }
@@ -580,12 +536,10 @@ fn translate_modules_inner<'a>(
                     .get(name)
                     .is_some_and(|entry| entry.0 != index)
                 {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: function.span.start,
-                            what: format!("the function {name} is declared twice"),
-                        },
+                        function.span.start,
+                        &format!("the function {name} is declared twice"),
                         raw_out,
                     ));
                 }
@@ -593,12 +547,10 @@ fn translate_modules_inner<'a>(
                     && entry_async_handle.is_some()
                     && let Some(call_span) = find_direct_call_in_fn(function, "handle")
                 {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: call_span.start,
-                            what: "async function handle may not be called directly".to_string(),
-                        },
+                        call_span.start,
+                        "async function handle may not be called directly",
                         raw_out,
                     ));
                 }
@@ -635,12 +587,10 @@ fn translate_modules_inner<'a>(
                     && !function.r#async
                     && function.params.items.len() >= 3
                 {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: function.params.items[2].span.start,
-                            what: "non-async handle may not declare a third parameter".to_string(),
-                        },
+                        function.params.items[2].span.start,
+                        "non-async handle may not declare a third parameter",
                         raw_out,
                     ));
                 }
@@ -666,24 +616,20 @@ fn translate_modules_inner<'a>(
                     && name == "invariant"
                 {
                     if function.params.items.len() != 1 {
-                        return Err(fail(
+                        return Err(fail_at(
                             m_idx,
-                            Refused {
-                                at: function.params.span.start,
-                                what: "invariant must take exactly one parameter".to_string(),
-                            },
+                            function.params.span.start,
+                            "invariant must take exactly one parameter",
                             raw_out,
                         ));
                     }
                     if let Some(ret) = &function.return_type
                         && !message::is_boolean_annotation(m_idx, &ret.type_annotation, &alias_maps)
                     {
-                        return Err(fail(
+                        return Err(fail_at(
                             m_idx,
-                            Refused {
-                                at: ret.span.start,
-                                what: "invariant must have return type boolean".to_string(),
-                            },
+                            ret.span.start,
+                            "invariant must have return type boolean",
                             raw_out,
                         ));
                     }
@@ -737,13 +683,10 @@ fn translate_modules_inner<'a>(
                         if let oxc_ast::ast::TSTypeName::IdentifierReference(pid) = &h.type_name
                             && context.disallowed_aliases.contains(pid.name.as_str())
                         {
-                            return Err(fail(
+                            return Err(fail_at(
                                 m_idx,
-                                Refused {
-                                    at: h.span.start,
-                                    what: "Caps type may not be used outside async handle"
-                                        .to_string(),
-                                },
+                                h.span.start,
+                                "Caps type may not be used outside async handle",
                                 raw_out,
                             ));
                         }
@@ -798,12 +741,10 @@ fn translate_modules_inner<'a>(
                     )
                     .map_err(|r| fail(m_idx, r, raw_out))?;
                     if mod_start {
-                        return Err(fail(
+                        return Err(fail_at(
                             m_idx,
-                            Refused {
-                                at: export.span.start,
-                                what: "start is exported twice".to_string(),
-                            },
+                            export.span.start,
+                            "start is exported twice",
                             raw_out,
                         ));
                     }
@@ -834,15 +775,13 @@ fn translate_modules_inner<'a>(
                     }
                 }
                 other => {
-                    return Err(fail(
+                    return Err(fail_at(
                         m_idx,
-                        Refused {
-                            at: other.span().start,
-                            what: format!(
-                                "a top-level statement that is not allowed: {}",
-                                allow::kind(other)
-                            ),
-                        },
+                        other.span().start,
+                        &format!(
+                            "a top-level statement that is not allowed: {}",
+                            allow::kind(other)
+                        ),
                         raw_out,
                     ));
                 }
@@ -909,20 +848,16 @@ fn translate_modules_inner<'a>(
                 test_fns: Vec::new(),
             })
         }
-        (false, _) => Err(fail(
+        (false, _) => Err(fail_at(
             entry_idx,
-            Refused {
-                at: Span::default().start,
-                what: "missing export: start".to_string(),
-            },
+            Span::default().start,
+            "missing export: start",
             raw_out,
         )),
-        (_, None) => Err(fail(
+        (_, None) => Err(fail_at(
             entry_idx,
-            Refused {
-                at: Span::default().start,
-                what: "missing export: handle".to_string(),
-            },
+            Span::default().start,
+            "missing export: handle",
             raw_out,
         )),
     }

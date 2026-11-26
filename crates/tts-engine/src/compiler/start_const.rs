@@ -15,203 +15,197 @@ pub(super) fn find_direct_call_in_fn(
     func: &oxc_ast::ast::Function<'_>,
     fn_name: &str,
 ) -> Option<Span> {
+    let mut is_call = |e: &Expression<'_>| match e {
+        Expression::CallExpression(c) if matches!(&c.callee, Expression::Identifier(id) if id.name == fn_name) => {
+            Some(c.span)
+        }
+        _ => None,
+    };
     for param in &func.params.items {
         if let Some((_, _, Some(init))) = allow::param_binding_and_init(param)
-            && let Some(s) = find_direct_call_expr(init, fn_name)
+            && let Some(s) = find_in_expr(init, &mut is_call)
         {
             return Some(s);
         }
     }
     func.body
         .as_ref()
-        .and_then(|b| find_direct_call(&b.statements, fn_name))
+        .and_then(|b| find_in_stmts(&b.statements, &mut is_call))
 }
 
-fn find_direct_call_pat(pat: &BindingPattern<'_>, fn_name: &str) -> Option<Span> {
+fn find_in_pat<'a>(
+    pat: &'a BindingPattern<'a>,
+    pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
+) -> Option<Span> {
     match pat {
         BindingPattern::BindingIdentifier(_) => None,
         BindingPattern::ObjectPattern(obj) => obj
             .properties
             .iter()
-            .find_map(|p| find_direct_call_pat(&p.value, fn_name))
+            .find_map(|p| find_in_pat(&p.value, pred))
             .or_else(|| {
                 obj.rest
                     .as_ref()
-                    .and_then(|r| find_direct_call_pat(&r.argument, fn_name))
+                    .and_then(|r| find_in_pat(&r.argument, pred))
             }),
         BindingPattern::ArrayPattern(arr) => arr
             .elements
             .iter()
             .flatten()
-            .find_map(|el| find_direct_call_pat(el, fn_name))
+            .find_map(|el| find_in_pat(el, pred))
             .or_else(|| {
                 arr.rest
                     .as_ref()
-                    .and_then(|r| find_direct_call_pat(&r.argument, fn_name))
+                    .and_then(|r| find_in_pat(&r.argument, pred))
             }),
-        BindingPattern::AssignmentPattern(assign) => find_direct_call_expr(&assign.right, fn_name)
-            .or_else(|| find_direct_call_pat(&assign.left, fn_name)),
+        BindingPattern::AssignmentPattern(assign) => {
+            find_in_expr(&assign.right, pred).or_else(|| find_in_pat(&assign.left, pred))
+        }
     }
 }
 
-fn find_call_in_decls(
-    decls: &[oxc_ast::ast::VariableDeclarator<'_>],
-    fn_name: &str,
+fn find_in_decls<'a>(
+    decls: &'a [oxc_ast::ast::VariableDeclarator<'a>],
+    pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
 ) -> Option<Span> {
     decls.iter().find_map(|v| {
         v.init
             .as_ref()
-            .and_then(|e| find_direct_call_expr(e, fn_name))
-            .or_else(|| find_direct_call_pat(&v.id, fn_name))
+            .and_then(|e| find_in_expr(e, pred))
+            .or_else(|| find_in_pat(&v.id, pred))
     })
 }
 
-fn find_call_stmt(st: &Statement<'_>, fn_name: &str) -> Option<Span> {
+pub(super) fn find_in_stmt<'a>(
+    st: &'a Statement<'a>,
+    pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
+) -> Option<Span> {
     match st {
-        Statement::BlockStatement(b) => find_direct_call(&b.body, fn_name),
-        Statement::VariableDeclaration(d) => find_call_in_decls(&d.declarations, fn_name),
-        Statement::ExpressionStatement(e) => find_direct_call_expr(&e.expression, fn_name),
-        Statement::IfStatement(i) => find_direct_call_expr(&i.test, fn_name)
-            .or_else(|| find_call_stmt(&i.consequent, fn_name))
-            .or_else(|| {
-                i.alternate
-                    .as_ref()
-                    .and_then(|a| find_call_stmt(a, fn_name))
-            }),
+        Statement::BlockStatement(b) => find_in_stmts(&b.body, pred),
+        Statement::VariableDeclaration(d) => find_in_decls(&d.declarations, pred),
+        Statement::ExpressionStatement(e) => find_in_expr(&e.expression, pred),
+        Statement::IfStatement(i) => find_in_expr(&i.test, pred)
+            .or_else(|| find_in_stmt(&i.consequent, pred))
+            .or_else(|| i.alternate.as_ref().and_then(|a| find_in_stmt(a, pred))),
         Statement::WhileStatement(w) => {
-            find_direct_call_expr(&w.test, fn_name).or_else(|| find_call_stmt(&w.body, fn_name))
+            find_in_expr(&w.test, pred).or_else(|| find_in_stmt(&w.body, pred))
         }
         Statement::ForStatement(f) => f
             .init
             .as_ref()
             .and_then(|init| match init {
                 oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
-                    find_call_in_decls(&vd.declarations, fn_name)
+                    find_in_decls(&vd.declarations, pred)
                 }
-                other => other
-                    .as_expression()
-                    .and_then(|e| find_direct_call_expr(e, fn_name)),
+                other => other.as_expression().and_then(|e| find_in_expr(e, pred)),
             })
-            .or_else(|| {
-                f.test
-                    .as_ref()
-                    .and_then(|t| find_direct_call_expr(t, fn_name))
-            })
-            .or_else(|| {
-                f.update
-                    .as_ref()
-                    .and_then(|u| find_direct_call_expr(u, fn_name))
-            })
-            .or_else(|| find_call_stmt(&f.body, fn_name)),
+            .or_else(|| f.test.as_ref().and_then(|t| find_in_expr(t, pred)))
+            .or_else(|| f.update.as_ref().and_then(|u| find_in_expr(u, pred)))
+            .or_else(|| find_in_stmt(&f.body, pred)),
         Statement::ForOfStatement(fo) => {
             let left_hit = match &fo.left {
                 oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) => {
-                    find_call_in_decls(&vd.declarations, fn_name)
+                    find_in_decls(&vd.declarations, pred)
                 }
                 _ => None,
             };
-            find_direct_call_expr(&fo.right, fn_name)
+            find_in_expr(&fo.right, pred)
                 .or(left_hit)
-                .or_else(|| find_call_stmt(&fo.body, fn_name))
+                .or_else(|| find_in_stmt(&fo.body, pred))
         }
-        Statement::SwitchStatement(sw) => {
-            find_direct_call_expr(&sw.discriminant, fn_name).or_else(|| {
-                sw.cases.iter().find_map(|c| {
-                    c.test
-                        .as_ref()
-                        .and_then(|t| find_direct_call_expr(t, fn_name))
-                        .or_else(|| find_direct_call(&c.consequent, fn_name))
-                })
+        Statement::SwitchStatement(sw) => find_in_expr(&sw.discriminant, pred).or_else(|| {
+            sw.cases.iter().find_map(|c| {
+                c.test
+                    .as_ref()
+                    .and_then(|t| find_in_expr(t, pred))
+                    .or_else(|| find_in_stmts(&c.consequent, pred))
             })
-        }
-        Statement::ReturnStatement(r) => r
-            .argument
-            .as_ref()
-            .and_then(|a| find_direct_call_expr(a, fn_name)),
-        Statement::ThrowStatement(t) => find_direct_call_expr(&t.argument, fn_name),
-        Statement::TryStatement(t) => find_direct_call(&t.block.body, fn_name)
+        }),
+        Statement::ReturnStatement(r) => r.argument.as_ref().and_then(|a| find_in_expr(a, pred)),
+        Statement::ThrowStatement(t) => find_in_expr(&t.argument, pred),
+        Statement::TryStatement(t) => find_in_stmts(&t.block.body, pred)
             .or_else(|| {
                 t.handler
                     .as_ref()
-                    .and_then(|c| find_direct_call(&c.body.body, fn_name))
+                    .and_then(|c| find_in_stmts(&c.body.body, pred))
             })
             .or_else(|| {
                 t.finalizer
                     .as_ref()
-                    .and_then(|f| find_direct_call(&f.body, fn_name))
+                    .and_then(|f| find_in_stmts(&f.body, pred))
             }),
         _ => None,
     }
 }
 
-pub(super) fn find_direct_call(stmts: &[Statement<'_>], fn_name: &str) -> Option<Span> {
-    stmts.iter().find_map(|st| find_call_stmt(st, fn_name))
+pub(super) fn find_in_stmts<'a>(
+    stmts: &'a [Statement<'a>],
+    pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
+) -> Option<Span> {
+    stmts.iter().find_map(|st| find_in_stmt(st, pred))
 }
 
-fn find_direct_call_expr(expr: &Expression<'_>, fn_name: &str) -> Option<Span> {
+fn find_in_expr<'a>(
+    expr: &'a Expression<'a>,
+    pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
+) -> Option<Span> {
+    if let Some(sp) = pred(expr) {
+        return Some(sp);
+    }
     match expr {
-        Expression::CallExpression(c) => {
-            if matches!(&c.callee, Expression::Identifier(id) if id.name == fn_name) {
-                return Some(c.span);
-            }
-            find_direct_call_expr(&c.callee, fn_name).or_else(|| {
-                c.arguments.iter().find_map(|a| {
-                    a.as_expression()
-                        .and_then(|e| find_direct_call_expr(e, fn_name))
-                })
-            })
+        Expression::CallExpression(c) => find_in_expr(&c.callee, pred).or_else(|| {
+            c.arguments
+                .iter()
+                .find_map(|a| a.as_expression().and_then(|e| find_in_expr(e, pred)))
+        }),
+        Expression::StaticMemberExpression(m) => find_in_expr(&m.object, pred),
+        Expression::ComputedMemberExpression(m) => {
+            find_in_expr(&m.object, pred).or_else(|| find_in_expr(&m.expression, pred))
         }
-        Expression::ParenthesizedExpression(p) => find_direct_call_expr(&p.expression, fn_name),
-        Expression::AwaitExpression(a) => find_direct_call_expr(&a.argument, fn_name),
-        Expression::AssignmentExpression(a) => find_direct_call_expr(&a.right, fn_name),
-        Expression::UnaryExpression(u) => find_direct_call_expr(&u.argument, fn_name),
-        Expression::BinaryExpression(b) => find_direct_call_expr(&b.left, fn_name)
-            .or_else(|| find_direct_call_expr(&b.right, fn_name)),
-        Expression::LogicalExpression(l) => find_direct_call_expr(&l.left, fn_name)
-            .or_else(|| find_direct_call_expr(&l.right, fn_name)),
-        Expression::ConditionalExpression(c) => find_direct_call_expr(&c.test, fn_name)
-            .or_else(|| find_direct_call_expr(&c.consequent, fn_name))
-            .or_else(|| find_direct_call_expr(&c.alternate, fn_name)),
-        Expression::ArrayExpression(arr) => arr.elements.iter().find_map(|el| {
-            el.as_expression()
-                .and_then(|e| find_direct_call_expr(e, fn_name))
-        }),
-        Expression::ObjectExpression(obj) => obj.properties.iter().find_map(|p| match p {
-            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                find_direct_call_expr(&op.value, fn_name)
-            }
-            oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
-                find_direct_call_expr(&sp.argument, fn_name)
-            }
-        }),
-        Expression::TemplateLiteral(t) => t
-            .expressions
+        Expression::ParenthesizedExpression(p) => find_in_expr(&p.expression, pred),
+        Expression::AwaitExpression(a) => find_in_expr(&a.argument, pred),
+        Expression::AssignmentExpression(a) => find_in_expr(&a.right, pred),
+        Expression::UnaryExpression(u) => find_in_expr(&u.argument, pred),
+        Expression::BinaryExpression(b) => {
+            find_in_expr(&b.left, pred).or_else(|| find_in_expr(&b.right, pred))
+        }
+        Expression::LogicalExpression(l) => {
+            find_in_expr(&l.left, pred).or_else(|| find_in_expr(&l.right, pred))
+        }
+        Expression::ConditionalExpression(c) => find_in_expr(&c.test, pred)
+            .or_else(|| find_in_expr(&c.consequent, pred))
+            .or_else(|| find_in_expr(&c.alternate, pred)),
+        Expression::ArrayExpression(arr) => arr
+            .elements
             .iter()
-            .find_map(|e| find_direct_call_expr(e, fn_name)),
+            .find_map(|el| el.as_expression().and_then(|e| find_in_expr(e, pred))),
+        Expression::ObjectExpression(obj) => obj.properties.iter().find_map(|p| match p {
+            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => find_in_expr(&op.value, pred),
+            oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                find_in_expr(&sp.argument, pred)
+            }
+        }),
+        Expression::TemplateLiteral(t) => t.expressions.iter().find_map(|e| find_in_expr(e, pred)),
         Expression::ArrowFunctionExpression(arrow) => {
-            if let Some(expr) = arrow.body.as_expression() {
-                find_direct_call_expr(expr, fn_name)
+            if let Some(e) = arrow.body.as_expression() {
+                find_in_expr(e, pred)
             } else if let Some(fb) = arrow.body.as_function_body() {
-                find_direct_call(&fb.statements, fn_name)
+                find_in_stmts(&fb.statements, pred)
             } else {
                 None
             }
         }
         Expression::ChainExpression(ch) => match &ch.expression {
             oxc_ast::ast::ChainElement::CallExpression(c) => {
-                find_direct_call_expr(&c.callee, fn_name).or_else(|| {
-                    c.arguments.iter().find_map(|a| {
-                        a.as_expression()
-                            .and_then(|e| find_direct_call_expr(e, fn_name))
-                    })
+                find_in_expr(&c.callee, pred).or_else(|| {
+                    c.arguments
+                        .iter()
+                        .find_map(|a| a.as_expression().and_then(|e| find_in_expr(e, pred)))
                 })
             }
-            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => {
-                find_direct_call_expr(&m.object, fn_name)
-            }
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => find_in_expr(&m.object, pred),
             oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
-                find_direct_call_expr(&m.object, fn_name)
-                    .or_else(|| find_direct_call_expr(&m.expression, fn_name))
+                find_in_expr(&m.object, pred).or_else(|| find_in_expr(&m.expression, pred))
             }
             _ => None,
         },

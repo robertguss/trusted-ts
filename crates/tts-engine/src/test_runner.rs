@@ -390,23 +390,8 @@ fn compare_with_node(abs_file: &Path, fn_name: &str, vm: &VmOutcome) -> Result<(
 }
 
 fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    let units: Vec<u16> = s.encode_utf16().collect();
+    out.push_str(&crate::engine::number::quote_utf16(&units));
 }
 
 fn emit_summary(results: &[CaseResult], suite_ok: bool, json: bool) -> (usize, usize) {

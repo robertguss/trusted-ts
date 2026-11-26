@@ -1,13 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
-    BindingPattern, FormalParameter, Function, PropertyKey, TSFunctionType, TSInterfaceDeclaration,
-    TSLiteral, TSMethodSignatureKind, TSSignature, TSTupleElement, TSType, TSTypeName,
+    FormalParameter, Function, PropertyKey, TSFunctionType, TSInterfaceDeclaration, TSLiteral,
+    TSMethodSignatureKind, TSSignature, TSTupleElement, TSType, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
 
 use super::allow::{self, Allowed, refuse};
-use super::message::{self, AliasEntry, AliasTarget};
+use super::message::{self, AliasEntry, AliasTarget, ResolvedNode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum CapOp {
@@ -76,12 +76,7 @@ pub(super) struct CapsInfo<'a> {
     pub envelopes: Vec<SynthEnvelope<'a>>,
 }
 
-#[derive(Clone, Copy)]
-enum FlatNode<'a> {
-    Type(usize, &'a TSType<'a>),
-    Iface(usize, &'a TSInterfaceDeclaration<'a>),
-}
-
+type FlatNode<'a> = (usize, ResolvedNode<'a>);
 type FlatProp<'a> = (usize, &'a str, bool, &'a TSType<'a>);
 
 fn node_props<'a>(
@@ -91,14 +86,14 @@ fn node_props<'a>(
     err_msg: &str,
 ) -> Allowed<(Span, Vec<FlatProp<'a>>)> {
     match item {
-        FlatNode::Type(m, TSType::TSTypeLiteral(lit)) => Ok((
+        (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit))) => Ok((
             lit.span,
             message::object_props(lit)?
                 .into_iter()
                 .map(|(k, o, t)| (m, k, o, t))
                 .collect(),
         )),
-        FlatNode::Iface(m, iface) => Ok((
+        (m, ResolvedNode::Interface(iface)) => Ok((
             iface.body.span,
             message::flatten_interface_props(m, iface, aliases, 0)?,
         )),
@@ -306,101 +301,12 @@ fn ty_has_cap<'a>(
     }
 }
 
-fn flatten_any<'a>(
-    mod_id: usize,
-    ty: &'a TSType<'a>,
-    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
-    seen: &mut HashSet<(usize, &'a str)>,
-    path: &mut Vec<(usize, &'a str)>,
-    out: &mut Vec<FlatNode<'a>>,
-    depth: usize,
-) -> Allowed<()> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(ty.span().start as usize);
-    }
-    match ty {
-        TSType::TSParenthesizedType(p) => flatten_any(
-            mod_id,
-            &p.type_annotation,
-            aliases,
-            seen,
-            path,
-            out,
-            depth + 1,
-        ),
-        TSType::TSUnionType(u) => {
-            for m in &u.types {
-                flatten_any(mod_id, m, aliases, seen, path, out, depth + 1)?;
-            }
-            Ok(())
-        }
-        TSType::TSIntersectionType(inter) => {
-            if inter.types.len() < 2 {
-                return refuse(inter.span, "only __label brand intersections are allowed");
-            }
-            for rhs in &inter.types[1..] {
-                message::verify_brand_rhs(mod_id, rhs, aliases, path, depth + 1)?;
-            }
-            flatten_any(mod_id, &inter.types[0], aliases, seen, path, out, depth + 1)
-        }
-        TSType::TSTypeReference(r) if r.type_arguments.is_none() => {
-            let TSTypeName::IdentifierReference(id) = &r.type_name else {
-                return refuse(r.span, "this type reference is not allowed");
-            };
-            let name = id.name.as_str();
-            let Some(entry) = aliases[mod_id].get(name) else {
-                return refuse(id.span, format!("the type {name} is not a declared alias"));
-            };
-            let AliasEntry::Defined {
-                module: next_mod,
-                target,
-            } = *entry
-            else {
-                return refuse(id.span, format!("the type {name} is declared twice"));
-            };
-            let key = (next_mod, name);
-            if path.contains(&key) {
-                return refuse(r.span, format!("the type {name} stands for itself"));
-            }
-            if !seen.insert(key) {
-                return Ok(());
-            }
-            match target {
-                AliasTarget::Type(t) => {
-                    path.push(key);
-                    let res = flatten_any(next_mod, t, aliases, seen, path, out, depth + 1);
-                    path.pop();
-                    res
-                }
-                AliasTarget::Interface(b) => {
-                    out.push(FlatNode::Iface(next_mod, b));
-                    Ok(())
-                }
-            }
-        }
-        other => {
-            out.push(FlatNode::Type(mod_id, other));
-            Ok(())
-        }
-    }
-}
-
 fn flat_members<'a>(
     mod_id: usize,
     ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
 ) -> Allowed<Vec<FlatNode<'a>>> {
-    let mut out = Vec::new();
-    flatten_any(
-        mod_id,
-        ty,
-        aliases,
-        &mut HashSet::new(),
-        &mut Vec::new(),
-        &mut out,
-        0,
-    )?;
-    Ok(out)
+    message::flatten_union_nodes(mod_id, ty, aliases, true, 0)
 }
 
 fn is_string_or_lit<'a>(
@@ -411,8 +317,8 @@ fn is_string_or_lit<'a>(
     let list = flat_members(mod_id, ty, aliases)?;
     Ok(!list.is_empty()
         && list.iter().all(|m| match m {
-            FlatNode::Type(_, TSType::TSStringKeyword(_)) => true,
-            FlatNode::Type(_, TSType::TSLiteralType(l)) => {
+            (_, ResolvedNode::Type(TSType::TSStringKeyword(_))) => true,
+            (_, ResolvedNode::Type(TSType::TSLiteralType(l))) => {
                 matches!(l.literal, TSLiteral::StringLiteral(_))
             }
             _ => false,
@@ -430,8 +336,8 @@ fn is_number_or_lit<'a>(
     }
     for m in list {
         match m {
-            FlatNode::Type(_, TSType::TSNumberKeyword(_)) => {}
-            FlatNode::Type(_, TSType::TSLiteralType(lit)) => {
+            (_, ResolvedNode::Type(TSType::TSNumberKeyword(_))) => {}
+            (_, ResolvedNode::Type(TSType::TSLiteralType(lit))) => {
                 if !matches!(
                     &lit.literal,
                     TSLiteral::NumericLiteral(_) | TSLiteral::UnaryExpression(_)
@@ -448,7 +354,7 @@ fn is_number_or_lit<'a>(
     Ok(true)
 }
 
-fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
+pub(super) fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
     let mut inner = ty;
     while let TSType::TSParenthesizedType(p) = inner {
         inner = &p.type_annotation;
@@ -463,6 +369,119 @@ fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
     (id.name == "Promise" && args.params.len() == 1).then(|| &args.params[0])
 }
 
+fn walk_flat_type<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    crossing_only: bool,
+    visited: &mut HashSet<(usize, usize)>,
+    depth: usize,
+) -> Allowed<()> {
+    if depth > allow::MAX_NESTING {
+        return allow::too_deep(ty.span().start as usize);
+    }
+    if !visited.insert((mod_id, ty as *const TSType<'a> as usize)) {
+        return Ok(());
+    }
+    for item in flat_members(mod_id, ty, aliases)? {
+        match item {
+            (_, ResolvedNode::Type(TSType::TSUnknownKeyword(u))) if !crossing_only => {
+                return refuse(
+                    u.span,
+                    "unknown is not allowed in Caps capability signatures",
+                );
+            }
+            (
+                _,
+                ResolvedNode::Type(
+                    TSType::TSNumberKeyword(_)
+                    | TSType::TSStringKeyword(_)
+                    | TSType::TSBooleanKeyword(_)
+                    | TSType::TSNullKeyword(_)
+                    | TSType::TSUndefinedKeyword(_),
+                ),
+            ) => {}
+            (_, ResolvedNode::Type(TSType::TSLiteralType(lit))) => {
+                if crossing_only {
+                    let _ = message::literal_of(&lit.literal)?;
+                }
+            }
+            (m, ResolvedNode::Type(TSType::TSArrayType(arr))) => {
+                walk_flat_type(
+                    m,
+                    &arr.element_type,
+                    aliases,
+                    crossing_only,
+                    visited,
+                    depth + 1,
+                )?;
+            }
+            (m, ResolvedNode::Type(TSType::TSTupleType(tup))) => {
+                for el in &tup.element_types {
+                    match el {
+                        TSTupleElement::TSOptionalType(_)
+                        | TSTupleElement::TSRestType(_)
+                        | TSTupleElement::TSNamedTupleMember(_) => {
+                            if crossing_only {
+                                return refuse(
+                                    el.span(),
+                                    "only plain elements are allowed in a tuple type",
+                                );
+                            }
+                        }
+                        plain => walk_flat_type(
+                            m,
+                            plain.to_ts_type(),
+                            aliases,
+                            crossing_only,
+                            visited,
+                            depth + 1,
+                        )?,
+                    }
+                }
+            }
+            (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit))) => {
+                if crossing_only || allow::label_brand(lit)?.is_none() {
+                    for (_, _, fty) in message::object_props(lit)? {
+                        walk_flat_type(m, fty, aliases, crossing_only, visited, depth + 1)?;
+                    }
+                }
+            }
+            (m, ResolvedNode::Interface(iface)) => {
+                let ikey = (m, iface as *const TSInterfaceDeclaration<'a> as usize);
+                if visited.insert(ikey) {
+                    for (pm, _, _, fty) in
+                        message::flatten_interface_props(m, iface, aliases, depth + 1)?
+                    {
+                        walk_flat_type(pm, fty, aliases, crossing_only, visited, depth + 1)?;
+                    }
+                }
+            }
+            (m, ResolvedNode::Type(TSType::TSTypeReference(r))) => {
+                if crossing_only {
+                    return refuse(
+                        r.span,
+                        "Map, Promise and generic types are not allowed in a crossing type",
+                    );
+                }
+                if let Some(args) = &r.type_arguments {
+                    for arg in &args.params {
+                        walk_flat_type(m, arg, aliases, crossing_only, visited, depth + 1)?;
+                    }
+                }
+            }
+            (_, ResolvedNode::Type(TSType::TSFunctionType(f))) if crossing_only => {
+                return refuse(f.span, "function types are not allowed in a message type");
+            }
+            (_, ResolvedNode::Type(other)) if crossing_only => {
+                return refuse(other.span(), "this type is not allowed in a message type");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn check_crossing_shape<'a>(
     mod_id: usize,
     ty: &'a TSType<'a>,
@@ -470,82 +489,7 @@ fn check_crossing_shape<'a>(
     visited: &mut HashSet<(usize, usize)>,
     depth: usize,
 ) -> Allowed<()> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(ty.span().start as usize);
-    }
-    let key = (mod_id, ty as *const TSType<'a> as usize);
-    if !visited.insert(key) {
-        return Ok(());
-    }
-    for item in flat_members(mod_id, ty, aliases)? {
-        match item {
-            FlatNode::Type(
-                _,
-                TSType::TSNumberKeyword(_)
-                | TSType::TSStringKeyword(_)
-                | TSType::TSBooleanKeyword(_)
-                | TSType::TSNullKeyword(_)
-                | TSType::TSUndefinedKeyword(_),
-            ) => {}
-            FlatNode::Type(_, TSType::TSLiteralType(lit)) => {
-                let _ = message::literal_of(&lit.literal)?;
-            }
-            FlatNode::Type(m, TSType::TSArrayType(arr)) => {
-                check_crossing_shape(m, &arr.element_type, aliases, visited, depth + 1)?;
-            }
-            FlatNode::Type(m, TSType::TSTupleType(tup)) => {
-                for el in &tup.element_types {
-                    match el {
-                        TSTupleElement::TSOptionalType(_)
-                        | TSTupleElement::TSRestType(_)
-                        | TSTupleElement::TSNamedTupleMember(_) => {
-                            return refuse(
-                                el.span(),
-                                "only plain elements are allowed in a tuple type",
-                            );
-                        }
-                        plain => {
-                            check_crossing_shape(
-                                m,
-                                plain.to_ts_type(),
-                                aliases,
-                                visited,
-                                depth + 1,
-                            )?;
-                        }
-                    }
-                }
-            }
-            FlatNode::Type(m, TSType::TSTypeLiteral(lit)) => {
-                for (_, _, fty) in message::object_props(lit)? {
-                    check_crossing_shape(m, fty, aliases, visited, depth + 1)?;
-                }
-            }
-            FlatNode::Iface(m, iface) => {
-                let ikey = (m, iface as *const TSInterfaceDeclaration<'a> as usize);
-                if visited.insert(ikey) {
-                    for (pm, _, _, fty) in
-                        message::flatten_interface_props(m, iface, aliases, depth + 1)?
-                    {
-                        check_crossing_shape(pm, fty, aliases, visited, depth + 1)?;
-                    }
-                }
-            }
-            FlatNode::Type(_, TSType::TSTypeReference(r)) => {
-                return refuse(
-                    r.span,
-                    "Map, Promise and generic types are not allowed in a crossing type",
-                );
-            }
-            FlatNode::Type(_, TSType::TSFunctionType(f)) => {
-                return refuse(f.span, "function types are not allowed in a message type");
-            }
-            FlatNode::Type(_, other) => {
-                return refuse(other.span(), "this type is not allowed in a message type");
-            }
-        }
-    }
-    Ok(())
+    walk_flat_type(mod_id, ty, aliases, true, visited, depth)
 }
 
 fn check_no_unknown<'a>(
@@ -555,79 +499,7 @@ fn check_no_unknown<'a>(
     visited: &mut HashSet<(usize, usize)>,
     depth: usize,
 ) -> Allowed<()> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(ty.span().start as usize);
-    }
-    let key = (mod_id, ty as *const TSType<'a> as usize);
-    if !visited.insert(key) {
-        return Ok(());
-    }
-    for item in flat_members(mod_id, ty, aliases)? {
-        match item {
-            FlatNode::Type(_, TSType::TSUnknownKeyword(u)) => {
-                return refuse(
-                    u.span,
-                    "unknown is not allowed in Caps capability signatures",
-                );
-            }
-            FlatNode::Type(m, TSType::TSArrayType(arr)) => {
-                check_no_unknown(m, &arr.element_type, aliases, visited, depth + 1)?;
-            }
-            FlatNode::Type(m, TSType::TSTupleType(tup)) => {
-                for el in &tup.element_types {
-                    if !matches!(
-                        el,
-                        TSTupleElement::TSOptionalType(_)
-                            | TSTupleElement::TSRestType(_)
-                            | TSTupleElement::TSNamedTupleMember(_)
-                    ) {
-                        check_no_unknown(m, el.to_ts_type(), aliases, visited, depth + 1)?;
-                    }
-                }
-            }
-            FlatNode::Type(m, TSType::TSTypeLiteral(lit)) => {
-                if allow::label_brand(lit)?.is_none() {
-                    for (_, _, fty) in message::object_props(lit)? {
-                        check_no_unknown(m, fty, aliases, visited, depth + 1)?;
-                    }
-                }
-            }
-            FlatNode::Iface(m, iface) => {
-                let ikey = (m, iface as *const TSInterfaceDeclaration<'a> as usize);
-                if visited.insert(ikey) {
-                    for (pm, _, _, fty) in
-                        message::flatten_interface_props(m, iface, aliases, depth + 1)?
-                    {
-                        check_no_unknown(pm, fty, aliases, visited, depth + 1)?;
-                    }
-                }
-            }
-            FlatNode::Type(m, TSType::TSTypeReference(r)) => {
-                if let Some(args) = &r.type_arguments {
-                    for arg in &args.params {
-                        check_no_unknown(m, arg, aliases, visited, depth + 1)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn plain_param<'a>(p: &'a FormalParameter<'a>) -> Allowed<(&'a str, Span)> {
-    let modified = p.accessibility.is_some() || p.readonly || p.r#override;
-    match &p.pattern {
-        BindingPattern::BindingIdentifier(id)
-            if p.initializer.is_none() && p.decorators.is_empty() && !modified =>
-        {
-            Ok((id.name.as_str(), id.span))
-        }
-        _ => refuse(
-            p.span,
-            "a parameter must be a plain name (destructuring, defaults and modifiers are not allowed)",
-        ),
-    }
+    walk_flat_type(mod_id, ty, aliases, false, visited, depth)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,7 +536,7 @@ pub(super) fn validate_async_handle<'a>(
 
     let mut param_names = Vec::new();
     for (idx, p) in function.params.items.iter().enumerate() {
-        let (pname, pspan) = plain_param(p)?;
+        let (pname, pspan) = allow::plain_param(p)?;
         allow::local(pname, pspan, functions)?;
         if param_names.contains(&pname) {
             return refuse(pspan, format!("the parameter {pname} is declared twice"));
@@ -705,7 +577,7 @@ pub(super) fn validate_async_handle<'a>(
     let Some(caps_param) = function.params.items.get(2) else {
         return Ok(info);
     };
-    let (cname, _) = plain_param(caps_param)?;
+    let (cname, _) = allow::plain_param(caps_param)?;
     let Some(caps_ann) = &caps_param.type_annotation else {
         return refuse(
             caps_param.span,
@@ -716,13 +588,15 @@ pub(super) fn validate_async_handle<'a>(
 
     let caps_flat = flat_members(entry_mod, &caps_ann.type_annotation, aliases)?;
     let sigs: Vec<(usize, &'a TSSignature<'a>)> = match caps_flat.as_slice() {
-        [FlatNode::Type(m, TSType::TSTypeLiteral(lit))] => {
+        [(m, ResolvedNode::Type(TSType::TSTypeLiteral(lit)))] => {
             if allow::label_brand(lit)?.is_some() {
                 return refuse(lit.span, "Caps must be an interface or object type");
             }
             lit.members.iter().map(|s| (*m, s)).collect()
         }
-        [FlatNode::Iface(m, iface)] => message::flatten_interface_sigs(*m, iface, aliases, 0)?,
+        [(m, ResolvedNode::Interface(iface))] => {
+            message::flatten_interface_sigs(*m, iface, aliases, 0)?
+        }
         _ => return refuse(caps_ann.span, "Caps must be an interface or object type"),
     };
     if sigs.is_empty() {
@@ -807,7 +681,7 @@ fn validate_cap_member<'a>(
                 return refuse(p.span, format!("the key {} has no type", id.name));
             };
             let fn_list = flat_members(caps_mod, &ann.type_annotation, aliases)?;
-            let [FlatNode::Type(fm, TSType::TSFunctionType(f))]: &[FlatNode<'a>] =
+            let [(fm, ResolvedNode::Type(TSType::TSFunctionType(f)))]: &[FlatNode<'a>] =
                 fn_list.as_slice()
             else {
                 let kname = id.name.as_str();
@@ -859,7 +733,7 @@ fn validate_cap_member<'a>(
     let mut seen_pnames = HashSet::new();
     let mut param_tys = Vec::with_capacity(params.len());
     for p in params {
-        let (pname, pspan) = plain_param(p)?;
+        let (pname, pspan) = allow::plain_param(p)?;
         if !seen_pnames.insert(pname) {
             return refuse(pspan, format!("the parameter {pname} is declared twice"));
         }
@@ -894,7 +768,10 @@ fn validate_cap_member<'a>(
                 || !args_list.iter().all(|m| {
                     matches!(
                         m,
-                        FlatNode::Type(_, TSType::TSArrayType(_) | TSType::TSTupleType(_))
+                        (
+                            _,
+                            ResolvedNode::Type(TSType::TSArrayType(_) | TSType::TSTupleType(_))
+                        )
                     )
                 })
             {
@@ -971,7 +848,7 @@ fn validate_cap_member<'a>(
     }
 
     let ret_list = flat_members(sig_mod, ret_ty, aliases)?;
-    let [FlatNode::Type(pm, pr_ty)] = ret_list.as_slice() else {
+    let [(pm, ResolvedNode::Type(pr_ty))] = ret_list.as_slice() else {
         return refuse(
             ret_ty.span(),
             format!("Caps.{op_name} must return Promise<Ans>"),
@@ -999,8 +876,8 @@ fn validate_cap_member<'a>(
 
     for ans in ans_members {
         let err_sp = match ans {
-            FlatNode::Type(_, t) => t.span(),
-            FlatNode::Iface(_, i) => i.span,
+            (_, ResolvedNode::Type(t)) => t.span(),
+            (_, ResolvedNode::Interface(i)) => i.span,
         };
         let (aspan, props) = node_props(
             ans,
@@ -1013,7 +890,7 @@ fn validate_cap_member<'a>(
                 let ok_flat = flat_members(*am, ok_ty, aliases)?;
                 let is_true = matches!(
                     ok_flat.as_slice(),
-                    [FlatNode::Type(_, TSType::TSLiteralType(lit))]
+                    [(_, ResolvedNode::Type(TSType::TSLiteralType(lit)))]
                         if matches!(&lit.literal, TSLiteral::BooleanLiteral(b) if b.value)
                 );
                 if !is_true {

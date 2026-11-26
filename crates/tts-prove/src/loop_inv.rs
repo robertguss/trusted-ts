@@ -296,6 +296,24 @@ fn havoc_arr(ctx: &mut SymCtx<'_>, arr: &SymArr, prefix: &str) -> SymArr {
     }
 }
 
+fn havoc_sym_field(
+    ctx: &mut SymCtx<'_>,
+    orig: &SymField,
+    opt_prefix: &str,
+    heap: &mut SymHeap,
+) -> SymField {
+    let hv = havoc_value(ctx, &orig.val, None, heap);
+    let pres = if orig.present == "true" {
+        "true".to_string()
+    } else {
+        fresh_bool_var(ctx, opt_prefix)
+    };
+    SymField {
+        present: pres,
+        val: hv,
+    }
+}
+
 fn havoc_value(
     ctx: &mut SymCtx<'_>,
     orig: &SymVal,
@@ -326,19 +344,7 @@ fn havoc_value(
                     let cloned = heap.objs[oid].clone();
                     let mut fields = BTreeMap::new();
                     for (k, f) in cloned {
-                        let hv = havoc_value(ctx, &f.val, None, heap);
-                        let pres = if f.present == "true" {
-                            "true".to_string()
-                        } else {
-                            fresh_bool_var(ctx, "hopt")
-                        };
-                        fields.insert(
-                            k,
-                            SymField {
-                                present: pres,
-                                val: hv,
-                            },
-                        );
+                        fields.insert(k, havoc_sym_field(ctx, &f, "hopt", heap));
                     }
                     return SymVal::Obj(heap.alloc_obj(fields));
                 }
@@ -385,22 +391,12 @@ fn build_havoc_base(
         h.frames[f_idx].slots[s as usize] = havoc_value(ctx, &orig, Some(tags), &mut h.heap);
     }
     for &(oid, k) in &mod_set.obj_fields {
-        let field = if let Some(orig_f) = entry.heap.objs[oid].get(&k).cloned() {
-            let hv = havoc_value(ctx, &orig_f.val, None, &mut h.heap);
-            let pres = if orig_f.present == "true" {
-                "true".to_string()
-            } else {
-                fresh_bool_var(ctx, "hf_opt")
-            };
-            SymField {
-                present: pres,
-                val: hv,
-            }
-        } else {
-            SymField {
+        let field = match entry.heap.objs[oid].get(&k) {
+            Some(orig_f) => havoc_sym_field(ctx, orig_f, "hf_opt", &mut h.heap),
+            None => SymField {
                 present: fresh_bool_var(ctx, "hf_new"),
                 val: ctx.fresh_num("hf_nv", true, false).0,
-            }
+            },
         };
         h.heap.objs[oid].insert(k, field);
     }
@@ -563,7 +559,12 @@ fn detect_auto_counter(
             | Builtin::ArrReverse
             | Builtin::ArrShift
             | Builtin::ArrUnshift
-            | Builtin::ArrSort,
+            | Builtin::ArrSort
+            | Builtin::ArrFill
+            | Builtin::ObjAssign
+            | Builtin::MapSet
+            | Builtin::MapDelete
+            | Builtin::MapClear,
             _,
         ) => true,
         _ => false,
@@ -916,19 +917,7 @@ pub(super) fn try_induct_loop(
                 };
                 (items.len().to_string(), orig, Some(pair))
             }
-            SymArr::Symbolic {
-                len_var,
-                origin,
-                pushed,
-                ..
-            } => {
-                let sl = if pushed.is_empty() {
-                    len_var.clone()
-                } else {
-                    format!("(+ {len_var} {})", pushed.len())
-                };
-                (sl, origin.clone(), None)
-            }
+            sym @ SymArr::Symbolic { origin, .. } => (sym.sym_len_smt(), origin.clone(), None),
         };
         let mut cmp_st = entry.clone();
         if push_conds(&mut cmp_st.conds, &[format!("(>= {src_len} 2)")]) {
@@ -961,9 +950,7 @@ pub(super) fn try_induct_loop(
             worklist.extend(cmp_out.caller_returns);
         }
         let mut post = entry;
-        let lv = ctx.fresh("sort_len");
-        ctx.decl_const(&lv, "Int", false);
-        ctx.assert_global(&format!("(= {lv} {src_len})"));
+        let lv = ctx.fresh_int_eq("sort_len", &src_len);
         let sorted = SymArr::Symbolic {
             len_var: lv,
             origin,

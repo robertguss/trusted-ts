@@ -9,7 +9,6 @@ use oxc_span::Span;
 use tts_kernel::bytecode::{self, Op};
 
 use super::allow::{self, Allowed, refuse};
-use super::cps::find_await_stmt;
 use super::emit::{Emitter, FlowKind, Scope, declared_in};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,26 +37,6 @@ impl FinallyCtx {
         };
         (idx + 2) as f64
     }
-}
-
-fn find_await_in_try(try_stmt: &TryStatement<'_>) -> Option<Span> {
-    try_stmt
-        .block
-        .body
-        .iter()
-        .find_map(find_await_stmt)
-        .or_else(|| {
-            try_stmt
-                .handler
-                .as_ref()
-                .and_then(|c| c.body.body.iter().find_map(find_await_stmt))
-        })
-        .or_else(|| {
-            try_stmt
-                .finalizer
-                .as_ref()
-                .and_then(|f| f.body.iter().find_map(find_await_stmt))
-        })
 }
 
 impl<'a> Emitter<'a, '_, '_> {
@@ -202,12 +181,6 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn try_statement(&mut self, try_stmt: &'a TryStatement<'a>) -> Allowed<()> {
-        if let Some(aw_span) = find_await_in_try(try_stmt) {
-            return refuse(
-                aw_span,
-                "await is not allowed inside try, catch, or finally",
-            );
-        }
         if try_stmt.handler.is_none() && try_stmt.finalizer.is_none() {
             return refuse(try_stmt.span, "try statement requires catch or finally");
         }

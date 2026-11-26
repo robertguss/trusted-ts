@@ -4,7 +4,7 @@ use std::fmt::{self, Debug, Write};
 use oxc_ast::ast::{
     BindingPattern, Expression, FormalParameter, Function, NumericLiteral, ObjectPropertyKind,
     PropertyKey, PropertyKind, TSInterfaceDeclaration, TSLiteral, TSSignature, TSTupleElement,
-    TSType, TSTypeAnnotation, TSTypeLiteral, TSTypeName,
+    TSType, TSTypeAnnotation, TSTypeLiteral, TSTypeName, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
@@ -506,6 +506,34 @@ pub(super) fn annotation_non_caps<'a>(
     })
 }
 
+pub(super) fn disallowed_caps_aliases<'a>(
+    mod_id: usize,
+    alias_maps: &[HashMap<&'a str, super::message::AliasEntry<'a>>],
+    caps_aliases: &HashSet<(usize, &'a str)>,
+) -> HashSet<&'a str> {
+    alias_maps[mod_id]
+        .iter()
+        .filter_map(|(&local, entry)| match *entry {
+            super::message::AliasEntry::Defined { module, target }
+                if caps_aliases.contains(&(module, local))
+                    || caps_aliases.iter().any(|&(cm, cn)| {
+                        cm == module
+                            && alias_maps[cm].get(cn).is_some_and(|ce| {
+                                matches!(
+                                    *ce,
+                                    super::message::AliasEntry::Defined { target: ct, .. }
+                                        if ct.ptr_eq(target)
+                                )
+                            })
+                    }) =>
+            {
+                Some(local)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) fn type_non_caps<'a>(
     ty: &'a TSType<'a>,
     aliases: &HashSet<&str>,
@@ -514,26 +542,7 @@ pub(super) fn type_non_caps<'a>(
     caps_aliases: &HashSet<(usize, &'a str)>,
 ) -> Allowed<()> {
     type_of(ty, aliases)?;
-    let disallowed: HashSet<&str> = alias_maps[mod_id]
-        .iter()
-        .filter_map(|(&local, entry)| match *entry {
-            super::message::AliasEntry::Defined { module, .. }
-                if caps_aliases.contains(&(module, local))
-                    || caps_aliases.iter().any(|&(cm, cn)| {
-                        cm == module
-                            && alias_maps[cm].get(cn).is_some_and(|ce| {
-                                matches!((*ce, *entry), (
-                                    super::message::AliasEntry::Defined { target: t1, .. },
-                                    super::message::AliasEntry::Defined { target: t2, .. }
-                                ) if t1.ptr_eq(t2))
-                            })
-                    }) =>
-            {
-                Some(local)
-            }
-            _ => None,
-        })
-        .collect();
+    let disallowed = disallowed_caps_aliases(mod_id, alias_maps, caps_aliases);
     check_no_disallowed_alias(ty, &disallowed, 0)
 }
 
@@ -758,6 +767,24 @@ pub fn param_binding_and_init<'a>(
             }
         }
         _ => None,
+    }
+}
+
+pub(super) fn plain_param<'a>(p: &'a FormalParameter<'a>) -> Allowed<(&'a str, Span)> {
+    match param_binding_and_init(p) {
+        Some((name, span, None)) => Ok((name, span)),
+        _ => refuse(
+            p.span,
+            "a parameter must be a plain name (destructuring, defaults and modifiers are not allowed)",
+        ),
+    }
+}
+
+pub(super) fn decl_is_const(kind: VariableDeclarationKind, span: Span) -> Allowed<bool> {
+    match kind {
+        VariableDeclarationKind::Const => Ok(true),
+        VariableDeclarationKind::Let => Ok(false),
+        other => refuse(span, format!("{} is not allowed", other.as_str())),
     }
 }
 

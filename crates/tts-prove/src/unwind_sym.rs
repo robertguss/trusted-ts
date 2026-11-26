@@ -53,6 +53,41 @@ impl<'a, 'f> StepQueues<'a, 'f> {
             location: self.loc(program),
         });
     }
+
+    pub fn unwind(&mut self, ctx: &SymCtx<'_>, state: PathState, thrown: SymVal) {
+        unwind_sym(
+            ctx,
+            state,
+            self.cur_fn,
+            self.cur_pc,
+            thrown,
+            self.mode,
+            self.worklist,
+            self.exits,
+            self.caller_returns,
+            self.faults,
+        );
+    }
+
+    pub fn jump_to(
+        &mut self,
+        program: &Program,
+        mut st: PathState,
+        f_idx: usize,
+        to: u32,
+        unwind: usize,
+    ) {
+        if to <= self.cur_pc {
+            let hits = st.back_edges.entry((self.cur_fn, to)).or_insert(0);
+            *hits += 1;
+            if *hits > unwind {
+                self.push_unwind(program, st.conds);
+                return;
+            }
+        }
+        st.frames[f_idx].pc = to;
+        self.worklist.push(st);
+    }
 }
 
 fn frame_func<'a>(

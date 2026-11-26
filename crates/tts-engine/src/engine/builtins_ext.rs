@@ -1,5 +1,6 @@
 //! Extended ECMA-262 string, object-spread, number-parsing, and JSON builtins (`contract.md` §3.3, §3.6).
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use super::builtins::{check_str_capacity, is_ecma_ws};
@@ -8,7 +9,7 @@ use super::number::units_of;
 use tts_kernel::End;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::{Names, key_index};
-use tts_kernel::object::{object_words, write_object};
+use tts_kernel::object::{OBJ, header, high, object_words, pair, write_object};
 use tts_kernel::region::Region;
 use tts_kernel::value::{Tag, Value};
 
@@ -49,6 +50,27 @@ pub(super) fn collect_obj_entries(
         }
         at = next;
     }
+}
+
+pub(super) fn dedup_sort_obj_entries(
+    raw: Vec<(Vec<u16>, u64, Option<u32>, Value)>,
+) -> Vec<(u64, Value)> {
+    let mut seen: HashMap<Vec<u16>, usize> = HashMap::with_capacity(raw.len());
+    let mut merged: Vec<(u64, Option<u32>, usize, Value)> = Vec::with_capacity(raw.len());
+    for (units, key, idx, val) in raw {
+        if let Some(&slot) = seen.get(&units) {
+            merged[slot].3 = val;
+        } else {
+            let pos = merged.len();
+            seen.insert(units, pos);
+            merged.push((key, idx, pos, val));
+        }
+    }
+    merged.sort_unstable_by_key(|it| match it.1 {
+        Some(i) => (0usize, i as usize),
+        None => (1usize, it.2),
+    });
+    merged.into_iter().map(|it| (it.0, it.3)).collect()
 }
 
 fn append_substitution(
@@ -484,6 +506,11 @@ impl Machine {
         src: Value,
         fuel: &mut i64,
     ) -> Result<Value, End> {
+        match target.tag() {
+            Tag::Null | Tag::Undefined => return Err(End::Error),
+            Tag::Obj => {}
+            _ => return Err(self.unsupported(program, 10)),
+        }
         match src.tag() {
             Tag::Null | Tag::Undefined => Ok(target),
             Tag::Obj => {
@@ -499,24 +526,20 @@ impl Machine {
                     .iter()
                     .all(|&(ek, _)| simple_non_index(ek).is_some())
                 {
-                    let dst_simple = {
-                        let mut ok = true;
-                        let mut at = target.index();
-                        loop {
-                            let (used, next) = self.region.chunk(at);
-                            for idx in 0..used {
-                                if u32::try_from(self.region.entry(at, idx).0).is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if !ok || next == 0 {
-                                break;
-                            }
-                            at = next;
+                    let mut dst_simple = true;
+                    let mut at = target.index();
+                    loop {
+                        let (used, next) = self.region.chunk(at);
+                        if (0..used).any(|idx| u32::try_from(self.region.entry(at, idx).0).is_err())
+                        {
+                            dst_simple = false;
+                            break;
                         }
-                        ok
-                    };
+                        if next == 0 {
+                            break;
+                        }
+                        at = next;
+                    }
                     if dst_simple {
                         for (ek, ev) in src_entries {
                             self.region
@@ -526,15 +549,7 @@ impl Machine {
                     }
                 }
                 let dst_entries = collect_obj_entries(&self.region, target, fuel);
-                struct PropItem {
-                    key: u64,
-                    units: Vec<u16>,
-                    idx: Option<u32>,
-                    pos: usize,
-                    val: Value,
-                }
-                let mut merged: Vec<PropItem> =
-                    Vec::with_capacity(dst_entries.len() + src_entries.len());
+                let mut raw = Vec::with_capacity(dst_entries.len() + src_entries.len());
                 for (ek, ev) in dst_entries.into_iter().chain(src_entries) {
                     let (units, idx) = match u32::try_from(ek) {
                         Ok(id) => (names.units(id).to_vec(), names.index(id)),
@@ -544,27 +559,38 @@ impl Machine {
                             (u, ki)
                         }
                     };
-                    if let Some(existing) = merged.iter_mut().find(|it| it.units == units) {
-                        existing.val = ev;
-                    } else {
-                        let pos = merged.len();
-                        merged.push(PropItem {
-                            key: ek,
-                            units,
-                            idx,
-                            pos,
-                            val: ev,
-                        });
-                    }
+                    raw.push((units, ek, idx, ev));
                 }
-                merged.sort_unstable_by_key(|it| match it.idx {
-                    Some(i) => (0usize, i as usize),
-                    None => (1usize, it.pos),
-                });
+                let merged = dedup_sort_obj_entries(raw);
                 let n = merged.len();
-                self.alloc_obj_entries(merged.into_iter().map(|it| (it.key, it.val)), n)
+                *fuel -= n as i64;
+                let root = target.index();
+                let room0 = high(self.region.get(root + 1));
+                if n <= room0 {
+                    for (i, (k, v)) in merged.into_iter().enumerate() {
+                        self.region.set(root + 2 + 2 * i, k);
+                        self.region.set(root + 3 + 2 * i, v.bits());
+                    }
+                    self.region.set(root, header(OBJ, n));
+                    self.region.set(root + 1, pair(0, room0));
+                } else {
+                    let rem = n - room0;
+                    let tail = self.region.alloc(&mut self.meter, object_words(rem))?;
+                    write_object(self.region.words_mut(tail, 2), rem);
+                    for (i, &(k, v)) in merged[room0..].iter().enumerate() {
+                        self.region.set(tail + 2 + 2 * i, k);
+                        self.region.set(tail + 3 + 2 * i, v.bits());
+                    }
+                    for (i, &(k, v)) in merged[..room0].iter().enumerate() {
+                        self.region.set(root + 2 + 2 * i, k);
+                        self.region.set(root + 3 + 2 * i, v.bits());
+                    }
+                    self.region.set(root, header(OBJ, room0));
+                    self.region.set(root + 1, pair(tail, room0));
+                }
+                Ok(target)
             }
-            _ => Err(self.unsupported(program, 9)),
+            _ => Err(self.unsupported(program, 10)),
         }
     }
 

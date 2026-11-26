@@ -3,15 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
-    BindingPattern, Declaration, Function, PropertyKey, Statement, TSSignature, TSTupleElement,
-    TSType, TSTypeName,
+    BindingPattern, Function, PropertyKey, TSSignature, TSTupleElement, TSType, TSTypeName,
 };
 use tts_kernel::message::Literal;
 use tts_kernel::names::Names;
 
 use super::bundle::{Module, line_col};
-use super::message::{AliasEntry, AliasTarget, literal_of, verify_brand_rhs};
+use super::cps_caps::promise_inner;
+use super::message::{
+    AliasEntry, AliasTarget, ResolvedNode, flatten_interface_sigs, literal_of, unwrap_alias_node,
+    verify_brand_rhs,
+};
 use super::meta_taint::TaintAnalyzer;
+use super::parse::{top_function, top_var_decl};
 
 #[derive(Clone, Debug)]
 pub struct ShapeField {
@@ -294,14 +298,19 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
         id
     }
 
+    fn alloc_memo(&mut self, key: (usize, usize)) -> u32 {
+        let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
+        self.memo.insert(key, slot);
+        slot
+    }
+
     fn build_fields(
         &mut self,
         props: impl IntoIterator<Item = (usize, &'a str, bool, &'a TSType<'a>)>,
         key: (usize, usize),
         depth: usize,
     ) -> u32 {
-        let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
-        self.memo.insert(key, slot);
+        let slot = self.alloc_memo(key);
         let fields = props
             .into_iter()
             .map(|(pmod, raw_name, optional, fty_ast)| ShapeField {
@@ -391,8 +400,7 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                             target,
                         }) = self.aliases[mod_id].get(id_ref.name.as_str())
                     {
-                        let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
-                        self.memo.insert(key, slot);
+                        let slot = self.alloc_memo(key);
                         let built = match *target {
                             AliasTarget::Type(target_ty) => {
                                 self.build(*target_mod, target_ty, depth + 1)
@@ -424,15 +432,13 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                 Err(_) => self.alloc(ShapeKind::Any, BTreeSet::new()),
             },
             TSType::TSArrayType(arr) => {
-                let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
-                self.memo.insert(key, slot);
+                let slot = self.alloc_memo(key);
                 let elem = self.build(mod_id, &arr.element_type, depth + 1);
                 self.nodes[slot as usize].kind = ShapeKind::Array(elem);
                 slot
             }
             TSType::TSTupleType(tup) => {
-                let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
-                self.memo.insert(key, slot);
+                let slot = self.alloc_memo(key);
                 let items: Vec<u32> = tup
                     .element_types
                     .iter()
@@ -449,8 +455,7 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                 slot
             }
             TSType::TSUnionType(u) => {
-                let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
-                self.memo.insert(key, slot);
+                let slot = self.alloc_memo(key);
                 let mut members = Vec::new();
                 for m in &u.types {
                     let mid = self.build(mod_id, m, depth + 1);
@@ -578,76 +583,49 @@ pub(crate) fn extract_meta<'a>(
             }
         }
         for stmt in &module.program.body {
-            match stmt {
-                Statement::FunctionDeclaration(f) => {
-                    fn_asts.push(FnAst {
-                        mod_idx: m_idx,
-                        func: f,
-                        sanitizer: None,
-                    });
+            if let Some((f, exported)) = top_function(stmt) {
+                let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
+                if exported {
+                    if !module.is_entry && fname == "handle" && f.r#async {
+                        continue;
+                    }
+                    if module.is_entry {
+                        if fname == "handle" {
+                            handle_ast = Some(f);
+                        } else if fname == "invariant" {
+                            invariant_ast = Some(f);
+                        }
+                    }
                 }
-                Statement::VariableDeclaration(v) => {
-                    if let [decl] = v.declarations.as_slice()
-                        && let BindingPattern::BindingIdentifier(id) = &decl.id
-                        && id.name != "start"
+                fn_asts.push(FnAst {
+                    mod_idx: m_idx,
+                    func: f,
+                    sanitizer: None,
+                });
+            } else if let Some((v, exported)) = top_var_decl(stmt)
+                && let [decl] = v.declarations.as_slice()
+                && let BindingPattern::BindingIdentifier(id) = &decl.id
+            {
+                if id.name == "start" {
+                    if exported
+                        && module.is_entry
+                        && let Some(ann) = &decl.type_annotation
                     {
-                        let tv = ann_taint(
-                            m_idx,
-                            decl.type_annotation.as_deref(),
-                            alias_maps,
-                            names,
-                            &mut const_labels,
-                        );
-                        module_const_taints[m_idx].insert(id.name.to_string(), tv);
+                        start_type_ann = Some(&ann.type_annotation);
+                    }
+                } else {
+                    let tv = ann_taint(
+                        m_idx,
+                        decl.type_annotation.as_deref(),
+                        alias_maps,
+                        names,
+                        &mut const_labels,
+                    );
+                    module_const_taints[m_idx].insert(id.name.to_string(), tv.clone());
+                    if exported && !module.is_entry {
+                        exported_const_taints[m_idx].insert(id.name.as_str(), tv);
                     }
                 }
-                Statement::ExportDeclaration(exp) => match &exp.declaration {
-                    Declaration::FunctionDeclaration(f) => {
-                        let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
-                        if !module.is_entry && fname == "handle" && f.r#async {
-                            continue;
-                        }
-                        if module.is_entry {
-                            if fname == "handle" {
-                                handle_ast = Some(f);
-                            } else if fname == "invariant" {
-                                invariant_ast = Some(f);
-                            }
-                        }
-                        fn_asts.push(FnAst {
-                            mod_idx: m_idx,
-                            func: f,
-                            sanitizer: None,
-                        });
-                    }
-                    Declaration::VariableDeclaration(v) => {
-                        if let [decl] = v.declarations.as_slice()
-                            && let BindingPattern::BindingIdentifier(id) = &decl.id
-                        {
-                            if id.name == "start" {
-                                if module.is_entry
-                                    && let Some(ann) = &decl.type_annotation
-                                {
-                                    start_type_ann = Some(&ann.type_annotation);
-                                }
-                            } else {
-                                let tv = ann_taint(
-                                    m_idx,
-                                    decl.type_annotation.as_deref(),
-                                    alias_maps,
-                                    names,
-                                    &mut const_labels,
-                                );
-                                module_const_taints[m_idx].insert(id.name.to_string(), tv.clone());
-                                if !module.is_entry {
-                                    exported_const_taints[m_idx].insert(id.name.as_str(), tv);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
             }
         }
     }
@@ -765,85 +743,47 @@ pub(crate) fn extract_meta<'a>(
 }
 
 fn extract_caps_taint<'a>(
-    mut mod_id: usize,
-    mut ty: &'a TSType<'a>,
+    mod_id: usize,
+    ty: &'a TSType<'a>,
     alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     names: &mut Names,
     declared_labels: &mut BTreeSet<String>,
     out: &mut HashMap<String, TaintVal>,
     schemas_out: &mut HashMap<String, ShapeSchema>,
 ) {
-    let mut seen = HashSet::new();
-    let sigs: Vec<(usize, &'a TSSignature<'a>)> = loop {
-        match ty {
-            TSType::TSParenthesizedType(p) => ty = &p.type_annotation,
-            TSType::TSTypeLiteral(lit) => break lit.members.iter().map(|s| (mod_id, s)).collect(),
-            TSType::TSTypeReference(r) if r.type_arguments.is_none() => {
-                let TSTypeName::IdentifierReference(id) = &r.type_name else {
-                    return;
-                };
-                if !seen.insert((mod_id, id.name.as_str())) {
-                    return;
-                }
-                match alias_maps[mod_id].get(id.name.as_str()) {
-                    Some(AliasEntry::Defined {
-                        module: nm,
-                        target: AliasTarget::Type(nt),
-                    }) => {
-                        mod_id = *nm;
-                        ty = *nt;
-                    }
-                    Some(AliasEntry::Defined {
-                        module: nm,
-                        target: AliasTarget::Interface(iface),
-                    }) => {
-                        break super::message::flatten_interface_sigs(*nm, iface, alias_maps, 0)
-                            .unwrap_or_default();
-                    }
-                    _ => return,
-                }
+    let sigs: Vec<(usize, &'a TSSignature<'a>)> =
+        match unwrap_alias_node(mod_id, ty, alias_maps, false) {
+            (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit))) => {
+                lit.members.iter().map(|s| (m, s)).collect()
+            }
+            (m, ResolvedNode::Interface(iface)) => {
+                flatten_interface_sigs(m, iface, alias_maps, 0).unwrap_or_default()
             }
             _ => return,
-        }
-    };
+        };
     for (smod, sig) in sigs {
         let (op_name, ret_ty) = match sig {
             TSSignature::TSMethodSignature(m) => {
-                let PropertyKey::StaticIdentifier(id) = &m.key else {
-                    continue;
-                };
-                let Some(ra) = &m.return_type else {
+                let (PropertyKey::StaticIdentifier(id), Some(ra)) = (&m.key, &m.return_type) else {
                     continue;
                 };
                 (id.name.as_str(), &ra.type_annotation)
             }
             TSSignature::TSPropertySignature(p) => {
-                let PropertyKey::StaticIdentifier(id) = &p.key else {
+                let (PropertyKey::StaticIdentifier(id), Some(pa)) = (&p.key, &p.type_annotation)
+                else {
                     continue;
                 };
-                let Some(pa) = &p.type_annotation else {
-                    continue;
-                };
-                let mut fty = &pa.type_annotation;
-                while let TSType::TSParenthesizedType(par) = fty {
-                    fty = &par.type_annotation;
-                }
-                let TSType::TSFunctionType(f) = fty else {
+                let (_, ResolvedNode::Type(TSType::TSFunctionType(f))) =
+                    unwrap_alias_node(smod, &pa.type_annotation, alias_maps, false)
+                else {
                     continue;
                 };
                 (id.name.as_str(), &f.return_type.type_annotation)
             }
             _ => continue,
         };
-        let mut rty = ret_ty;
-        while let TSType::TSParenthesizedType(par) = rty {
-            rty = &par.type_annotation;
-        }
-        if let TSType::TSTypeReference(pr) = rty
-            && matches!(&pr.type_name, TSTypeName::IdentifierReference(id) if id.name == "Promise")
-            && let Some(targs) = &pr.type_arguments
-            && let Some(ans_ty) = targs.params.first()
-        {
+        if let Some(ans_ty) = promise_inner(ret_ty) {
             let schema = build_schema(smod, ans_ty, alias_maps, names);
             schema.reachable_labels(schema.root, &mut HashSet::new(), declared_labels);
             out.insert(

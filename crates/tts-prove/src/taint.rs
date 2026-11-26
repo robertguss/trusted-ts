@@ -183,120 +183,78 @@ pub fn check_manifest_actor_taint(
             &site.next_state_taint,
             &mut violations,
         );
+        let mut check = |sink: &str, carried: BTreeSet<String>, allowed: &BTreeSet<String>| {
+            check_allowed(
+                &actor.name,
+                &site.file,
+                site.line,
+                site.col,
+                sink,
+                carried,
+                allowed,
+                &mut violations,
+            );
+        };
+        let sink_name = |prefix: &str, target: &Option<String>| match target {
+            Some(t) => format!("{prefix}:{t}"),
+            None => format!("{prefix}:*"),
+        };
         match &site.effect {
-            CrossingEffect::StandaloneReply(tv) => {
-                check_allowed(
-                    &actor.name,
-                    &site.file,
-                    site.line,
-                    site.col,
-                    "reply",
-                    tv.all_labels(),
-                    &reply_allowed,
-                    &mut violations,
-                );
-            }
+            CrossingEffect::StandaloneReply(tv) => check("reply", tv.all_labels(), &reply_allowed),
             CrossingEffect::HostReply { is_stop, taint } => {
-                let sink = if *is_stop { "stop" } else { "reply" };
-                check_allowed(
-                    &actor.name,
-                    &site.file,
-                    site.line,
-                    site.col,
-                    sink,
+                check(
+                    if *is_stop { "stop" } else { "reply" },
                     taint.all_labels(),
                     &reply_allowed,
-                    &mut violations,
                 );
             }
             CrossingEffect::HostAsk { box_name, taint } => {
                 let allowed =
                     match box_name {
-                        Some(bname) => manifest
-                            .boxes
-                            .get(bname)
-                            .map(|b| b.allow_labels.iter().cloned().collect())
-                            .unwrap_or_default(),
+                        Some(b) => manifest.boxes.get(b).map_or_else(BTreeSet::new, |s| {
+                            s.allow_labels.iter().cloned().collect()
+                        }),
                         None => intersect_labels(actor.boxes.iter().filter_map(|b| {
                             manifest.boxes.get(b).map(|s| s.allow_labels.as_slice())
                         })),
                     };
-                let sink = match box_name {
-                    Some(b) => format!("box:{b}"),
-                    None => "box:*".to_string(),
-                };
-                check_allowed(
-                    &actor.name,
-                    &site.file,
-                    site.line,
-                    site.col,
-                    &sink,
-                    taint.all_labels(),
-                    &allowed,
-                    &mut violations,
-                );
+                check(&sink_name("box", box_name), taint.all_labels(), &allowed);
             }
             CrossingEffect::HostHttp { origin_name, taint } => {
                 let allowed =
                     match origin_name {
-                        Some(oname) => manifest
-                            .http
-                            .get(oname)
-                            .map(|h| h.allow_labels.iter().cloned().collect())
-                            .unwrap_or_default(),
+                        Some(o) => manifest.http.get(o).map_or_else(BTreeSet::new, |s| {
+                            s.allow_labels.iter().cloned().collect()
+                        }),
                         None => intersect_labels(actor.http.iter().filter_map(|h| {
                             manifest.http.get(h).map(|s| s.allow_labels.as_slice())
                         })),
                     };
-                let sink = match origin_name {
-                    Some(o) => format!("http:{o}"),
-                    None => "http:*".to_string(),
-                };
-                check_allowed(
-                    &actor.name,
-                    &site.file,
-                    site.line,
-                    site.col,
-                    &sink,
+                check(
+                    &sink_name("http", origin_name),
                     taint.all_labels(),
                     &allowed,
-                    &mut violations,
                 );
             }
             CrossingEffect::HostPeer { to_name, taint } => {
+                let find_peer = |base: &str| {
+                    manifest
+                        .actors
+                        .iter()
+                        .find(|a| a.name == base)
+                        .map(|a| a.allow_labels.as_slice())
+                };
                 let allowed = match to_name {
-                    Some(target) => {
-                        let base = target.split_once(':').map_or(target.as_str(), |(p, _)| p);
-                        manifest
-                            .actors
+                    Some(t) => find_peer(t.split_once(':').map_or(t.as_str(), |(p, _)| p))
+                        .map_or_else(BTreeSet::new, |s| s.iter().cloned().collect()),
+                    None => intersect_labels(
+                        actor
+                            .peers
                             .iter()
-                            .find(|a| a.name == base)
-                            .map(|a| a.allow_labels.iter().cloned().collect())
-                            .unwrap_or_default()
-                    }
-                    None => intersect_labels(actor.peers.iter().filter_map(|p| {
-                        let base = p.strip_suffix(":*").unwrap_or(p.as_str());
-                        manifest
-                            .actors
-                            .iter()
-                            .find(|a| a.name == base)
-                            .map(|a| a.allow_labels.as_slice())
-                    })),
+                            .filter_map(|p| find_peer(p.strip_suffix(":*").unwrap_or(p.as_str()))),
+                    ),
                 };
-                let sink = match to_name {
-                    Some(t) => format!("peer:{t}"),
-                    None => "peer:*".to_string(),
-                };
-                check_allowed(
-                    &actor.name,
-                    &site.file,
-                    site.line,
-                    site.col,
-                    &sink,
-                    taint.all_labels(),
-                    &allowed,
-                    &mut violations,
-                );
+                check(&sink_name("peer", to_name), taint.all_labels(), &allowed);
             }
             CrossingEffect::HostTimer => {}
         }

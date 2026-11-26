@@ -213,6 +213,42 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
+    fn emit_update_tail(
+        &mut self,
+        prefix_slots: &[u32],
+        write_op: Op,
+        sub_rhs: f64,
+        keep_value: bool,
+        prefix: bool,
+    ) {
+        if !keep_value {
+            self.emit_number(sub_rhs);
+            self.emit(Op::Sub);
+            self.emit(write_op);
+            return;
+        }
+        let val_slot = self.scratch_slot();
+        if prefix {
+            self.emit_number(sub_rhs);
+            self.emit(Op::Sub);
+            self.emit(Op::Store(val_slot));
+            for &s in prefix_slots {
+                self.emit(Op::Load(s));
+            }
+            self.emit(Op::Load(val_slot));
+        } else {
+            self.emit(Op::Store(val_slot));
+            for &s in prefix_slots {
+                self.emit(Op::Load(s));
+            }
+            self.emit(Op::Load(val_slot));
+            self.emit_number(sub_rhs);
+            self.emit(Op::Sub);
+        }
+        self.emit(write_op);
+        self.emit(Op::Load(val_slot));
+    }
+
     pub(super) fn update_expression(
         &mut self,
         upd: &'a UpdateExpression<'a>,
@@ -260,31 +296,10 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit(Op::Store(obj_slot));
                 if !keep_value {
                     self.emit(Op::Load(obj_slot));
-                    self.emit(Op::Load(obj_slot));
-                    self.emit(Op::Get(key));
-                    self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
-                    self.emit(Op::Set(key));
-                } else {
-                    let val_slot = self.scratch_slot();
-                    self.emit(Op::Load(obj_slot));
-                    self.emit(Op::Get(key));
-                    if upd.prefix {
-                        self.emit_number(sub_rhs);
-                        self.emit(Op::Sub);
-                        self.emit(Op::Store(val_slot));
-                        self.emit(Op::Load(obj_slot));
-                        self.emit(Op::Load(val_slot));
-                    } else {
-                        self.emit(Op::Store(val_slot));
-                        self.emit(Op::Load(obj_slot));
-                        self.emit(Op::Load(val_slot));
-                        self.emit_number(sub_rhs);
-                        self.emit(Op::Sub);
-                    }
-                    self.emit(Op::Set(key));
-                    self.emit(Op::Load(val_slot));
                 }
+                self.emit(Op::Load(obj_slot));
+                self.emit(Op::Get(key));
+                self.emit_update_tail(&[obj_slot], Op::Set(key), sub_rhs, keep_value, upd.prefix);
                 self.slots = saved;
             }
             SimpleAssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
@@ -298,35 +313,17 @@ impl<'a> Emitter<'a, '_, '_> {
                 if !keep_value {
                     self.emit(Op::Load(arr_slot));
                     self.emit(Op::Load(idx_slot));
-                    self.emit(Op::Load(arr_slot));
-                    self.emit(Op::Load(idx_slot));
-                    self.emit(Op::Index);
-                    self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
-                    self.emit(Op::SetIndex);
-                } else {
-                    let val_slot = self.scratch_slot();
-                    self.emit(Op::Load(arr_slot));
-                    self.emit(Op::Load(idx_slot));
-                    self.emit(Op::Index);
-                    if upd.prefix {
-                        self.emit_number(sub_rhs);
-                        self.emit(Op::Sub);
-                        self.emit(Op::Store(val_slot));
-                        self.emit(Op::Load(arr_slot));
-                        self.emit(Op::Load(idx_slot));
-                        self.emit(Op::Load(val_slot));
-                    } else {
-                        self.emit(Op::Store(val_slot));
-                        self.emit(Op::Load(arr_slot));
-                        self.emit(Op::Load(idx_slot));
-                        self.emit(Op::Load(val_slot));
-                        self.emit_number(sub_rhs);
-                        self.emit(Op::Sub);
-                    }
-                    self.emit(Op::SetIndex);
-                    self.emit(Op::Load(val_slot));
                 }
+                self.emit(Op::Load(arr_slot));
+                self.emit(Op::Load(idx_slot));
+                self.emit(Op::Index);
+                self.emit_update_tail(
+                    &[arr_slot, idx_slot],
+                    Op::SetIndex,
+                    sub_rhs,
+                    keep_value,
+                    upd.prefix,
+                );
                 self.slots = saved;
             }
             other => return refuse_kind(other),

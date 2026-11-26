@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use oxc_ast::ast::{
     BindingPattern, Expression, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft,
     Function, PropertyKey, Statement, SwitchStatement, TSTypeAnnotation, VariableDeclaration,
-    VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -165,19 +164,11 @@ pub fn function<'a>(
     emitter.current_span = body.span;
     emitter.emit(Op::Undefined);
     emitter.emit(Op::Return);
-    Ok(bytecode::Function {
-        name: function
-            .id
-            .as_ref()
-            .map_or_else(String::new, |id| id.name.to_string()),
-        code: emitter.code,
-        params: params.len() as u32,
-        slots: emitter.most_slots,
-        frame: emitter.most_slots + 2 + emitter.most_depth,
-        file: emitter.context.file_id,
-        spans: emitter.spans,
-        handlers: emitter.handlers,
-    })
+    let fname = function
+        .id
+        .as_ref()
+        .map_or_else(String::new, |id| id.name.to_string());
+    Ok(emitter.into_function(fname, params.len() as u32, 0))
 }
 
 pub(super) fn collect_pattern_names<'a>(
@@ -222,7 +213,40 @@ pub(super) fn declared_in<'a>(statements: &'a [Statement<'a>]) -> HashSet<&'a st
     out
 }
 
+fn intern_pool<T: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<T, u32>,
+    pool: &mut Vec<T>,
+    item: T,
+) -> u32 {
+    if let Some(&at) = map.get(&item) {
+        return at;
+    }
+    let at = pool.len() as u32;
+    pool.push(item.clone());
+    map.insert(item, at);
+    at
+}
+
 impl<'a> Emitter<'a, '_, '_> {
+    pub(super) fn into_function(
+        self,
+        name: impl Into<String>,
+        params: u32,
+        min_slots: u32,
+    ) -> bytecode::Function {
+        let slots = self.most_slots.max(min_slots);
+        bytecode::Function {
+            name: name.into(),
+            code: self.code,
+            params,
+            slots,
+            frame: slots + 2 + self.most_depth,
+            file: self.context.file_id,
+            spans: self.spans,
+            handlers: self.handlers,
+        }
+    }
+
     pub(super) fn emit(&mut self, op: Op) {
         let (pops, pushes) =
             bytecode::stack_effect(op, &self.context.program.shapes, &self.context.arity);
@@ -247,29 +271,24 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn emit_text_units(&mut self, units: Box<[u16]>) {
-        let at = match self.context.texts.get(&units) {
-            Some(&at) => at,
-            None => {
-                let at = self.context.program.texts.len() as u32;
-                self.context.program.texts.push(units.clone());
-                self.context.texts.insert(units, at);
-                at
-            }
-        };
+        let at = intern_pool(
+            &mut self.context.texts,
+            &mut self.context.program.texts,
+            units,
+        );
         self.emit(Op::Text(at));
     }
 
+    pub(super) fn emit_text_str(&mut self, s: &str) {
+        self.emit_text_units(s.encode_utf16().collect());
+    }
+
     pub(super) fn intern_shape(&mut self, keys: Vec<u32>) -> u32 {
-        let shape: Box<[u32]> = keys.into();
-        match self.context.shapes.get(&shape) {
-            Some(&at) => at,
-            None => {
-                let at = self.context.program.shapes.len() as u32;
-                self.context.program.shapes.push(shape.clone());
-                self.context.shapes.insert(shape, at);
-                at
-            }
-        }
+        intern_pool(
+            &mut self.context.shapes,
+            &mut self.context.program.shapes,
+            keys.into(),
+        )
     }
 
     pub(super) fn jump(&mut self, make: fn(u32) -> Op) -> usize {
@@ -673,7 +692,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 if let Some(rest) = &obj.rest {
                     self.emit(Op::Load(tmp));
                     for kname in &omitted {
-                        self.emit_text_units(kname.encode_utf16().collect());
+                        self.emit_text_str(kname);
                     }
                     self.emit(Op::Array(omitted.len() as u32));
                     self.emit(Op::Builtin(Builtin::ObjOmit, 1));
@@ -732,16 +751,7 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn declaration(&mut self, declaration: &'a VariableDeclaration<'a>) -> Allowed<()> {
-        let constant = match declaration.kind {
-            VariableDeclarationKind::Const => true,
-            VariableDeclarationKind::Let => false,
-            other => {
-                return refuse(
-                    declaration.span,
-                    format!("{} is not allowed", other.as_str()),
-                );
-            }
-        };
+        let constant = allow::decl_is_const(declaration.kind, declaration.span)?;
         let [declarator] = declaration.declarations.as_slice() else {
             return refuse(
                 declaration.span,
@@ -776,11 +786,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 "for ... of requires a const or let declaration",
             );
         };
-        let constant = match decl.kind {
-            VariableDeclarationKind::Const => true,
-            VariableDeclarationKind::Let => false,
-            other => return refuse(decl.span, format!("{} is not allowed", other.as_str())),
-        };
+        let constant = allow::decl_is_const(decl.kind, decl.span)?;
         let [declarator] = decl.declarations.as_slice() else {
             return refuse(decl.span, "for ... of requires a single binding");
         };

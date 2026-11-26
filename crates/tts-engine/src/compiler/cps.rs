@@ -1,17 +1,17 @@
 use std::collections::{BTreeSet, HashSet};
 
 use oxc_ast::ast::{
-    AssignmentExpression, AssignmentTarget, AwaitExpression, Expression, ForStatementInit,
-    Function, ObjectPropertyKind, Statement, SwitchStatement, VariableDeclaration,
-    VariableDeclarationKind,
+    AssignmentExpression, AssignmentTarget, AwaitExpression, Expression, Function, Statement,
+    SwitchStatement, VariableDeclaration,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::AssignmentOperator;
 use tts_kernel::bytecode::{self, Builtin, Op};
 
-use super::allow::{Allowed, refuse, refuse_kind};
+use super::allow::{self, Allowed, refuse, refuse_kind};
 use super::cps_caps::{CapOp, CapsInfo};
 use super::emit::{Context, Emitter, declared_in};
+use super::start_const::find_in_stmt;
 
 const SLOT_STATE: u32 = 0;
 const SLOT_MSG: u32 = 1;
@@ -35,6 +35,7 @@ pub(super) fn emit_invariant_wrapper(
     user_inv_idx: u32,
     file_id: u32,
 ) -> bytecode::Function {
+    context.file_id = file_id;
     let mut em = Emitter::new(context, Span::default());
     em.slots = 1;
     em.most_slots = 1;
@@ -54,22 +55,34 @@ pub(super) fn emit_invariant_wrapper(
     em.emit(Op::Load(0));
     em.emit(Op::Call(user_inv_idx));
     em.emit(Op::Return);
-
-    bytecode::Function {
-        name: "__tts_invariant_wrap".to_string(),
-        code: em.code,
-        params: 1,
-        slots: em.most_slots,
-        frame: em.most_slots + 2 + em.most_depth,
-        file: file_id,
-        spans: em.spans,
-        handlers: Vec::new(),
-    }
+    em.into_function("__tts_invariant_wrap", 1, 1)
 }
 
 impl<'a> Emitter<'a, '_, '_> {
-    fn emit_text_str(&mut self, s: &str) {
-        self.emit_text_units(s.encode_utf16().collect());
+    fn emit_get_to_slot(&mut self, src_slot: u32, key: u32, dst_slot: u32) {
+        self.emit(Op::Load(src_slot));
+        self.emit(Op::Get(key));
+        self.emit(Op::Store(dst_slot));
+    }
+
+    fn emit_has_key_str(&mut self, key: &str, obj_slot: u32) {
+        self.emit_text_str(key);
+        self.emit(Op::Load(obj_slot));
+        self.emit(Op::Builtin(Builtin::HasKey, 1));
+    }
+
+    fn emit_push_slot(&mut self, arr_slot: u32, item_slot: u32) {
+        self.emit(Op::Load(arr_slot));
+        self.emit(Op::Receiver);
+        self.emit(Op::Load(item_slot));
+        self.emit(Op::Push);
+        self.emit(Op::Pop);
+    }
+
+    fn emit_single_prop_obj_to_slot(&mut self, key: u32, dst_slot: u32) {
+        let shape = self.intern_shape(vec![key]);
+        self.emit(Op::Object(shape));
+        self.emit(Op::Store(dst_slot));
     }
 
     pub(super) fn emit_runtime_error(&mut self) {
@@ -110,15 +123,9 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit_is_wrapped_state(SLOT_STATE, k_frames);
 
         let is_plain = self.jump(Op::JumpIfNot);
-        self.emit(Op::Load(SLOT_STATE));
-        self.emit(Op::Get(k_seq));
-        self.emit(Op::Store(SLOT_SEQ));
-        self.emit(Op::Load(SLOT_STATE));
-        self.emit(Op::Get(k_frames));
-        self.emit(Op::Store(SLOT_FRAMES));
-        self.emit(Op::Load(SLOT_STATE));
-        self.emit(Op::Get(k_state));
-        self.emit(Op::Store(SLOT_STATE));
+        self.emit_get_to_slot(SLOT_STATE, k_seq, SLOT_SEQ);
+        self.emit_get_to_slot(SLOT_STATE, k_frames, SLOT_FRAMES);
+        self.emit_get_to_slot(SLOT_STATE, k_state, SLOT_STATE);
         let done_unwrap = self.jump(Op::Jump);
 
         self.land(is_plain);
@@ -161,9 +168,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.land(j_null);
         let not_obj = self.jump(Op::JumpIfNot);
 
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Get(k_from));
-        self.emit(Op::Store(from_slot));
+        self.emit_get_to_slot(SLOT_MSG, k_from, from_slot);
 
         let ops_vec: Vec<CapOp> = self
             .cps
@@ -187,15 +192,11 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         let not_from = self.jump(Op::JumpIfNot);
 
-        self.emit_text_str("peer");
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Builtin(Builtin::HasKey, 1));
+        self.emit_has_key_str("peer", SLOT_MSG);
         self.emit(Op::Not);
         let has_peer = self.jump(Op::JumpIfNot);
 
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Get(k_tag));
-        self.emit(Op::Store(tag_slot));
+        self.emit_get_to_slot(SLOT_MSG, k_tag, tag_slot);
         self.emit(Op::Load(tag_slot));
         self.emit(Op::Undefined);
         self.emit(Op::Ne);
@@ -244,11 +245,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let skip_push = self.jump(Op::Jump);
 
         self.land(no_match);
-        self.emit(Op::Load(next_frames_slot));
-        self.emit(Op::Receiver);
-        self.emit(Op::Load(cur_frame_slot));
-        self.emit(Op::Push);
-        self.emit(Op::Pop);
+        self.emit_push_slot(next_frames_slot, cur_frame_slot);
 
         self.land(skip_push);
         self.emit(Op::Load(idx_slot));
@@ -269,47 +266,33 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.emit(Op::Load(next_frames_slot));
         self.emit(Op::Store(SLOT_FRAMES));
-        self.emit(Op::Load(matched_slot));
-        self.emit(Op::Get(k_locals));
-        self.emit(Op::Store(SLOT_LOCALS));
-        self.emit(Op::Load(matched_slot));
-        self.emit(Op::Get(k_k));
-        self.emit(Op::Store(SLOT_RESUME_K));
+        self.emit_get_to_slot(matched_slot, k_locals, SLOT_LOCALS);
+        self.emit_get_to_slot(matched_slot, k_k, SLOT_RESUME_K);
 
         self.emit(Op::Load(from_slot));
         self.emit_text_str("timer");
         self.emit(Op::Eq);
         let not_timer = self.jump(Op::JumpIfNot);
 
-        self.emit_text_str("error");
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Builtin(Builtin::HasKey, 1));
+        self.emit_has_key_str("error", SLOT_MSG);
         let timer_ok = self.jump(Op::JumpIfNot);
         self.emit(Op::Load(SLOT_MSG));
         self.emit(Op::Get(k_error));
-        let err_shape = self.intern_shape(vec![k_error]);
-        self.emit(Op::Object(err_shape));
-        self.emit(Op::Store(SLOT_ANS));
+        self.emit_single_prop_obj_to_slot(k_error, SLOT_ANS);
         let timer_done = self.jump(Op::Jump);
 
         self.land(timer_ok);
         self.emit(Op::True);
-        let ok_shape = self.intern_shape(vec![k_ok]);
-        self.emit(Op::Object(ok_shape));
-        self.emit(Op::Store(SLOT_ANS));
+        self.emit_single_prop_obj_to_slot(k_ok, SLOT_ANS);
         self.land(timer_done);
         let after_strip = self.jump(Op::Jump);
 
         self.land(not_timer);
-        self.emit_text_str("ok");
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Builtin(Builtin::HasKey, 1));
+        self.emit_has_key_str("ok", SLOT_MSG);
         let is_err = self.jump(Op::JumpIfNot);
         self.emit(Op::Load(SLOT_MSG));
         self.emit(Op::Get(k_ok));
-        let ok_shape2 = self.intern_shape(vec![k_ok]);
-        self.emit(Op::Object(ok_shape2));
-        self.emit(Op::Store(SLOT_ANS));
+        self.emit_single_prop_obj_to_slot(k_ok, SLOT_ANS);
         let ok_done = self.jump(Op::Jump);
 
         self.land(is_err);
@@ -326,9 +309,7 @@ impl<'a> Emitter<'a, '_, '_> {
             err_keys.insert(0, "error");
         }
         for ek in err_keys {
-            self.emit_text_str(ek);
-            self.emit(Op::Load(SLOT_MSG));
-            self.emit(Op::Builtin(Builtin::HasKey, 1));
+            self.emit_has_key_str(ek, SLOT_MSG);
             let skip_ek = self.jump(Op::JumpIfNot);
             let k_id = self.context.names.intern_str(ek);
             self.emit(Op::Load(out_slot));
@@ -529,11 +510,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let frame_obj_slot = self.scratch_slot();
         self.emit(Op::Store(frame_obj_slot));
 
-        self.emit(Op::Load(SLOT_FRAMES));
-        self.emit(Op::Receiver);
-        self.emit(Op::Load(frame_obj_slot));
-        self.emit(Op::Push);
-        self.emit(Op::Pop);
+        self.emit_push_slot(SLOT_FRAMES, frame_obj_slot);
 
         self.emit(Op::Load(SLOT_WORK_STATE));
         self.emit(Op::Load(SLOT_SEQ));
@@ -625,16 +602,7 @@ impl<'a> Emitter<'a, '_, '_> {
         if let [declarator] = declaration.declarations.as_slice()
             && let Some(Expression::AwaitExpression(aw)) = &declarator.init
         {
-            let constant = match declaration.kind {
-                VariableDeclarationKind::Const => true,
-                VariableDeclarationKind::Let => false,
-                other => {
-                    return refuse(
-                        declaration.span,
-                        format!("{} is not allowed", other.as_str()),
-                    );
-                }
-            };
+            let constant = allow::decl_is_const(declaration.kind, declaration.span)?;
             if declaration.declare || declarator.definite {
                 return refuse(
                     declaration.span,
@@ -725,17 +693,7 @@ pub(super) fn compile_async_handle<'a>(
         em.current_span = body.span;
         em.emit(Op::Undefined);
         em.emit(Op::Return);
-        let slots = em.most_slots.max(2);
-        return Ok(bytecode::Function {
-            name: "handle".to_string(),
-            code: em.code,
-            params: 2,
-            slots,
-            frame: slots + 2 + em.most_depth,
-            file: em.context.file_id,
-            spans: em.spans,
-            handlers: em.handlers,
-        });
+        return Ok(em.into_function("handle", 2, 2));
     };
 
     let mut em = Emitter::new(context, function.span);
@@ -778,17 +736,7 @@ pub(super) fn compile_async_handle<'a>(
         em.land_to(j, rpc);
     }
     em.emit_runtime_error();
-
-    Ok(bytecode::Function {
-        name: "handle".to_string(),
-        code: em.code,
-        params: 2,
-        slots: em.most_slots,
-        frame: em.most_slots + 2 + em.most_depth,
-        file: em.context.file_id,
-        spans: em.spans,
-        handlers: em.handlers,
-    })
+    Ok(em.into_function("handle", 2, 2))
 }
 
 fn stmt_has_await(stmt: &Statement<'_>) -> bool {
@@ -796,122 +744,10 @@ fn stmt_has_await(stmt: &Statement<'_>) -> bool {
 }
 
 pub(super) fn find_await_stmt(stmt: &Statement<'_>) -> Option<Span> {
-    match stmt {
-        Statement::BlockStatement(b) => b.body.iter().find_map(find_await_stmt),
-        Statement::VariableDeclaration(d) => d
-            .declarations
-            .iter()
-            .find_map(|v| v.init.as_ref().and_then(find_await_expr)),
-        Statement::ExpressionStatement(e) => find_await_expr(&e.expression),
-        Statement::IfStatement(i) => find_await_expr(&i.test)
-            .or_else(|| find_await_stmt(&i.consequent))
-            .or_else(|| i.alternate.as_ref().and_then(find_await_stmt)),
-        Statement::WhileStatement(w) => {
-            find_await_expr(&w.test).or_else(|| find_await_stmt(&w.body))
-        }
-        Statement::ForStatement(f) => f
-            .init
-            .as_ref()
-            .and_then(|init| match init {
-                ForStatementInit::VariableDeclaration(vd) => vd
-                    .declarations
-                    .iter()
-                    .find_map(|v| v.init.as_ref().and_then(find_await_expr)),
-                other => other.as_expression().and_then(find_await_expr),
-            })
-            .or_else(|| f.test.as_ref().and_then(find_await_expr))
-            .or_else(|| f.update.as_ref().and_then(find_await_expr))
-            .or_else(|| find_await_stmt(&f.body)),
-        Statement::ForOfStatement(fo) => {
-            find_await_expr(&fo.right).or_else(|| find_await_stmt(&fo.body))
-        }
-        Statement::SwitchStatement(sw) => find_await_expr(&sw.discriminant).or_else(|| {
-            sw.cases.iter().find_map(|c| {
-                c.test
-                    .as_ref()
-                    .and_then(find_await_expr)
-                    .or_else(|| c.consequent.iter().find_map(find_await_stmt))
-            })
-        }),
-        Statement::ReturnStatement(r) => r.argument.as_ref().and_then(find_await_expr),
-        Statement::ThrowStatement(t) => find_await_expr(&t.argument),
-        Statement::TryStatement(t) => t
-            .block
-            .body
-            .iter()
-            .find_map(find_await_stmt)
-            .or_else(|| {
-                t.handler
-                    .as_ref()
-                    .and_then(|c| c.body.body.iter().find_map(find_await_stmt))
-            })
-            .or_else(|| {
-                t.finalizer
-                    .as_ref()
-                    .and_then(|f| f.body.iter().find_map(find_await_stmt))
-            }),
-        _ => None,
-    }
-}
-
-fn find_await_expr(expr: &Expression<'_>) -> Option<Span> {
-    match expr {
+    find_in_stmt(stmt, &mut |expr| match expr {
         Expression::AwaitExpression(aw) => Some(aw.span),
-        Expression::ParenthesizedExpression(p) => find_await_expr(&p.expression),
-        Expression::AssignmentExpression(a) => find_await_expr(&a.right),
-        Expression::UnaryExpression(u) => find_await_expr(&u.argument),
-        Expression::BinaryExpression(b) => {
-            find_await_expr(&b.left).or_else(|| find_await_expr(&b.right))
-        }
-        Expression::LogicalExpression(l) => {
-            find_await_expr(&l.left).or_else(|| find_await_expr(&l.right))
-        }
-        Expression::ConditionalExpression(c) => find_await_expr(&c.test)
-            .or_else(|| find_await_expr(&c.consequent))
-            .or_else(|| find_await_expr(&c.alternate)),
-        Expression::CallExpression(c) => find_await_expr(&c.callee).or_else(|| {
-            c.arguments
-                .iter()
-                .find_map(|a| a.as_expression().and_then(find_await_expr))
-        }),
-        Expression::StaticMemberExpression(m) => find_await_expr(&m.object),
-        Expression::ComputedMemberExpression(m) => {
-            find_await_expr(&m.object).or_else(|| find_await_expr(&m.expression))
-        }
-        Expression::ChainExpression(ch) => match &ch.expression {
-            oxc_ast::ast::ChainElement::CallExpression(c) => {
-                find_await_expr(&c.callee).or_else(|| {
-                    c.arguments
-                        .iter()
-                        .find_map(|a| a.as_expression().and_then(find_await_expr))
-                })
-            }
-            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => find_await_expr(&m.object),
-            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
-                find_await_expr(&m.object).or_else(|| find_await_expr(&m.expression))
-            }
-            _ => None,
-        },
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .find_map(|el| el.as_expression().and_then(find_await_expr)),
-        Expression::ObjectExpression(obj) => obj.properties.iter().find_map(|p| match p {
-            ObjectPropertyKind::ObjectProperty(op) => find_await_expr(&op.value),
-            ObjectPropertyKind::SpreadProperty(sp) => find_await_expr(&sp.argument),
-        }),
-        Expression::TemplateLiteral(t) => t.expressions.iter().find_map(find_await_expr),
-        Expression::ArrowFunctionExpression(arrow) => {
-            if let Some(e) = arrow.body.as_expression() {
-                find_await_expr(e)
-            } else if let Some(fb) = arrow.body.as_function_body() {
-                fb.statements.iter().find_map(find_await_stmt)
-            } else {
-                None
-            }
-        }
         _ => None,
-    }
+    })
 }
 
 fn stmts_terminate_switch_clause(stmts: &[Statement<'_>]) -> bool {
