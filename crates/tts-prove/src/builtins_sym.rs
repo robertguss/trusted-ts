@@ -733,7 +733,11 @@ pub(super) fn step_builtin(
             | Builtin::ArrFill
             | Builtin::MathSqrt
             | Builtin::MathSign
-            | Builtin::MathImul => step_s15_builtin(ctx, st, f_idx, builtin, recv, &args, q),
+            | Builtin::MathImul
+            | Builtin::ObjIs
+            | Builtin::StrCodePointAt
+            | Builtin::StrFromCodePoint
+            | Builtin::MathClz32 => step_s15_builtin(ctx, st, f_idx, builtin, recv, &args, q),
             Builtin::MapEntries => match recv {
                 SymVal::Arr(aid) => {
                     st.frames[f_idx].stack.push(SymVal::Arr(aid));

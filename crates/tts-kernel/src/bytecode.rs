@@ -81,6 +81,10 @@ pub enum Builtin {
     MathSign,
     ArrFill,
     MathImul,
+    ObjIs,
+    StrCodePointAt,
+    StrFromCodePoint,
+    MathClz32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

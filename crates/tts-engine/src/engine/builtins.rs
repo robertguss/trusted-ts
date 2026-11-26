@@ -216,7 +216,7 @@ impl Machine {
         }
     }
 
-    fn indexed_pos(
+    pub(super) fn indexed_pos(
         &self,
         program: &Program,
         arg: Value,
@@ -703,7 +703,11 @@ impl Machine {
             | Builtin::ArrFill
             | Builtin::MathSqrt
             | Builtin::MathSign
-            | Builtin::MathImul => self.builtin_s15(program, names, builtin, recv, args, fuel),
+            | Builtin::MathImul
+            | Builtin::ObjIs
+            | Builtin::StrCodePointAt
+            | Builtin::StrFromCodePoint
+            | Builtin::MathClz32 => self.builtin_s15(program, names, builtin, recv, args, fuel),
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),

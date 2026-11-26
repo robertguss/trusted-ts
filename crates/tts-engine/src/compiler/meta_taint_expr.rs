@@ -153,7 +153,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     match ns_id.name.as_str() {
                         "Number" => return ValSummary::default(),
                         "Array" if method == "isArray" => return ValSummary::default(),
-                        "String" if method == "fromCharCode" => {
+                        "String" if matches!(method, "fromCharCode" | "fromCodePoint") => {
                             return ValSummary::from_taint(TaintVal::from_labels(args_labels(
                                 &arg_svs,
                             )));
@@ -163,7 +163,9 @@ impl<'a> TaintAnalyzer<'a, '_> {
                                 &arg_svs,
                             )));
                         }
-                        "Object" if method == "hasOwn" => return ValSummary::default(),
+                        "Object" if matches!(method, "hasOwn" | "is") => {
+                            return ValSummary::default();
+                        }
                         "Object" if method == "keys" => {
                             let d = a0.map_or_else(BTreeSet::new, |t| t.direct.clone());
                             return ValSummary::from_taint(arr_taint(
@@ -311,9 +313,9 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     "split" => {
                         arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.all_labels()))
                     }
-                    "charAt" | "charCodeAt" | "substring" | "trim" | "trimStart" | "trimEnd"
-                    | "toLowerCase" | "toUpperCase" | "repeat" | "replace" | "replaceAll"
-                    | "padStart" | "padEnd" | "join" => {
+                    "charAt" | "charCodeAt" | "codePointAt" | "substring" | "trim"
+                    | "trimStart" | "trimEnd" | "toLowerCase" | "toUpperCase" | "repeat"
+                    | "replace" | "replaceAll" | "padStart" | "padEnd" | "join" => {
                         let mut all = recv_tv.all_labels();
                         all.extend(args_labels(&arg_svs));
                         TaintVal::from_labels(all)

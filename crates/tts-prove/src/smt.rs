@@ -169,7 +169,11 @@ pub fn smt_real_literal(n: f64) -> String {
         };
     }
     if n == 0.0 {
-        return "(num-finite 0.0)".to_string();
+        return if n.is_sign_negative() {
+            "(num-finite (- 0.0))".to_string()
+        } else {
+            "(num-finite 0.0)".to_string()
+        };
     }
     let abs = n.abs();
     if abs.fract() == 0.0 && abs <= 9_007_199_254_740_992.0 {

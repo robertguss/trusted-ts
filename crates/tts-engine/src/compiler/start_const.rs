@@ -90,6 +90,9 @@ pub(super) fn find_in_stmt<'a>(
         Statement::WhileStatement(w) => {
             find_in_expr(&w.test, pred).or_else(|| find_in_stmt(&w.body, pred))
         }
+        Statement::DoWhileStatement(d) => {
+            find_in_stmt(&d.body, pred).or_else(|| find_in_expr(&d.test, pred))
+        }
         Statement::ForStatement(f) => f
             .init
             .as_ref()

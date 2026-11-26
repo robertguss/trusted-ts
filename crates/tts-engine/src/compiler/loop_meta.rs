@@ -13,6 +13,7 @@ use super::emit::{Emitter, Local, Scope};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopKindMeta {
     While,
+    DoWhile,
     For,
     ForOf {
         idx_slot: u32,
