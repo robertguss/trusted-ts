@@ -15,6 +15,7 @@ use std::time::Instant;
 #[cfg(target_os = "linux")]
 use super::super::group;
 use super::super::http;
+use super::super::http_cb::CircuitBreaker;
 use super::super::http_pool::HttpPool;
 use super::super::json::{Json, Kind, quoted};
 use super::super::listen::log::LogFormat;
@@ -561,6 +562,11 @@ pub(super) fn start_with_mode(
     }
     let (http_rx, http_tx) = wake_pipe()?;
     let http_counts = vec![0; manifest.http.len()];
+    let http_breakers = manifest
+        .http
+        .iter()
+        .map(|o| o.circuit_breaker.map(CircuitBreaker::new))
+        .collect();
     let caller = match start_mode {
         StartMode::Serve => None,
         StartMode::Line | StartMode::Mcp => {
@@ -591,6 +597,7 @@ pub(super) fn start_with_mode(
         http_pool: Arc::new(HttpPool::new()),
         http_open: BTreeMap::new(),
         http_counts,
+        http_breakers,
         tls,
         http_tls,
         chains: HashMap::new(),
@@ -602,6 +609,7 @@ pub(super) fn start_with_mode(
         http_outbound_errors_total: 0,
         http_outbound_pool_reuses_total: 0,
         http_outbound_retries_total: 0,
+        http_outbound_circuit_open_total: 0,
         turns_since_compact: 0,
         wal_compactions_total: 0,
         compact_armed: false,

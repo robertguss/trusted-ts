@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 
+use super::http_cb::CircuitBreakerSpec;
 use super::http_pool::{HttpPool, KeepAliveSpec, PooledStream};
 use super::listen::tls::LoadedOutboundTls;
 
@@ -45,6 +46,7 @@ pub struct HttpOrigin {
     pub timeout: Option<Duration>,
     pub(crate) keep_alive: Option<KeepAliveSpec>,
     pub(crate) retry: Option<RetrySpec>,
+    pub(crate) circuit_breaker: Option<CircuitBreakerSpec>,
     pub(crate) tls: Option<LoadedOutboundTls>,
     pub secret_headers: Vec<(String, String)>,
     pub secret_envs: Vec<String>,

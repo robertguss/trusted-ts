@@ -572,14 +572,21 @@ impl Host {
                     .respond_admin(conn_id, status, "application/json", body.as_bytes());
             }
             AdminRoute::Metrics => {
-                let (http_reqs, http_auth_fails, http_rate_limited) =
+                let (http_reqs, http_auth_fails, http_ip_denied, http_rate_limited) =
                     self.listen.request_counters();
+                let http_circuits_open = self
+                    .http_breakers
+                    .iter()
+                    .filter(|b| b.as_ref().is_some_and(|cb| cb.is_open()))
+                    .count();
                 let wal_bytes = self.wal.as_ref().map_or(0, |w| w.disk_bytes());
                 let body = format!(
                     "# TYPE tts_box_http_requests_total counter\n\
                      tts_box_http_requests_total {http_reqs}\n\
                      # TYPE tts_box_http_auth_failures_total counter\n\
                      tts_box_http_auth_failures_total {http_auth_fails}\n\
+                     # TYPE tts_box_http_ip_denied_total counter\n\
+                     tts_box_http_ip_denied_total {http_ip_denied}\n\
                      # TYPE tts_box_http_rate_limited_total counter\n\
                      tts_box_http_rate_limited_total {http_rate_limited}\n\
                      # TYPE tts_box_http_outbound_requests_total counter\n\
@@ -590,6 +597,10 @@ impl Host {
                      tts_box_http_outbound_pool_reuses_total {http_pool_reuses}\n\
                      # TYPE tts_box_http_outbound_retries_total counter\n\
                      tts_box_http_outbound_retries_total {http_retries}\n\
+                     # TYPE tts_box_http_outbound_circuit_open_total counter\n\
+                     tts_box_http_outbound_circuit_open_total {http_cb_open_total}\n\
+                     # TYPE tts_box_http_outbound_circuits_open gauge\n\
+                     tts_box_http_outbound_circuits_open {http_circuits_open}\n\
                      # TYPE tts_box_mcp_calls_total counter\n\
                      tts_box_mcp_calls_total {mcp_calls}\n\
                      # TYPE tts_box_actors_live gauge\n\
@@ -616,6 +627,7 @@ impl Host {
                     http_outbound_errs = self.http_outbound_errors_total,
                     http_pool_reuses = self.http_outbound_pool_reuses_total,
                     http_retries = self.http_outbound_retries_total,
+                    http_cb_open_total = self.http_outbound_circuit_open_total,
                     mcp_calls = self.mcp_calls_total,
                     box_restarts = self.box_restarts_total,
                     wal_compactions = self.wal_compactions_total,

@@ -9,12 +9,14 @@ use std::time::Duration;
 use super::http::{
     HttpOrigin, RetrySpec, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
 };
+use super::http_cb::CircuitBreakerSpec;
 use super::http_pool::KeepAliveSpec;
 use super::json::{Json, Kind};
 use super::listen::HstsSpec;
 use super::listen::auth::parse_listen_auth;
+use super::listen::cidr::CidrNet;
 use super::listen::cors::parse_listen_cors;
-use super::listen::rate_limit::RateLimitSpec;
+use super::listen::rate_limit::{RateLimitKey, RateLimitSpec};
 use super::listen::tls::{
     LoadedOutboundTls, LoadedTls, OutboundTlsSpec, TlsSpec, load_client_config, load_server_config,
 };
@@ -221,6 +223,51 @@ pub(crate) fn parse_http_retry(
     }))
 }
 
+pub(crate) fn parse_http_circuit_breaker(
+    val: Option<&Json>,
+    name: &str,
+) -> Result<Option<CircuitBreakerSpec>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    let cb_obj = object(
+        val,
+        &format!("http {name} circuitBreaker"),
+        &["failureThreshold", "resetTimeoutMs"],
+        &["halfOpenMaxCalls"],
+    )?;
+    let failure_threshold = cb_obj
+        .get("failureThreshold")
+        .and_then(Json::whole)
+        .filter(|&n| (1..=100).contains(&n))
+        .map(|n| n as u32)
+        .ok_or_else(|| {
+            format!("http {name}: circuitBreaker.failureThreshold must be from 1 to 100")
+        })?;
+    let reset_ms = cb_obj
+        .get("resetTimeoutMs")
+        .and_then(Json::whole)
+        .filter(|&n| (100..=300_000).contains(&n))
+        .ok_or_else(|| {
+            format!("http {name}: circuitBreaker.resetTimeoutMs must be from 100 to 300000")
+        })?;
+    let half_open_max_calls = match cb_obj.get("halfOpenMaxCalls") {
+        None => 1u32,
+        Some(v) => v
+            .whole()
+            .filter(|&n| (1..=10).contains(&n))
+            .map(|n| n as u32)
+            .ok_or_else(|| {
+                format!("http {name}: circuitBreaker.halfOpenMaxCalls must be from 1 to 10")
+            })?,
+    };
+    Ok(Some(CircuitBreakerSpec {
+        failure_threshold,
+        reset_timeout: Duration::from_millis(reset_ms),
+        half_open_max_calls,
+    }))
+}
+
 pub(crate) fn parse_http_origins(
     json: Option<&Json>,
     base: &Path,
@@ -241,6 +288,7 @@ pub(crate) fn parse_http_origins(
                 "timeoutMs",
                 "keepAlive",
                 "retry",
+                "circuitBreaker",
                 "tls",
                 "allowLabels",
             ],
@@ -273,6 +321,7 @@ pub(crate) fn parse_http_origins(
 
         let keep_alive = parse_http_keep_alive(item.get("keepAlive"), &name)?;
         let retry = parse_http_retry(item.get("retry"), &name)?;
+        let circuit_breaker = parse_http_circuit_breaker(item.get("circuitBreaker"), &name)?;
         let tls = parse_http_tls(item.get("tls"), https, base, &name)?;
         if let Some(ref loaded) = tls {
             let mut tls_paths: Vec<&PathBuf> = Vec::new();
@@ -350,6 +399,7 @@ pub(crate) fn parse_http_origins(
             timeout,
             keep_alive,
             retry,
+            circuit_breaker,
             tls,
             secret_headers,
             secret_envs,
@@ -382,7 +432,7 @@ pub(crate) fn parse_listen_rate_limit(
         val,
         &format!("listen {name} rateLimit"),
         &["requestsPerSecond", "burst"],
-        &[],
+        &["key", "maxKeys"],
     )?;
     let requests_per_second = whole(
         rl_obj
@@ -394,10 +444,66 @@ pub(crate) fn parse_listen_rate_limit(
         rl_obj.get("burst").ok_or("missing rateLimit.burst")?,
         &format!("listen {name} rateLimit.burst"),
     )?;
+    let is_ip = match rl_obj.get("key") {
+        None => false,
+        Some(v) => match v.text() {
+            Some("global") => false,
+            Some("ip") => true,
+            _ => {
+                return Err(format!(
+                    "listen {name}: rateLimit.key must be \"global\" or \"ip\""
+                ));
+            }
+        },
+    };
+    let key = if is_ip {
+        let max_keys = match rl_obj.get("maxKeys") {
+            None => 4096usize,
+            Some(v) => v
+                .whole()
+                .filter(|&n| (16..=65_536).contains(&n))
+                .map(|n| n as usize)
+                .ok_or_else(|| {
+                    format!(
+                        "listen {name}: rateLimit.maxKeys must be a whole number from 16 to 65536"
+                    )
+                })?,
+        };
+        RateLimitKey::Ip { max_keys }
+    } else {
+        if rl_obj.get("maxKeys").is_some() {
+            return Err(format!(
+                "listen {name}: rateLimit.maxKeys requires rateLimit.key: \"ip\""
+            ));
+        }
+        RateLimitKey::Global
+    };
     Ok(Some(RateLimitSpec {
         requests_per_second,
         burst,
+        key,
     }))
+}
+
+pub(crate) fn parse_listen_allow_cidrs(
+    val: Option<&Json>,
+    name: &str,
+) -> Result<Option<Vec<CidrNet>>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    let raw_list = texts(val, &format!("listen {name} allowCidrs"))?;
+    if raw_list.is_empty() || raw_list.len() > 64 {
+        return Err(format!(
+            "listen {name}: allowCidrs must hold 1 to 64 CIDR entries"
+        ));
+    }
+    let mut nets = Vec::with_capacity(raw_list.len());
+    for raw in &raw_list {
+        let net = CidrNet::parse(raw).map_err(|reason| format!("listen {name}: {reason}"))?;
+        nets.push(net);
+    }
+    Ok(Some(nets))
 }
 
 fn parse_listen_tls(
@@ -524,6 +630,7 @@ pub(crate) fn parse_listen_entries(
                 "auth",
                 "tls",
                 "hsts",
+                "allowCidrs",
                 "cors",
                 "rateLimit",
                 "maxBodyBytes",
@@ -645,6 +752,7 @@ pub(crate) fn parse_listen_entries(
             }
         };
         let auth = parse_listen_auth(found.get("auth"), &name)?;
+        let allow_cidrs = parse_listen_allow_cidrs(found.get("allowCidrs"), &name)?;
         let cors = parse_listen_cors(found.get("cors"), &name)?;
         let rate_limit = parse_listen_rate_limit(found.get("rateLimit"), &name)?;
         let tls = parse_listen_tls(found.get("tls"), base, &name)?;
@@ -665,6 +773,7 @@ pub(crate) fn parse_listen_entries(
             auth,
             tls,
             hsts,
+            allow_cidrs,
             cors,
             rate_limit,
             max_body_bytes,

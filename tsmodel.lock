@@ -9,7 +9,7 @@
     "src/bin/tts-box/host/calls.rs#Host::answer": "974c2ba113d3",
     "src/bin/tts-box/host/calls.rs#Host::ask": "7ade2f985355",
     "src/bin/tts-box/host/calls.rs#Host::complete_frame": "22581c6bbc56",
-    "src/bin/tts-box/host/calls.rs#Host::expire": "588037afa441",
+    "src/bin/tts-box/host/calls.rs#Host::expire": "dfdae891acd6",
     "src/bin/tts-box/host/calls.rs#Host::kill": "16869eb77c10",
     "src/bin/tts-box/host/calls.rs#Host::peer_call": "e5e51df45ea6",
     "src/bin/tts-box/host/calls.rs#Host::restart_boxes": "f94aaeae9def",

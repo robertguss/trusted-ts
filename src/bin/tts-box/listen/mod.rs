@@ -1,6 +1,7 @@
 //! Non-blocking HTTP/1.1, TLS 1.2/1.3 & Streamable HTTP MCP inbound hub (`contract/boxes.md` §5, §6.1, §6.7, §7.2, §7.3).
 
 pub(crate) mod auth;
+pub(crate) mod cidr;
 pub(crate) mod cors;
 mod http_resp;
 mod http_wire;
@@ -10,7 +11,7 @@ pub(crate) mod rate_limit;
 pub(crate) mod tls;
 
 use std::collections::BTreeMap;
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::os::fd::{OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -20,6 +21,7 @@ use std::{env, fs};
 use super::json::quoted;
 use super::manifest::{ListenParse, ListenTarget, Manifest};
 use auth::InboundAuth;
+use cidr::CidrNet;
 use cors::CorsSpec;
 use log::{LogFormat, Logger};
 use mcp_http::McpEndpoint;
@@ -122,6 +124,7 @@ struct BoundListener {
     name: String,
     kind: ListenerKind,
     auth: Option<InboundAuth>,
+    allow_cidrs: Option<Vec<CidrNet>>,
     cors: Option<CorsSpec>,
     hsts: Option<String>,
     rate_limiter: Option<RateLimiter>,
@@ -153,6 +156,7 @@ enum ConnPhase {
 
 struct Conn {
     listener_idx: usize,
+    peer_ip: IpAddr,
     fd: OwnedFd,
     tls: Option<rustls::ServerConnection>,
     request_id: String,
@@ -182,6 +186,7 @@ pub(crate) struct ListenHub {
     pub(super) logger: Logger,
     pub(super) http_requests_total: u64,
     pub(super) http_auth_failures_total: u64,
+    pub(super) http_ip_denied_total: u64,
     pub(super) http_rate_limited_total: u64,
 }
 
@@ -233,6 +238,7 @@ impl ListenHub {
                 name: spec.name.clone(),
                 kind,
                 auth: spec.auth.clone(),
+                allow_cidrs: spec.allow_cidrs.clone(),
                 cors: spec.cors.clone(),
                 hsts,
                 rate_limiter,
@@ -260,14 +266,16 @@ impl ListenHub {
             logger: Logger::new(log_format),
             http_requests_total: 0,
             http_auth_failures_total: 0,
+            http_ip_denied_total: 0,
             http_rate_limited_total: 0,
         })
     }
 
-    pub(crate) fn request_counters(&self) -> (u64, u64, u64) {
+    pub(crate) fn request_counters(&self) -> (u64, u64, u64, u64) {
         (
             self.http_requests_total,
             self.http_auth_failures_total,
+            self.http_ip_denied_total,
             self.http_rate_limited_total,
         )
     }
