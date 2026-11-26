@@ -21,7 +21,7 @@ use super::listen::ListenHub;
 use super::listen::log::LogFormat;
 use super::manifest::Manifest;
 use super::peer::{Lines, Writer};
-use super::router::{ActorId, FrameId, Router};
+use super::router::{ActorId, Frame, FrameId, Router};
 use super::supervise::{self, Supervisor};
 use super::timer::TimerWheel;
 use super::wal::WalStore;
@@ -174,6 +174,11 @@ pub(super) struct Host {
     pub(super) http_outbound_requests_total: u64,
     pub(super) http_outbound_errors_total: u64,
     pub(super) http_outbound_pool_reuses_total: u64,
+    pub(super) http_outbound_retries_total: u64,
+    pub(super) turns_since_compact: u64,
+    pub(super) wal_compactions_total: u64,
+    pub(super) compact_armed: bool,
+    pub(super) deferred_frames: Vec<(Frame, String)>,
     pub(super) mcp_calls_total: u64,
     pub(super) box_restarts_total: u64,
     pub(super) reloads_total: u64,

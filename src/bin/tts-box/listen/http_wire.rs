@@ -10,8 +10,7 @@ use super::super::peer::{read, unblock};
 use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
 use super::http_resp::{
     build_http_response, compact_validated_json, extract_request_id, extract_traceparent,
-    format_listen_envelope, plain_response, plain_response_cors, rate_limited_response,
-    try_write_bytes,
+    format_listen_envelope, plain_response_cors, rate_limited_response, try_write_bytes,
 };
 use super::{AdminRoute, Conn, ConnPhase, InboundEvent, InboundRequest, ListenHub, ListenerKind};
 
@@ -363,7 +362,13 @@ impl ListenHub {
                         &request_id,
                         None,
                     );
-                    let resp = plain_response(503, &request_id, false);
+                    let resp = plain_response_cors(
+                        503,
+                        &request_id,
+                        false,
+                        None,
+                        self.listeners[idx].hsts.as_deref(),
+                    );
                     let phase = if tls.is_some() {
                         ConnPhase::Writing {
                             buf: resp,
@@ -446,26 +451,40 @@ impl ListenHub {
             .filter_map(|(&id, c)| (c.deadline <= now).then_some(id))
             .collect();
         for conn_id in expired {
-            match self
-                .conns
-                .get(&conn_id)
-                .map(|c| (&c.phase, c.requests_handled, c.request_id.clone()))
-            {
-                Some((ConnPhase::Reading { buf }, n, _)) if n > 0 && buf.is_empty() => {
+            match self.conns.get(&conn_id).map(|c| {
+                (
+                    &c.phase,
+                    c.requests_handled,
+                    c.request_id.clone(),
+                    self.listeners[c.listener_idx].hsts.clone(),
+                )
+            }) {
+                Some((ConnPhase::Reading { buf }, n, _, _)) if n > 0 && buf.is_empty() => {
                     self.close_conn(conn_id)
                 }
-                Some((ConnPhase::Reading { .. } | ConnPhase::WaitingActor { .. }, _, req_id)) => {
+                Some((
+                    ConnPhase::Reading { .. } | ConnPhase::WaitingActor { .. },
+                    _,
+                    req_id,
+                    hsts,
+                )) => {
                     let cors_orig = self.cors_origin_for(conn_id);
                     self.start_response(
                         conn_id,
                         504,
-                        plain_response_cors(504, &req_id, false, cors_orig.as_deref()),
+                        plain_response_cors(
+                            504,
+                            &req_id,
+                            false,
+                            cors_orig.as_deref(),
+                            hsts.as_deref(),
+                        ),
                         false,
                         Vec::new(),
                         now + Duration::from_secs(1),
                     );
                 }
-                Some((ConnPhase::Writing { .. } | ConnPhase::Draining, _, _)) => {
+                Some((ConnPhase::Writing { .. } | ConnPhase::Draining, _, _, _)) => {
                     self.close_conn(conn_id)
                 }
                 None => {}
@@ -600,6 +619,7 @@ impl ListenHub {
                 self.http_requests_total += 1;
                 let allow_ka =
                     req.keep_alive && conn.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
+                let hsts = self.listeners[idx].hsts.clone();
                 if let Some(cors) = &self.listeners[idx].cors {
                     if CorsSpec::is_preflight(&req.method, &req.headers) {
                         let (status, ka, rem, wire) = match cors.evaluate_preflight(&req.headers) {
@@ -620,8 +640,15 @@ impl ListenHub {
                                     extra.push(("Access-Control-Max-Age", age));
                                 }
                                 extra.push(("Vary", "Origin"));
-                                let w =
-                                    build_http_response(204, &req_id, &extra, &[], allow_ka, false);
+                                let w = build_http_response(
+                                    204,
+                                    &req_id,
+                                    &extra,
+                                    &[],
+                                    allow_ka,
+                                    false,
+                                    hsts.as_deref(),
+                                );
                                 (204, allow_ka, leftover, w)
                             }
                             PreflightOutcome::Forbidden => {
@@ -632,6 +659,7 @@ impl ListenHub {
                                     &[],
                                     false,
                                     false,
+                                    hsts.as_deref(),
                                 );
                                 (403, false, Vec::new(), w)
                             }
@@ -672,6 +700,7 @@ impl ListenHub {
                             &[],
                             false,
                             req.method == "HEAD",
+                            hsts.as_deref(),
                         );
                         self.start_response(
                             conn_id,
@@ -708,6 +737,7 @@ impl ListenHub {
                         allow_ka,
                         req.method == "HEAD",
                         cors_origin.as_deref(),
+                        hsts.as_deref(),
                     );
                     self.start_response(
                         conn_id,
@@ -734,7 +764,13 @@ impl ListenHub {
                                 self.start_response(
                                     conn_id,
                                     st,
-                                    plain_response_cors(st, &req_id, false, cors_origin.as_deref()),
+                                    plain_response_cors(
+                                        st,
+                                        &req_id,
+                                        false,
+                                        cors_origin.as_deref(),
+                                        hsts.as_deref(),
+                                    ),
                                     false,
                                     Vec::new(),
                                     now + Duration::from_secs(1),
@@ -781,6 +817,7 @@ impl ListenHub {
                                     &[],
                                     allow_ka,
                                     req.method == "HEAD",
+                                    hsts.as_deref(),
                                 );
                                 self.start_response(
                                     conn_id,
@@ -801,6 +838,7 @@ impl ListenHub {
                                 &[],
                                 allow_ka,
                                 req.method == "HEAD",
+                                hsts.as_deref(),
                             );
                             self.start_response(
                                 conn_id,

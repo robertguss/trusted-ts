@@ -267,6 +267,38 @@ pub(crate) fn log_box_restart(format: LogFormat, box_name: &str) {
     }
 }
 
+pub(crate) fn format_wal_compact_json(
+    ts: &str,
+    compacted_turns: u64,
+    compacted_snapshots: u64,
+    retained_turns: u64,
+    retained_snapshots: u64,
+) -> String {
+    format!(
+        r#"{{"ts":{},"level":"info","event":"wal_compact","compactedTurns":{compacted_turns},"compactedSnapshots":{compacted_snapshots},"retainedTurns":{retained_turns},"retainedSnapshots":{retained_snapshots}}}"#,
+        quoted(ts),
+    )
+}
+
+pub(crate) fn log_wal_compact(
+    format: LogFormat,
+    compacted_turns: u64,
+    compacted_snapshots: u64,
+    retained_turns: u64,
+    retained_snapshots: u64,
+) {
+    if format == LogFormat::Json {
+        let ts = now_iso8601();
+        emit_stderr_line(&format_wal_compact_json(
+            &ts,
+            compacted_turns,
+            compacted_snapshots,
+            retained_turns,
+            retained_snapshots,
+        ));
+    }
+}
+
 pub(crate) fn log_drain(format: LogFormat) {
     if format == LogFormat::Json {
         let ts = now_iso8601();
@@ -291,6 +323,7 @@ pub(crate) fn log_shutdown(format: LogFormat, status: i32) {
 mod tests {
     use super::{
         LogFormat, format_http_request_json, format_rate_limited_json, format_utc_iso8601,
+        format_wal_compact_json,
     };
     use crate::json::{DEPTH, Json};
 
@@ -353,6 +386,22 @@ mod tests {
         assert_eq!(
             rl_parsed.get("requestId").and_then(Json::text),
             Some("trace-1")
+        );
+
+        let wc = format_wal_compact_json("2026-11-26T00:00:00.000Z", 10, 1, 0, 1);
+        let wc_parsed = Json::parse(&wc, DEPTH).unwrap();
+        assert_eq!(wc_parsed.get("level").and_then(Json::text), Some("info"));
+        assert_eq!(
+            wc_parsed.get("event").and_then(Json::text),
+            Some("wal_compact")
+        );
+        assert_eq!(
+            wc_parsed.get("compactedTurns").and_then(Json::whole),
+            Some(10)
+        );
+        assert_eq!(
+            wc_parsed.get("retainedSnapshots").and_then(Json::whole),
+            Some(1)
         );
     }
 }

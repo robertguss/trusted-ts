@@ -197,6 +197,7 @@ impl Host {
                 self.finish(1);
             }
         };
+        self.turns_since_compact += 1;
         let should_snap = matches!(effect_kind, "reply")
             && !self.router.actor_has_other_frames(actor_id, frame_id)
             && self
@@ -205,22 +206,106 @@ impl Host {
                 .unwrap()
                 .should_snapshot(&actor_name, self.manifest.snapshot_every);
         if should_snap {
-            let snap_line = format!(
-                r#"{{"id":{},"op":"snapshot","name":{}}}"#,
-                self.next,
-                quoted(&actor_name)
-            );
-            self.chains.insert(
-                self.next,
+            self.queue_snapshot(actor_name, kind_name, cap, seq);
+        }
+    }
+
+    fn queue_snapshot(&mut self, process: String, kind: String, cap: Option<u64>, seq: u64) {
+        let snap_line = format!(
+            r#"{{"id":{},"op":"snapshot","name":{}}}"#,
+            self.next,
+            quoted(&process)
+        );
+        self.chains.insert(
+            self.next,
+            EngineOp::Snapshot {
+                process,
+                kind,
+                cap,
+                seq,
+            },
+        );
+        self.next += 1;
+        self.input.push(&snap_line);
+    }
+
+    fn has_pending_snapshots(&self) -> bool {
+        self.chains
+            .values()
+            .any(|op| matches!(op, EngineOp::Snapshot { .. }))
+    }
+
+    fn has_pending_snapshot_for(&self, process: &str, target_seq: u64) -> bool {
+        self.chains.values().any(|op| {
+            matches!(
+                op,
                 EngineOp::Snapshot {
-                    process: actor_name,
-                    kind: kind_name,
-                    cap,
+                    process: p,
                     seq,
-                },
-            );
-            self.next += 1;
-            self.input.push(&snap_line);
+                    ..
+                } if p == process && *seq >= target_seq
+            )
+        })
+    }
+
+    pub(super) fn start_online_compact_if_due(&mut self) -> bool {
+        let Some(compact_every) = self.manifest.compact_every else {
+            return false;
+        };
+        if self.wal.is_none() || self.compact_armed || self.turns_since_compact < compact_every {
+            return self.compact_armed;
+        }
+        self.turns_since_compact = 0;
+        self.compact_armed = true;
+        let mut to_snap: Vec<(String, String, Option<u64>, u64)> = Vec::new();
+        for actor_id in 0..self.router.actors.len() {
+            let actor = &self.router.actors[actor_id];
+            if !actor.occupied
+                || !matches!(actor.state, ActorState::Live)
+                || self.router.actor_has_frames(actor_id)
+            {
+                continue;
+            }
+            let Some(seq) = self.wal.as_ref().and_then(|w| w.unensured_seq(&actor.name)) else {
+                continue;
+            };
+            if !self.has_pending_snapshot_for(&actor.name, seq) {
+                let (kind, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
+                to_snap.push((actor.name.clone(), kind, cap, seq));
+            }
+        }
+        for (proc_name, kind, cap, seq) in to_snap {
+            self.queue_snapshot(proc_name, kind, cap, seq);
+        }
+        if !self.has_pending_snapshots() {
+            self.finish_online_compact();
+        }
+        self.compact_armed
+    }
+
+    fn finish_online_compact(&mut self) {
+        self.compact_armed = false;
+        if let Some(wal) = self.wal.as_mut() {
+            match wal.prune_online() {
+                Ok((c_turns, c_snaps, r_turns, r_snaps)) => {
+                    self.wal_compactions_total += 1;
+                    listen::log::log_wal_compact(
+                        self.log_format,
+                        c_turns,
+                        c_snaps,
+                        r_turns,
+                        r_snaps,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("tts-box: {err}");
+                    self.finish(1);
+                }
+            }
+        }
+        let deferred = std::mem::take(&mut self.deferred_frames);
+        for (frame, val) in deferred {
+            self.finish_frame_reply(frame, &val);
         }
     }
 
@@ -239,11 +324,20 @@ impl Host {
                 cap,
                 seq,
             } => {
-                if let (Some(wal), Some(state_val)) = (self.wal.as_mut(), json.get("state"))
-                    && let Err(err) = wal.save_snapshot(&process, seq, &kind, cap, state_val.raw)
-                {
-                    eprintln!("tts-box: {err}");
-                    self.finish(1);
+                if let Some(wal) = self.wal.as_mut() {
+                    if let Some(state_val) = json.get("state") {
+                        if let Err(err) =
+                            wal.save_snapshot(&process, seq, &kind, cap, state_val.raw)
+                        {
+                            eprintln!("tts-box: {err}");
+                            self.finish(1);
+                        }
+                    } else {
+                        wal.mark_unprunable(&process);
+                    }
+                }
+                if self.compact_armed && !self.has_pending_snapshots() {
+                    self.finish_online_compact();
                 }
                 return;
             }
@@ -306,7 +400,9 @@ impl Host {
             } else {
                 "peer_ended"
             };
-            return self.fail_frame_detail(frame_id, &detail, peer_err);
+            self.fail_frame_detail(frame_id, &detail, peer_err);
+            let _ = self.start_online_compact_if_due();
+            return;
         }
         match json.get("reply").map_or(&[][..], Json::entries) {
             [(key, value)] if key == "reply" => {
@@ -317,28 +413,44 @@ impl Host {
             [(key, value)] if key == "stop" => {
                 self.commit_wal_turn(frame_id, actor_id, &envelope, "stop", value.raw);
                 self.log_durability_conform(&envelope);
-                self.complete_frame(frame_id, value.raw);
+                let frame = self.router.take_frame(frame_id);
                 self.stop_actor(actor_id);
+                if let Some(frame) = frame {
+                    if matches!(frame.origin, Origin::Peer { .. })
+                        || !self.start_online_compact_if_due()
+                    {
+                        self.finish_frame_reply(frame, value.raw);
+                        let _ = self.start_online_compact_if_due();
+                    } else {
+                        self.deferred_frames.push((frame, value.raw.to_string()));
+                    }
+                } else {
+                    let _ = self.start_online_compact_if_due();
+                }
             }
             [(key, value)] if key == "ask" => {
                 self.commit_wal_turn(frame_id, actor_id, &envelope, "ask", value.raw);
                 self.log_durability_conform(&envelope);
                 self.ask(frame_id, value);
+                let _ = self.start_online_compact_if_due();
             }
             [(key, value)] if key == "peer" => {
                 self.commit_wal_turn(frame_id, actor_id, &envelope, "peer", value.raw);
                 self.log_durability_conform(&envelope);
                 self.peer_call(frame_id, value);
+                let _ = self.start_online_compact_if_due();
             }
             [(key, value)] if key == "http" => {
                 self.commit_wal_turn(frame_id, actor_id, &envelope, "http", value.raw);
                 self.log_durability_conform(&envelope);
                 self.http_call(frame_id, value);
+                let _ = self.start_online_compact_if_due();
             }
             [(key, value)] if key == "timer" => {
                 self.commit_wal_turn(frame_id, actor_id, &envelope, "timer", value.raw);
                 self.log_durability_conform(&envelope);
                 self.timer_call(frame_id, value);
+                let _ = self.start_online_compact_if_due();
             }
             _ => self.fail_frame(frame_id, "bad_return"),
         }
@@ -476,6 +588,8 @@ impl Host {
                      tts_box_http_outbound_errors_total {http_outbound_errs}\n\
                      # TYPE tts_box_http_outbound_pool_reuses_total counter\n\
                      tts_box_http_outbound_pool_reuses_total {http_pool_reuses}\n\
+                     # TYPE tts_box_http_outbound_retries_total counter\n\
+                     tts_box_http_outbound_retries_total {http_retries}\n\
                      # TYPE tts_box_mcp_calls_total counter\n\
                      tts_box_mcp_calls_total {mcp_calls}\n\
                      # TYPE tts_box_actors_live gauge\n\
@@ -492,6 +606,8 @@ impl Host {
                      tts_box_wal_snapshots {wal_snapshots}\n\
                      # TYPE tts_box_wal_bytes gauge\n\
                      tts_box_wal_bytes {wal_bytes}\n\
+                     # TYPE tts_box_wal_compactions_total counter\n\
+                     tts_box_wal_compactions_total {wal_compactions}\n\
                      # TYPE tts_box_reloads_total counter\n\
                      tts_box_reloads_total {reloads}\n\
                      # TYPE tts_box_reload_failures_total counter\n\
@@ -499,8 +615,10 @@ impl Host {
                     http_outbound_reqs = self.http_outbound_requests_total,
                     http_outbound_errs = self.http_outbound_errors_total,
                     http_pool_reuses = self.http_outbound_pool_reuses_total,
+                    http_retries = self.http_outbound_retries_total,
                     mcp_calls = self.mcp_calls_total,
                     box_restarts = self.box_restarts_total,
+                    wal_compactions = self.wal_compactions_total,
                     reloads = self.reloads_total,
                     reload_failures = self.reload_failures_total,
                 );
@@ -662,6 +780,9 @@ impl Host {
         let mut scratch = vec![0; 4096];
         loop {
             self.check_stop(&mut drain_until);
+            if caller.is_none() && !matches!(self.mode, Mode::Serve) && !self.compact_armed {
+                self.finish(0);
+            }
             self.check_reload();
             if !self.input.flush() {
                 self.gone();
@@ -821,7 +942,10 @@ impl Host {
                     self.asked(line);
                 }
                 if !open {
-                    self.finish(0);
+                    caller = None;
+                    if !self.compact_armed {
+                        self.finish(0);
+                    }
                 }
             }
         }

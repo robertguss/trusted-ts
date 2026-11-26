@@ -426,6 +426,7 @@ impl super::ListenHub {
             json_body.as_bytes(),
             ka,
             false,
+            w.hsts.as_deref(),
         );
         self.start_response(
             conn_id,
@@ -451,6 +452,7 @@ impl super::ListenHub {
         leftover: Vec<u8>,
         now: std::time::Instant,
     ) -> Option<super::InboundEvent> {
+        let hsts = self.listeners[idx].hsts.clone();
         let super::ListenerKind::Mcp(endpoint) = &mut self.listeners[idx].kind else {
             return None;
         };
@@ -477,6 +479,7 @@ impl super::ListenHub {
                     &body,
                     ka,
                     req.method == "HEAD",
+                    hsts.as_deref(),
                 );
                 self.start_response(
                     conn_id,

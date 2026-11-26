@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::group;
 use super::http::HttpOrigin;
 use super::json::{DEPTH, Json, Kind};
+use super::listen::HstsSpec;
 use super::listen::auth::InboundAuth;
 use super::listen::cors::CorsSpec;
 use super::listen::rate_limit::RateLimitSpec;
@@ -105,6 +106,7 @@ pub struct Listener {
     pub(crate) target: ListenTarget,
     pub(crate) auth: Option<InboundAuth>,
     pub(crate) tls: Option<LoadedTls>,
+    pub(crate) hsts: Option<HstsSpec>,
     pub(crate) cors: Option<CorsSpec>,
     pub(crate) rate_limit: Option<RateLimitSpec>,
     pub(crate) max_body_bytes: Option<usize>,
@@ -141,6 +143,7 @@ pub struct Manifest {
     pub deadline: Duration,
     pub waiting: usize,
     pub snapshot_every: u64,
+    pub compact_every: Option<u64>,
     pub bound: Bound,
     pub descriptors: u64,
     pub line: usize,
@@ -472,6 +475,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 "deadline",
                 "waiting",
                 "snapshotEvery",
+                "compactEvery",
                 "memory",
                 "tasks",
                 "cpuWeight",
@@ -489,6 +493,16 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     if snapshot_every > 1_000_000 {
         return Err("limits.snapshotEvery must be at most 1000000".to_string());
     }
+    let compact_every = match of("compactEvery") {
+        None => None,
+        Some(v) => {
+            let n = whole(v, "limits.compactEvery")?;
+            if !(10..=1_000_000).contains(&n) {
+                return Err("limits.compactEvery must be from 10 to 1000000".to_string());
+            }
+            Some(n)
+        }
+    };
     let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
     let bound = match of("addressSpace") {
         Some(space) => {
@@ -786,6 +800,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         deadline: Duration::from_millis(deadline),
         waiting: waiting as usize,
         snapshot_every,
+        compact_every,
         bound,
         descriptors,
     })

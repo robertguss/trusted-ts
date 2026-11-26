@@ -1,6 +1,6 @@
 //! SQLite WAL persistence and crash-recovery planner (`contract/boxes.md` §6.9, §8).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +54,9 @@ pub struct WalStore {
     path: PathBuf,
     conn: Connection,
     turns_since_snap: HashMap<String, u64>,
+    last_seq: HashMap<String, u64>,
+    last_snap_seq: HashMap<String, u64>,
+    unprunable: HashSet<String>,
     next_workflow: u64,
 }
 
@@ -102,6 +105,9 @@ impl WalStore {
             path: path.to_path_buf(),
             conn,
             turns_since_snap: HashMap::new(),
+            last_seq: HashMap::new(),
+            last_snap_seq: HashMap::new(),
+            unprunable: HashSet::new(),
             next_workflow,
         })
     }
@@ -159,6 +165,7 @@ impl WalStore {
             )
             .map_err(|e| format!("wal write failed: {e}"))?;
         let seq = self.conn.last_insert_rowid() as u64;
+        self.last_seq.insert(process.to_string(), seq);
         *self
             .turns_since_snap
             .entry(process.to_string())
@@ -168,6 +175,16 @@ impl WalStore {
 
     pub fn should_snapshot(&self, process: &str, snapshot_every: u64) -> bool {
         self.turns_since_snap.get(process).copied().unwrap_or(0) >= snapshot_every
+    }
+
+    pub(crate) fn unensured_seq(&self, process: &str) -> Option<u64> {
+        let &seq = self.last_seq.get(process)?;
+        let snap = self.last_snap_seq.get(process).copied().unwrap_or(0);
+        (seq > snap).then_some(seq)
+    }
+
+    pub(crate) fn mark_unprunable(&mut self, process: &str) {
+        self.unprunable.insert(process.to_string());
     }
 
     pub fn save_snapshot(
@@ -187,6 +204,8 @@ impl WalStore {
             )
             .map_err(|e| format!("snapshot write failed: {e}"))?;
         self.turns_since_snap.insert(process.to_string(), 0);
+        self.last_snap_seq.insert(process.to_string(), snap_seq);
+        self.unprunable.remove(process);
         Ok(())
     }
 
@@ -225,8 +244,17 @@ impl WalStore {
         let all_turns = query_all_turns(&self.conn, None)?;
         let mut replay_turns = Vec::new();
         let mut counts_after_snap: HashMap<String, u64> = HashMap::new();
+        let mut last_seq: HashMap<String, u64> = snapshots
+            .iter()
+            .map(|(k, s)| (k.clone(), s.snap_seq))
+            .collect();
+        let last_snap_seq: HashMap<String, u64> = last_seq.clone();
 
         for turn in &all_turns {
+            last_seq
+                .entry(turn.process.clone())
+                .and_modify(|cur| *cur = (*cur).max(turn.seq))
+                .or_insert(turn.seq);
             let snap_seq = snapshots.get(&turn.process).map_or(0, |s| s.snap_seq);
             if turn.seq > snap_seq {
                 *counts_after_snap.entry(turn.process.clone()).or_insert(0) += 1;
@@ -234,6 +262,8 @@ impl WalStore {
             }
         }
         self.turns_since_snap = counts_after_snap;
+        self.last_seq = last_seq;
+        self.last_snap_seq = last_snap_seq;
         let pending_workflows = compute_pending_workflows(&all_turns);
 
         Ok(RecoveryPlan {
@@ -241,6 +271,124 @@ impl WalStore {
             replay_turns,
             pending_workflows,
         })
+    }
+
+    pub(crate) fn prune_online(&mut self) -> Result<(u64, u64, u64, u64), String> {
+        let (compacted_turns, compacted_snapshots, retained_turns, retained_snapshots) = {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            let mut snaps_by_proc: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT process, snap_seq, kind, cap, state_json
+                         FROM wal_snapshots
+                         ORDER BY process ASC, snap_seq ASC",
+                    )
+                    .map_err(|e| format!("{}: {e}", self.path.display()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(SnapshotRow {
+                            process: r.get(0)?,
+                            snap_seq: r.get::<_, i64>(1)? as u64,
+                            kind: r.get(2)?,
+                            cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
+                            state_json: r.get(4)?,
+                        })
+                    })
+                    .map_err(|e| format!("{}: {e}", self.path.display()))?;
+                for row in rows {
+                    let s = row.map_err(|e| format!("{}: {e}", self.path.display()))?;
+                    snaps_by_proc.entry(s.process.clone()).or_default().push(s);
+                }
+            }
+
+            let all_turns = query_all_turns(&tx, None)?;
+            let pending_wfs = compute_pending_workflows(&all_turns);
+            let pending_wf_ids: HashSet<u64> = pending_wfs.iter().map(|w| w.workflow_id).collect();
+            let mut min_pending_seq: HashMap<String, u64> = HashMap::new();
+            let mut turns_by_proc: BTreeMap<String, Vec<&TurnRow>> = BTreeMap::new();
+            for t in &all_turns {
+                if pending_wf_ids.contains(&t.workflow_id) {
+                    min_pending_seq
+                        .entry(t.process.clone())
+                        .and_modify(|cur| *cur = (*cur).min(t.seq))
+                        .or_insert(t.seq);
+                }
+                turns_by_proc.entry(t.process.clone()).or_default().push(t);
+            }
+
+            let mut compacted_snapshots: u64 = 0;
+            let mut compacted_turns: u64 = 0;
+            for (proc_name, snaps) in &snaps_by_proc {
+                if self.unprunable.contains(proc_name) || snaps.is_empty() {
+                    continue;
+                }
+                let watermark = match min_pending_seq.get(proc_name) {
+                    Some(&min_wf) => snaps
+                        .iter()
+                        .rev()
+                        .find(|s| s.snap_seq < min_wf)
+                        .map(|s| s.snap_seq),
+                    None => snaps.last().map(|s| s.snap_seq),
+                };
+                if snaps.len() > 1 {
+                    for s in &snaps[..snaps.len() - 1] {
+                        if Some(s.snap_seq) == watermark {
+                            continue;
+                        }
+                        let deleted = tx
+                            .execute(
+                                "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq = ?2",
+                                params![proc_name, s.snap_seq as i64],
+                            )
+                            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+                        compacted_snapshots += deleted as u64;
+                    }
+                }
+                if let Some(watermark_seq) = watermark
+                    && let Some(proc_turns) = turns_by_proc.get(proc_name)
+                {
+                    for t in proc_turns {
+                        if t.seq <= watermark_seq && !pending_wf_ids.contains(&t.workflow_id) {
+                            let deleted = tx
+                                .execute(
+                                    "DELETE FROM wal_turns WHERE seq = ?1",
+                                    params![t.seq as i64],
+                                )
+                                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+                            compacted_turns += deleted as u64;
+                        }
+                    }
+                }
+            }
+
+            let retained_turns: i64 = tx
+                .query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            let retained_snapshots: i64 = tx
+                .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            tx.commit()
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            (
+                compacted_turns,
+                compacted_snapshots,
+                retained_turns.max(0) as u64,
+                retained_snapshots.max(0) as u64,
+            )
+        };
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        Ok((
+            compacted_turns,
+            compacted_snapshots,
+            retained_turns,
+            retained_snapshots,
+        ))
     }
 }
 

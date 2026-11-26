@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::http::{
-    HttpOrigin, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
+    HttpOrigin, RetrySpec, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
 };
 use super::http_pool::KeepAliveSpec;
 use super::json::{Json, Kind};
+use super::listen::HstsSpec;
 use super::listen::auth::parse_listen_auth;
 use super::listen::cors::parse_listen_cors;
 use super::listen::rate_limit::RateLimitSpec;
@@ -136,6 +137,90 @@ pub(crate) fn parse_http_keep_alive(
     }
 }
 
+pub(crate) fn parse_http_retry(
+    val: Option<&Json>,
+    name: &str,
+) -> Result<Option<RetrySpec>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    let retry_obj = object(
+        val,
+        &format!("http {name} retry"),
+        &["maxAttempts"],
+        &["initialBackoffMs", "maxBackoffMs", "retryStatuses"],
+    )?;
+    let max_attempts = retry_obj
+        .get("maxAttempts")
+        .and_then(Json::whole)
+        .filter(|&n| (2..=5).contains(&n))
+        .map(|n| n as u8)
+        .ok_or_else(|| format!("http {name}: retry.maxAttempts must be from 2 to 5"))?;
+    let initial_backoff_ms = match retry_obj.get("initialBackoffMs") {
+        None => 50,
+        Some(v) => v
+            .whole()
+            .filter(|&n| (10..=5000).contains(&n))
+            .ok_or_else(|| {
+                format!("http {name}: retry.initialBackoffMs must be from 10 to 5000")
+            })?,
+    };
+    let max_backoff_ms = match retry_obj.get("maxBackoffMs") {
+        None => 2000,
+        Some(v) => v
+            .whole()
+            .filter(|&n| (10..=30_000).contains(&n))
+            .ok_or_else(|| format!("http {name}: retry.maxBackoffMs must be from 10 to 30000"))?,
+    };
+    if initial_backoff_ms > max_backoff_ms {
+        return Err(format!(
+            "http {name}: retry.initialBackoffMs must be at most retry.maxBackoffMs"
+        ));
+    }
+    let mut statuses = [0u16; 6];
+    let statuses_len = match retry_obj.get("retryStatuses") {
+        None => {
+            statuses[..4].copy_from_slice(&[429, 502, 503, 504]);
+            4u8
+        }
+        Some(st_val) => {
+            let items = list(st_val, &format!("http {name} retry.retryStatuses"))?;
+            if items.is_empty() {
+                return Err(format!(
+                    "http {name}: retry.retryStatuses must not be empty"
+                ));
+            }
+            let mut len = 0usize;
+            for item in items {
+                let code = item
+                    .whole()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|&c| matches!(c, 408 | 429 | 500 | 502 | 503 | 504))
+                    .ok_or_else(|| {
+                        format!(
+                            "http {name}: retry.retryStatuses must hold statuses in {{408, 429, 500, 502, 503, 504}}"
+                        )
+                    })?;
+                if statuses[..len].contains(&code) {
+                    return Err(format!(
+                        "http {name}: retry.retryStatuses lists status {code} twice"
+                    ));
+                }
+                statuses[len] = code;
+                len += 1;
+            }
+            len as u8
+        }
+    };
+    Ok(Some(RetrySpec {
+        max_attempts,
+        initial_backoff_ms,
+        max_backoff_ms,
+        statuses,
+        statuses_len,
+    }))
+}
+
 pub(crate) fn parse_http_origins(
     json: Option<&Json>,
     base: &Path,
@@ -155,6 +240,7 @@ pub(crate) fn parse_http_origins(
                 "allowPrivate",
                 "timeoutMs",
                 "keepAlive",
+                "retry",
                 "tls",
                 "allowLabels",
             ],
@@ -186,6 +272,7 @@ pub(crate) fn parse_http_origins(
         };
 
         let keep_alive = parse_http_keep_alive(item.get("keepAlive"), &name)?;
+        let retry = parse_http_retry(item.get("retry"), &name)?;
         let tls = parse_http_tls(item.get("tls"), https, base, &name)?;
         if let Some(ref loaded) = tls {
             let mut tls_paths: Vec<&PathBuf> = Vec::new();
@@ -262,6 +349,7 @@ pub(crate) fn parse_http_origins(
             allow_private,
             timeout,
             keep_alive,
+            retry,
             tls,
             secret_headers,
             secret_envs,
@@ -358,6 +446,59 @@ fn parse_listen_tls(
     Ok(Some(LoadedTls { spec, config }))
 }
 
+pub(crate) fn parse_listen_hsts(
+    val: Option<&Json>,
+    has_tls: bool,
+    name: &str,
+) -> Result<Option<HstsSpec>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    if !has_tls {
+        return Err(format!("listen {name}: hsts requires tls"));
+    }
+    match &val.kind {
+        Kind::Bool(false) => Ok(None),
+        Kind::Bool(true) => Ok(Some(HstsSpec {
+            max_age_seconds: 31_536_000,
+            include_sub_domains: false,
+        })),
+        Kind::Object(_) => {
+            let hsts_obj = object(
+                val,
+                &format!("listen {name} hsts"),
+                &["maxAgeSeconds"],
+                &["includeSubDomains"],
+            )?;
+            let max_age_seconds = hsts_obj
+                .get("maxAgeSeconds")
+                .and_then(Json::whole)
+                .filter(|&n| n <= 63_072_000)
+                .ok_or_else(|| {
+                    format!(
+                        "listen {name}: hsts.maxAgeSeconds must be a whole number from 0 to 63072000"
+                    )
+                })?;
+            let include_sub_domains = match hsts_obj.get("includeSubDomains").map(|v| &v.kind) {
+                None => false,
+                Some(Kind::Bool(flag)) => *flag,
+                Some(_) => {
+                    return Err(format!(
+                        "listen {name}: hsts.includeSubDomains must be true or false"
+                    ));
+                }
+            };
+            Ok(Some(HstsSpec {
+                max_age_seconds,
+                include_sub_domains,
+            }))
+        }
+        _ => Err(format!(
+            "listen {name}: hsts must be true, false, or an object"
+        )),
+    }
+}
+
 pub(crate) fn parse_listen_entries(
     listen_json: Option<&Json>,
     base: &Path,
@@ -382,6 +523,7 @@ pub(crate) fn parse_listen_entries(
                 "allowedOrigins",
                 "auth",
                 "tls",
+                "hsts",
                 "cors",
                 "rateLimit",
                 "maxBodyBytes",
@@ -506,6 +648,7 @@ pub(crate) fn parse_listen_entries(
         let cors = parse_listen_cors(found.get("cors"), &name)?;
         let rate_limit = parse_listen_rate_limit(found.get("rateLimit"), &name)?;
         let tls = parse_listen_tls(found.get("tls"), base, &name)?;
+        let hsts = parse_listen_hsts(found.get("hsts"), tls.is_some(), &name)?;
         if let Some(ref loaded) = tls {
             for p in [&loaded.spec.cert, &loaded.spec.key]
                 .into_iter()
@@ -521,6 +664,7 @@ pub(crate) fn parse_listen_entries(
             target,
             auth,
             tls,
+            hsts,
             cors,
             rate_limit,
             max_body_bytes,
