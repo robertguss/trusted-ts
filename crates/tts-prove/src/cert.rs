@@ -152,6 +152,13 @@ pub fn render_certificate(
         "| Actor | Kind | Boxes | HTTP Origins | Peers | Timer | Allowed / Reply Labels |"
     );
     let _ = writeln!(md, "|---|---|---|---|---|---|---|");
+    let join_or_none = |xs: &[String]| {
+        if xs.is_empty() {
+            "none".to_string()
+        } else {
+            xs.join(", ")
+        }
+    };
     if let Some(m) = manifest {
         for actor in &m.actors {
             let role = if actor.is_pool {
@@ -159,21 +166,9 @@ pub fn render_certificate(
             } else {
                 actor.name.clone()
             };
-            let boxes_str = if actor.boxes.is_empty() {
-                "none".to_string()
-            } else {
-                actor.boxes.join(", ")
-            };
-            let http_str = if actor.http.is_empty() {
-                "none".to_string()
-            } else {
-                actor.http.join(", ")
-            };
-            let peers_str = if actor.peers.is_empty() {
-                "none".to_string()
-            } else {
-                actor.peers.join(", ")
-            };
+            let boxes_str = join_or_none(&actor.boxes);
+            let http_str = join_or_none(&actor.http);
+            let peers_str = join_or_none(&actor.peers);
             let labels_str = format!(
                 "in:[{}] out:[{}]",
                 actor.allow_labels.join(","),

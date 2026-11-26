@@ -27,6 +27,7 @@ impl Machine {
                 Ok(Value::number(f64::from(!ecma_to_int32(x))))
             }
             Builtin::Pow
+            | Builtin::MathImul
             | Builtin::BitAnd
             | Builtin::BitOr
             | Builtin::BitXor
@@ -38,6 +39,7 @@ impl Machine {
                 };
                 let out = match builtin {
                     Builtin::Pow => js_pow(a, b),
+                    Builtin::MathImul => f64::from(ecma_to_int32(a).wrapping_mul(ecma_to_int32(b))),
                     Builtin::BitAnd => f64::from(ecma_to_int32(a) & ecma_to_int32(b)),
                     Builtin::BitOr => f64::from(ecma_to_int32(a) | ecma_to_int32(b)),
                     Builtin::BitXor => f64::from(ecma_to_int32(a) ^ ecma_to_int32(b)),
@@ -225,6 +227,25 @@ impl Machine {
                     self.region.set_item(out, i, v);
                 }
                 Ok(out)
+            }
+            Builtin::ArrFill => {
+                if recv.tag() != Tag::Arr {
+                    return Err(End::Error);
+                }
+                let bounds = args[1];
+                if bounds.tag() != Tag::Arr || self.region.array_len(bounds) < 2 {
+                    return Err(self.unsupported(program, 8));
+                }
+                let len = self.region.array_len(recv);
+                let s_arg = self.region.item(bounds, 0);
+                let e_arg = self.region.item(bounds, 1);
+                let k = self.relative_index(program, Some(s_arg), 0, len)?;
+                let end = self.relative_index(program, Some(e_arg), len, len)?;
+                *fuel -= end.saturating_sub(k) as i64;
+                for i in k..end {
+                    self.region.set_item(recv, i, arg0);
+                }
+                Ok(recv)
             }
             Builtin::MathSqrt | Builtin::MathSign => {
                 let Some(x) = recv.as_number() else {

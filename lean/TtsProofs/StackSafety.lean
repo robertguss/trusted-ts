@@ -95,6 +95,8 @@ inductive Builtin where
   | arrWith
   | mathSqrt
   | mathSign
+  | arrFill
+  | mathImul
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

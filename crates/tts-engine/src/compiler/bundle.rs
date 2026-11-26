@@ -42,26 +42,29 @@ pub(crate) fn format_refused(shown: &str, source: &str, refused: Refused) -> Str
     format!("{shown}:{line}:{col}: {}", refused.what)
 }
 
+fn err_at<T>(shown: &str, source: &str, at: u32, what: impl Into<String>) -> Result<T, String> {
+    Err(format_refused(
+        shown,
+        source,
+        Refused {
+            at,
+            what: what.into(),
+        },
+    ))
+}
+
 pub(crate) fn parse_single<'a>(
     shown: String,
     source: &'a str,
     allocator: &'a Allocator,
-    is_entry: bool,
+    _is_entry: bool,
 ) -> Result<ast::Program<'a>, String> {
     allow::nesting(source).map_err(|r| format_refused(&shown, source, r))?;
     let parsed = Parser::new(allocator, source, SourceType::ts().with_module(true)).parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
         let at = error.labels.first().map_or(0, |label| label.offset());
-        return Err(format_refused(
-            &shown,
-            source,
-            Refused {
-                at,
-                what: error.message.to_string(),
-            },
-        ));
+        return err_at(&shown, source, at, error.message.to_string());
     }
-    let _ = is_entry;
     Ok(parsed.program)
 }
 
@@ -98,28 +101,16 @@ pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
 
 pub fn display_path_from(path: &Path, anchor_dir: Option<&Path>) -> String {
     let cwd = std::env::current_dir().ok().map(|c| lexical_normalize(&c));
-    let abs = if path.is_absolute() {
-        lexical_normalize(path)
-    } else if let Some(ref c) = cwd {
-        lexical_normalize(&c.join(path))
-    } else {
-        lexical_normalize(path)
+    let norm_abs = |p: &Path| match (&cwd, p.is_absolute()) {
+        (Some(c), false) => lexical_normalize(&c.join(p)),
+        _ => lexical_normalize(p),
     };
-    if let Some(ref c) = cwd
-        && let Ok(rel) = abs.strip_prefix(c)
-        && !rel.as_os_str().is_empty()
+    let abs = norm_abs(path);
+    for base in [cwd.as_deref(), anchor_dir.map(norm_abs).as_deref()]
+        .into_iter()
+        .flatten()
     {
-        return rel.to_string_lossy().into_owned();
-    }
-    if let Some(anchor) = anchor_dir {
-        let abs_anchor = if anchor.is_absolute() {
-            lexical_normalize(anchor)
-        } else if let Some(ref c) = cwd {
-            lexical_normalize(&c.join(anchor))
-        } else {
-            lexical_normalize(anchor)
-        };
-        if let Ok(rel) = abs.strip_prefix(&abs_anchor)
+        if let Ok(rel) = abs.strip_prefix(base)
             && !rel.as_os_str().is_empty()
         {
             return rel.to_string_lossy().into_owned();
@@ -179,68 +170,56 @@ fn load_rec<'a>(
             continue;
         };
         let Some(spec) = import_decl.source.value.as_str() else {
-            return Err(format_refused(
+            return err_at(
                 &shown,
                 source,
-                Refused {
-                    at: import_decl.source.span.start,
-                    what: "import specifier must be valid UTF-8".to_string(),
-                },
-            ));
+                import_decl.source.span.start,
+                "import specifier must be valid UTF-8",
+            );
         };
         if !(spec.starts_with("./") || spec.starts_with("../")) || !spec.ends_with(".ts") {
-            return Err(format_refused(
+            return err_at(
                 &shown,
                 source,
-                Refused {
-                    at: import_decl.source.span.start,
-                    what: format!(
-                        "import specifier {spec:?} is not allowed (must be a relative ./ or ../ .ts file)"
-                    ),
-                },
-            ));
+                import_decl.source.span.start,
+                format!(
+                    "import specifier {spec:?} is not allowed (must be a relative ./ or ../ .ts file)"
+                ),
+            );
         }
         if import_decl.with_clause.is_some() {
-            return Err(format_refused(
+            return err_at(
                 &shown,
                 source,
-                Refused {
-                    at: import_decl.span.start,
-                    what: "import attributes are not allowed".to_string(),
-                },
-            ));
+                import_decl.span.start,
+                "import attributes are not allowed",
+            );
         }
         let Some(specifiers) = &import_decl.specifiers else {
-            return Err(format_refused(
+            return err_at(
                 &shown,
                 source,
-                Refused {
-                    at: import_decl.span.start,
-                    what: "side-effect-only imports without named bindings are not allowed"
-                        .to_string(),
-                },
-            ));
+                import_decl.span.start,
+                "side-effect-only imports without named bindings are not allowed",
+            );
         };
         let joined = parent_dir.join(spec);
-        let child_canon = fs::canonicalize(&joined).map_err(|e| {
-            format_refused(
+        let Ok(child_canon) = fs::canonicalize(&joined) else {
+            let e = fs::canonicalize(&joined).unwrap_err();
+            return err_at(
                 &shown,
                 source,
-                Refused {
-                    at: import_decl.source.span.start,
-                    what: format!("cannot load imported module {spec}: {e}"),
-                },
-            )
-        })?;
+                import_decl.source.span.start,
+                format!("cannot load imported module {spec}: {e}"),
+            );
+        };
         if visiting.contains(&child_canon) {
-            return Err(format_refused(
+            return err_at(
                 &shown,
                 source,
-                Refused {
-                    at: import_decl.source.span.start,
-                    what: format!("cyclic import involving {spec} is not allowed"),
-                },
-            ));
+                import_decl.source.span.start,
+                format!("cyclic import involving {spec} is not allowed"),
+            );
         }
         let child_logical = lexical_normalize(&logical_dir.join(spec));
         let child_shown = child_logical.to_string_lossy().into_owned();
@@ -256,24 +235,20 @@ fn load_rec<'a>(
         )?;
         for item in specifiers {
             let ImportDeclarationSpecifier::ImportSpecifier(named) = item else {
-                return Err(format_refused(
+                return err_at(
                     &shown,
                     source,
-                    Refused {
-                        at: item.span().start,
-                        what: "default and namespace imports are not allowed".to_string(),
-                    },
-                ));
+                    item.span().start,
+                    "default and namespace imports are not allowed",
+                );
             };
             let Some(imported) = export_name(&named.imported, allocator) else {
-                return Err(format_refused(
+                return err_at(
                     &shown,
                     source,
-                    Refused {
-                        at: named.span.start,
-                        what: "string-literal import names are not allowed".to_string(),
-                    },
-                ));
+                    named.span.start,
+                    "string-literal import names are not allowed",
+                );
             };
             let type_only = import_decl.import_kind.is_type() || named.import_kind.is_type();
             imports.push(ImportBinding {
@@ -310,16 +285,25 @@ fn validate_imported_module(
 ) -> Result<(), String> {
     let first = program.hashbang.as_ref().map(|h| h.span);
     if let Some(span) = first.or(program.directives.first().map(|d| d.span)) {
-        return Err(format_refused(
+        return err_at(
             shown,
             source,
-            Refused {
-                at: span.start,
-                what: "a top-level statement that is not allowed: directive or hashbang"
-                    .to_string(),
-            },
-        ));
+            span.start,
+            "a top-level statement that is not allowed: directive or hashbang",
+        );
     }
+    let iface_ok = |iface: &ast::TSInterfaceDeclaration| {
+        if iface.declare || iface.type_parameters.is_some() {
+            err_at(
+                shown,
+                source,
+                iface.span.start,
+                "interface type parameters are not allowed",
+            )
+        } else {
+            Ok(())
+        }
+    };
     for statement in &program.body {
         match statement {
             Statement::ImportDeclaration(_) | Statement::FunctionDeclaration(_) => {}
@@ -327,60 +311,33 @@ fn validate_imported_module(
                 if !v.declare && v.kind == oxc_ast::ast::VariableDeclarationKind::Const => {}
             Statement::TSTypeAliasDeclaration(alias)
                 if alias.type_parameters.is_none() && !alias.declare => {}
-            Statement::TSInterfaceDeclaration(iface)
-                if !iface.declare && iface.type_parameters.is_none() => {}
+            Statement::TSInterfaceDeclaration(iface) => iface_ok(iface)?,
             Statement::ExportDeclaration(export) => match &export.declaration {
                 Declaration::FunctionDeclaration(_) => {}
                 Declaration::VariableDeclaration(v)
                     if !v.declare && v.kind == oxc_ast::ast::VariableDeclarationKind::Const => {}
                 Declaration::TSTypeAliasDeclaration(alias)
                     if alias.type_parameters.is_none() && !alias.declare => {}
-                Declaration::TSInterfaceDeclaration(iface)
-                    if !iface.declare && iface.type_parameters.is_none() => {}
-                Declaration::TSInterfaceDeclaration(iface) => {
-                    return Err(format_refused(
-                        shown,
-                        source,
-                        Refused {
-                            at: iface.span.start,
-                            what: "interface type parameters are not allowed".to_string(),
-                        },
-                    ));
-                }
+                Declaration::TSInterfaceDeclaration(iface) => iface_ok(iface)?,
                 _ => {
-                    return Err(format_refused(
+                    return err_at(
                         shown,
                         source,
-                        Refused {
-                            at: export.span.start,
-                            what: "imported modules may export only functions, primitive constants, interfaces and type aliases"
-                                .to_string(),
-                        },
-                    ));
+                        export.span.start,
+                        "imported modules may export only functions, primitive constants, interfaces and type aliases",
+                    );
                 }
             },
-            Statement::TSInterfaceDeclaration(iface) => {
-                return Err(format_refused(
-                    shown,
-                    source,
-                    Refused {
-                        at: iface.span.start,
-                        what: "interface type parameters are not allowed".to_string(),
-                    },
-                ));
-            }
             other => {
-                return Err(format_refused(
+                return err_at(
                     shown,
                     source,
-                    Refused {
-                        at: other.span().start,
-                        what: format!(
-                            "a top-level statement that is not allowed in an imported module: {}",
-                            allow::kind(other)
-                        ),
-                    },
-                ));
+                    other.span().start,
+                    format!(
+                        "a top-level statement that is not allowed in an imported module: {}",
+                        allow::kind(other)
+                    ),
+                );
             }
         }
     }

@@ -257,84 +257,8 @@ pub fn run_z3_query(
     run_z3_oneshot(z3_bin, timeout_ms, declarations_and_asserts, model_vars)
 }
 
-pub(super) fn run_z3_oneshot(
-    z3_bin: &Path,
-    timeout_ms: u64,
-    declarations_and_asserts: &str,
-    model_vars: &[String],
-) -> Result<CheckResult, String> {
+fn spawn_z3_lines(z3_bin: &Path, timeout_ms: u64, script: &str) -> Result<Vec<String>, String> {
     let timeout_arg = format!("-T:{}", timeout_ms.div_ceil(1000).max(1));
-    let mut script =
-        String::with_capacity(SMT_PRELUDE.len() + declarations_and_asserts.len() + 256);
-    script.push_str(SMT_PRELUDE);
-    script.push_str(declarations_and_asserts);
-    script.push_str("\n(check-sat)\n");
-    if !model_vars.is_empty() {
-        script.push_str("(get-value (");
-        for (i, v) in model_vars.iter().enumerate() {
-            if i > 0 {
-                script.push(' ');
-            }
-            script.push_str(v);
-        }
-        script.push_str("))\n");
-    }
-
-    let mut child = Command::new(z3_bin)
-        .args(["-in", "-smt2", &timeout_arg])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to launch z3: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for z3: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut lines = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("(error"));
-    let Some(first) = lines.next() else {
-        return Ok(CheckResult::Unknown("empty z3 output".to_string()));
-    };
-    match first {
-        "unsat" => Ok(CheckResult::Unsat),
-        "sat" => {
-            let rest: String = lines.collect::<Vec<_>>().join(" ");
-            let model = parse_get_value(&rest);
-            Ok(CheckResult::Sat(model))
-        }
-        other => Ok(CheckResult::Unknown(other.to_string())),
-    }
-}
-
-pub(super) fn run_z3_batch_oneshot(
-    z3_bin: &Path,
-    timeout_ms: u64,
-    declarations: &str,
-    exprs: &[String],
-) -> Result<Vec<String>, String> {
-    if exprs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let timeout_arg = format!("-T:{}", timeout_ms.div_ceil(1000).max(1));
-    let per_q_ms = timeout_ms.min(2000);
-    let mut script =
-        String::with_capacity((SMT_PRELUDE.len() + declarations.len() + 128) * exprs.len());
-    for (idx, e) in exprs.iter().enumerate() {
-        if idx > 0 {
-            script.push_str("\n(reset)\n");
-        }
-        script.push_str(SMT_PRELUDE);
-        let _ = writeln!(script, "(set-option :timeout {per_q_ms})");
-        script.push_str(declarations);
-        let _ = writeln!(script, "\n(assert {e})\n(check-sat)");
-    }
     let mut child = Command::new(z3_bin)
         .args(["-in", "-smt2", &timeout_arg])
         .stdin(Stdio::piped())
@@ -354,6 +278,55 @@ pub(super) fn run_z3_batch_oneshot(
         .filter(|l| !l.is_empty() && !l.starts_with("(error"))
         .map(str::to_string)
         .collect())
+}
+
+pub(super) fn run_z3_oneshot(
+    z3_bin: &Path,
+    timeout_ms: u64,
+    declarations_and_asserts: &str,
+    model_vars: &[String],
+) -> Result<CheckResult, String> {
+    let mut script =
+        String::with_capacity(SMT_PRELUDE.len() + declarations_and_asserts.len() + 256);
+    script.push_str(SMT_PRELUDE);
+    script.push_str(declarations_and_asserts);
+    script.push_str("\n(check-sat)\n");
+    if !model_vars.is_empty() {
+        let _ = writeln!(script, "(get-value ({}))", model_vars.join(" "));
+    }
+    let lines = spawn_z3_lines(z3_bin, timeout_ms, &script)?;
+    let Some((first, rest)) = lines.split_first() else {
+        return Ok(CheckResult::Unknown("empty z3 output".to_string()));
+    };
+    match first.as_str() {
+        "unsat" => Ok(CheckResult::Unsat),
+        "sat" => Ok(CheckResult::Sat(parse_get_value(&rest.join(" ")))),
+        other => Ok(CheckResult::Unknown(other.to_string())),
+    }
+}
+
+pub(super) fn run_z3_batch_oneshot(
+    z3_bin: &Path,
+    timeout_ms: u64,
+    declarations: &str,
+    exprs: &[String],
+) -> Result<Vec<String>, String> {
+    if exprs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let per_q_ms = timeout_ms.min(2000);
+    let mut script =
+        String::with_capacity((SMT_PRELUDE.len() + declarations.len() + 128) * exprs.len());
+    for (idx, e) in exprs.iter().enumerate() {
+        if idx > 0 {
+            script.push_str("\n(reset)\n");
+        }
+        script.push_str(SMT_PRELUDE);
+        let _ = writeln!(script, "(set-option :timeout {per_q_ms})");
+        script.push_str(declarations);
+        let _ = writeln!(script, "\n(assert {e})\n(check-sat)");
+    }
+    spawn_z3_lines(z3_bin, timeout_ms, &script)
 }
 
 pub(super) fn ctx_query(

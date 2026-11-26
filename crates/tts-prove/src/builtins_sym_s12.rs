@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, HashSet};
 
 use tts_kernel::message::{Literal, MessageType, Type};
 
-use super::builtins_sym_ext::{parse_const_num, resolve_concrete_smt_str};
+use super::builtins_sym::sym_obj_has_own_smt;
+use super::builtins_sym_ext::resolve_concrete_smt_str;
 use super::domain::{
-    ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymVal, flatten_choices, push_conds,
-    smt_and_all, smt_or_all,
+    ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymVal, branch_choices, flatten_choices,
+    push_conds, smt_and_all, smt_or_all,
 };
-use super::interp_sym::PathState;
+use super::interp_sym::{PathState, parse_const_finite};
 use super::smt::smt_string_literal;
 use super::unwind_sym::StepQueues;
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
@@ -18,7 +19,7 @@ fn parse_const_at_idx(s: &str) -> Option<i64> {
     if s == "num-nan" {
         return Some(0);
     }
-    let n = parse_const_num(s)?;
+    let n = parse_const_finite(s)?;
     n.is_finite().then_some(n.trunc() as i64)
 }
 
@@ -35,11 +36,7 @@ pub(super) fn step_at_builtin(
         return;
     }
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
-    for (cs_0, v0) in flatten_choices(&arg0) {
-        let mut st0 = st.clone();
-        if !push_conds(&mut st0.conds, &cs_0) {
-            continue;
-        }
+    for (mut st0, v0) in branch_choices(&st, &arg0) {
         let parsed: Option<Option<i64>> = match &v0 {
             SymVal::Undefined => Some(Some(0)),
             SymVal::Num(n) if n == "num-pinf" || n == "num-ninf" => Some(None),
@@ -87,70 +84,64 @@ pub(super) fn step_at_builtin(
                     }
                 }
             },
-            SymVal::Arr(aid) => match st0.heap.arrays[*aid].clone() {
-                SymArr::Exact(items) => match idx_kind {
-                    Some(k) => {
-                        let n = items.len() as i64;
-                        let r = if k < 0 { n + k } else { k };
-                        if r >= 0 && (r as usize) < items.len() {
-                            items[r as usize].clone()
-                        } else {
-                            SymVal::Undefined
-                        }
-                    }
-                    None => {
-                        let mut acc = SymVal::Undefined;
-                        for item in items.into_iter().rev() {
-                            let c = ctx.fresh("aat_c");
-                            ctx.decl_const(&c, "Bool", false);
-                            acc = SymVal::Choice {
-                                cond: c,
-                                then_val: Box::new(item),
-                                else_val: Box::new(acc),
-                            };
-                        }
-                        acc
-                    }
-                },
-                SymArr::Symbolic {
-                    len_var,
-                    origin,
-                    pushed,
-                    ..
-                } => {
-                    let total_len = if pushed.is_empty() {
-                        len_var
-                    } else {
-                        format!("(+ {len_var} {})", pushed.len())
-                    };
-                    let (cond, idx_s) = match idx_kind {
-                        Some(k) if k >= 0 => (format!("(> {total_len} {k})"), k.to_string()),
+            SymVal::Arr(aid) => {
+                let arr_snap = st0.heap.arrays[*aid].clone();
+                match arr_snap {
+                    SymArr::Exact(items) => match idx_kind {
                         Some(k) => {
-                            let need = -k;
-                            (
-                                format!("(>= {total_len} {need})"),
-                                format!("(- {total_len} {need})"),
-                            )
+                            let n = items.len() as i64;
+                            let r = if k < 0 { n + k } else { k };
+                            if r >= 0 && (r as usize) < items.len() {
+                                items[r as usize].clone()
+                            } else {
+                                SymVal::Undefined
+                            }
                         }
                         None => {
-                            let ib = ctx.fresh("aat_ib");
-                            let iv = ctx.fresh("aat_i");
-                            ctx.decl_const(&ib, "Bool", false);
-                            ctx.decl_const(&iv, "Int", false);
-                            ctx.assert_global(&format!(
-                                "(and (>= {iv} 0) (=> {ib} (> {total_len} 0)))"
-                            ));
-                            (ib, iv)
+                            let mut acc = SymVal::Undefined;
+                            for item in items.into_iter().rev() {
+                                let c = ctx.fresh("aat_c");
+                                ctx.decl_const(&c, "Bool", false);
+                                acc = SymVal::Choice {
+                                    cond: c,
+                                    then_val: Box::new(item),
+                                    else_val: Box::new(acc),
+                                };
+                            }
+                            acc
                         }
-                    };
-                    let elem = ctx.symbolic_array_elem(*aid, &origin, &idx_s, &mut st0.heap);
-                    SymVal::Choice {
-                        cond,
-                        then_val: Box::new(elem),
-                        else_val: Box::new(SymVal::Undefined),
+                    },
+                    ref sym @ SymArr::Symbolic { ref origin, .. } => {
+                        let total_len = sym.sym_len_smt();
+                        let (cond, idx_s) = match idx_kind {
+                            Some(k) if k >= 0 => (format!("(> {total_len} {k})"), k.to_string()),
+                            Some(k) => {
+                                let need = -k;
+                                (
+                                    format!("(>= {total_len} {need})"),
+                                    format!("(- {total_len} {need})"),
+                                )
+                            }
+                            None => {
+                                let ib = ctx.fresh("aat_ib");
+                                let iv = ctx.fresh("aat_i");
+                                ctx.decl_const(&ib, "Bool", false);
+                                ctx.decl_const(&iv, "Int", false);
+                                ctx.assert_global(&format!(
+                                    "(and (>= {iv} 0) (=> {ib} (> {total_len} 0)))"
+                                ));
+                                (ib, iv)
+                            }
+                        };
+                        let elem = ctx.symbolic_array_elem(*aid, origin, &idx_s, &mut st0.heap);
+                        SymVal::Choice {
+                            cond,
+                            then_val: Box::new(elem),
+                            else_val: Box::new(SymVal::Undefined),
+                        }
                     }
                 }
-            },
+            }
             _ => SymVal::Undefined,
         };
         st0.frames[f_idx].stack.push(out);
@@ -211,16 +202,12 @@ pub(super) fn step_arr_flat(
         return;
     };
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
-    for (cs_0, v0) in flatten_choices(&arg0) {
-        let mut st0 = st.clone();
-        if !push_conds(&mut st0.conds, &cs_0) {
-            continue;
-        }
+    for (mut st0, v0) in branch_choices(&st, &arg0) {
         let depth_opt: Option<Option<usize>> = match &v0 {
             SymVal::Undefined => Some(Some(1)),
             SymVal::Num(n) if n == "num-nan" || n == "num-ninf" => Some(Some(0)),
             SymVal::Num(n) if n == "num-pinf" => Some(Some(64)),
-            SymVal::Num(n) => Some(parse_const_num(n).filter(|f| f.is_finite()).map(|f| {
+            SymVal::Num(n) => Some(parse_const_finite(n).filter(|f| f.is_finite()).map(|f| {
                 if f <= 0.0 {
                     0
                 } else {
@@ -349,11 +336,7 @@ pub(super) fn step_obj_from_entries(
     arg0: &SymVal,
     q: &mut StepQueues<'_, '_>,
 ) {
-    for (cs_0, v0) in flatten_choices(arg0) {
-        let mut st0 = state.clone();
-        if !push_conds(&mut st0.conds, &cs_0) {
-            continue;
-        }
+    for (mut st0, v0) in branch_choices(&state, arg0) {
         match v0 {
             SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st0),
             SymVal::Arr(aid) => match st0.heap.arrays[aid].clone() {
@@ -400,6 +383,7 @@ pub(super) fn step_obj_from_entries(
                             schema_is_valid_entry(&ctx.meta.state_schema, *ty, &mut HashSet::new())
                         }
                         ElemOrigin::FreshString | ElemOrigin::FreshNumber => false,
+                        ElemOrigin::Filled(v) => is_valid_sym_pair(&st0.heap, v),
                     };
                     if origin_ok {
                         let oid = st0.heap.alloc_obj(BTreeMap::new());
@@ -453,38 +437,17 @@ pub(super) fn step_obj_has_own(
 ) {
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
     let arg1 = args.get(1).cloned().unwrap_or(SymVal::Undefined);
-    for (cs_o, obj_v) in flatten_choices(&arg0) {
-        let mut sto = state.clone();
-        if !push_conds(&mut sto.conds, &cs_o) {
-            continue;
-        }
+    for (sto, obj_v) in branch_choices(&state, &arg0) {
         match obj_v {
             SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, sto),
             SymVal::Obj(oid) => {
-                for (cs_k, key_v) in flatten_choices(&arg1) {
-                    let mut stk = sto.clone();
-                    if !push_conds(&mut stk.conds, &cs_k) {
-                        continue;
-                    }
+                for (mut stk, key_v) in branch_choices(&sto, &arg1) {
                     let SymVal::Str(ks) = key_v else {
                         q.unsupported(ctx.program, stk);
                         continue;
                     };
-                    let mut disj = Vec::new();
-                    for (&fk, sf) in &stk.heap.objs[oid] {
-                        let fk_smt = smt_string_literal(ctx.names.units(fk));
-                        if ks == fk_smt {
-                            disj.push(sf.present.clone());
-                        } else if !(ks.starts_with('"') && fk_smt.starts_with('"')) {
-                            disj.push(smt_and_all(&[
-                                format!("(= {ks} {fk_smt})"),
-                                sf.present.clone(),
-                            ]));
-                        }
-                    }
-                    stk.frames[f_idx]
-                        .stack
-                        .push(SymVal::Bool(smt_or_all(&disj)));
+                    let has = sym_obj_has_own_smt(ctx.names, &stk.heap.objs[oid], &ks);
+                    stk.frames[f_idx].stack.push(SymVal::Bool(has));
                     q.worklist.push(stk);
                 }
             }
@@ -500,18 +463,14 @@ pub(super) fn step_str_from_char_code(
     arg0: &SymVal,
     q: &mut StepQueues<'_, '_>,
 ) {
-    for (cs_0, v0) in flatten_choices(arg0) {
-        let mut st0 = state.clone();
-        if !push_conds(&mut st0.conds, &cs_0) {
-            continue;
-        }
+    for (mut st0, v0) in branch_choices(&state, arg0) {
         let SymVal::Num(n) = v0 else {
             q.unsupported(ctx.program, st0);
             continue;
         };
         let out = if n == "num-nan" || n == "num-pinf" || n == "num-ninf" {
             SymVal::Str(smt_string_literal(&[0u16]))
-        } else if let Some(f) = parse_const_num(&n) {
+        } else if let Some(f) = parse_const_finite(&n) {
             let unit = if !f.is_finite() || f == 0.0 {
                 0u16
             } else {

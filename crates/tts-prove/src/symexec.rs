@@ -7,12 +7,12 @@ use tts_kernel::message::Type;
 use tts_kernel::names::Names;
 
 use super::domain::{
-    SymArr, SymCtx, SymHeap, SymVal, flatten_choices, materialize_tpl, push_conds, smt_and_all,
-    smt_not, smt_or_all,
+    JsonTpl, SymArr, SymCtx, SymHeap, SymVal, flatten_choices, materialize_tpl, push_conds,
+    smt_and_all, smt_not, smt_or_all,
 };
 use super::interp_sym::{explore_fn, format_loc};
 use super::loop_inv::{LoopCertEntry, LoopFailure};
-use super::smt::{CheckResult, ctx_check_disjuncts, ctx_query};
+use super::smt::{CheckResult, SmtVal, ctx_check_disjuncts, ctx_query};
 use super::z3_session::Z3Session;
 use tts_engine::compiler::meta::ProgramMeta;
 use tts_engine::runtime::{Config, Kind, Runtime};
@@ -103,6 +103,51 @@ fn confirm_in_vm(
     let send_line = format!(r#"{{"id":2,"op":"send","to":"p","msg":{msg}}}"#);
     let send_out = rt.execute_line(send_line.as_bytes(), 10_000).ok()?;
     send_out.into_iter().next()
+}
+
+fn returns_true_smt(returns: &[(Vec<String>, SymHeap, SymVal)]) -> String {
+    let mut disj = Vec::new();
+    for (rc, _, rv) in returns {
+        let mut conj = rc.clone();
+        if push_conds(&mut conj, &[is_bool_true_expr(rv)]) {
+            disj.push(smt_and_all(&conj));
+        }
+    }
+    smt_or_all(&disj)
+}
+
+fn make_cex(
+    ctx: &SymCtx<'_>,
+    kind_name: &str,
+    state_tpl: &JsonTpl,
+    msg_tpl: &JsonTpl,
+    model: &std::collections::HashMap<String, SmtVal>,
+    location: String,
+) -> Counterexample {
+    let st_j = materialize_tpl(state_tpl, model, &ctx.arr_elem_tpls);
+    let msg_j = materialize_tpl(msg_tpl, model, &ctx.arr_elem_tpls);
+    let vm_c = confirm_in_vm(
+        kind_name,
+        ctx.program,
+        ctx.names,
+        st_j.as_deref(),
+        msg_j.as_deref(),
+    );
+    Counterexample {
+        location,
+        state_json: st_j,
+        msg_json: msg_j,
+        vm_confirmation: vm_c,
+    }
+}
+
+fn unwind_cex(location: String) -> Counterexample {
+    Counterexample {
+        location,
+        state_json: None,
+        msg_json: None,
+        vm_confirmation: None,
+    }
 }
 
 fn check_assertion(
@@ -202,14 +247,7 @@ pub fn verify_actor_program_with_session(
                 Vec::new(),
                 unwind,
             );
-            let mut disj = Vec::new();
-            for (rc, _, rv) in &pre_sum.returns {
-                let mut conj = rc.clone();
-                if push_conds(&mut conj, &[is_bool_true_expr(rv)]) {
-                    disj.push(smt_and_all(&conj));
-                }
-            }
-            smt_or_all(&disj)
+            returns_true_smt(&pre_sum.returns)
         } else {
             "true".to_string()
         };
@@ -273,24 +311,17 @@ pub fn verify_actor_program_with_session(
                         if let CheckResult::Sat(model) =
                             check_assertion(&mut ctx, timeout_ms, &cond)?
                         {
-                            let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
-                            let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
-                            let vm_c = confirm_in_vm(
-                                kind_name,
-                                program,
-                                names,
-                                st_j.as_deref(),
-                                msg_j.as_deref(),
-                            );
                             panic_status = ObligationStatus::Falsified;
                             panic_detail =
                                 format!("reachable `{}` fault in `handle`", f.reason.as_str());
-                            panic_cex = Some(Counterexample {
-                                location: f.location.clone(),
-                                state_json: st_j,
-                                msg_json: msg_j,
-                                vm_confirmation: vm_c,
-                            });
+                            panic_cex = Some(make_cex(
+                                &ctx,
+                                kind_name,
+                                &state_tpl,
+                                &msg_tpl,
+                                &model,
+                                f.location.clone(),
+                            ));
                             break;
                         }
                     }
@@ -318,12 +349,7 @@ pub fn verify_actor_program_with_session(
                                 "loop/recursion bound (--unwind={unwind}) exceeded at {}",
                                 u.location
                             );
-                            panic_cex = Some(Counterexample {
-                                location: u.location.clone(),
-                                state_json: None,
-                                msg_json: None,
-                                vm_confirmation: None,
-                            });
+                            panic_cex = Some(unwind_cex(u.location.clone()));
                             break;
                         }
                     }
@@ -344,24 +370,17 @@ pub fn verify_actor_program_with_session(
                         if let CheckResult::Sat(model) =
                             check_assertion(&mut ctx, timeout_ms, &cond)?
                         {
-                            let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
-                            let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
-                            let vm_c = confirm_in_vm(
-                                kind_name,
-                                program,
-                                names,
-                                st_j.as_deref(),
-                                msg_j.as_deref(),
-                            );
                             panic_status = ObligationStatus::Falsified;
                             panic_detail = "`handle` returned non-tuple value (`ended: \"error\"`)"
                                 .to_string();
-                            panic_cex = Some(Counterexample {
-                                location: format_loc(program, program.handle, 0),
-                                state_json: st_j,
-                                msg_json: msg_j,
-                                vm_confirmation: vm_c,
-                            });
+                            panic_cex = Some(make_cex(
+                                &ctx,
+                                kind_name,
+                                &state_tpl,
+                                &msg_tpl,
+                                &model,
+                                format_loc(program, program.handle, 0),
+                            ));
                         }
                     }
                     continue;
@@ -395,26 +414,19 @@ pub fn verify_actor_program_with_session(
                         if let CheckResult::Sat(model) =
                             check_assertion(&mut ctx, timeout_ms, &cond)?
                         {
-                            let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
-                            let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
-                            let vm_c = confirm_in_vm(
-                                kind_name,
-                                program,
-                                names,
-                                st_j.as_deref(),
-                                msg_j.as_deref(),
-                            );
                             ind_status = ObligationStatus::Falsified;
                             ind_detail = format!(
                                 "`invariant(nextState)` faults with `{}`",
                                 f.reason.as_str()
                             );
-                            ind_cex = Some(Counterexample {
-                                location: f.location.clone(),
-                                state_json: st_j,
-                                msg_json: msg_j,
-                                vm_confirmation: vm_c,
-                            });
+                            ind_cex = Some(make_cex(
+                                &ctx,
+                                kind_name,
+                                &state_tpl,
+                                &msg_tpl,
+                                &model,
+                                f.location.clone(),
+                            ));
                             break;
                         }
                     }
@@ -434,12 +446,7 @@ pub fn verify_actor_program_with_session(
                                     "loop bound (--unwind={unwind}) exceeded in `invariant(nextState)` at {}",
                                     u.location
                                 );
-                                ind_cex = Some(Counterexample {
-                                    location: u.location.clone(),
-                                    state_json: None,
-                                    msg_json: None,
-                                    vm_confirmation: None,
-                                });
+                                ind_cex = Some(unwind_cex(u.location.clone()));
                                 break;
                             }
                         }
@@ -447,14 +454,7 @@ pub fn verify_actor_program_with_session(
                 }
 
                 if ind_status == ObligationStatus::Proved {
-                    let mut true_disj = Vec::new();
-                    for (iconds, _, irval) in &post_sum.returns {
-                        let mut tcs = iconds.clone();
-                        if push_conds(&mut tcs, &[is_bool_true_expr(irval)]) {
-                            true_disj.push(smt_and_all(&tcs));
-                        }
-                    }
-                    let inv_post_true = smt_or_all(&true_disj);
+                    let inv_post_true = returns_true_smt(&post_sum.returns);
                     let mut viol = path_cs;
                     if push_conds(&mut viol, &[smt_not(&inv_post_true)]) {
                         let conj = smt_and_all(&viol);
@@ -470,46 +470,27 @@ pub fn verify_actor_program_with_session(
             && ind_status == ObligationStatus::Proved
             && !branch_ind_viols.is_empty()
         {
+            let viol_loc = format_loc(program, inv_fn, 0);
+            let viol_msg = "`invariant(nextState)` evaluates to non-`true` (`invariant_violated`)";
             match ctx_check_disjuncts(&mut ctx, timeout_ms, &branch_ind_viols)? {
                 CheckResult::Unsat => {}
                 CheckResult::Sat(model) => {
-                    let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
-                    let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
-                    let vm_c =
-                        confirm_in_vm(kind_name, program, names, st_j.as_deref(), msg_j.as_deref());
                     ind_status = ObligationStatus::Falsified;
-                    ind_detail =
-                        "`invariant(nextState)` evaluates to non-`true` (`invariant_violated`)"
-                            .to_string();
-                    ind_cex = Some(Counterexample {
-                        location: format_loc(program, inv_fn, 0),
-                        state_json: st_j,
-                        msg_json: msg_j,
-                        vm_confirmation: vm_c,
-                    });
+                    ind_detail = viol_msg.to_string();
+                    ind_cex = Some(make_cex(
+                        &ctx, kind_name, &state_tpl, &msg_tpl, &model, viol_loc,
+                    ));
                 }
                 CheckResult::Unknown(r) => {
                     for single in &branch_ind_viols {
                         match check_assertion(&mut ctx, timeout_ms, single)? {
                             CheckResult::Unsat => {}
                             CheckResult::Sat(model) => {
-                                let st_j = materialize_tpl(&state_tpl, &model, &ctx.arr_elem_tpls);
-                                let msg_j = materialize_tpl(&msg_tpl, &model, &ctx.arr_elem_tpls);
-                                let vm_c = confirm_in_vm(
-                                    kind_name,
-                                    program,
-                                    names,
-                                    st_j.as_deref(),
-                                    msg_j.as_deref(),
-                                );
                                 ind_status = ObligationStatus::Falsified;
-                                ind_detail = "`invariant(nextState)` evaluates to non-`true` (`invariant_violated`)".to_string();
-                                ind_cex = Some(Counterexample {
-                                    location: format_loc(program, inv_fn, 0),
-                                    state_json: st_j,
-                                    msg_json: msg_j,
-                                    vm_confirmation: vm_c,
-                                });
+                                ind_detail = viol_msg.to_string();
+                                ind_cex = Some(make_cex(
+                                    &ctx, kind_name, &state_tpl, &msg_tpl, &model, viol_loc,
+                                ));
                                 break;
                             }
                             CheckResult::Unknown(r2) => {
@@ -625,23 +606,11 @@ fn check_init_invariant(
             "loop unwinding bound ({unwind}) exceeded in `invariant(start)` at {}",
             summary.unwinds[0].location
         );
-        counterexample = Some(Counterexample {
-            location: summary.unwinds[0].location.clone(),
-            state_json: None,
-            msg_json: None,
-            vm_confirmation: None,
-        });
+        counterexample = Some(unwind_cex(summary.unwinds[0].location.clone()));
     }
 
     if status == ObligationStatus::Proved {
-        let mut true_disj = Vec::new();
-        for (rconds, _, rval) in &summary.returns {
-            let mut tcs = rconds.clone();
-            if push_conds(&mut tcs, &[is_bool_true_expr(rval)]) {
-                true_disj.push(smt_and_all(&tcs));
-            }
-        }
-        let formula = smt_not(&smt_or_all(&true_disj));
+        let formula = smt_not(&returns_true_smt(&summary.returns));
         match check_assertion(&mut ctx, timeout_ms, &formula)? {
             CheckResult::Unsat => {}
             CheckResult::Sat(_) => {

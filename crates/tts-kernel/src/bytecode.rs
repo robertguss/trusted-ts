@@ -79,6 +79,8 @@ pub enum Builtin {
     ArrWith,
     MathSqrt,
     MathSign,
+    ArrFill,
+    MathImul,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

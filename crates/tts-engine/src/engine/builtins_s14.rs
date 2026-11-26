@@ -1,9 +1,7 @@
 //! Pure ECMA-262 / Node 24 object, array, and UTF-16 code-unit builtins (`contract.md` §3.3, §3.6).
 
-use std::collections::HashMap;
-
 use super::builtins::check_str_capacity;
-use super::builtins_ext::{collect_obj_entries, entry_key_units};
+use super::builtins_ext::{collect_obj_entries, dedup_sort_obj_entries, entry_key_units};
 use super::interp::Machine;
 use tts_kernel::End;
 use tts_kernel::bytecode::Program;
@@ -101,6 +99,35 @@ impl Machine {
         }
     }
 
+    fn interned_or_ref_str(&mut self, names: &Names, ek: u64) -> Result<Value, End> {
+        match u32::try_from(ek) {
+            Ok(id) => self.region.new_string(&mut self.meter, names.units(id)),
+            Err(_) => Ok(Value::from_bits(ek)),
+        }
+    }
+
+    fn map_obj_entries(
+        &mut self,
+        program: &Program,
+        obj: Value,
+        fuel: &mut i64,
+        mut map_fn: impl FnMut(&mut Self, u64, Value, &mut i64) -> Result<Value, End>,
+    ) -> Result<Value, End> {
+        match obj.tag() {
+            Tag::Null | Tag::Undefined => Err(End::Error),
+            Tag::Obj => {
+                let raw = collect_obj_entries(&self.region, obj, fuel);
+                let out = self.region.new_array(&mut self.meter, raw.len())?;
+                for (i, (ek, ev)) in raw.into_iter().enumerate() {
+                    let item = map_fn(self, ek, ev, fuel)?;
+                    self.region.set_item(out, i, item);
+                }
+                Ok(out)
+            }
+            _ => Err(self.unsupported(program, 10)),
+        }
+    }
+
     pub(super) fn builtin_obj_keys(
         &mut self,
         program: &Program,
@@ -108,22 +135,9 @@ impl Machine {
         obj: Value,
         fuel: &mut i64,
     ) -> Result<Value, End> {
-        match obj.tag() {
-            Tag::Null | Tag::Undefined => Err(End::Error),
-            Tag::Obj => {
-                let raw = collect_obj_entries(&self.region, obj, fuel);
-                let out = self.region.new_array(&mut self.meter, raw.len())?;
-                for (i, (ek, _)) in raw.into_iter().enumerate() {
-                    let s = match u32::try_from(ek) {
-                        Ok(id) => self.region.new_string(&mut self.meter, names.units(id))?,
-                        Err(_) => Value::from_bits(ek),
-                    };
-                    self.region.set_item(out, i, s);
-                }
-                Ok(out)
-            }
-            _ => Err(self.unsupported(program, 10)),
-        }
+        self.map_obj_entries(program, obj, fuel, |this, ek, _, _| {
+            this.interned_or_ref_str(names, ek)
+        })
     }
 
     pub(super) fn builtin_obj_values(
@@ -132,18 +146,7 @@ impl Machine {
         obj: Value,
         fuel: &mut i64,
     ) -> Result<Value, End> {
-        match obj.tag() {
-            Tag::Null | Tag::Undefined => Err(End::Error),
-            Tag::Obj => {
-                let raw = collect_obj_entries(&self.region, obj, fuel);
-                let out = self.region.new_array(&mut self.meter, raw.len())?;
-                for (i, (_, v)) in raw.into_iter().enumerate() {
-                    self.region.set_item(out, i, v);
-                }
-                Ok(out)
-            }
-            _ => Err(self.unsupported(program, 10)),
-        }
+        self.map_obj_entries(program, obj, fuel, |_, _, v, _| Ok(v))
     }
 
     pub(super) fn builtin_arr_flat(
@@ -230,15 +233,8 @@ impl Machine {
         match entries_val.tag() {
             Tag::Null | Tag::Undefined => Err(End::Error),
             Tag::Arr => {
-                struct FromEntry {
-                    key: u64,
-                    idx: Option<u32>,
-                    pos: usize,
-                    val: Value,
-                }
                 let len = self.region.array_len(entries_val);
-                let mut seen: HashMap<Vec<u16>, usize> = HashMap::new();
-                let mut merged: Vec<FromEntry> = Vec::new();
+                let mut raw = Vec::with_capacity(len);
                 for i in 0..len {
                     *fuel -= 1;
                     let pair = self.region.item(entries_val, i);
@@ -260,30 +256,16 @@ impl Machine {
                     };
                     let units = self.region.units(k_val).to_vec();
                     *fuel -= units.len() as i64 / 16;
-                    if let Some(&slot) = seen.get(&units) {
-                        merged[slot].val = v_val;
-                    } else {
-                        let (key, idx) = match names.find(&units) {
-                            Some(id) => (u64::from(id), names.index(id)),
-                            None => (k_val.bits(), key_index(&units)),
-                        };
-                        let pos = merged.len();
-                        seen.insert(units, pos);
-                        merged.push(FromEntry {
-                            key,
-                            idx,
-                            pos,
-                            val: v_val,
-                        });
-                    }
+                    let (key, idx) = match names.find(&units) {
+                        Some(id) => (u64::from(id), names.index(id)),
+                        None => (k_val.bits(), key_index(&units)),
+                    };
+                    raw.push((units, key, idx, v_val));
                 }
-                merged.sort_unstable_by_key(|it| match it.idx {
-                    Some(i) => (0usize, i as usize),
-                    None => (1usize, it.pos),
-                });
+                let merged = dedup_sort_obj_entries(raw);
                 let n = merged.len();
                 *fuel -= n as i64;
-                self.alloc_obj_entries(merged.into_iter().map(|it| (it.key, it.val)), n)
+                self.alloc_obj_entries(merged, n)
             }
             _ => Err(self.unsupported(program, 10)),
         }
@@ -296,25 +278,13 @@ impl Machine {
         obj: Value,
         fuel: &mut i64,
     ) -> Result<Value, End> {
-        match obj.tag() {
-            Tag::Null | Tag::Undefined => Err(End::Error),
-            Tag::Obj => {
-                let raw = collect_obj_entries(&self.region, obj, fuel);
-                let out = self.region.new_array(&mut self.meter, raw.len())?;
-                for (i, (ek, ev)) in raw.into_iter().enumerate() {
-                    *fuel -= 1;
-                    let k_str = match u32::try_from(ek) {
-                        Ok(id) => self.region.new_string(&mut self.meter, names.units(id))?,
-                        Err(_) => Value::from_bits(ek),
-                    };
-                    let pair = self.region.new_array(&mut self.meter, 2)?;
-                    self.region.set_item(pair, 0, k_str);
-                    self.region.set_item(pair, 1, ev);
-                    self.region.set_item(out, i, pair);
-                }
-                Ok(out)
-            }
-            _ => Err(self.unsupported(program, 10)),
-        }
+        self.map_obj_entries(program, obj, fuel, |this, ek, ev, f| {
+            *f -= 1;
+            let k_str = this.interned_or_ref_str(names, ek)?;
+            let pair = this.region.new_array(&mut this.meter, 2)?;
+            this.region.set_item(pair, 0, k_str);
+            this.region.set_item(pair, 1, ev);
+            Ok(pair)
+        })
     }
 }

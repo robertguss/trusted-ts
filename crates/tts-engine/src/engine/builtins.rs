@@ -121,7 +121,7 @@ fn decode_items(units: &[u16]) -> Vec<CodeItem> {
 }
 
 impl Machine {
-    fn relative_index(
+    pub(super) fn relative_index(
         &self,
         program: &Program,
         arg: Option<Value>,
@@ -216,6 +216,35 @@ impl Machine {
         }
     }
 
+    fn indexed_pos(
+        &self,
+        program: &Program,
+        arg: Value,
+        len: usize,
+        allow_negative: bool,
+    ) -> Result<Option<usize>, End> {
+        if arg == Value::UNDEFINED {
+            return Ok((len > 0).then_some(0));
+        }
+        let Some(n) = arg.as_number() else {
+            return Err(self.unsupported(program, 8));
+        };
+        if n.is_nan() || n == 0.0 {
+            Ok((len > 0).then_some(0))
+        } else if !n.is_finite() {
+            Ok(None)
+        } else {
+            let t = n.trunc();
+            if t >= 0.0 {
+                Ok((t < len as f64).then_some(t as usize))
+            } else if allow_negative && -t <= len as f64 {
+                Ok(Some((len as i64 + (t as i64)) as usize))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) fn builtin(
         &mut self,
         program: &Program,
@@ -244,28 +273,7 @@ impl Machine {
                     Tag::Str => self.region.units(recv).len(),
                     _ => return Err(End::Error),
                 };
-                let idx_opt = if args[0] == Value::UNDEFINED {
-                    (len > 0).then_some(0usize)
-                } else {
-                    let Some(n) = args[0].as_number() else {
-                        return Err(self.unsupported(program, 8));
-                    };
-                    if n.is_nan() || n == 0.0 {
-                        (len > 0).then_some(0usize)
-                    } else if !n.is_finite() {
-                        None
-                    } else {
-                        let t = n.trunc();
-                        if t >= 0.0 {
-                            (t < len as f64).then_some(t as usize)
-                        } else if -t <= len as f64 {
-                            Some((len as i64 + (t as i64)) as usize)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                match idx_opt {
+                match self.indexed_pos(program, args[0], len, true)? {
                     None => Ok(Value::UNDEFINED),
                     Some(k) if recv.tag() == Tag::Arr => Ok(self.region.item(recv, k)),
                     Some(k) => self.region.slice_string(&mut self.meter, recv, k, 1),
@@ -474,22 +482,7 @@ impl Machine {
                     return Err(End::Error);
                 }
                 let len = self.region.units(recv).len();
-                let idx_opt = if args[0] == Value::UNDEFINED {
-                    (len > 0).then_some(0usize)
-                } else {
-                    let Some(n) = args[0].as_number() else {
-                        return Err(self.unsupported(program, 8));
-                    };
-                    if n.is_nan() || n == 0.0 {
-                        (len > 0).then_some(0usize)
-                    } else if !n.is_finite() {
-                        None
-                    } else {
-                        let t = n.trunc();
-                        (t >= 0.0 && t < len as f64).then_some(t as usize)
-                    }
-                };
-                match idx_opt {
+                match self.indexed_pos(program, args[0], len, false)? {
                     Some(k) => self.region.slice_string(&mut self.meter, recv, k, 1),
                     None => self.region.new_string(&mut self.meter, &[]),
                 }
@@ -583,19 +576,14 @@ impl Machine {
                             }
                         }
                         CodeItem::Char('\u{03A3}') => {
-                            let prev_cased = items[..idx]
-                                .iter()
-                                .rev()
-                                .find(
+                            let has_cased = |mut iter: Box<dyn Iterator<Item = &CodeItem>>| {
+                                iter.find(
                                     |it| !matches!(it, CodeItem::Char(c) if is_case_ignorable(*c)),
                                 )
-                                .is_some_and(|it| matches!(it, CodeItem::Char(c) if is_cased(*c)));
-                            let next_cased = items[idx + 1..]
-                                .iter()
-                                .find(
-                                    |it| !matches!(it, CodeItem::Char(c) if is_case_ignorable(*c)),
-                                )
-                                .is_some_and(|it| matches!(it, CodeItem::Char(c) if is_cased(*c)));
+                                .is_some_and(|it| matches!(it, CodeItem::Char(c) if is_cased(*c)))
+                            };
+                            let prev_cased = has_cased(Box::new(items[..idx].iter().rev()));
+                            let next_cased = has_cased(Box::new(items[idx + 1..].iter()));
                             let mapped = if prev_cased && !next_cased {
                                 '\u{03C2}'
                             } else {
@@ -712,8 +700,10 @@ impl Machine {
             | Builtin::ObjOmit
             | Builtin::MapClear
             | Builtin::ArrWith
+            | Builtin::ArrFill
             | Builtin::MathSqrt
-            | Builtin::MathSign => self.builtin_s15(program, names, builtin, recv, args, fuel),
+            | Builtin::MathSign
+            | Builtin::MathImul => self.builtin_s15(program, names, builtin, recv, args, fuel),
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),

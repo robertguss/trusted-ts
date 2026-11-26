@@ -20,6 +20,16 @@ fn arr_taint(direct: BTreeSet<String>, elem: TaintVal) -> TaintVal {
     }
 }
 
+fn merge_obj_spread(dst: &mut TaintVal, src: TaintVal) {
+    dst.direct.extend(src.direct);
+    for (fk, fv) in src.fields {
+        dst.fields.entry(fk).or_default().join(&fv);
+    }
+    if let Some(el) = src.elem {
+        dst.direct.extend(el.all_labels());
+    }
+}
+
 fn entry_list_taint(src: &TaintVal) -> TaintVal {
     let key_tv = TaintVal::from_labels(src.direct.clone());
     let val_tv = src.get_elem();
@@ -178,6 +188,21 @@ impl<'a> TaintAnalyzer<'a, '_> {
                                 entries_tv.get_elem().get_field("1"),
                             ));
                         }
+                        "Object" if method == "assign" => {
+                            let mut dst = a0.cloned().unwrap_or_default();
+                            if let Some(src) = arg_svs.get(1) {
+                                merge_obj_spread(&mut dst, src.taint.clone());
+                            }
+                            if let Some(Expression::Identifier(tid)) =
+                                call.arguments.first().and_then(|a| a.as_expression())
+                            {
+                                env.entry(tid.name.to_string())
+                                    .or_default()
+                                    .taint
+                                    .join(&dst);
+                            }
+                            return ValSummary::from_taint(dst);
+                        }
                         _ => {}
                     }
                 }
@@ -235,10 +260,10 @@ impl<'a> TaintAnalyzer<'a, '_> {
                         let entry = env.entry(obj_id.name.to_string()).or_default();
                         entry.taint.fields.clear();
                         entry.taint.elem = None;
-                    } else if matches!(method, "reverse" | "sort" | "shift" | "unshift") {
+                    } else if matches!(method, "reverse" | "sort" | "shift" | "unshift" | "fill") {
                         let entry = env.entry(obj_id.name.to_string()).or_default();
                         let mut elem = entry.taint.get_elem();
-                        if method == "unshift"
+                        if matches!(method, "unshift" | "fill")
                             && let Some(a0) = arg_svs.first()
                         {
                             elem.join(&a0.taint);
@@ -253,9 +278,10 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     | "lastIndexOf" | "includes" | "unshift" => TaintVal::default(),
                     "pop" | "shift" | "get" | "at" => recv_tv.get_elem(),
                     "slice" => recv_tv,
-                    "with" => {
+                    "with" | "fill" => {
                         let mut elem = recv_tv.get_elem();
-                        if let Some(v_sv) = arg_svs.get(1) {
+                        let v_idx = usize::from(method == "with");
+                        if let Some(v_sv) = arg_svs.get(v_idx) {
                             elem.join(&v_sv.taint);
                         }
                         arr_taint(recv_tv.direct, elem)
@@ -429,13 +455,7 @@ impl<'a> TaintAnalyzer<'a, '_> {
                         ObjectPropertyKind::SpreadProperty(sp) => {
                             let sp_tv =
                                 self.eval_expr(mod_idx, &sp.argument, env, call_stack).taint;
-                            tv.direct.extend(sp_tv.direct);
-                            for (fk, fv) in sp_tv.fields {
-                                tv.fields.entry(fk).or_default().join(&fv);
-                            }
-                            if let Some(el) = sp_tv.elem {
-                                tv.direct.extend(el.all_labels());
-                            }
+                            merge_obj_spread(&mut tv, sp_tv);
                         }
                     }
                 }

@@ -59,53 +59,21 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
 }
 
 fn is_method_only_property(name: &str) -> bool {
-    matches!(
-        name,
-        "pop"
-            | "shift"
-            | "unshift"
-            | "reverse"
-            | "join"
-            | "concat"
-            | "flat"
-            | "toReversed"
-            | "toSorted"
-            | "sort"
-            | "with"
-            | "at"
-            | "slice"
-            | "indexOf"
-            | "lastIndexOf"
-            | "includes"
-            | "map"
-            | "filter"
-            | "forEach"
-            | "flatMap"
-            | "reduce"
-            | "reduceRight"
-            | "find"
-            | "findIndex"
-            | "findLast"
-            | "findLastIndex"
-            | "some"
-            | "every"
-            | "startsWith"
-            | "endsWith"
-            | "charAt"
-            | "charCodeAt"
-            | "substring"
-            | "trim"
-            | "trimStart"
-            | "trimEnd"
-            | "toLowerCase"
-            | "toUpperCase"
-            | "split"
-            | "replace"
-            | "replaceAll"
-            | "padStart"
-            | "padEnd"
-            | "repeat"
-    )
+    !matches!(name, "get" | "set" | "has" | "delete" | "clear")
+        && (method_builtin(name).is_some()
+            || super::emit_hof::HofKind::parse(name).is_some()
+            || matches!(name, "toSorted" | "sort" | "fill"))
+}
+
+fn recv_namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, u8)> {
+    Some(match (ns, prop) {
+        ("Math", "sqrt") => (Builtin::MathSqrt, 0),
+        ("Math", "sign") => (Builtin::MathSign, 0),
+        ("Math", "pow") => (Builtin::Pow, 1),
+        ("Math", "imul") => (Builtin::MathImul, 1),
+        ("Object", "assign") => (Builtin::ObjAssign, 1),
+        _ => return None,
+    })
 }
 
 fn global_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
@@ -238,6 +206,20 @@ impl<'a> Emitter<'a, '_, '_> {
             self.emit(Op::Push);
             return Ok(());
         }
+        if method_name == "fill" {
+            Self::check_argc(call_span, "fill", arguments.len(), 1, 3)?;
+            self.emit(Op::Receiver);
+            self.argument(&arguments[0])?;
+            for idx in 1..=2 {
+                match arguments.get(idx) {
+                    Some(arg) => self.argument(arg)?,
+                    None => self.emit(Op::Undefined),
+                }
+            }
+            self.emit(Op::Array(2));
+            self.emit(Op::Builtin(Builtin::ArrFill, 2));
+            return Ok(());
+        }
         let Some((builtin, min_args, max_args)) = method_builtin(method_name) else {
             return refuse(
                 callee_span,
@@ -247,6 +229,24 @@ impl<'a> Emitter<'a, '_, '_> {
         let argc = arguments.len();
         Self::check_argc(call_span, method_name, argc, min_args, max_args)?;
         self.emit(Op::Receiver);
+        for argument in arguments {
+            self.argument(argument)?;
+        }
+        self.emit(Op::Builtin(builtin, argc as u8));
+        Ok(())
+    }
+
+    fn emit_undef_builtin_call(
+        &mut self,
+        span: Span,
+        label: &str,
+        builtin: Builtin,
+        bounds: (usize, usize),
+        arguments: &'a [Argument<'a>],
+    ) -> Allowed<()> {
+        let argc = arguments.len();
+        Self::check_argc(span, label, argc, bounds.0, bounds.1)?;
+        self.emit(Op::Undefined);
         for argument in arguments {
             self.argument(argument)?;
         }
@@ -290,14 +290,13 @@ impl<'a> Emitter<'a, '_, '_> {
                     return Ok(());
                 }
                 if let Some((builtin, min_args, max_args)) = global_builtin(name.name.as_str()) {
-                    let argc = call.arguments.len();
-                    Self::check_argc(call.span, &name.name, argc, min_args, max_args)?;
-                    self.emit(Op::Undefined);
-                    for argument in &call.arguments {
-                        self.argument(argument)?;
-                    }
-                    self.emit(Op::Builtin(builtin, argc as u8));
-                    return Ok(());
+                    return self.emit_undef_builtin_call(
+                        call.span,
+                        &name.name,
+                        builtin,
+                        (min_args, max_args),
+                        &call.arguments,
+                    );
                 }
                 refuse(
                     name.span,
@@ -308,15 +307,13 @@ impl<'a> Emitter<'a, '_, '_> {
                 if let Some(ns) = self.unshadowed_ns(&member.object)? {
                     let prop = member.property.name.as_str();
                     let label = format!("{ns}.{prop}");
-                    if ns == "Math" && matches!(prop, "sqrt" | "sign") {
-                        Self::check_argc(call.span, &label, call.arguments.len(), 1, 1)?;
-                        self.argument(&call.arguments[0])?;
-                        let b = if prop == "sqrt" {
-                            Builtin::MathSqrt
-                        } else {
-                            Builtin::MathSign
-                        };
-                        self.emit(Op::Builtin(b, 0));
+                    if let Some((b, extra_argc)) = recv_namespace_builtin(ns, prop) {
+                        let req = 1 + usize::from(extra_argc);
+                        Self::check_argc(call.span, &label, call.arguments.len(), req, req)?;
+                        for argument in &call.arguments {
+                            self.argument(argument)?;
+                        }
+                        self.emit(Op::Builtin(b, extra_argc));
                         return Ok(());
                     }
                     let Some((builtin, min_args, max_args)) = namespace_builtin(ns, prop) else {
@@ -325,14 +322,13 @@ impl<'a> Emitter<'a, '_, '_> {
                             format!("{label} is not an allowed built-in call"),
                         );
                     };
-                    let argc = call.arguments.len();
-                    Self::check_argc(call.span, &label, argc, min_args, max_args)?;
-                    self.emit(Op::Undefined);
-                    for argument in &call.arguments {
-                        self.argument(argument)?;
-                    }
-                    self.emit(Op::Builtin(builtin, argc as u8));
-                    return Ok(());
+                    return self.emit_undef_builtin_call(
+                        call.span,
+                        &label,
+                        builtin,
+                        (min_args, max_args),
+                        &call.arguments,
+                    );
                 }
                 self.expression(&member.object)?;
                 self.emit_method_after_receiver(

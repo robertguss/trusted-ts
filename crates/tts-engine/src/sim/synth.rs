@@ -1,7 +1,5 @@
 //! Type-directed adversarial JSON message & capability envelope synthesizer (`contract.md` §10.1).
 
-use std::fmt::Write;
-
 use tts_kernel::message::{Literal, Member, MessageType, Object, Type};
 use tts_kernel::names::Names;
 
@@ -75,30 +73,7 @@ const SAMPLE_STRINGS: &[&str] = &[
     r#""😀""#,
 ];
 
-pub fn quote_utf16(units: &[u16]) -> String {
-    let mut out = String::with_capacity(units.len() + 2);
-    out.push('"');
-    for ch in char::decode_utf16(units.iter().copied()) {
-        match ch {
-            Ok('"') => out.push_str("\\\""),
-            Ok('\\') => out.push_str("\\\\"),
-            Ok('\u{8}') => out.push_str("\\b"),
-            Ok('\u{c}') => out.push_str("\\f"),
-            Ok('\n') => out.push_str("\\n"),
-            Ok('\r') => out.push_str("\\r"),
-            Ok('\t') => out.push_str("\\t"),
-            Ok(c) if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            Ok(c) => out.push(c),
-            Err(surr) => {
-                let _ = write!(out, "\\u{:04x}", surr.unpaired_surrogate());
-            }
-        }
-    }
-    out.push('"');
-    out
-}
+pub use crate::engine::number::quote_utf16;
 
 fn format_literal(lit: &Literal) -> String {
     match lit {
@@ -106,8 +81,7 @@ fn format_literal(lit: &Literal) -> String {
             if !n.is_finite() {
                 "0".to_string()
             } else {
-                let mut buf = ryu_js::Buffer::new();
-                buf.format(*n).to_string()
+                crate::engine::number::format_f64(*n)
             }
         }
         Literal::Text(units) => quote_utf16(units),
@@ -283,9 +257,28 @@ fn gen_object(
     rng: &mut Rng,
     depth: usize,
 ) -> Option<String> {
+    gen_object_with_tag(mt, names, obj, member, None, rng, depth)
+}
+
+fn gen_object_with_tag(
+    mt: &MessageType,
+    names: &Names,
+    obj: &Object,
+    member: Option<&Member>,
+    tag_override: Option<&str>,
+    rng: &mut Rng,
+    depth: usize,
+) -> Option<String> {
     let mut parts = Vec::with_capacity(obj.fields.len());
     for (field_idx, field) in obj.fields.iter().enumerate() {
-        let key_json = quote_utf16(names.units(field.key));
+        let units = names.units(field.key);
+        let key_json = quote_utf16(units);
+        if let Some(tj) = tag_override
+            && units.iter().copied().eq("tag".encode_utf16())
+        {
+            parts.push(format!("{key_json}:{tj}"));
+            continue;
+        }
         if let Some(m) = member
             && let Some(tag_vals) = m.tag(field_idx)
             && !tag_vals.is_empty()
@@ -299,7 +292,7 @@ fn gen_object(
         }
         match gen_at(mt, names, field.ty, rng, depth + 1, None) {
             Some(val_json) => parts.push(format!("{key_json}:{val_json}")),
-            None if field.optional => continue,
+            None if field.optional || tag_override.is_some() => continue,
             None => return None,
         }
     }
@@ -353,35 +346,9 @@ pub fn gen_capability_reply_envelope(
             }
         }
         if !matching.is_empty() {
-            let pick_idx = matching[rng.below(matching.len())];
-            let member = &members[pick_idx];
+            let member = &members[matching[rng.below(matching.len())]];
             if let Some(Type::Object(obj)) = mt.types.get(member.ty as usize) {
-                let mut parts = Vec::with_capacity(obj.fields.len());
-                let tag_units: Vec<u16> = "tag".encode_utf16().collect();
-                for (field_idx, field) in obj.fields.iter().enumerate() {
-                    let units = names.units(field.key);
-                    let key_json = quote_utf16(units);
-                    if units == tag_units.as_slice() {
-                        parts.push(format!("{key_json}:{tag_json}"));
-                        continue;
-                    }
-                    if let Some(tag_vals) = member.tag(field_idx)
-                        && !tag_vals.is_empty()
-                    {
-                        parts.push(format!(
-                            "{key_json}:{}",
-                            format_literal(&tag_vals[rng.below(tag_vals.len())])
-                        ));
-                        continue;
-                    }
-                    if field.optional && rng.chance(1, 2) {
-                        continue;
-                    }
-                    if let Some(val_json) = gen_at(mt, names, field.ty, rng, 1, None) {
-                        parts.push(format!("{key_json}:{val_json}"));
-                    }
-                }
-                return Some(format!("{{{}}}", parts.join(",")));
+                return gen_object_with_tag(mt, names, obj, Some(member), Some(tag_json), rng, 0);
             }
         }
     }

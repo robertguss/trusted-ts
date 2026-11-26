@@ -1,3 +1,30 @@
+use std::fmt::Write;
+
+pub fn quote_utf16(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len() + 2);
+    out.push('"');
+    for ch in char::decode_utf16(units.iter().copied()) {
+        match ch {
+            Ok('"') => out.push_str("\\\""),
+            Ok('\\') => out.push_str("\\\\"),
+            Ok('\u{8}') => out.push_str("\\b"),
+            Ok('\u{c}') => out.push_str("\\f"),
+            Ok('\n') => out.push_str("\\n"),
+            Ok('\r') => out.push_str("\\r"),
+            Ok('\t') => out.push_str("\\t"),
+            Ok(c) if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            Ok(c) => out.push(c),
+            Err(surr) => {
+                let _ = write!(out, "\\u{:04x}", surr.unpaired_surrogate());
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 pub fn format_f64(n: f64) -> String {
     let mut buffer = ryu_js::Buffer::new();
     buffer.format(n).to_string()

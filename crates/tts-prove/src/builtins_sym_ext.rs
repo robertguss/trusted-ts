@@ -10,27 +10,14 @@ use tts_kernel::{End, Meter};
 
 use super::builtins_sym::check_optional_num_arg;
 use super::domain::{
-    ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymMap, SymVal, flatten_choices, push_conds,
+    ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymMap, SymVal, branch_choices, push_conds,
     smt_not,
 };
-use super::interp_sym::{FaultPath, PathState};
+use super::interp_sym::{FaultPath, PathState, parse_const_finite};
 use super::smt::{smt_real_literal, smt_string_literal};
 use super::unwind_sym::{StepQueues, fresh_json_val, sym_val_has_cycle};
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 use tts_engine::engine::interp::{Machine, Step};
-
-pub(super) fn parse_const_num(s: &str) -> Option<f64> {
-    if let Some(neg) = s
-        .strip_prefix("(num-finite (- ")
-        .and_then(|r| r.strip_suffix("))"))
-    {
-        return neg.parse::<f64>().ok().map(|v| -v);
-    }
-    s.strip_prefix("(num-finite ")?
-        .strip_suffix(')')?
-        .parse::<f64>()
-        .ok()
-}
 
 fn schema_can_hold_map(schema: &ShapeSchema, id: u32, seen: &mut HashSet<u32>) -> bool {
     if !seen.insert(id) {
@@ -96,6 +83,9 @@ fn sym_val_can_hold_map(
                         ElemOrigin::MsgType(_)
                         | ElemOrigin::FreshString
                         | ElemOrigin::FreshNumber => false,
+                        ElemOrigin::Filled(v) => {
+                            sym_val_can_hold_map(ctx, heap, v, seen_objs, seen_arrs)
+                        }
                     };
                     base_has
                         || pushed
@@ -125,11 +115,7 @@ pub(super) fn step_global_or_ns_builtin(
         | Builtin::NumIsNaN
         | Builtin::NumIsInteger
         | Builtin::NumIsSafeInteger => {
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (mut st0, v0) in branch_choices(&state, &arg0) {
                 let b_expr = if let SymVal::Num(n) = v0 {
                     match (builtin, ctx.lookup_frac(&n)) {
                         (Builtin::NumIsFinite, _) => format!("(num-is-finite {n})"),
@@ -155,16 +141,12 @@ pub(super) fn step_global_or_ns_builtin(
         | Builtin::MathRound
         | Builtin::MathTrunc
         | Builtin::MathAbs => {
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (mut st0, v0) in branch_choices(&state, &arg0) {
                 let SymVal::Num(n) = v0 else {
                     q.unsupported(ctx.program, st0);
                     continue;
                 };
-                if let Some(f) = parse_const_num(&n) {
+                if let Some(f) = parse_const_finite(&n) {
                     let c = match builtin {
                         Builtin::MathFloor => f.floor(),
                         Builtin::MathCeil => f.ceil(),
@@ -223,25 +205,17 @@ pub(super) fn step_global_or_ns_builtin(
         }
         Builtin::MathMin | Builtin::MathMax => {
             let arg1 = args.get(1).cloned().unwrap_or(SymVal::Undefined);
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (st0, v0) in branch_choices(&state, &arg0) {
                 let SymVal::Num(a) = v0 else {
                     q.unsupported(ctx.program, st0);
                     continue;
                 };
-                for (cs_1, v1) in flatten_choices(&arg1) {
-                    let mut st1 = st0.clone();
-                    if !push_conds(&mut st1.conds, &cs_1) {
-                        continue;
-                    }
+                for (mut st1, v1) in branch_choices(&st0, &arg1) {
                     let SymVal::Num(b) = v1 else {
                         q.unsupported(ctx.program, st1);
                         continue;
                     };
-                    if let (Some(af), Some(bf)) = (parse_const_num(&a), parse_const_num(&b)) {
+                    if let (Some(af), Some(bf)) = (parse_const_finite(&a), parse_const_finite(&b)) {
                         let c = if builtin == Builtin::MathMin {
                             af.min(bf)
                         } else {
@@ -267,11 +241,7 @@ pub(super) fn step_global_or_ns_builtin(
             }
         }
         Builtin::ParseInt | Builtin::ParseFloat => {
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (st0, v0) in branch_choices(&state, &arg0) {
                 if !matches!(v0, SymVal::Str(_)) {
                     q.unsupported(ctx.program, st0);
                     continue;
@@ -302,11 +272,7 @@ pub(super) fn step_global_or_ns_builtin(
             }
         }
         Builtin::ObjKeys => {
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (mut st0, v0) in branch_choices(&state, &arg0) {
                 match v0 {
                     SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st0),
                     SymVal::Obj(oid) => {
@@ -340,11 +306,7 @@ pub(super) fn step_global_or_ns_builtin(
         }
         Builtin::ObjValues | Builtin::ObjEntries => {
             let as_entries = builtin == Builtin::ObjEntries;
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (st0, v0) in branch_choices(&state, &arg0) {
                 match v0 {
                     SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st0),
                     SymVal::Obj(oid) => {
@@ -367,11 +329,7 @@ pub(super) fn step_global_or_ns_builtin(
             super::builtins_sym_s12::step_str_from_char_code(ctx, state, f_idx, &arg0, q);
         }
         Builtin::JsonParse => {
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (st0, v0) in branch_choices(&state, &arg0) {
                 let SymVal::Str(s) = v0 else {
                     q.catchable_error(ctx, st0);
                     continue;
@@ -380,11 +338,7 @@ pub(super) fn step_global_or_ns_builtin(
             }
         }
         Builtin::JsonStringify => {
-            for (cs_0, v0) in flatten_choices(&arg0) {
-                let mut st0 = state.clone();
-                if !push_conds(&mut st0.conds, &cs_0) {
-                    continue;
-                }
+            for (mut st0, v0) in branch_choices(&state, &arg0) {
                 if matches!(v0, SymVal::Undefined) {
                     st0.frames[f_idx].stack.push(SymVal::Undefined);
                     q.worklist.push(st0);
@@ -428,11 +382,7 @@ pub(super) fn step_map_builtin(
         return;
     };
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
-    for (cs_k, kv) in flatten_choices(&arg0) {
-        let mut stk = st.clone();
-        if !push_conds(&mut stk.conds, &cs_k) {
-            continue;
-        }
+    for (mut stk, kv) in branch_choices(&st, &arg0) {
         let SymVal::Str(ks) = kv else {
             q.unsupported(ctx.program, stk);
             continue;
@@ -513,11 +463,7 @@ pub(super) fn step_length(
     q: &mut StepQueues<'_, '_>,
 ) {
     let target = state.frames[f_idx].stack.pop().unwrap();
-    for (cs, leaf) in flatten_choices(&target) {
-        let mut st = state.clone();
-        if !push_conds(&mut st.conds, &cs) {
-            continue;
-        }
+    for (mut st, leaf) in branch_choices(&state, &target) {
         match leaf {
             SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
             SymVal::Obj(oid) => {
@@ -564,11 +510,7 @@ pub(super) fn step_size(
     q: &mut StepQueues<'_, '_>,
 ) {
     let target = state.frames[f_idx].stack.pop().unwrap();
-    for (cs, leaf) in flatten_choices(&target) {
-        let mut st = state.clone();
-        if !push_conds(&mut st.conds, &cs) {
-            continue;
-        }
+    for (mut st, leaf) in branch_choices(&state, &target) {
         match leaf {
             SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
             SymVal::Obj(oid) => {
@@ -690,21 +632,14 @@ fn emit_obj_values_or_entries(
     }
 }
 
-fn parse_const_slice_bound(s: &str) -> Option<i64> {
-    if s == "num-nan" {
-        return Some(0);
-    }
-    if s == "num-pinf" {
-        return Some(i64::MAX / 2);
-    }
-    if s == "num-ninf" {
-        return Some(i64::MIN / 2);
-    }
-    let n = parse_const_num(s)?;
-    if n.is_finite() {
-        Some(n.trunc() as i64)
-    } else {
-        None
+pub(super) fn parse_const_slice_bound(s: &str) -> Option<i64> {
+    match s {
+        "num-nan" => Some(0),
+        "num-pinf" => Some(i64::MAX / 2),
+        "num-ninf" => Some(i64::MIN / 2),
+        _ => parse_const_finite(s)
+            .filter(|n| n.is_finite())
+            .map(|n| n.trunc() as i64),
     }
 }
 
@@ -718,11 +653,7 @@ pub(super) fn step_arr_slice(
 ) {
     let a0 = args.first().cloned().unwrap_or(SymVal::Undefined);
     let a1 = args.get(1).cloned().unwrap_or(SymVal::Undefined);
-    for (cs0, v0) in flatten_choices(&a0) {
-        let mut st0 = st.clone();
-        if !push_conds(&mut st0.conds, &cs0) {
-            continue;
-        }
+    for (st0, v0) in branch_choices(&st, &a0) {
         let start_i64 = match &v0 {
             SymVal::Undefined => Some(0),
             SymVal::Num(n) => parse_const_slice_bound(n),
@@ -731,11 +662,7 @@ pub(super) fn step_arr_slice(
                 continue;
             }
         };
-        for (cs1, v1) in flatten_choices(&a1) {
-            let mut st1 = st0.clone();
-            if !push_conds(&mut st1.conds, &cs1) {
-                continue;
-            }
+        for (mut st1, v1) in branch_choices(&st0, &a1) {
             let end_opt: Option<Option<i64>> = match &v1 {
                 SymVal::Undefined => Some(None),
                 SymVal::Num(n) => parse_const_slice_bound(n).map(Some),
@@ -778,17 +705,13 @@ pub(super) fn step_arr_slice(
                     }
                     q.worklist.push(st1);
                 }
-                SymArr::Symbolic {
-                    len_var,
-                    origin,
-                    writes,
-                    pushed,
+                ref sym @ SymArr::Symbolic {
+                    ref origin,
+                    ref writes,
+                    ref pushed,
+                    ..
                 } => {
-                    let src_len = if pushed.is_empty() {
-                        len_var
-                    } else {
-                        format!("(+ {len_var} {})", pushed.len())
-                    };
+                    let src_len = sym.sym_len_smt();
                     let lv = ctx.fresh("slice_len");
                     ctx.decl_const(&lv, "Int", false);
                     let mut alias_k: Option<usize> = None;
@@ -825,7 +748,7 @@ pub(super) fn step_arr_slice(
                         pushed: Vec::new(),
                     });
                     if let Some(cnt) = alias_k {
-                        ctx.alias_slice_elems(src_aid, dst, &origin, cnt);
+                        ctx.alias_slice_elems(src_aid, dst, origin, cnt);
                     }
                     st1.frames[f_idx].stack.push(SymVal::Arr(dst));
                     q.worklist.push(st1);

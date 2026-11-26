@@ -203,6 +203,7 @@ fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<()> {
                         | Builtin::ArrShift
                         | Builtin::ArrUnshift
                         | Builtin::ArrSort
+                        | Builtin::ArrFill
                         | Builtin::MapSet
                         | Builtin::MapDelete
                         | Builtin::MapClear
@@ -332,16 +333,7 @@ impl<'a> Emitter<'a, '_, '_> {
             check_pure_code(&inv_em.code, live_slots, at)?;
             inv_em.emit(bytecode::Op::Return);
             inv_em.spans.fill(lc);
-            Ok(bytecode::Function {
-                name: "__loop_inv".to_string(),
-                code: inv_em.code,
-                params: live_slots,
-                slots: inv_em.most_slots,
-                frame: inv_em.most_slots + 2 + inv_em.most_depth,
-                file: file_id,
-                spans: inv_em.spans,
-                handlers: inv_em.handlers,
-            })
+            Ok(inv_em.into_function("__loop_inv", live_slots, live_slots))
         })();
         self.context.arity = tmp_ctx.arity;
         self.context.program = tmp_ctx.program;
