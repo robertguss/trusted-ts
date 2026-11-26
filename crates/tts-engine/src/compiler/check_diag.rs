@@ -21,6 +21,19 @@ pub struct CheckDiagnostic {
     pub message: String,
 }
 
+impl CheckDiagnostic {
+    fn new(file: String, line: u32, col: u32, source: &'static str, code: &str, msg: &str) -> Self {
+        Self {
+            file,
+            line,
+            col,
+            source,
+            code: code.to_string(),
+            message: msg.trim().to_string(),
+        }
+    }
+}
+
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -61,27 +74,20 @@ fn parse_tsc_line(line: &str) -> Option<CheckDiagnostic> {
         && let Some((code, msg)) = rest.split_once(": ")
         && code.starts_with("TS")
     {
-        return Some(CheckDiagnostic {
-            file: normalize_diag_file(raw_file),
-            line: l,
-            col: c,
-            source: "tsc",
-            code: code.to_string(),
-            message: msg.trim().to_string(),
-        });
+        return Some(CheckDiagnostic::new(
+            normalize_diag_file(raw_file),
+            l,
+            c,
+            "tsc",
+            code,
+            msg,
+        ));
     }
     if let Some(rest) = trimmed.strip_prefix("error ")
         && let Some((code, msg)) = rest.split_once(": ")
         && code.starts_with("TS")
     {
-        return Some(CheckDiagnostic {
-            file: String::new(),
-            line: 0,
-            col: 0,
-            source: "tsc",
-            code: code.to_string(),
-            message: msg.trim().to_string(),
-        });
+        return Some(CheckDiagnostic::new(String::new(), 0, 0, "tsc", code, msg));
     }
     None
 }
@@ -106,26 +112,24 @@ fn parse_tts_refusal(err: &str, fallback_path: &Path) -> CheckDiagnostic {
             after_first[..l_len].parse::<u32>(),
             after_second[..c_len].parse::<u32>(),
         ) {
-            let raw_file = &err[..i];
-            let msg = &after_second[c_len + 2..];
-            return CheckDiagnostic {
-                file: normalize_diag_file(raw_file),
+            return CheckDiagnostic::new(
+                normalize_diag_file(&err[..i]),
                 line,
                 col,
-                source: "tts",
-                code: "refused".to_string(),
-                message: msg.trim().to_string(),
-            };
+                "tts",
+                "refused",
+                &after_second[c_len + 2..],
+            );
         }
     }
-    CheckDiagnostic {
-        file: display_path_from(fallback_path, None).replace('\\', "/"),
-        line: 0,
-        col: 0,
-        source: "tts",
-        code: "refused".to_string(),
-        message: err.trim().to_string(),
-    }
+    CheckDiagnostic::new(
+        display_path_from(fallback_path, None).replace('\\', "/"),
+        0,
+        0,
+        "tts",
+        "refused",
+        err,
+    )
 }
 
 pub fn format_check_json(diagnostics: &[CheckDiagnostic]) -> String {
@@ -187,14 +191,14 @@ pub fn check_files_json(files: &[OsString]) -> Result<(bool, String), String> {
         let fallback_file = files
             .first()
             .map_or_else(String::new, |f| display_path_from(Path::new(f), None));
-        diagnostics.push(CheckDiagnostic {
-            file: fallback_file.replace('\\', "/"),
-            line: 0,
-            col: 0,
-            source: "tsc",
-            code: "TS0000".to_string(),
-            message: combined_tsc.trim().to_string(),
-        });
+        diagnostics.push(CheckDiagnostic::new(
+            fallback_file.replace('\\', "/"),
+            0,
+            0,
+            "tsc",
+            "TS0000",
+            &combined_tsc,
+        ));
     }
 
     for file in files {

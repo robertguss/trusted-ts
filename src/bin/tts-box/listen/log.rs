@@ -75,6 +75,39 @@ fn traceparent_field(traceparent: Option<&str>) -> String {
     }
 }
 
+fn emit_json(format: LogFormat, build: impl FnOnce(&str) -> String) {
+    if format == LogFormat::Json {
+        emit_stderr_line(&build(&now_iso8601()));
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "structured JSON HTTP event formatter formats scalar telemetry fields without intermediary heap struct"
+)]
+fn format_http_event_json(
+    ts: &str,
+    level: &str,
+    event: &str,
+    listener: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+    duration_ms: u64,
+    req_id: &str,
+    traceparent: Option<&str>,
+) -> String {
+    let tp = traceparent_field(traceparent);
+    format!(
+        r#"{{"ts":{},"level":"{level}","event":"{event}","listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}{tp}}}"#,
+        quoted(ts),
+        quoted(listener),
+        quoted(method),
+        quoted(path),
+        quoted(req_id),
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "structured JSON HTTP request formatter formats scalar telemetry fields without intermediary heap struct"
@@ -96,14 +129,17 @@ pub(crate) fn format_http_request_json(
     } else {
         "info"
     };
-    let tp = traceparent_field(traceparent);
-    format!(
-        r#"{{"ts":{},"level":"{level}","event":"http_request","listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}{tp}}}"#,
-        quoted(ts),
-        quoted(listener),
-        quoted(method),
-        quoted(path),
-        quoted(req_id),
+    format_http_event_json(
+        ts,
+        level,
+        "http_request",
+        listener,
+        method,
+        path,
+        status,
+        duration_ms,
+        req_id,
+        traceparent,
     )
 }
 
@@ -116,14 +152,17 @@ pub(crate) fn format_rate_limited_json(
     req_id: &str,
     traceparent: Option<&str>,
 ) -> String {
-    let tp = traceparent_field(traceparent);
-    format!(
-        r#"{{"ts":{},"level":"warn","event":"rate_limited","listener":{},"method":{},"path":{},"status":429,"durationMs":{duration_ms},"requestId":{}{tp}}}"#,
-        quoted(ts),
-        quoted(listener),
-        quoted(method),
-        quoted(path),
-        quoted(req_id),
+    format_http_event_json(
+        ts,
+        "warn",
+        "rate_limited",
+        listener,
+        method,
+        path,
+        429,
+        duration_ms,
+        req_id,
+        traceparent,
     )
 }
 
@@ -136,14 +175,17 @@ pub(crate) fn format_ip_denied_json(
     req_id: &str,
     traceparent: Option<&str>,
 ) -> String {
-    let tp = traceparent_field(traceparent);
-    format!(
-        r#"{{"ts":{},"level":"warn","event":"ip_denied","listener":{},"method":{},"path":{},"status":403,"durationMs":{duration_ms},"requestId":{}{tp}}}"#,
-        quoted(ts),
-        quoted(listener),
-        quoted(method),
-        quoted(path),
-        quoted(req_id),
+    format_http_event_json(
+        ts,
+        "warn",
+        "ip_denied",
+        listener,
+        method,
+        path,
+        403,
+        duration_ms,
+        req_id,
+        traceparent,
     )
 }
 
@@ -168,6 +210,24 @@ impl Logger {
         format!("req-{id}")
     }
 
+    fn emit_http(
+        &self,
+        listener: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        duration_ms: u64,
+        json_fn: impl FnOnce(&str) -> String,
+    ) {
+        match self.format {
+            LogFormat::Json => emit_stderr_line(&json_fn(&now_iso8601())),
+            LogFormat::Plain if self.log_http_plain => emit_stderr_line(&format!(
+                "listen {listener} {method} {path} -> {status} {duration_ms}ms"
+            )),
+            LogFormat::Plain => {}
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "HTTP access logger emits borrowed telemetry fields directly without allocating an event wrapper"
@@ -182,27 +242,18 @@ impl Logger {
         req_id: &str,
         traceparent: Option<&str>,
     ) {
-        match self.format {
-            LogFormat::Json => {
-                let ts = now_iso8601();
-                emit_stderr_line(&format_http_request_json(
-                    &ts,
-                    listener,
-                    method,
-                    path,
-                    status,
-                    duration_ms,
-                    req_id,
-                    traceparent,
-                ));
-            }
-            LogFormat::Plain if self.log_http_plain => {
-                emit_stderr_line(&format!(
-                    "listen {listener} {method} {path} -> {status} {duration_ms}ms"
-                ));
-            }
-            LogFormat::Plain => {}
-        }
+        self.emit_http(listener, method, path, status, duration_ms, |ts| {
+            format_http_request_json(
+                ts,
+                listener,
+                method,
+                path,
+                status,
+                duration_ms,
+                req_id,
+                traceparent,
+            )
+        });
     }
 
     pub(crate) fn log_rate_limited(
@@ -214,26 +265,9 @@ impl Logger {
         req_id: &str,
         traceparent: Option<&str>,
     ) {
-        match self.format {
-            LogFormat::Json => {
-                let ts = now_iso8601();
-                emit_stderr_line(&format_rate_limited_json(
-                    &ts,
-                    listener,
-                    method,
-                    path,
-                    duration_ms,
-                    req_id,
-                    traceparent,
-                ));
-            }
-            LogFormat::Plain if self.log_http_plain => {
-                emit_stderr_line(&format!(
-                    "listen {listener} {method} {path} -> 429 {duration_ms}ms"
-                ));
-            }
-            LogFormat::Plain => {}
-        }
+        self.emit_http(listener, method, path, 429, duration_ms, |ts| {
+            format_rate_limited_json(ts, listener, method, path, duration_ms, req_id, traceparent)
+        });
     }
 
     pub(crate) fn log_ip_denied(
@@ -245,26 +279,9 @@ impl Logger {
         req_id: &str,
         traceparent: Option<&str>,
     ) {
-        match self.format {
-            LogFormat::Json => {
-                let ts = now_iso8601();
-                emit_stderr_line(&format_ip_denied_json(
-                    &ts,
-                    listener,
-                    method,
-                    path,
-                    duration_ms,
-                    req_id,
-                    traceparent,
-                ));
-            }
-            LogFormat::Plain if self.log_http_plain => {
-                emit_stderr_line(&format!(
-                    "listen {listener} {method} {path} -> 403 {duration_ms}ms"
-                ));
-            }
-            LogFormat::Plain => {}
-        }
+        self.emit_http(listener, method, path, 403, duration_ms, |ts| {
+            format_ip_denied_json(ts, listener, method, path, duration_ms, req_id, traceparent)
+        });
     }
 }
 
@@ -282,77 +299,59 @@ pub(crate) fn format_circuit_event_json(
 }
 
 pub(crate) fn log_circuit_open(format: LogFormat, origin: &str) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
-        emit_stderr_line(&format_circuit_event_json(
-            &ts,
-            "warn",
-            "circuit_open",
-            origin,
-        ));
-    }
+    emit_json(format, |ts| {
+        format_circuit_event_json(ts, "warn", "circuit_open", origin)
+    });
 }
 
 pub(crate) fn log_circuit_closed(format: LogFormat, origin: &str) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
-        emit_stderr_line(&format_circuit_event_json(
-            &ts,
-            "info",
-            "circuit_closed",
-            origin,
-        ));
-    }
+    emit_json(format, |ts| {
+        format_circuit_event_json(ts, "info", "circuit_closed", origin)
+    });
 }
 
 pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str, traceparent: Option<&str>) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
+    emit_json(format, |ts| {
         let tp = traceparent_field(traceparent);
-        emit_stderr_line(&format!(
+        format!(
             r#"{{"ts":{},"level":"info","event":"mcp_call","tool":{},"requestId":{}{tp}}}"#,
-            quoted(&ts),
+            quoted(ts),
             quoted(tool),
             quoted(req_id),
-        ));
-    }
+        )
+    });
 }
 
 pub(crate) fn log_reload(format: LogFormat, listeners: usize) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
-        emit_stderr_line(&format!(
+    emit_json(format, |ts| {
+        format!(
             r#"{{"ts":{},"level":"info","event":"reload","listeners":{listeners}}}"#,
-            quoted(&ts),
-        ));
-    }
+            quoted(ts),
+        )
+    });
 }
 
 pub(crate) fn log_reload_error(format: LogFormat, detail: &str) {
     match format {
-        LogFormat::Json => {
-            let ts = now_iso8601();
-            emit_stderr_line(&format!(
+        LogFormat::Json => emit_json(format, |ts| {
+            format!(
                 r#"{{"ts":{},"level":"error","event":"reload_error","detail":{}}}"#,
-                quoted(&ts),
+                quoted(ts),
                 quoted(detail),
-            ));
-        }
-        LogFormat::Plain => {
-            emit_stderr_line(&format!("tts-box: reload error: {detail}"));
-        }
+            )
+        }),
+        LogFormat::Plain => emit_stderr_line(&format!("tts-box: reload error: {detail}")),
     }
 }
 
 pub(crate) fn log_box_restart(format: LogFormat, box_name: &str) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
-        emit_stderr_line(&format!(
+    emit_json(format, |ts| {
+        format!(
             r#"{{"ts":{},"level":"warn","event":"box_restart","box":{}}}"#,
-            quoted(&ts),
+            quoted(ts),
             quoted(box_name),
-        ));
-    }
+        )
+    });
 }
 
 pub(crate) fn format_wal_compact_json(
@@ -375,36 +374,30 @@ pub(crate) fn log_wal_compact(
     retained_turns: u64,
     retained_snapshots: u64,
 ) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
-        emit_stderr_line(&format_wal_compact_json(
-            &ts,
+    emit_json(format, |ts| {
+        format_wal_compact_json(
+            ts,
             compacted_turns,
             compacted_snapshots,
             retained_turns,
             retained_snapshots,
-        ));
-    }
+        )
+    });
 }
 
 pub(crate) fn log_drain(format: LogFormat) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
-        emit_stderr_line(&format!(
-            r#"{{"ts":{},"level":"info","event":"drain"}}"#,
-            quoted(&ts),
-        ));
-    }
+    emit_json(format, |ts| {
+        format!(r#"{{"ts":{},"level":"info","event":"drain"}}"#, quoted(ts))
+    });
 }
 
 pub(crate) fn log_shutdown(format: LogFormat, status: i32) {
-    if format == LogFormat::Json {
-        let ts = now_iso8601();
-        emit_stderr_line(&format!(
+    emit_json(format, |ts| {
+        format!(
             r#"{{"ts":{},"level":"info","event":"shutdown","status":{status}}}"#,
-            quoted(&ts),
-        ));
-    }
+            quoted(ts),
+        )
+    });
 }
 
 #[cfg(test)]

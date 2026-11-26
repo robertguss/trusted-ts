@@ -1,5 +1,6 @@
 //! Caller line protocol, MCP JSON-RPC 2.0 server, WAL turn commit, and `poll` event loop (`contract/boxes.md` §6, §7).
 
+use std::fmt::Write as _;
 use std::io::{Write, stdout};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::exit;
@@ -8,8 +9,8 @@ use std::time::Instant;
 use super::super::http::HttpOutcome;
 use super::super::json::{Json, Kind, clipped, quoted};
 use super::super::listen::{
-    self, AdminRoute, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json,
-    mcp_tool_result_json,
+    self, AdminRoute, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json, mcp_init_json,
+    mcp_tool_result_json, parse_mcp_envelope,
 };
 use super::super::peer::{Lines, read};
 use super::super::router::{ActorId, ActorState, FrameId, Origin};
@@ -31,10 +32,7 @@ fn say(line: &str) {
 }
 
 fn mcp_error(rpc_id: &str, code: i32, message: &str) {
-    say(&format!(
-        r#"{{"jsonrpc":"2.0","id":{rpc_id},"error":{{"code":{code},"message":{}}}}}"#,
-        quoted(message)
-    ));
+    say(&mcp_error_json(rpc_id, code, message));
 }
 
 fn watch(fd: Option<&OwnedFd>, events: i16) -> libc::pollfd {
@@ -69,10 +67,7 @@ impl Host {
             Mode::Serve => {}
             Mode::Mcp { calls, .. } => {
                 if let Some(rpc_id) = calls.remove(&caller) {
-                    let text = quoted(value_raw);
-                    say(&format!(
-                        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{text}}}],"isError":false}}}}"#
-                    ));
+                    say(&mcp_tool_result_json(&rpc_id, value_raw, false));
                 }
             }
         }
@@ -84,10 +79,10 @@ impl Host {
             Mode::Serve => {}
             Mode::Mcp { calls, .. } => {
                 if let Some(rpc_id) = calls.remove(&caller) {
-                    let payload = format!("{{{error_fields}}}");
-                    let text = quoted(&payload);
-                    say(&format!(
-                        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{text}}}],"isError":true}}}}"#
+                    say(&mcp_tool_result_json(
+                        &rpc_id,
+                        &format!("{{{error_fields}}}"),
+                        true,
                     ));
                 }
             }
@@ -144,20 +139,11 @@ impl Host {
                     ));
                 }
             }
-            Some("http") => {
+            Some(step @ ("http" | "box")) => {
                 if let Some(wf) = env_json.get("tag").and_then(Json::text) {
                     let epoch = dlog.epoch;
                     dlog.write(&format!(
-                        r#"{{"instance":"Host","key":"stepOutcome","from":"External","payload":{{"wf":{},"step":"http","epoch":{epoch}}}}}"#,
-                        quoted(wf)
-                    ));
-                }
-            }
-            Some("box") => {
-                if let Some(wf) = env_json.get("tag").and_then(Json::text) {
-                    let epoch = dlog.epoch;
-                    dlog.write(&format!(
-                        r#"{{"instance":"Host","key":"stepOutcome","from":"External","payload":{{"wf":{},"step":"box","epoch":{epoch}}}}}"#,
+                        r#"{{"instance":"Host","key":"stepOutcome","from":"External","payload":{{"wf":{},"step":"{step}","epoch":{epoch}}}}}"#,
                         quoted(wf)
                     ));
                 }
@@ -572,68 +558,70 @@ impl Host {
                     .respond_admin(conn_id, status, "application/json", body.as_bytes());
             }
             AdminRoute::Metrics => {
-                let (http_reqs, http_auth_fails, http_ip_denied, http_rate_limited) =
-                    self.listen.request_counters();
-                let http_circuits_open = self
+                let (reqs, auth_err, ip_den, rate_lim) = self.listen.request_counters();
+                let cb_open = self
                     .http_breakers
                     .iter()
                     .filter(|b| b.as_ref().is_some_and(|cb| cb.is_open()))
-                    .count();
+                    .count() as u64;
                 let wal_bytes = self.wal.as_ref().map_or(0, |w| w.disk_bytes());
-                let body = format!(
-                    "# TYPE tts_box_http_requests_total counter\n\
-                     tts_box_http_requests_total {http_reqs}\n\
-                     # TYPE tts_box_http_auth_failures_total counter\n\
-                     tts_box_http_auth_failures_total {http_auth_fails}\n\
-                     # TYPE tts_box_http_ip_denied_total counter\n\
-                     tts_box_http_ip_denied_total {http_ip_denied}\n\
-                     # TYPE tts_box_http_rate_limited_total counter\n\
-                     tts_box_http_rate_limited_total {http_rate_limited}\n\
-                     # TYPE tts_box_http_outbound_requests_total counter\n\
-                     tts_box_http_outbound_requests_total {http_outbound_reqs}\n\
-                     # TYPE tts_box_http_outbound_errors_total counter\n\
-                     tts_box_http_outbound_errors_total {http_outbound_errs}\n\
-                     # TYPE tts_box_http_outbound_pool_reuses_total counter\n\
-                     tts_box_http_outbound_pool_reuses_total {http_pool_reuses}\n\
-                     # TYPE tts_box_http_outbound_retries_total counter\n\
-                     tts_box_http_outbound_retries_total {http_retries}\n\
-                     # TYPE tts_box_http_outbound_circuit_open_total counter\n\
-                     tts_box_http_outbound_circuit_open_total {http_cb_open_total}\n\
-                     # TYPE tts_box_http_outbound_circuits_open gauge\n\
-                     tts_box_http_outbound_circuits_open {http_circuits_open}\n\
-                     # TYPE tts_box_mcp_calls_total counter\n\
-                     tts_box_mcp_calls_total {mcp_calls}\n\
-                     # TYPE tts_box_actors_live gauge\n\
-                     tts_box_actors_live {live_actors}\n\
-                     # TYPE tts_box_actors_ended gauge\n\
-                     tts_box_actors_ended {ended_actors}\n\
-                     # TYPE tts_box_box_restarts_total counter\n\
-                     tts_box_box_restarts_total {box_restarts}\n\
-                     # TYPE tts_box_pending_workflows gauge\n\
-                     tts_box_pending_workflows {pending_workflows}\n\
-                     # TYPE tts_box_wal_turns gauge\n\
-                     tts_box_wal_turns {wal_turns}\n\
-                     # TYPE tts_box_wal_snapshots gauge\n\
-                     tts_box_wal_snapshots {wal_snapshots}\n\
-                     # TYPE tts_box_wal_bytes gauge\n\
-                     tts_box_wal_bytes {wal_bytes}\n\
-                     # TYPE tts_box_wal_compactions_total counter\n\
-                     tts_box_wal_compactions_total {wal_compactions}\n\
-                     # TYPE tts_box_reloads_total counter\n\
-                     tts_box_reloads_total {reloads}\n\
-                     # TYPE tts_box_reload_failures_total counter\n\
-                     tts_box_reload_failures_total {reload_failures}\n",
-                    http_outbound_reqs = self.http_outbound_requests_total,
-                    http_outbound_errs = self.http_outbound_errors_total,
-                    http_pool_reuses = self.http_outbound_pool_reuses_total,
-                    http_retries = self.http_outbound_retries_total,
-                    http_cb_open_total = self.http_outbound_circuit_open_total,
-                    mcp_calls = self.mcp_calls_total,
-                    box_restarts = self.box_restarts_total,
-                    wal_compactions = self.wal_compactions_total,
-                    reloads = self.reloads_total,
-                    reload_failures = self.reload_failures_total,
+                let (out_req, out_err, out_reuse, out_retry, out_cb) = (
+                    self.http_outbound_requests_total,
+                    self.http_outbound_errors_total,
+                    self.http_outbound_pool_reuses_total,
+                    self.http_outbound_retries_total,
+                    self.http_outbound_circuit_open_total,
                 );
+                let mut body = String::with_capacity(1536);
+                for (name, kind, val) in [
+                    ("tts_box_http_requests_total", "counter", reqs),
+                    ("tts_box_http_auth_failures_total", "counter", auth_err),
+                    ("tts_box_http_ip_denied_total", "counter", ip_den),
+                    ("tts_box_http_rate_limited_total", "counter", rate_lim),
+                    ("tts_box_http_outbound_requests_total", "counter", out_req),
+                    ("tts_box_http_outbound_errors_total", "counter", out_err),
+                    (
+                        "tts_box_http_outbound_pool_reuses_total",
+                        "counter",
+                        out_reuse,
+                    ),
+                    ("tts_box_http_outbound_retries_total", "counter", out_retry),
+                    (
+                        "tts_box_http_outbound_circuit_open_total",
+                        "counter",
+                        out_cb,
+                    ),
+                    ("tts_box_http_outbound_circuits_open", "gauge", cb_open),
+                    ("tts_box_mcp_calls_total", "counter", self.mcp_calls_total),
+                    ("tts_box_actors_live", "gauge", live_actors as u64),
+                    ("tts_box_actors_ended", "gauge", ended_actors as u64),
+                    (
+                        "tts_box_box_restarts_total",
+                        "counter",
+                        self.box_restarts_total,
+                    ),
+                    (
+                        "tts_box_pending_workflows",
+                        "gauge",
+                        pending_workflows as u64,
+                    ),
+                    ("tts_box_wal_turns", "gauge", wal_turns),
+                    ("tts_box_wal_snapshots", "gauge", wal_snapshots),
+                    ("tts_box_wal_bytes", "gauge", wal_bytes),
+                    (
+                        "tts_box_wal_compactions_total",
+                        "counter",
+                        self.wal_compactions_total,
+                    ),
+                    ("tts_box_reloads_total", "counter", self.reloads_total),
+                    (
+                        "tts_box_reload_failures_total",
+                        "counter",
+                        self.reload_failures_total,
+                    ),
+                ] {
+                    let _ = writeln!(body, "# TYPE {name} {kind}\n{name} {val}");
+                }
                 self.listen.respond_admin(
                     conn_id,
                     200,
@@ -686,20 +674,9 @@ impl Host {
         let Some(json) = parsed(&line, self.manifest.depth) else {
             return mcp_error("null", -32700, "Parse error");
         };
-        if !matches!(json.kind, Kind::Object(_)) {
-            return mcp_error("null", -32600, "Invalid Request");
-        }
-        let rpc_id = match json.get("id") {
-            None => None,
-            Some(v) if matches!(v.kind, Kind::Number(_) | Kind::String(_) | Kind::Null) => {
-                Some(v.raw)
-            }
-            Some(_) => return mcp_error("null", -32600, "Invalid Request"),
-        };
-        let valid_rpc = json.get("jsonrpc").and_then(Json::text) == Some("2.0");
-        let method = json.get("method").and_then(Json::text);
-        let (true, Some(method)) = (valid_rpc, method) else {
-            return mcp_error(rpc_id.unwrap_or("null"), -32600, "Invalid Request");
+        let (rpc_id, method) = match parse_mcp_envelope(&json) {
+            Ok(parts) => parts,
+            Err((id, code, msg)) => return mcp_error(id, code, msg),
         };
         let Some(rpc_id) = rpc_id else {
             return;
@@ -710,15 +687,10 @@ impl Host {
                     .get("params")
                     .and_then(|p| p.get("protocolVersion"))
                     .and_then(Json::text);
-                let version = match wanted {
-                    Some("2024-11-05") => "2024-11-05",
-                    Some("2025-03-26") => "2025-03-26",
-                    _ => "2024-11-05",
-                };
-                let commit = env!("TTS_COMMIT");
-                say(&format!(
-                    r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"protocolVersion":"{version}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"tts-box","version":"{commit}"}}}}}}"#
-                ));
+                let version = wanted
+                    .filter(|&v| matches!(v, "2024-11-05" | "2025-03-26"))
+                    .unwrap_or("2024-11-05");
+                say(&mcp_init_json(rpc_id, version));
             }
             "ping" => say(&format!(
                 r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{}}}}"#

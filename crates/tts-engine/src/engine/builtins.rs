@@ -5,6 +5,7 @@ use tts_kernel::End;
 use tts_kernel::bytecode::{Builtin, Program};
 use tts_kernel::names::Names;
 use tts_kernel::object::str_words;
+use tts_kernel::region::Region;
 use tts_kernel::value::{Tag, Value};
 
 pub(super) fn is_ecma_ws(u: u16) -> bool {
@@ -106,6 +107,16 @@ pub(super) fn check_str_capacity(units_len: usize, max_alloc_bytes: usize) -> Re
     }
 }
 
+pub(super) fn push_u16_checked(
+    out: &mut Vec<u16>,
+    slice: &[u16],
+    max_alloc: usize,
+) -> Result<(), End> {
+    check_str_capacity(out.len() + slice.len(), max_alloc)?;
+    out.extend_from_slice(slice);
+    Ok(())
+}
+
 enum CodeItem {
     Char(char),
     Surrogate(u16),
@@ -121,6 +132,19 @@ fn decode_items(units: &[u16]) -> Vec<CodeItem> {
 }
 
 impl Machine {
+    pub(super) fn alloc_array_from(
+        &mut self,
+        len: usize,
+        mut item_at: impl FnMut(&Region, usize) -> Value,
+    ) -> Result<Value, End> {
+        let out = self.region.new_array(&mut self.meter, len)?;
+        for i in 0..len {
+            let item = item_at(&self.region, i);
+            self.region.set_item(out, i, item);
+        }
+        Ok(out)
+    }
+
     pub(super) fn relative_index(
         &self,
         program: &Program,
@@ -294,12 +318,7 @@ impl Machine {
                     let to = self.relative_index(program, arg(1), len, len)?;
                     let count = to.saturating_sub(from);
                     *fuel -= count as i64;
-                    let out = self.region.new_array(&mut self.meter, count)?;
-                    for i in 0..count {
-                        let item = self.region.item(recv, from + i);
-                        self.region.set_item(out, i, item);
-                    }
-                    Ok(out)
+                    self.alloc_array_from(count, |reg, i| reg.item(recv, from + i))
                 }
                 _ => Err(End::Error),
             },
@@ -564,15 +583,10 @@ impl Machine {
                 let mut buf = [0u16; 2];
                 for (idx, item) in items.iter().enumerate() {
                     match *item {
-                        CodeItem::Surrogate(u) => {
-                            check_str_capacity(out.len() + 1, max_alloc)?;
-                            out.push(u);
-                        }
+                        CodeItem::Surrogate(u) => push_u16_checked(&mut out, &[u], max_alloc)?,
                         CodeItem::Char(ch) if builtin == Builtin::ToUpperCase => {
                             for c in ch.to_uppercase() {
-                                let enc = c.encode_utf16(&mut buf);
-                                check_str_capacity(out.len() + enc.len(), max_alloc)?;
-                                out.extend_from_slice(enc);
+                                push_u16_checked(&mut out, c.encode_utf16(&mut buf), max_alloc)?;
                             }
                         }
                         CodeItem::Char('\u{03A3}') => {
@@ -589,14 +603,11 @@ impl Machine {
                             } else {
                                 '\u{03C3}'
                             };
-                            check_str_capacity(out.len() + 1, max_alloc)?;
-                            out.push(mapped as u16);
+                            push_u16_checked(&mut out, &[mapped as u16], max_alloc)?;
                         }
                         CodeItem::Char(ch) => {
                             for c in ch.to_lowercase() {
-                                let enc = c.encode_utf16(&mut buf);
-                                check_str_capacity(out.len() + enc.len(), max_alloc)?;
-                                out.extend_from_slice(enc);
+                                push_u16_checked(&mut out, c.encode_utf16(&mut buf), max_alloc)?;
                             }
                         }
                     }
@@ -629,12 +640,7 @@ impl Machine {
                 }
                 let len = self.region.array_len(recv);
                 *fuel -= len as i64;
-                let out = self.region.new_array(&mut self.meter, len)?;
-                for i in 0..len {
-                    let item = self.region.item(recv, len - 1 - i);
-                    self.region.set_item(out, i, item);
-                }
-                Ok(out)
+                self.alloc_array_from(len, |reg, i| reg.item(recv, len - 1 - i))
             }
             Builtin::ArrConcat => {
                 if recv.tag() == Tag::Str {

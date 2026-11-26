@@ -150,9 +150,44 @@ pub(super) fn build_with_envelopes<'a>(
     })
 }
 
+fn lookup_defined_alias<'a>(
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    mod_id: usize,
+    id: &oxc_ast::ast::IdentifierReference<'a>,
+) -> Allowed<(usize, AliasTarget<'a>)> {
+    let name = id.name.as_str();
+    match aliases[mod_id].get(name) {
+        Some(AliasEntry::Defined { module, target }) => Ok((*module, *target)),
+        Some(AliasEntry::Duplicate) => {
+            refuse(id.span, format!("the type {name} is declared twice"))
+        }
+        None => refuse(id.span, format!("the type {name} is not a declared alias")),
+    }
+}
+
+fn check_pairwise_apart(
+    infos: &[MemberInfo<'_>],
+    err_info: impl Fn(usize, usize) -> (Span, String, String),
+) -> Allowed<()> {
+    for i in 0..infos.len() {
+        for j in (i + 1)..infos.len() {
+            if !apart(&infos[i], &infos[j]) {
+                let (span, li, lj) = err_info(i, j);
+                return refuse(
+                    span,
+                    format!("union members {li} and {lj} cannot be told apart"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn describe(source: &str, span: Span) -> String {
-    let raw = &source[span.start as usize..span.end as usize];
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    source[span.start as usize..span.end as usize]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub(super) fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
@@ -180,21 +215,18 @@ pub(super) fn object_props<'a>(
 }
 
 fn signature_prop<'a>(member: &'a TSSignature<'a>) -> Allowed<(&'a str, bool, &'a TSType<'a>)> {
-    let TSSignature::TSPropertySignature(property) = member else {
+    let (TSSignature::TSPropertySignature(property), Some(id)) = (
+        member,
+        match member {
+            TSSignature::TSPropertySignature(p) if !p.computed => match &p.key {
+                PropertyKey::StaticIdentifier(id) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        },
+    ) else {
         return refuse(
             member.span(),
-            "only plain properties are allowed in an object type",
-        );
-    };
-    if property.computed {
-        return refuse(
-            property.span,
-            "only plain properties are allowed in an object type",
-        );
-    };
-    let PropertyKey::StaticIdentifier(id) = &property.key else {
-        return refuse(
-            property.span,
             "only plain properties are allowed in an object type",
         );
     };
@@ -252,32 +284,14 @@ fn flatten_iface_into<'a>(
         return refuse(iface.span, "interface type parameters are not allowed");
     }
     for h in &iface.extends {
-        if h.type_arguments.is_some() {
-            return refuse(
-                h.span,
-                "interface extends parent must be a plain interface name",
-            );
-        }
-        let TSTypeName::IdentifierReference(pid) = &h.type_name else {
+        let (None, TSTypeName::IdentifierReference(pid)) = (&h.type_arguments, &h.type_name) else {
             return refuse(
                 h.span,
                 "interface extends parent must be a plain interface name",
             );
         };
         let pname = pid.name.as_str();
-        let Some(entry) = aliases[mod_id].get(pname) else {
-            return refuse(
-                pid.span,
-                format!("the type {pname} is not a declared alias"),
-            );
-        };
-        let AliasEntry::Defined {
-            module: pmod,
-            target,
-        } = *entry
-        else {
-            return refuse(pid.span, format!("the type {pname} is declared twice"));
-        };
+        let (pmod, target) = lookup_defined_alias(aliases, mod_id, pid)?;
         let AliasTarget::Interface(piface) = target else {
             return refuse(
                 h.span,
@@ -425,16 +439,7 @@ fn flatten_into<'a>(
                 return refuse(reference.span, "this type reference is not allowed");
             };
             let name = id.name.as_str();
-            let Some(entry) = aliases[mod_id].get(name) else {
-                return refuse(id.span, format!("the type {name} is not a declared alias"));
-            };
-            let AliasEntry::Defined {
-                module: target_mod,
-                target,
-            } = *entry
-            else {
-                return refuse(id.span, format!("the type {name} is declared twice"));
-            };
+            let (target_mod, target) = lookup_defined_alias(aliases, mod_id, id)?;
             let key = (target_mod, name);
             if walk.path.contains(&key) {
                 return refuse(reference.span, format!("the type {name} stands for itself"));
@@ -514,6 +519,12 @@ impl<'a> Builder<'a, '_, '_> {
     fn reserve(&mut self) -> u32 {
         let id = self.types.len() as u32;
         self.types.push(Type::Undefined);
+        id
+    }
+
+    fn push_type(&mut self, ty: Type) -> u32 {
+        let id = self.reserve();
+        self.types[id as usize] = ty;
         id
     }
 
@@ -746,22 +757,14 @@ impl<'a> Builder<'a, '_, '_> {
         for &(m_id, member) in &list {
             infos.push(self.member_info(m_id, member, depth + 1)?);
         }
-        for i in 0..infos.len() {
-            for j in (i + 1)..infos.len() {
-                if !apart(&infos[i], &infos[j]) {
-                    let (mi, ti) = list[i];
-                    let (mj, tj) = list[j];
-                    return refuse(
-                        ty.span(),
-                        format!(
-                            "union members {} and {} cannot be told apart",
-                            describe(self.sources[mi], ti.span()),
-                            describe(self.sources[mj], tj.span())
-                        ),
-                    );
-                }
-            }
-        }
+        check_pairwise_apart(&infos, |i, j| {
+            let ((mi, ti), (mj, tj)) = (list[i], list[j]);
+            (
+                ty.span(),
+                describe(self.sources[mi], ti.span()),
+                describe(self.sources[mj], tj.span()),
+            )
+        })?;
         let id = self.reserve();
         self.ready.insert(key, id);
         let mut members = Vec::with_capacity(list.len());
@@ -824,24 +827,14 @@ impl<'a> Builder<'a, '_, '_> {
             labels.push(format!("{{ {} }}", desc_parts.join("; ")));
         }
 
-        for i in 0..infos.len() {
-            for j in (i + 1)..infos.len() {
-                if !apart(&infos[i], &infos[j]) {
-                    let span = if j >= entry_list.len() {
-                        envelopes[j - entry_list.len()].span
-                    } else {
-                        entry_ty.span()
-                    };
-                    return refuse(
-                        span,
-                        format!(
-                            "union members {} and {} cannot be told apart",
-                            labels[i], labels[j]
-                        ),
-                    );
-                }
-            }
-        }
+        check_pairwise_apart(&infos, |i, j| {
+            let span = if j >= entry_list.len() {
+                envelopes[j - entry_list.len()].span
+            } else {
+                entry_ty.span()
+            };
+            (span, labels[i].clone(), labels[j].clone())
+        })?;
 
         let root_id = self.reserve();
         let mut members = Vec::with_capacity(total);
@@ -868,16 +861,9 @@ impl<'a> Builder<'a, '_, '_> {
             let key = self.names.intern_str(fname);
             let fty = match sfield {
                 SynthField::LiteralStr(s) => {
-                    let tid = self.reserve();
-                    self.types[tid as usize] =
-                        Type::Literal(Literal::Text(s.encode_utf16().collect()));
-                    tid
+                    self.push_type(Type::Literal(Literal::Text(s.encode_utf16().collect())))
                 }
-                SynthField::AnyString => {
-                    let tid = self.reserve();
-                    self.types[tid as usize] = Type::String;
-                    tid
-                }
+                SynthField::AnyString => self.push_type(Type::String),
                 SynthField::AstType(m, ast_ty) => self.prepare(m, ast_ty, 1)?,
             };
             fields.push(Field {
@@ -901,42 +887,25 @@ pub fn verify_brand_rhs<'a>(
     if depth > allow::MAX_NESTING {
         return allow::too_deep(ty.span().start as usize);
     }
+    let bad = |sp| refuse(sp, "only __label brand intersections are allowed");
     let mut local_path = Vec::new();
     loop {
         match ty {
             TSType::TSParenthesizedType(paren) => ty = &paren.type_annotation,
             TSType::TSTypeLiteral(literal) => {
-                return allow::label_brand(literal)?.ok_or_else(|| {
-                    allow::refuse::<()>(
-                        literal.span,
-                        "only __label brand intersections are allowed",
-                    )
-                    .unwrap_err()
-                });
+                return match allow::label_brand(literal)? {
+                    Some(tag) => Ok(tag),
+                    None => bad(literal.span),
+                };
             }
             TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
                 let TSTypeName::IdentifierReference(id) = &reference.type_name else {
-                    return refuse(
-                        reference.span,
-                        "only __label brand intersections are allowed",
-                    );
+                    return bad(reference.span);
                 };
                 let name = id.name.as_str();
-                let Some(entry) = aliases[mod_id].get(name) else {
-                    return refuse(id.span, format!("the type {name} is not a declared alias"));
-                };
-                let AliasEntry::Defined {
-                    module: next_mod,
-                    target,
-                } = *entry
-                else {
-                    return refuse(id.span, format!("the type {name} is declared twice"));
-                };
+                let (next_mod, target) = lookup_defined_alias(aliases, mod_id, id)?;
                 let AliasTarget::Type(target_ty) = target else {
-                    return refuse(
-                        reference.span,
-                        "only __label brand intersections are allowed",
-                    );
+                    return bad(reference.span);
                 };
                 let key = (next_mod, name);
                 if path.contains(&key) || local_path.contains(&key) {
@@ -946,7 +915,7 @@ pub fn verify_brand_rhs<'a>(
                 mod_id = next_mod;
                 ty = target_ty;
             }
-            other => return refuse(other.span(), "only __label brand intersections are allowed"),
+            other => return bad(other.span()),
         }
     }
 }

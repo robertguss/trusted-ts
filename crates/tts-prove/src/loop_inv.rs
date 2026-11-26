@@ -9,7 +9,7 @@ use super::domain::{
     smt_and_all, smt_not, smt_or_all,
 };
 use super::interp_sym::{
-    FaultPath, Frame, PathState, RunMode, UnwindPath, make_custom_frame, parse_const_finite,
+    ExecSummary, FaultPath, Frame, PathState, RunMode, make_custom_frame, parse_const_finite,
     run_states,
 };
 use super::smt::{
@@ -108,6 +108,29 @@ fn prune_step(
     (preds, false)
 }
 
+fn run_custom_fn(
+    ctx: &mut SymCtx<'_>,
+    func: &Function,
+    state: &PathState,
+    live_slots: u32,
+    keep_conds: bool,
+    unwind: usize,
+) -> super::interp_sym::ExecSummary {
+    let args = &state.frames.last().unwrap().slots[..live_slots as usize];
+    let init = PathState {
+        frames: vec![make_custom_frame(func, args)],
+        heap: state.heap.clone(),
+        conds: if keep_conds {
+            state.conds.clone()
+        } else {
+            Vec::new()
+        },
+        back_edges: HashMap::new(),
+        inducted_pcs: BTreeSet::new(),
+    };
+    run_states(ctx, vec![init], RunMode::CustomFn(func), unwind)
+}
+
 fn eval_inv_fn(
     ctx: &mut SymCtx<'_>,
     inv_fn: &Function,
@@ -115,15 +138,7 @@ fn eval_inv_fn(
     live_slots: u32,
     unwind: usize,
 ) -> (String, Vec<FaultPath>) {
-    let args = &state.frames.last().unwrap().slots[..live_slots as usize];
-    let init = PathState {
-        frames: vec![make_custom_frame(inv_fn, args)],
-        heap: state.heap.clone(),
-        conds: Vec::new(),
-        back_edges: HashMap::new(),
-        inducted_pcs: BTreeSet::new(),
-    };
-    let out = run_states(ctx, vec![init], RunMode::CustomFn(inv_fn), unwind);
+    let out = run_custom_fn(ctx, inv_fn, state, live_slots, false, unwind);
     let mut disj = Vec::new();
     for (rc, _, rv) in &out.returns {
         for (cs, leaf) in flatten_choices(rv) {
@@ -138,26 +153,56 @@ fn eval_inv_fn(
     (smt_or_all(&disj), out.faults)
 }
 
+fn query_under(
+    ctx: &mut SymCtx<'_>,
+    timeout_ms: u64,
+    base: &[String],
+    extra: String,
+) -> Option<CheckResult> {
+    let mut cs = base.to_vec();
+    push_conds(&mut cs, &[extra]).then(|| query_z3(timeout_ms, ctx, &smt_and_all(&cs)))
+}
+
+fn is_unsat_under(ctx: &mut SymCtx<'_>, timeout_ms: u64, base: &[String], viol: String) -> bool {
+    query_under(ctx, timeout_ms, base, viol).is_none_or(|r| matches!(r, CheckResult::Unsat))
+}
+
+fn is_sat_under(ctx: &mut SymCtx<'_>, timeout_ms: u64, base: &[String], extra: String) -> bool {
+    matches!(
+        query_under(ctx, timeout_ms, base, extra),
+        Some(CheckResult::Sat(_))
+    )
+}
+
+fn pred_viols(
+    pred: &AuxPred,
+    states: &[PathState],
+    fracs: &HashMap<String, super::domain::FracInfo>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for st in states {
+        let Some(pe) = pred.eval(st, fracs) else {
+            return vec!["true".to_string()];
+        };
+        let mut vcs = st.conds.clone();
+        if push_conds(&mut vcs, &[smt_not(&pe)]) {
+            out.push(smt_and_all(&vcs));
+        }
+    }
+    out
+}
+
 fn collect_val_tags(val: &SymVal, tags: &mut BTreeSet<ValTag>) {
     for (_, leaf) in flatten_choices(val) {
-        match leaf {
-            SymVal::Num(_) => {
-                tags.insert(ValTag::Num);
-            }
-            SymVal::Str(_) => {
-                tags.insert(ValTag::Str);
-            }
-            SymVal::Bool(_) => {
-                tags.insert(ValTag::Bool);
-            }
-            SymVal::Null => {
-                tags.insert(ValTag::Null);
-            }
-            SymVal::Undefined => {
-                tags.insert(ValTag::Undef);
-            }
-            _ => {}
-        }
+        let tag = match leaf {
+            SymVal::Num(_) => ValTag::Num,
+            SymVal::Str(_) => ValTag::Str,
+            SymVal::Bool(_) => ValTag::Bool,
+            SymVal::Null => ValTag::Null,
+            SymVal::Undefined => ValTag::Undef,
+            _ => continue,
+        };
+        tags.insert(tag);
     }
 }
 
@@ -240,20 +285,18 @@ fn discover_mod_set(ctx: &mut SymCtx<'_>, entry: &PathState, lm: &LoopMeta) -> M
         }
         for (oid, pre_obj) in entry.heap.objs.iter().enumerate() {
             for (&k, pf) in &post.heap.objs[oid] {
-                if pre_obj.get(&k).is_none_or(|ef| {
-                    ef.present != pf.present || format!("{:?}", ef.val) != format!("{:?}", pf.val)
-                }) {
+                if pre_obj.get(&k) != Some(pf) {
                     obj_fields.insert((oid, k));
                 }
             }
         }
         for (aid, pre_arr) in entry.heap.arrays.iter().enumerate() {
-            if format!("{pre_arr:?}") != format!("{:?}", post.heap.arrays[aid]) {
+            if pre_arr != &post.heap.arrays[aid] {
                 arrays.insert(aid);
             }
         }
         for (mid, pre_map) in entry.heap.maps.iter().enumerate() {
-            if format!("{pre_map:?}") != format!("{:?}", post.heap.maps[mid]) {
+            if pre_map != &post.heap.maps[mid] {
                 maps.insert(mid);
             }
         }
@@ -270,30 +313,17 @@ fn discover_mod_set(ctx: &mut SymCtx<'_>, entry: &PathState, lm: &LoopMeta) -> M
     }
 }
 
-fn fresh_bool_var(ctx: &mut SymCtx<'_>, prefix: &str) -> String {
-    match ctx.fresh_bool(prefix, false).0 {
-        SymVal::Bool(s) => s,
-        _ => "true".to_string(),
-    }
-}
-
 fn havoc_arr(ctx: &mut SymCtx<'_>, arr: &SymArr, prefix: &str) -> SymArr {
     let origin = match arr {
         SymArr::Symbolic { origin, .. } => origin.clone(),
-        SymArr::Exact(items) => match items.first() {
-            Some(SymVal::Str(_)) => ElemOrigin::FreshString,
-            _ => ElemOrigin::FreshNumber,
-        },
+        SymArr::Exact(items) if matches!(items.first(), Some(SymVal::Str(_))) => {
+            ElemOrigin::FreshString
+        }
+        SymArr::Exact(_) => ElemOrigin::FreshNumber,
     };
-    let lv = ctx.fresh(prefix);
-    ctx.decl_const(&lv, "Int", false);
+    let lv = ctx.fresh_decl(prefix, "Int");
     ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} 4294967295))"));
-    SymArr::Symbolic {
-        len_var: lv,
-        origin,
-        writes: Vec::new(),
-        pushed: Vec::new(),
-    }
+    SymArr::symbolic(lv, origin)
 }
 
 fn havoc_sym_field(
@@ -303,15 +333,12 @@ fn havoc_sym_field(
     heap: &mut SymHeap,
 ) -> SymField {
     let hv = havoc_value(ctx, &orig.val, None, heap);
-    let pres = if orig.present == "true" {
+    let present = if orig.present == "true" {
         "true".to_string()
     } else {
-        fresh_bool_var(ctx, opt_prefix)
+        ctx.fresh_decl(opt_prefix, "Bool")
     };
-    SymField {
-        present: pres,
-        val: hv,
-    }
+    SymField { present, val: hv }
 }
 
 fn havoc_value(
@@ -334,18 +361,14 @@ fn havoc_value(
                 }
                 SymVal::Map(mid) => {
                     let vs = heap.maps[mid].val_schema.or(Some(0));
-                    return SymVal::Map(heap.alloc_map(SymMap {
-                        entries: Vec::new(),
-                        deleted: Vec::new(),
-                        val_schema: vs,
-                    }));
+                    return SymVal::Map(heap.alloc_map(SymMap::empty(vs)));
                 }
                 SymVal::Obj(oid) => {
-                    let cloned = heap.objs[oid].clone();
-                    let mut fields = BTreeMap::new();
-                    for (k, f) in cloned {
-                        fields.insert(k, havoc_sym_field(ctx, &f, "hopt", heap));
-                    }
+                    let fields = heap.objs[oid]
+                        .clone()
+                        .into_iter()
+                        .map(|(k, f)| (k, havoc_sym_field(ctx, &f, "hopt", heap)))
+                        .collect();
                     return SymVal::Obj(heap.alloc_obj(fields));
                 }
                 _ => {}
@@ -353,7 +376,7 @@ fn havoc_value(
         }
         return ctx.fresh_num("hval", true, false).0;
     }
-    let mut variants: Vec<SymVal> = tags
+    let variants = tags
         .into_iter()
         .map(|tag| match tag {
             ValTag::Num => ctx.fresh_num("hnum", true, false).0,
@@ -363,17 +386,7 @@ fn havoc_value(
             ValTag::Undef => SymVal::Undefined,
         })
         .collect();
-    let mut cur = variants.pop().unwrap();
-    while let Some(v) = variants.pop() {
-        let cv = ctx.fresh("hch");
-        ctx.decl_const(&cv, "Bool", false);
-        cur = SymVal::Choice {
-            cond: cv,
-            then_val: Box::new(v),
-            else_val: Box::new(cur),
-        };
-    }
-    cur
+    ctx.fold_val_choices("hch", variants)
 }
 
 fn build_havoc_base(
@@ -394,7 +407,7 @@ fn build_havoc_base(
         let field = match entry.heap.objs[oid].get(&k) {
             Some(orig_f) => havoc_sym_field(ctx, orig_f, "hf_opt", &mut h.heap),
             None => SymField {
-                present: fresh_bool_var(ctx, "hf_new"),
+                present: ctx.fresh_decl("hf_new", "Bool"),
                 val: ctx.fresh_num("hf_nv", true, false).0,
             },
         };
@@ -404,12 +417,7 @@ fn build_havoc_base(
         h.heap.arrays[aid] = havoc_arr(ctx, &entry.heap.arrays[aid], "hm_alen");
     }
     for &mid in &mod_set.maps {
-        let vs = entry.heap.maps[mid].val_schema.or(Some(0));
-        h.heap.maps[mid] = SymMap {
-            entries: Vec::new(),
-            deleted: Vec::new(),
-            val_schema: vs,
-        };
+        h.heap.maps[mid] = SymMap::empty(entry.heap.maps[mid].val_schema.or(Some(0)));
     }
     h
 }
@@ -437,25 +445,18 @@ impl AuxPred {
         st: &PathState,
         fracs: &HashMap<String, super::domain::FracInfo>,
     ) -> Option<String> {
-        let f = st.frames.last()?;
-        let n = match self.0 {
-            PredTarget::Slot(s) => match f.slots.get(s as usize)? {
-                SymVal::Num(n) => n.as_str(),
-                _ => return None,
-            },
+        let val = match self.0 {
+            PredTarget::Slot(s) => st.frames.last()?.slots.get(s as usize)?,
             PredTarget::Field(o, k) => {
                 let fld = st.heap.objs.get(o)?.get(&k)?;
-                match (&fld.val, fld.present.as_str()) {
-                    (SymVal::Num(n), "true") => n.as_str(),
-                    _ => return None,
-                }
+                (fld.present == "true").then_some(&fld.val)?
             }
         };
+        let SymVal::Num(n) = val else { return None };
         Some(match &self.1 {
-            PredKind::Int => match fracs.get(n) {
-                Some(fi) => fi.is_int_smt(),
-                None => format!("(num-is-int {n})"),
-            },
+            PredKind::Int => fracs
+                .get(n)
+                .map_or_else(|| format!("(num-is-int {n})"), |fi| fi.is_int_smt()),
             PredKind::Ge(b) => format!("(num-ge {n} {b})"),
             PredKind::Le(b) => format!("(num-le {n} {b})"),
             PredKind::Lt(b) => format!("(num-lt {n} {b})"),
@@ -504,13 +505,12 @@ fn detect_auto_counter(
             return None;
         }
         let bound_smt = arr_len_smt(&entry.heap, &entry.frames[f_idx].slots[items_slot as usize])?;
-        let mut ex_cs = entry.conds.clone();
-        if !push_conds(&mut ex_cs, &[format!("(> (nval {bound_smt}) {unwind}.0)")])
-            || !matches!(
-                query_z3(timeout_ms, ctx, &smt_and_all(&ex_cs)),
-                CheckResult::Sat(_)
-            )
-        {
+        if !is_sat_under(
+            ctx,
+            timeout_ms,
+            &entry.conds,
+            format!("(> (nval {bound_smt}) {unwind}.0)"),
+        ) {
             return None;
         }
         return Some(AutoBound {
@@ -545,28 +545,24 @@ fn detect_auto_counter(
     if init_f.fract() != 0.0 {
         return None;
     }
+    const MUT_BUILTINS: [Builtin; 10] = [
+        Builtin::Pop,
+        Builtin::ArrReverse,
+        Builtin::ArrShift,
+        Builtin::ArrUnshift,
+        Builtin::ArrSort,
+        Builtin::ArrFill,
+        Builtin::ObjAssign,
+        Builtin::MapSet,
+        Builtin::MapDelete,
+        Builtin::MapClear,
+    ];
     let slice = &code[(lm.head_pc + 1) as usize..(guard_pc - 1) as usize];
     if slice.iter().any(|op| match op {
         Op::Load(s) => mod_set.slots.contains_key(s),
         Op::Get(k) => mod_set.obj_fields.iter().any(|(_, mk)| mk == k),
-        Op::Store(_)
-        | Op::Call(_)
-        | Op::Set(_)
-        | Op::SetIndex
-        | Op::Push
-        | Op::Builtin(
-            Builtin::Pop
-            | Builtin::ArrReverse
-            | Builtin::ArrShift
-            | Builtin::ArrUnshift
-            | Builtin::ArrSort
-            | Builtin::ArrFill
-            | Builtin::ObjAssign
-            | Builtin::MapSet
-            | Builtin::MapDelete
-            | Builtin::MapClear,
-            _,
-        ) => true,
+        Op::Builtin(b, _) => MUT_BUILTINS.contains(b),
+        Op::Store(_) | Op::Call(_) | Op::Set(_) | Op::SetIndex | Op::Push => true,
         _ => false,
     }) {
         return None;
@@ -580,22 +576,10 @@ fn detect_auto_counter(
         spans: vec![(0, 0); sub_code.len()],
         code: sub_code,
         params: lm.live_slots,
-        slots: base_fn.slots,
-        frame: base_fn.frame,
-        file: base_fn.file,
         handlers: Vec::new(),
+        ..*base_fn
     };
-    let sub_st = PathState {
-        frames: vec![make_custom_frame(
-            &sub_fn,
-            &entry.frames[f_idx].slots[..lm.live_slots as usize],
-        )],
-        heap: entry.heap.clone(),
-        conds: entry.conds.clone(),
-        back_edges: HashMap::new(),
-        inducted_pcs: BTreeSet::new(),
-    };
-    let sub_out = run_states(ctx, vec![sub_st], RunMode::CustomFn(&sub_fn), 4);
+    let sub_out = run_custom_fn(ctx, &sub_fn, entry, lm.live_slots, true, 4);
     if !sub_out.faults.is_empty() || sub_out.returns.len() != 1 {
         return None;
     }
@@ -608,17 +592,14 @@ fn detect_auto_counter(
     } else {
         unwind as f64
     };
-    if let Some(bf) = parse_const_finite(bound_smt)
-        && bf - init_f <= thresh
-    {
+    if parse_const_finite(bound_smt).is_some_and(|bf| bf - init_f <= thresh) {
         return None;
     }
-    if let Some(max_b) = bound_smt
+    if bound_smt
         .strip_prefix("(num-finite (to_real ")
         .and_then(|r| r.strip_suffix("))"))
         .and_then(|v| ctx.max_int_bounds.get(v))
-        .copied()
-        && (max_b as f64) - init_f <= thresh
+        .is_some_and(|&max_b| (max_b as f64) - init_f <= thresh)
     {
         return None;
     }
@@ -628,25 +609,12 @@ fn detect_auto_counter(
         "(and (num-is-finite {bound_smt}) (>= (nval {bound_smt}) (nval {})))",
         smt_real_literal(min_b)
     );
-    let mut bad_b = entry.conds.clone();
-    if push_conds(&mut bad_b, &[smt_not(&valid_b)])
-        && !matches!(
-            query_z3(timeout_ms, ctx, &smt_and_all(&bad_b)),
-            CheckResult::Unsat
-        )
-    {
-        return None;
-    }
-    let mut ex_cs = entry.conds.clone();
     let span_gt = format!(
         "(> (- (nval {bound_smt}) (nval {init_smt})) (nval {}))",
         smt_real_literal(thresh)
     );
-    if !push_conds(&mut ex_cs, &[span_gt])
-        || !matches!(
-            query_z3(timeout_ms, ctx, &smt_and_all(&ex_cs)),
-            CheckResult::Sat(_)
-        )
+    if !is_unsat_under(ctx, timeout_ms, &entry.conds, smt_not(&valid_b))
+        || !is_sat_under(ctx, timeout_ms, &entry.conds, span_gt)
     {
         return None;
     }
@@ -685,15 +653,17 @@ fn candidate_aux_preds(
     }
     if let Some(ab) = auto {
         let t = PredTarget::Slot(ab.counter_slot);
-        cands.push(AuxPred(t, PredKind::Int));
-        cands.push(AuxPred(t, PredKind::Ge(ab.init_smt.clone())));
+        cands.extend([
+            AuxPred(t, PredKind::Int),
+            AuxPred(t, PredKind::Ge(ab.init_smt.clone())),
+            AuxPred(
+                t,
+                PredKind::Lt(format!("(num-add {} (num-finite 1.0))", ab.bound_smt)),
+            ),
+        ]);
         if !ab.is_le {
             cands.push(AuxPred(t, PredKind::Le(ab.bound_smt.clone())));
         }
-        cands.push(AuxPred(
-            t,
-            PredKind::Lt(format!("(num-add {} (num-finite 1.0))", ab.bound_smt)),
-        ));
     }
     let mut num_targets: Vec<(PredTarget, &String)> = Vec::new();
     for &s in mod_set.slots.keys() {
@@ -744,23 +714,21 @@ pub(super) fn maybe_resume_await(
         return;
     };
     let mut resumed = base_state.clone();
-    let ans_val = if let Some(schema) = ctx.meta.caps_ans_schemas.get(site.op_name).cloned() {
-        ctx.instantiate_schema_node(&schema, schema.root, &mut resumed.heap, false, !dry, 0)
-            .0
-    } else {
-        SymVal::Undefined
-    };
+    let ans_val =
+        ctx.meta
+            .caps_ans_schemas
+            .get(site.op_name)
+            .cloned()
+            .map_or(SymVal::Undefined, |schema| {
+                ctx.instantiate_schema_node(&schema, schema.root, &mut resumed.heap, false, !dry, 0)
+                    .0
+            });
     let mut frame = popped_frame.clone();
     frame.stack.clear();
     if let Some(SymVal::Arr(aid)) = frame.slots.get(4).cloned() {
-        match &mut resumed.heap.arrays[aid] {
-            SymArr::Exact(items) => {
-                items.pop();
-            }
-            SymArr::Symbolic { pushed, .. } => {
-                pushed.pop();
-            }
-        }
+        let (SymArr::Exact(items) | SymArr::Symbolic { pushed: items, .. }) =
+            &mut resumed.heap.arrays[aid];
+        items.pop();
     }
     if frame.slots.len() > 3 {
         frame.slots[3] = SymVal::Num("(num-finite 0.0)".to_string());
@@ -789,35 +757,6 @@ fn push_failure(
     InductOutcome::Handled
 }
 
-fn check_faults_on_state(
-    ctx: &mut SymCtx<'_>,
-    base_conds: &[String],
-    inv_faults: &[FaultPath],
-    location: &str,
-    phase: &str,
-    inv_src: &str,
-) -> Option<InductOutcome> {
-    if ctx.session.is_none() && ctx.z3_bin.is_none() {
-        return None;
-    }
-    let timeout_ms = ctx.timeout_ms;
-    for f in inv_faults {
-        let mut fcs = base_conds.to_vec();
-        if push_conds(&mut fcs, &f.conds)
-            && let CheckResult::Sat(m) = query_z3(timeout_ms, ctx, &smt_and_all(&fcs))
-        {
-            return Some(push_failure(
-                ctx,
-                ObligationStatus::Falsified,
-                location,
-                format!("loop `@invariant` faulted on {phase} (`{inv_src}`)"),
-                Some(m),
-            ));
-        }
-    }
-    None
-}
-
 fn check_vc(
     ctx: &mut SymCtx<'_>,
     res: CheckResult,
@@ -844,7 +783,64 @@ fn check_vc(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn prune_until_fixed(
+    ctx: &mut SymCtx<'_>,
+    timeout_ms: u64,
+    mut active: Vec<AuxPred>,
+    viol_fn: impl Fn(&AuxPred) -> Vec<String>,
+) -> Vec<AuxPred> {
+    while !active.is_empty() {
+        let (next, ok) = prune_step(ctx, timeout_ms, active, &viol_fn);
+        active = next;
+        if ok {
+            break;
+        }
+    }
+    active
+}
+
+fn verify_inv_on_states(
+    ctx: &mut SymCtx<'_>,
+    inv_fn: &Function,
+    states: &[PathState],
+    lm: &LoopMeta,
+    unwind: usize,
+    phase: &str,
+    inv_src: &str,
+) -> Option<InductOutcome> {
+    let timeout_ms = ctx.timeout_ms;
+    let mut viols = Vec::new();
+    for st in states {
+        let (inv_expr, inv_faults) = eval_inv_fn(ctx, inv_fn, st, lm.live_slots, unwind);
+        for f in &inv_faults {
+            let mut fcs = st.conds.clone();
+            if push_conds(&mut fcs, &f.conds)
+                && let CheckResult::Sat(m) = query_z3(timeout_ms, ctx, &smt_and_all(&fcs))
+            {
+                return Some(push_failure(
+                    ctx,
+                    ObligationStatus::Falsified,
+                    &lm.location,
+                    format!("loop `@invariant` faulted on {phase} (`{inv_src}`)"),
+                    Some(m),
+                ));
+            }
+        }
+        let mut vcs = st.conds.clone();
+        if push_conds(&mut vcs, &[smt_not(&inv_expr)]) {
+            viols.push(smt_and_all(&vcs));
+        }
+    }
+    let res = if phase == "initiation" {
+        viols
+            .first()
+            .map_or(CheckResult::Unsat, |v| query_z3(timeout_ms, ctx, v))
+    } else {
+        ctx_check_disjuncts(ctx, timeout_ms, &viols).unwrap_or_else(CheckResult::Unknown)
+    };
+    check_vc(ctx, res, &lm.location, phase, inv_src)
+}
+
 pub(super) fn try_induct_loop(
     ctx: &mut SymCtx<'_>,
     entry: PathState,
@@ -852,9 +848,7 @@ pub(super) fn try_induct_loop(
     cur_pc: u32,
     unwind: usize,
     worklist: &mut Vec<PathState>,
-    returns: &mut Vec<(Vec<String>, SymHeap, SymVal)>,
-    faults: &mut Vec<FaultPath>,
-    unwinds: &mut Vec<UnwindPath>,
+    out: &mut ExecSummary,
 ) -> InductOutcome {
     if ctx.session.is_none() && ctx.z3_bin.is_none() {
         return InductOutcome::NotInducted(Box::new(entry));
@@ -895,21 +889,11 @@ pub(super) fn try_induct_loop(
                 return InductOutcome::NotInducted(Box::new(entry));
             }
             SymArr::Exact(items) => {
-                let mut pick = |tag: &str| {
-                    let mut acc = items[0].clone();
-                    for it in &items[1..] {
-                        let SymVal::Bool(cond) = ctx.fresh_bool(tag, false).0 else {
-                            unreachable!()
-                        };
-                        acc = SymVal::Choice {
-                            cond,
-                            then_val: Box::new(it.clone()),
-                            else_val: Box::new(acc),
-                        };
-                    }
-                    acc
-                };
-                let pair = (pick("sort_el"), pick("sort_er"));
+                let rev_items: Vec<SymVal> = items.iter().rev().cloned().collect();
+                let pair = (
+                    ctx.fold_val_choices("sort_el", rev_items.clone()),
+                    ctx.fold_val_choices("sort_er", rev_items),
+                );
                 let orig = if matches!(items.first(), Some(SymVal::Str(_))) {
                     ElemOrigin::FreshString
                 } else {
@@ -944,21 +928,12 @@ pub(super) fn try_induct_loop(
                 },
                 unwind,
             );
-            faults.extend(cmp_out.faults);
-            unwinds.extend(cmp_out.unwinds);
-            returns.extend(cmp_out.returns);
-            worklist.extend(cmp_out.caller_returns);
+            out.absorb(cmp_out, false, worklist);
         }
         let mut post = entry;
-        let lv = ctx.fresh_int_eq("sort_len", &src_len);
-        let sorted = SymArr::Symbolic {
-            len_var: lv,
-            origin,
-            writes: Vec::new(),
-            pushed: Vec::new(),
-        };
-        let sorted_aid = post.heap.alloc_arr(sorted.clone());
-        post.frames[f_idx].slots[src_slot as usize] = SymVal::Arr(sorted_aid);
+        let sorted = SymArr::symbolic(ctx.fresh_int_eq("sort_len", &src_len), origin);
+        post.frames[f_idx].slots[src_slot as usize] =
+            SymVal::Arr(post.heap.alloc_arr(sorted.clone()));
         if in_place && let SymVal::Arr(orig_aid) = post.frames[f_idx].slots[arr_slot as usize] {
             post.heap.arrays[orig_aid] = sorted;
         }
@@ -976,34 +951,26 @@ pub(super) fn try_induct_loop(
     }
 
     let mod_set = discover_mod_set(ctx, &entry, &lm);
-    let auto_bound = if lm.inv_fn.is_none() {
-        let Some(ab) = detect_auto_counter(ctx, &entry, &lm, &mod_set, timeout_ms, unwind) else {
-            return InductOutcome::NotInducted(Box::new(entry));
-        };
-        Some(ab)
-    } else {
-        None
+    let auto_bound = match lm.inv_fn {
+        Some(_) => None,
+        None => match detect_auto_counter(ctx, &entry, &lm, &mod_set, timeout_ms, unwind) {
+            Some(ab) => Some(ab),
+            None => return InductOutcome::NotInducted(Box::new(entry)),
+        },
     };
 
-    if let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src) {
-        let (init_true, init_faults) = eval_inv_fn(ctx, inv_fn, &entry, lm.live_slots, unwind);
-        if let Some(out) = check_faults_on_state(
+    if let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src)
+        && let Some(out) = verify_inv_on_states(
             ctx,
-            &entry.conds,
-            &init_faults,
-            &lm.location,
+            inv_fn,
+            std::slice::from_ref(&entry),
+            &lm,
+            unwind,
             "initiation",
             inv_src,
-        ) {
-            return out;
-        }
-        let mut init_viol = entry.conds.clone();
-        if push_conds(&mut init_viol, &[smt_not(&init_true)]) {
-            let res = query_z3(timeout_ms, ctx, &smt_and_all(&init_viol));
-            if let Some(out) = check_vc(ctx, res, &lm.location, "initiation", inv_src) {
-                return out;
-            }
-        }
+        )
+    {
+        return out;
     }
 
     let mut havoc_base = build_havoc_base(ctx, &entry, &lm, &mod_set);
@@ -1016,24 +983,13 @@ pub(super) fn try_induct_loop(
     }
 
     let fracs = ctx.num_frac_vars.clone();
-    let mut active = candidate_aux_preds(&entry, &lm, &mod_set, auto_bound.as_ref());
-    while !active.is_empty() {
-        let (next, ok) = prune_step(ctx, timeout_ms, active, |p| {
-            let Some(pe) = p.eval(&entry, &fracs) else {
-                return vec!["true".to_string()];
-            };
-            let mut cs = entry.conds.clone();
-            if push_conds(&mut cs, &[smt_not(&pe)]) {
-                vec![smt_and_all(&cs)]
-            } else {
-                Vec::new()
-            }
-        });
-        active = next;
-        if ok {
-            break;
-        }
-    }
+    let entry_slice = std::slice::from_ref(&entry);
+    let mut active = prune_until_fixed(
+        ctx,
+        timeout_ms,
+        candidate_aux_preds(&entry, &lm, &mod_set, auto_bound.as_ref()),
+        |p| pred_viols(p, entry_slice, &fracs),
+    );
 
     let target_depth = entry.frames.len();
     let mut iter_out;
@@ -1061,17 +1017,7 @@ pub(super) fn try_induct_loop(
         }
         let fracs_step = ctx.num_frac_vars.clone();
         let (next, ok) = prune_step(ctx, timeout_ms, active, |p| {
-            let mut bv = Vec::new();
-            for b in &iter_out.back_edges {
-                let Some(pe) = p.eval(b, &fracs_step) else {
-                    return vec!["true".to_string()];
-                };
-                let mut vcs = b.conds.clone();
-                if push_conds(&mut vcs, &[smt_not(&pe)]) {
-                    bv.push(smt_and_all(&vcs));
-                }
-            }
-            bv
+            pred_viols(p, &iter_out.back_edges, &fracs_step)
         });
         active = next;
         if ok {
@@ -1080,27 +1026,15 @@ pub(super) fn try_induct_loop(
     }
 
     if let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src) {
-        let mut cons_viols = Vec::new();
-        for b in &iter_out.back_edges {
-            let (post_true, post_faults) = eval_inv_fn(ctx, inv_fn, b, lm.live_slots, unwind);
-            if let Some(out) = check_faults_on_state(
-                ctx,
-                &b.conds,
-                &post_faults,
-                &lm.location,
-                "consecution",
-                inv_src,
-            ) {
-                return out;
-            }
-            let mut vcs = b.conds.clone();
-            if push_conds(&mut vcs, &[smt_not(&post_true)]) {
-                cons_viols.push(smt_and_all(&vcs));
-            }
-        }
-        let res =
-            ctx_check_disjuncts(ctx, timeout_ms, &cons_viols).unwrap_or_else(CheckResult::Unknown);
-        if let Some(out) = check_vc(ctx, res, &lm.location, "consecution", inv_src) {
+        if let Some(out) = verify_inv_on_states(
+            ctx,
+            inv_fn,
+            &iter_out.back_edges,
+            &lm,
+            unwind,
+            "consecution",
+            inv_src,
+        ) {
             return out;
         }
         record_cert(ctx, &lm.location, "explicit (@invariant)", inv_src);
@@ -1119,12 +1053,7 @@ pub(super) fn try_induct_loop(
             };
             let step_ok =
                 format!("(and (num-is-int {post_c}) (>= (nval {post_c}) (+ (nval {pre_c}) 1.0)))");
-            let mut vcs = b.conds.clone();
-            !push_conds(&mut vcs, &[smt_not(&step_ok)])
-                || matches!(
-                    query_z3(timeout_ms, ctx, &smt_and_all(&vcs)),
-                    CheckResult::Unsat
-                )
+            is_unsat_under(ctx, timeout_ms, &b.conds, smt_not(&step_ok))
         });
         if !progressed {
             return InductOutcome::NotInducted(Box::new(entry));
@@ -1132,11 +1061,7 @@ pub(super) fn try_induct_loop(
         record_cert(ctx, &lm.location, "automatic (bounded counter)", &ab.desc);
     }
 
-    faults.extend(iter_out.faults);
-    unwinds.extend(iter_out.unwinds);
-    returns.extend(iter_out.returns);
-    worklist.extend(iter_out.caller_returns);
-    worklist.extend(iter_out.exits);
+    out.absorb(iter_out, true, worklist);
     InductOutcome::Handled
 }
 

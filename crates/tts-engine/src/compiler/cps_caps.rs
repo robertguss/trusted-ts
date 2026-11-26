@@ -335,20 +335,23 @@ fn is_number_or_lit<'a>(
         return Ok(false);
     }
     for m in list {
-        match m {
-            (_, ResolvedNode::Type(TSType::TSNumberKeyword(_))) => {}
-            (_, ResolvedNode::Type(TSType::TSLiteralType(lit))) => {
-                if !matches!(
+        let ok = match m {
+            (_, ResolvedNode::Type(TSType::TSNumberKeyword(_))) => true,
+            (_, ResolvedNode::Type(TSType::TSLiteralType(lit)))
+                if matches!(
                     &lit.literal,
                     TSLiteral::NumericLiteral(_) | TSLiteral::UnaryExpression(_)
-                ) || !matches!(
+                ) =>
+            {
+                matches!(
                     message::literal_of(&lit.literal)?,
                     tts_kernel::message::Literal::Number(_)
-                ) {
-                    return Ok(false);
-                }
+                )
             }
-            _ => return Ok(false),
+            _ => false,
+        };
+        if !ok {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -486,20 +489,8 @@ fn check_crossing_shape<'a>(
     mod_id: usize,
     ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
-    visited: &mut HashSet<(usize, usize)>,
-    depth: usize,
 ) -> Allowed<()> {
-    walk_flat_type(mod_id, ty, aliases, true, visited, depth)
-}
-
-fn check_no_unknown<'a>(
-    mod_id: usize,
-    ty: &'a TSType<'a>,
-    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
-    visited: &mut HashSet<(usize, usize)>,
-    depth: usize,
-) -> Allowed<()> {
-    walk_flat_type(mod_id, ty, aliases, false, visited, depth)
+    walk_flat_type(mod_id, ty, aliases, true, &mut HashSet::new(), 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,6 +611,26 @@ pub(super) fn validate_async_handle<'a>(
     Ok(info)
 }
 
+fn static_sig_name<'a>(key: &'a PropertyKey<'a>, computed: bool, span: Span) -> Allowed<&'a str> {
+    if !computed && let PropertyKey::StaticIdentifier(id) = key {
+        Ok(id.name.as_str())
+    } else {
+        refuse(span, "Caps capability must have a plain identifier name")
+    }
+}
+
+fn check_non_caps_known<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    local_types: &[HashSet<&'a str>],
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    caps_aliases: &HashSet<(usize, &'a str)>,
+) -> Allowed<()> {
+    allow::type_non_caps(ty, &local_types[mod_id], mod_id, aliases, caps_aliases)?;
+    walk_flat_type(mod_id, ty, aliases, false, &mut HashSet::new(), 0)?;
+    message::check_type_brands(mod_id, ty, aliases, false, 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_cap_member<'a>(
     sources: &[&'a str],
@@ -649,14 +660,12 @@ fn validate_cap_member<'a>(
             {
                 return refuse(m.span, "Caps capability must be a plain method signature");
             }
-            let PropertyKey::StaticIdentifier(id) = &m.key else {
-                return refuse(m.span, "Caps capability must have a plain identifier name");
-            };
+            let kname = static_sig_name(&m.key, false, m.span)?;
             let Some(ret) = &m.return_type else {
-                return refuse(m.span, format!("the key {} has no type", id.name));
+                return refuse(m.span, format!("the key {kname} has no type"));
             };
             (
-                id.name.as_str(),
+                kname,
                 m.span,
                 m.optional,
                 caps_mod,
@@ -665,33 +674,26 @@ fn validate_cap_member<'a>(
             )
         }
         TSSignature::TSPropertySignature(p) => {
-            if p.computed {
-                return refuse(p.span, "Caps capability must have a plain identifier name");
-            }
-            let PropertyKey::StaticIdentifier(id) = &p.key else {
-                return refuse(p.span, "Caps capability must have a plain identifier name");
-            };
-            if p.readonly && id.name == "__label" {
+            let kname = static_sig_name(&p.key, p.computed, p.span)?;
+            if p.readonly && kname == "__label" {
                 return refuse(
                     p.span,
                     "a __label brand must hold one non-empty string literal",
                 );
             }
             let Some(ann) = &p.type_annotation else {
-                return refuse(p.span, format!("the key {} has no type", id.name));
+                return refuse(p.span, format!("the key {kname} has no type"));
             };
             let fn_list = flat_members(caps_mod, &ann.type_annotation, aliases)?;
             let [(fm, ResolvedNode::Type(TSType::TSFunctionType(f)))]: &[FlatNode<'a>] =
                 fn_list.as_slice()
             else {
-                let kname = id.name.as_str();
-                if CapOp::parse(kname).is_none() {
-                    return refuse(p.span, format!("{kname} is not a valid Caps capability"));
-                }
-                return refuse(
-                    p.span,
-                    format!("Caps capability {kname} must be a method or function signature"),
-                );
+                let msg = if CapOp::parse(kname).is_none() {
+                    format!("{kname} is not a valid Caps capability")
+                } else {
+                    format!("Caps capability {kname} must be a method or function signature")
+                };
+                return refuse(p.span, msg);
             };
             let f: &'a TSFunctionType<'a> = f;
             if f.type_parameters.is_some() || f.this_param.is_some() || f.params.rest.is_some() {
@@ -701,7 +703,7 @@ fn validate_cap_member<'a>(
                 );
             }
             (
-                id.name.as_str(),
+                kname,
                 p.span,
                 p.optional,
                 *fm,
@@ -737,17 +739,20 @@ fn validate_cap_member<'a>(
         if !seen_pnames.insert(pname) {
             return refuse(pspan, format!("the parameter {pname} is declared twice"));
         }
-        if p.optional || p.type_annotation.is_none() {
+        let (false, Some(ann)) = (p.optional, &p.type_annotation) else {
             return refuse(
                 p.span,
                 format!("parameter {pname} of Caps.{op_name} must be required and typed"),
             );
-        }
-        let pty = &p.type_annotation.as_ref().unwrap().type_annotation;
-        allow::type_non_caps(pty, &local_types[sig_mod], sig_mod, aliases, caps_aliases)?;
-        check_no_unknown(sig_mod, pty, aliases, &mut HashSet::new(), 0)?;
-        message::check_type_brands(sig_mod, pty, aliases, false, 0)?;
-        param_tys.push(pty);
+        };
+        check_non_caps_known(
+            sig_mod,
+            &ann.type_annotation,
+            local_types,
+            aliases,
+            caps_aliases,
+        )?;
+        param_tys.push(&ann.type_annotation);
     }
 
     match cap_op {
@@ -780,7 +785,7 @@ fn validate_cap_member<'a>(
                     "Caps.ask args parameter must be a tuple or array type",
                 );
             }
-            check_crossing_shape(sig_mod, param_tys[2], aliases, &mut HashSet::new(), 0)?;
+            check_crossing_shape(sig_mod, param_tys[2], aliases)?;
         }
         CapOp::Peer => {
             if param_tys.len() != 2 {
@@ -838,7 +843,7 @@ fn validate_cap_member<'a>(
                     }
                 }
             }
-            check_crossing_shape(sig_mod, param_tys[0], aliases, &mut HashSet::new(), 0)?;
+            check_crossing_shape(sig_mod, param_tys[0], aliases)?;
         }
         CapOp::Timer => {
             if param_tys.len() != 1 || !is_number_or_lit(sig_mod, param_tys[0], aliases)? {
@@ -848,23 +853,18 @@ fn validate_cap_member<'a>(
     }
 
     let ret_list = flat_members(sig_mod, ret_ty, aliases)?;
-    let [(pm, ResolvedNode::Type(pr_ty))] = ret_list.as_slice() else {
+    let Some((pm, ans_ty)) = (match ret_list.as_slice() {
+        [(pm, ResolvedNode::Type(pr_ty))] => promise_inner(pr_ty).map(|ans| (*pm, ans)),
+        _ => None,
+    }) else {
         return refuse(
             ret_ty.span(),
             format!("Caps.{op_name} must return Promise<Ans>"),
         );
     };
-    let Some(ans_ty) = promise_inner(pr_ty) else {
-        return refuse(
-            ret_ty.span(),
-            format!("Caps.{op_name} must return Promise<Ans>"),
-        );
-    };
-    allow::type_non_caps(ans_ty, &local_types[*pm], *pm, aliases, caps_aliases)?;
-    check_no_unknown(*pm, ans_ty, aliases, &mut HashSet::new(), 0)?;
-    message::check_type_brands(*pm, ans_ty, aliases, false, 0)?;
+    check_non_caps_known(pm, ans_ty, local_types, aliases, caps_aliases)?;
 
-    let ans_members = flat_members(*pm, ans_ty, aliases)?;
+    let ans_members = flat_members(pm, ans_ty, aliases)?;
     if ans_members.is_empty() {
         return refuse(
             ans_ty.span(),
@@ -873,6 +873,16 @@ fn validate_cap_member<'a>(
     }
     info.caps_ops.insert(cap_op);
     let from_lit = SynthField::LiteralStr(cap_op.envelope_from());
+
+    let push_env =
+        |info: &mut CapsInfo<'a>, span: Span, extra: Vec<(&'a str, bool, SynthField<'a>)>| {
+            let mut fields = vec![
+                ("from", false, from_lit),
+                ("tag", false, SynthField::AnyString),
+            ];
+            fields.extend(extra);
+            info.envelopes.push(SynthEnvelope { span, fields });
+        };
 
     for ans in ans_members {
         let err_sp = match ans {
@@ -896,23 +906,14 @@ fn validate_cap_member<'a>(
                 if !is_true {
                     return refuse(aspan, "Caps.timer ok member must be { ok: true }");
                 }
-                info.envelopes.push(SynthEnvelope {
-                    span: aspan,
-                    fields: vec![
-                        ("from", false, from_lit),
-                        ("tag", false, SynthField::AnyString),
-                    ],
-                });
+                push_env(info, aspan, Vec::new());
             } else {
-                check_crossing_shape(*am, ok_ty, aliases, &mut HashSet::new(), 0)?;
-                info.envelopes.push(SynthEnvelope {
-                    span: aspan,
-                    fields: vec![
-                        ("from", false, from_lit),
-                        ("tag", false, SynthField::AnyString),
-                        ("ok", false, SynthField::AstType(*am, ok_ty)),
-                    ],
-                });
+                check_crossing_shape(*am, ok_ty, aliases)?;
+                push_env(
+                    info,
+                    aspan,
+                    vec![("ok", false, SynthField::AstType(*am, ok_ty))],
+                );
             }
         } else if props.iter().any(|&(_, k, opt, _)| k == "error" && !opt) {
             for &(pm, k, _, kty) in &props {
@@ -930,17 +931,11 @@ fn validate_cap_member<'a>(
                     info.ask_err_keys.push(k);
                 }
             }
-            let mut env_fields = vec![
-                ("from", false, from_lit),
-                ("tag", false, SynthField::AnyString),
-            ];
-            for (pm, k, opt, kty) in props {
-                env_fields.push((k, opt, SynthField::AstType(pm, kty)));
-            }
-            info.envelopes.push(SynthEnvelope {
-                span: aspan,
-                fields: env_fields,
-            });
+            let extra = props
+                .into_iter()
+                .map(|(pm, k, opt, kty)| (k, opt, SynthField::AstType(pm, kty)))
+                .collect();
+            push_env(info, aspan, extra);
         } else {
             return refuse(
                 aspan,

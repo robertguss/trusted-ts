@@ -52,6 +52,21 @@ fn parse_osv_url(url: &str) -> Result<(bool, String, u16, String, String, bool),
     Ok((https, host, port, host_header, path.to_string(), loopback))
 }
 
+fn set_once<'a, T: From<&'a str>>(
+    slot: &mut Option<T>,
+    flag: &str,
+    val: &'a str,
+    missing: &str,
+) -> Result<(), String> {
+    if val.is_empty() {
+        return Err(missing.to_string());
+    }
+    if slot.replace(T::from(val)).is_some() {
+        return Err(format!("{flag} given twice"));
+    }
+    Ok(())
+}
+
 fn parse_args(arguments: &[OsString], usage: &str) -> Result<(PathBuf, AuditMode), String> {
     let mut source: Option<PathBuf> = None;
     let mut offline = false;
@@ -68,25 +83,18 @@ fn parse_args(arguments: &[OsString], usage: &str) -> Result<(PathBuf, AuditMode
             }
             offline = true;
         } else if let Some(val) = s.strip_prefix("--osv-file=") {
-            if val.is_empty() {
-                return Err("--osv-file requires a path".to_string());
-            }
-            if osv_file.replace(PathBuf::from(val)).is_some() {
-                return Err("--osv-file given twice".to_string());
-            }
+            set_once(
+                &mut osv_file,
+                "--osv-file",
+                val,
+                "--osv-file requires a path",
+            )?;
         } else if let Some(val) = s.strip_prefix("--osv-url=") {
-            if val.is_empty() {
-                return Err("--osv-url requires a URL".to_string());
-            }
-            if osv_url.replace(val.to_string()).is_some() {
-                return Err("--osv-url given twice".to_string());
-            }
+            set_once(&mut osv_url, "--osv-url", val, "--osv-url requires a URL")?;
         } else if s.starts_with('-') {
             return Err(format!("unknown flag {s}"));
-        } else if source.is_some() {
+        } else if source.replace(PathBuf::from(s)).is_some() {
             return Err(usage.to_string());
-        } else {
-            source = Some(PathBuf::from(s));
         }
     }
 
@@ -191,15 +199,19 @@ fn extract_advisories(
                 all_keyed = false;
             }
         }
+        let mut push_result_vulns = |name: &str, ver: &str, r: &Json<'_>| -> Result<(), String> {
+            if let Some(vulns_val) = r.get("vulns") {
+                let vulns = vulns_val
+                    .items()
+                    .ok_or_else(|| "OSV vulns field must be an array".to_string())?;
+                parse_vulns_array(vulns, name, ver, &mut advisories)?;
+            }
+            Ok(())
+        };
         if all_keyed {
             for (name, ver) in queries {
-                if let Some(r) = by_key.get(&(name.clone(), ver.clone()))
-                    && let Some(vulns_val) = r.get("vulns")
-                {
-                    let vulns = vulns_val
-                        .items()
-                        .ok_or_else(|| "OSV vulns field must be an array".to_string())?;
-                    parse_vulns_array(vulns, name, ver, &mut advisories)?;
+                if let Some(&r) = by_key.get(&(name.clone(), ver.clone())) {
+                    push_result_vulns(name, ver, r)?;
                 }
             }
         } else {
@@ -207,12 +219,7 @@ fn extract_advisories(
                 return Err("OSV results exceed package query count".to_string());
             }
             for ((name, ver), r) in queries.iter().zip(results.iter()) {
-                if let Some(vulns_val) = r.get("vulns") {
-                    let vulns = vulns_val
-                        .items()
-                        .ok_or_else(|| "OSV vulns field must be an array".to_string())?;
-                    parse_vulns_array(vulns, name, ver, &mut advisories)?;
-                }
+                push_result_vulns(name, ver, r)?;
             }
         }
     } else if allow_keyed_fixture
@@ -282,17 +289,16 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
             .get("version")
             .and_then(Json::text)
             .filter(|s| !s.is_empty());
-        if resolved.starts_with("file:") {
-            if let (Some(n), Some(v)) = (derived_name, ver) {
+        match (derived_name, ver) {
+            (Some(n), Some(v)) => {
                 queries_set.insert((n.to_string(), v.to_string()));
             }
-        } else {
-            let (Some(n), Some(v)) = (derived_name, ver) else {
+            _ if !resolved.starts_with("file:") => {
                 return Err(format!(
                     "package-lock.json: {key} is missing package name or version"
                 ));
-            };
-            queries_set.insert((n.to_string(), v.to_string()));
+            }
+            _ => {}
         }
     }
     let queries: Vec<(String, String)> = queries_set.into_iter().collect();
@@ -339,6 +345,7 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                 host_header,
                 allow_private,
                 keep_alive: None,
+                tls_gen: 0,
                 retry: None,
                 method: "POST".to_string(),
                 path,

@@ -177,12 +177,7 @@ impl Machine {
         let root_len = self.region.array_len(recv);
         if max_depth == 0 {
             *fuel -= root_len as i64;
-            let out = self.region.new_array(&mut self.meter, root_len)?;
-            for i in 0..root_len {
-                let item = self.region.item(recv, i);
-                self.region.set_item(out, i, item);
-            }
-            return Ok(out);
+            return self.alloc_array_from(root_len, |reg, i| reg.item(recv, i));
         }
         let max_alloc = self.meter.largest();
         let depth_lim = self.depth_limit.max(1) as usize;
@@ -194,17 +189,14 @@ impl Machine {
                 continue;
             }
             *fuel -= 1;
-            let cur_arr = *arr;
-            let cur_idx = *idx;
-            let cur_rem = *rem;
+            let (cur_arr, cur_idx, cur_rem) = (*arr, *idx, *rem);
             *idx += 1;
             let el = self.region.item(cur_arr, cur_idx);
             if cur_rem > 0 && el.tag() == Tag::Arr {
                 if stack.len() >= depth_lim {
                     return Err(End::Stack);
                 }
-                let child_len = self.region.array_len(el);
-                stack.push((el, 0, child_len, cur_rem - 1));
+                stack.push((el, 0, self.region.array_len(el), cur_rem - 1));
             } else {
                 let next_len = items.len() + 1;
                 if next_len > u32::MAX as usize
@@ -216,11 +208,7 @@ impl Machine {
             }
         }
         *fuel -= items.len() as i64;
-        let out = self.region.new_array(&mut self.meter, items.len())?;
-        for (i, item) in items.into_iter().enumerate() {
-            self.region.set_item(out, i, item);
-        }
-        Ok(out)
+        self.alloc_array_from(items.len(), |_, i| items[i])
     }
 
     pub(super) fn builtin_obj_from_entries(

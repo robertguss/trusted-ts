@@ -101,13 +101,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let mut param_names = Vec::with_capacity(arrow.params.items.len());
         for param in &arrow.params.items {
             let (name, span) = allow::plain_param(param)?;
-            if self.caps_name == Some(name) {
-                return refuse(
-                    span,
-                    format!("the caps parameter {name} may not be shadowed"),
-                );
-            }
-            allow::local(name, span, &self.context.functions)?;
+            self.check_local_name(name, span)?;
             if param_names.contains(&name) {
                 return refuse(span, format!("the parameter {name} is declared twice"));
             }
@@ -335,12 +329,7 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         match kind {
             HofKind::ForEach => {}
-            HofKind::Map => {
-                self.emit(Op::Load(res_slot));
-                self.emit(Op::Load(cb_res_slot));
-                self.emit(Op::Push);
-                self.emit(Op::Pop);
-            }
+            HofKind::Map => self.emit_arr_push_slot(res_slot, cb_res_slot),
             HofKind::FlatMap => {
                 self.emit(Op::Undefined);
                 self.emit(Op::Load(cb_res_slot));
@@ -352,18 +341,12 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit(Op::Pop);
                 let done_flat = self.jump(Op::Jump);
                 self.land(not_arr);
-                self.emit(Op::Load(res_slot));
-                self.emit(Op::Load(cb_res_slot));
-                self.emit(Op::Push);
-                self.emit(Op::Pop);
+                self.emit_arr_push_slot(res_slot, cb_res_slot);
                 self.land(done_flat);
             }
             HofKind::Filter => {
                 let skip = self.jump(Op::JumpIfNot);
-                self.emit(Op::Load(res_slot));
-                self.emit(Op::Load(elem_slot));
-                self.emit(Op::Push);
-                self.emit(Op::Pop);
+                self.emit_arr_push_slot(res_slot, elem_slot);
                 self.land(skip);
             }
             HofKind::Reduce | HofKind::ReduceRight => {
@@ -392,10 +375,7 @@ impl<'a> Emitter<'a, '_, '_> {
             }
         }
 
-        self.emit(Op::Load(step_slot));
-        self.emit_number(1.0);
-        self.emit(Op::Add);
-        self.emit(Op::Store(step_slot));
+        self.emit_inc_slot(step_slot);
         self.emit(Op::Jump(head_pc));
 
         self.land(exit_jump);

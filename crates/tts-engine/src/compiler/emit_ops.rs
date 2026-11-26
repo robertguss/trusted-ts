@@ -163,6 +163,22 @@ impl<'a> Emitter<'a, '_, '_> {
         self.land(is_null);
     }
 
+    fn emit_if_else(
+        &mut self,
+        then_fn: impl FnOnce(&mut Self) -> Allowed<()>,
+        else_fn: impl FnOnce(&mut Self) -> Allowed<()>,
+    ) -> Allowed<()> {
+        let to_else = self.jump(Op::JumpIfNot);
+        let base_depth = self.depth;
+        then_fn(self)?;
+        let to_end = self.jump(Op::Jump);
+        self.depth = base_depth;
+        self.land(to_else);
+        else_fn(self)?;
+        self.land(to_end);
+        Ok(())
+    }
+
     fn check_argc(
         span: Span,
         label: &str,
@@ -381,29 +397,40 @@ impl<'a> Emitter<'a, '_, '_> {
         member: &'a StaticMemberExpression<'a>,
     ) -> Allowed<()> {
         let prop = member.property.name.as_str();
-        if prop == "length" {
-            self.emit(Op::Length);
-            return Ok(());
+        match prop {
+            "length" => self.emit(Op::Length),
+            "size" => self.emit(Op::Size),
+            "push" => {
+                return refuse(
+                    member.property.span,
+                    "push may appear only as a call a.push(v)",
+                );
+            }
+            _ if is_method_only_property(prop) => {
+                return refuse(
+                    member.property.span,
+                    format!("{prop} may appear only as a method call"),
+                );
+            }
+            _ => {
+                allow::property(member.property.span, prop)?;
+                let key = self.context.names.intern_str(prop);
+                self.emit(Op::Get(key));
+            }
         }
-        if prop == "size" {
-            self.emit(Op::Size);
-            return Ok(());
+        Ok(())
+    }
+
+    fn emit_chain_receiver(
+        &mut self,
+        object: &'a Expression<'a>,
+        optional: bool,
+        short_jumps: &mut Vec<usize>,
+    ) -> Allowed<()> {
+        self.emit_chain_spine(object, short_jumps)?;
+        if optional {
+            self.emit_optional_guard(short_jumps);
         }
-        if prop == "push" {
-            return refuse(
-                member.property.span,
-                "push may appear only as a call a.push(v)",
-            );
-        }
-        if is_method_only_property(prop) {
-            return refuse(
-                member.property.span,
-                format!("{prop} may appear only as a method call"),
-            );
-        }
-        allow::property(member.property.span, prop)?;
-        let key = self.context.names.intern_str(prop);
-        self.emit(Op::Get(key));
         Ok(())
     }
 
@@ -412,10 +439,7 @@ impl<'a> Emitter<'a, '_, '_> {
         member: &'a StaticMemberExpression<'a>,
         short_jumps: &mut Vec<usize>,
     ) -> Allowed<()> {
-        self.emit_chain_spine(&member.object, short_jumps)?;
-        if member.optional {
-            self.emit_optional_guard(short_jumps);
-        }
+        self.emit_chain_receiver(&member.object, member.optional, short_jumps)?;
         self.emit_static_read_after_receiver(member)
     }
 
@@ -424,10 +448,7 @@ impl<'a> Emitter<'a, '_, '_> {
         member: &'a ComputedMemberExpression<'a>,
         short_jumps: &mut Vec<usize>,
     ) -> Allowed<()> {
-        self.emit_chain_spine(&member.object, short_jumps)?;
-        if member.optional {
-            self.emit_optional_guard(short_jumps);
-        }
+        self.emit_chain_receiver(&member.object, member.optional, short_jumps)?;
         self.expression(&member.expression)?;
         self.emit(Op::Index);
         Ok(())
@@ -456,10 +477,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 "optional chaining is not allowed on globals",
             );
         }
-        self.emit_chain_spine(&member.object, short_jumps)?;
-        if member.optional {
-            self.emit_optional_guard(short_jumps);
-        }
+        self.emit_chain_receiver(&member.object, member.optional, short_jumps)?;
         self.emit_method_after_receiver(
             call.span,
             call.callee.span(),
@@ -473,31 +491,21 @@ impl<'a> Emitter<'a, '_, '_> {
         expr: &'a Expression<'a>,
         short_jumps: &mut Vec<usize>,
     ) -> Allowed<()> {
-        if self.nesting >= allow::MAX_NESTING {
-            return allow::too_deep(expr.span().start as usize);
-        }
-        let prev_span = self.current_span;
-        self.current_span = expr.span();
-        self.nesting += 1;
-        let res = match expr {
-            Expression::StaticMemberExpression(m) => self.emit_chain_static_member(m, short_jumps),
-            Expression::ComputedMemberExpression(m) => {
-                self.emit_chain_computed_member(m, short_jumps)
-            }
+        match expr {
+            Expression::StaticMemberExpression(m) => self.with_span_nesting(expr.span(), |this| {
+                this.emit_chain_static_member(m, short_jumps)
+            }),
+            Expression::ComputedMemberExpression(m) => self
+                .with_span_nesting(expr.span(), |this| {
+                    this.emit_chain_computed_member(m, short_jumps)
+                }),
             Expression::CallExpression(c)
                 if matches!(&c.callee, Expression::StaticMemberExpression(_)) =>
             {
-                self.emit_chain_call(c, short_jumps)
+                self.with_span_nesting(expr.span(), |this| this.emit_chain_call(c, short_jumps))
             }
-            other => {
-                self.nesting -= 1;
-                self.current_span = prev_span;
-                return self.expression(other);
-            }
-        };
-        self.nesting -= 1;
-        self.current_span = prev_span;
-        res
+            other => self.expression(other),
+        }
     }
 
     fn chain_expression(&mut self, chain: &'a ChainExpression<'a>) -> Allowed<()> {
@@ -694,10 +702,7 @@ impl<'a> Emitter<'a, '_, '_> {
                             self.emit(Op::Index);
                             self.emit(Op::Push);
                             self.emit(Op::Pop);
-                            self.emit(Op::Load(i_slot));
-                            self.emit_number(1.0);
-                            self.emit(Op::Add);
-                            self.emit(Op::Store(i_slot));
+                            self.emit_inc_slot(i_slot);
                             self.emit(Op::Jump(head));
                             self.land(exit);
                             self.finish_loop_meta(
@@ -730,16 +735,7 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn expression(&mut self, expression: &'a Expression<'a>) -> Allowed<()> {
-        if self.nesting >= allow::MAX_NESTING {
-            return allow::too_deep(expression.span().start as usize);
-        }
-        let prev_span = self.current_span;
-        self.current_span = expression.span();
-        self.nesting += 1;
-        let result = self.expression_inner(expression);
-        self.nesting -= 1;
-        self.current_span = prev_span;
-        result
+        self.with_span_nesting(expression.span(), |this| this.expression_inner(expression))
     }
 
     fn expression_inner(&mut self, expression: &'a Expression<'a>) -> Allowed<()> {
@@ -770,18 +766,14 @@ impl<'a> Emitter<'a, '_, '_> {
                     if targs.params.len() != 2 {
                         return refuse(targs.span, "Map requires exactly two type arguments");
                     }
-                    allow::type_of(&targs.params[0], &self.context.aliases)?;
-                    allow::type_of(&targs.params[1], &self.context.aliases)?;
-                    allow::check_no_disallowed_alias(
-                        &targs.params[0],
-                        &self.context.disallowed_aliases,
-                        0,
-                    )?;
-                    allow::check_no_disallowed_alias(
-                        &targs.params[1],
-                        &self.context.disallowed_aliases,
-                        0,
-                    )?;
+                    for param in &targs.params {
+                        allow::type_of(param, &self.context.aliases)?;
+                        allow::check_no_disallowed_alias(
+                            param,
+                            &self.context.disallowed_aliases,
+                            0,
+                        )?;
+                    }
                 }
                 match made.arguments.as_slice() {
                     [] => self.emit(Op::NewMap(0)),
@@ -820,19 +812,15 @@ impl<'a> Emitter<'a, '_, '_> {
             Expression::UpdateExpression(upd) => self.update_expression(upd, true)?,
             Expression::CallExpression(call) => self.call(call)?,
             Expression::UnaryExpression(unary) => {
-                if unary.operator == UnaryOperator::Typeof {
-                    self.expression(&unary.argument)?;
-                    self.emit(Op::Builtin(Builtin::Typeof, 0));
-                } else {
-                    let op = match unary.operator {
-                        UnaryOperator::UnaryNegation => Op::Neg,
-                        UnaryOperator::LogicalNot => Op::Not,
-                        UnaryOperator::BitwiseNot => Op::Builtin(Builtin::BitNot, 0),
-                        other => return refuse_operator(unary.span, other.as_str()),
-                    };
-                    self.expression(&unary.argument)?;
-                    self.emit(op);
-                }
+                let op = match unary.operator {
+                    UnaryOperator::Typeof => Op::Builtin(Builtin::Typeof, 0),
+                    UnaryOperator::UnaryNegation => Op::Neg,
+                    UnaryOperator::LogicalNot => Op::Not,
+                    UnaryOperator::BitwiseNot => Op::Builtin(Builtin::BitNot, 0),
+                    other => return refuse_operator(unary.span, other.as_str()),
+                };
+                self.expression(&unary.argument)?;
+                self.emit(op);
             }
             Expression::BinaryExpression(binary) => {
                 if binary.operator == BinaryOperator::In {
@@ -876,45 +864,38 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit(op);
             }
             Expression::LogicalExpression(logical) => match logical.operator {
-                LogicalOperator::And => {
+                LogicalOperator::And | LogicalOperator::Or => {
                     self.expression(&logical.left)?;
-                    let skip = self.jump(Op::And);
-                    self.expression(&logical.right)?;
-                    self.land(skip);
-                }
-                LogicalOperator::Or => {
-                    self.expression(&logical.left)?;
-                    let skip = self.jump(Op::Or);
+                    let skip = self.jump(if logical.operator == LogicalOperator::And {
+                        Op::And
+                    } else {
+                        Op::Or
+                    });
                     self.expression(&logical.right)?;
                     self.land(skip);
                 }
                 LogicalOperator::Coalesce => {
                     let saved = self.slots;
-                    let base_depth = self.depth;
                     self.expression(&logical.left)?;
                     let tmp = self.scratch_slot();
                     self.emit(Op::Store(tmp));
                     self.emit_is_nullish(tmp);
-                    let keep_left = self.jump(Op::JumpIfNot);
-                    self.expression(&logical.right)?;
-                    let to_end = self.jump(Op::Jump);
-                    self.depth = base_depth;
-                    self.land(keep_left);
-                    self.emit(Op::Load(tmp));
-                    self.land(to_end);
+                    self.emit_if_else(
+                        |this| this.expression(&logical.right),
+                        |this| {
+                            this.emit(Op::Load(tmp));
+                            Ok(())
+                        },
+                    )?;
                     self.slots = saved;
                 }
             },
             Expression::ConditionalExpression(cond) => {
-                let base_depth = self.depth;
                 self.expression(&cond.test)?;
-                let to_alt = self.jump(Op::JumpIfNot);
-                self.expression(&cond.consequent)?;
-                let to_end = self.jump(Op::Jump);
-                self.depth = base_depth;
-                self.land(to_alt);
-                self.expression(&cond.alternate)?;
-                self.land(to_end);
+                self.emit_if_else(
+                    |this| this.expression(&cond.consequent),
+                    |this| this.expression(&cond.alternate),
+                )?;
             }
             Expression::ParenthesizedExpression(inner) => self.expression(&inner.expression)?,
             Expression::AssignmentExpression(assignment) => {
@@ -951,58 +932,44 @@ impl<'a> Emitter<'a, '_, '_> {
                 format!("the caps parameter {text} may appear only in await {text}.<op>(...)"),
             );
         }
-        match self.resolve(text, name.span)? {
-            Some(local) => self.emit(Op::Load(local.slot)),
-            None if text == "undefined" => self.emit(Op::Undefined),
-            None if text == "start" => {
-                return refuse(name.span, "a function may not refer to start");
+        if let Some(local) = self.resolve(text, name.span)? {
+            self.emit(Op::Load(local.slot));
+        } else if text == "undefined" {
+            self.emit(Op::Undefined);
+        } else if text == "start" {
+            return refuse(name.span, "a function may not refer to start");
+        } else if let Some(c) = self.context.consts.get(text).cloned() {
+            match c {
+                PrimConst::Number(n) => self.emit_number(n),
+                PrimConst::String(units) => self.emit_text_units(units),
+                PrimConst::Bool(b) => self.emit(if b { Op::True } else { Op::False }),
+                PrimConst::Null => self.emit(Op::Null),
+                PrimConst::Undefined => self.emit(Op::Undefined),
             }
-            None if self.context.consts.contains_key(text) => {
-                match self.context.consts.get(text).cloned().unwrap() {
-                    PrimConst::Number(n) => self.emit_number(n),
-                    PrimConst::String(units) => self.emit_text_units(units),
-                    PrimConst::Bool(b) => self.emit(if b { Op::True } else { Op::False }),
-                    PrimConst::Null => self.emit(Op::Null),
-                    PrimConst::Undefined => self.emit(Op::Undefined),
-                }
-            }
-            None if self.context.functions.contains_key(text) => {
-                return refuse(name.span, format!("the function {text} is used as a value"));
-            }
-            None => {
-                return refuse(
-                    name.span,
-                    format!("{text} is not declared (globals are not allowed)"),
-                );
-            }
+        } else if self.context.functions.contains_key(text) {
+            return refuse(name.span, format!("the function {text} is used as a value"));
+        } else {
+            return refuse(
+                name.span,
+                format!("{text} is not declared (globals are not allowed)"),
+            );
         }
         Ok(())
     }
 
     pub(super) fn template_literal(&mut self, tpl: &'a TemplateLiteral<'a>) -> Allowed<()> {
+        let mut cooked_units = Vec::with_capacity(tpl.quasis.len());
         for quasi in &tpl.quasis {
-            if quasi.value.cooked.is_none() {
+            let Some(cooked) = &quasi.value.cooked else {
                 return refuse(quasi.span, "invalid escape sequence in template literal");
-            }
+            };
+            cooked_units.push(cooked.encode_utf16().collect::<Box<[u16]>>());
         }
-        let first: Box<[u16]> = tpl.quasis[0]
-            .value
-            .cooked
-            .as_ref()
-            .unwrap()
-            .encode_utf16()
-            .collect();
-        self.emit_text_units(first);
-        for (idx, expr) in tpl.expressions.iter().enumerate() {
+        let mut quasis = cooked_units.into_iter();
+        self.emit_text_units(quasis.next().unwrap());
+        for (expr, next_units) in tpl.expressions.iter().zip(quasis) {
             self.expression(expr)?;
             self.emit(Op::Add);
-            let next_units: Box<[u16]> = tpl.quasis[idx + 1]
-                .value
-                .cooked
-                .as_ref()
-                .unwrap()
-                .encode_utf16()
-                .collect();
             if !next_units.is_empty() {
                 self.emit_text_units(next_units);
                 self.emit(Op::Add);

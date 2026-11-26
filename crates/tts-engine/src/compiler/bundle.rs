@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{self, Declaration, ImportDeclarationSpecifier, ModuleExportName, Statement};
+use oxc_ast::ast::{self, ImportDeclarationSpecifier, ModuleExportName, Statement};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
 use super::allow::{self, Refused};
+use super::parse::{top_function, top_interface, top_type_alias, top_var_decl};
 
 pub(crate) struct ImportBinding<'a> {
     pub target_module: usize,
@@ -203,15 +204,16 @@ fn load_rec<'a>(
                 "side-effect-only imports without named bindings are not allowed",
             );
         };
-        let joined = parent_dir.join(spec);
-        let Ok(child_canon) = fs::canonicalize(&joined) else {
-            let e = fs::canonicalize(&joined).unwrap_err();
-            return err_at(
-                &shown,
-                source,
-                import_decl.source.span.start,
-                format!("cannot load imported module {spec}: {e}"),
-            );
+        let child_canon = match fs::canonicalize(parent_dir.join(spec)) {
+            Ok(c) => c,
+            Err(e) => {
+                return err_at(
+                    &shown,
+                    source,
+                    import_decl.source.span.start,
+                    format!("cannot load imported module {spec}: {e}"),
+                );
+            }
         };
         if visiting.contains(&child_canon) {
             return err_at(
@@ -292,54 +294,47 @@ fn validate_imported_module(
             "a top-level statement that is not allowed: directive or hashbang",
         );
     }
-    let iface_ok = |iface: &ast::TSInterfaceDeclaration| {
-        if iface.declare || iface.type_parameters.is_some() {
-            err_at(
-                shown,
-                source,
-                iface.span.start,
-                "interface type parameters are not allowed",
-            )
-        } else {
-            Ok(())
-        }
-    };
     for statement in &program.body {
-        match statement {
-            Statement::ImportDeclaration(_) | Statement::FunctionDeclaration(_) => {}
-            Statement::VariableDeclaration(v)
-                if !v.declare && v.kind == oxc_ast::ast::VariableDeclarationKind::Const => {}
-            Statement::TSTypeAliasDeclaration(alias)
-                if alias.type_parameters.is_none() && !alias.declare => {}
-            Statement::TSInterfaceDeclaration(iface) => iface_ok(iface)?,
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::FunctionDeclaration(_) => {}
-                Declaration::VariableDeclaration(v)
-                    if !v.declare && v.kind == oxc_ast::ast::VariableDeclarationKind::Const => {}
-                Declaration::TSTypeAliasDeclaration(alias)
-                    if alias.type_parameters.is_none() && !alias.declare => {}
-                Declaration::TSInterfaceDeclaration(iface) => iface_ok(iface)?,
-                _ => {
-                    return err_at(
-                        shown,
-                        source,
-                        export.span.start,
-                        "imported modules may export only functions, primitive constants, interfaces and type aliases",
-                    );
-                }
-            },
-            other => {
+        if matches!(statement, Statement::ImportDeclaration(_))
+            || top_function(statement).is_some()
+            || top_var_decl(statement).is_some()
+        {
+            continue;
+        }
+        if let Some((alias, _)) = top_type_alias(statement)
+            && alias.type_parameters.is_none()
+            && !alias.declare
+        {
+            continue;
+        }
+        if let Some((iface, _)) = top_interface(statement) {
+            if iface.declare || iface.type_parameters.is_some() {
                 return err_at(
                     shown,
                     source,
-                    other.span().start,
-                    format!(
-                        "a top-level statement that is not allowed in an imported module: {}",
-                        allow::kind(other)
-                    ),
+                    iface.span.start,
+                    "interface type parameters are not allowed",
                 );
             }
+            continue;
         }
+        if let Statement::ExportDeclaration(export) = statement {
+            return err_at(
+                shown,
+                source,
+                export.span.start,
+                "imported modules may export only functions, primitive constants, interfaces and type aliases",
+            );
+        }
+        return err_at(
+            shown,
+            source,
+            statement.span().start,
+            format!(
+                "a top-level statement that is not allowed in an imported module: {}",
+                allow::kind(statement)
+            ),
+        );
     }
     Ok(())
 }

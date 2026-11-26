@@ -56,6 +56,7 @@ pub struct HttpOrigin {
 
 pub struct HttpSpec {
     pub(crate) origin_idx: usize,
+    pub(crate) tls_gen: u64,
     pub https: bool,
     pub host: String,
     pub port: u16,
@@ -94,28 +95,9 @@ const RESERVED_HEADERS: [&str; 4] = ["host", "content-length", "transfer-encodin
 
 pub fn is_header_token(name: &str) -> bool {
     !name.is_empty()
-        && name.bytes().all(|b| {
-            matches!(
-                b,
-                b'!' | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-                    | b'0'..=b'9'
-                    | b'A'..=b'Z'
-                    | b'a'..=b'z'
-            )
-        })
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 pub fn is_header_value(value: &str) -> bool {
@@ -416,43 +398,27 @@ impl Reader<'_> {
                 return Err(ExchangeErr::AfterStart("too_large"));
             }
             let was_empty = self.buf.is_empty();
-            let n = self.stream.read(&mut scratch).map_err(|e| {
-                let code = classify_io(&e, self.deadline);
+            let mk_err = |code| {
                 if was_empty {
                     ExchangeErr::PreStatus(code)
                 } else {
                     ExchangeErr::AfterStart(code)
                 }
-            })?;
+            };
+            let n = self
+                .stream
+                .read(&mut scratch)
+                .map_err(|e| mk_err(classify_io(&e, self.deadline)))?;
             if n == 0 {
-                return if was_empty {
-                    Err(ExchangeErr::PreStatus("network_error"))
-                } else {
-                    Err(ExchangeErr::AfterStart("network_error"))
-                };
+                return Err(mk_err("network_error"));
             }
             self.buf.extend_from_slice(&scratch[..n]);
         }
     }
 
     fn fill_until(&mut self, needle: &[u8], cap: usize) -> Result<usize, &'static str> {
-        let mut scratch = [0u8; 4096];
-        loop {
-            if let Some(pos) = self.buf.windows(needle.len()).position(|w| w == needle) {
-                return Ok(pos);
-            }
-            if self.buf.len() >= cap {
-                return Err("too_large");
-            }
-            let n = self
-                .stream
-                .read(&mut scratch)
-                .map_err(|e| classify_io(&e, self.deadline))?;
-            if n == 0 {
-                return Err("network_error");
-            }
-            self.buf.extend_from_slice(&scratch[..n]);
-        }
+        self.fill_until_initial(needle, cap)
+            .map_err(|(ExchangeErr::PreStatus(c) | ExchangeErr::AfterStart(c))| c)
     }
 
     fn read_exact_capped(&mut self, needed: usize, cap: usize) -> Result<Vec<u8>, &'static str> {
@@ -723,11 +689,6 @@ fn execute_attempt(
         }
     }
 
-    let start_gen = if spec.keep_alive.is_some() {
-        pool.generation()
-    } else {
-        0
-    };
     let mut fresh = match connect_fresh(spec, tls) {
         Ok(s) => s,
         Err(code) => return (HttpResult::Err(code), false),
@@ -737,7 +698,7 @@ fn execute_attempt(
             if let Some(ka) = spec.keep_alive
                 && ok.can_pool
             {
-                pool.put(spec.origin_idx, start_gen, ka, fresh, Instant::now());
+                pool.put(spec.origin_idx, spec.tls_gen, ka, fresh, Instant::now());
             }
             (
                 HttpResult::Ok {
@@ -771,8 +732,8 @@ pub(crate) fn execute(
     let max_attempts = retry_cfg.map_or(1, |r| r.max_attempts);
     let mut pool_reuses = 0u64;
     let mut retries = 0u64;
-
     let mut attempt = 1u8;
+
     loop {
         let (result, reused) = execute_attempt(&spec, &wire, tls, pool);
         if reused {
@@ -794,23 +755,18 @@ pub(crate) fn execute(
         let backoff = retry_cfg
             .expect("retry_cfg checked above")
             .backoff_for_attempt(attempt);
-        let Some(rem) = remaining(spec.deadline) else {
-            return HttpOutcome {
-                result: HttpResult::Err("timeout"),
-                pool_reuses,
-                retries,
-            };
+        let timed_out = match remaining(spec.deadline) {
+            None => true,
+            Some(rem) if backoff >= rem => {
+                std::thread::sleep(rem);
+                true
+            }
+            Some(_) => {
+                std::thread::sleep(backoff);
+                Instant::now() >= spec.deadline
+            }
         };
-        if backoff >= rem {
-            std::thread::sleep(rem);
-            return HttpOutcome {
-                result: HttpResult::Err("timeout"),
-                pool_reuses,
-                retries,
-            };
-        }
-        std::thread::sleep(backoff);
-        if Instant::now() >= spec.deadline {
+        if timed_out {
             return HttpOutcome {
                 result: HttpResult::Err("timeout"),
                 pool_reuses,
@@ -893,5 +849,80 @@ mod tests {
         ] {
             assert!(!valid_path(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn retry_after_sighup_pool_flush_does_not_pool_pre_reload_tls_generation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use super::{HttpPool, HttpResult, HttpSpec, KeepAliveSpec, RetrySpec, execute};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pool = Arc::new(HttpPool::new());
+        let pool_srv = Arc::clone(&pool);
+
+        let srv = std::thread::spawn(move || {
+            let (mut c1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = c1.read(&mut buf);
+            c1.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            drop(c1);
+            // Simulate SIGHUP reload flushing pool while worker sleeps in retry backoff.
+            pool_srv.clear_all();
+
+            let (mut c2, _) = listener.accept().unwrap();
+            let _ = c2.read(&mut buf);
+            c2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+        });
+
+        let ka = KeepAliveSpec {
+            max_idle: 4,
+            idle_timeout: Duration::from_secs(30),
+        };
+        let spec = HttpSpec {
+            origin_idx: 0,
+            tls_gen: pool.generation(),
+            https: false,
+            host: "127.0.0.1".to_string(),
+            port,
+            host_header: format!("127.0.0.1:{port}"),
+            allow_private: true,
+            keep_alive: Some(ka),
+            retry: Some(RetrySpec {
+                max_attempts: 2,
+                initial_backoff_ms: 15,
+                max_backoff_ms: 30,
+                statuses: [503, 0, 0, 0, 0, 0],
+                statuses_len: 1,
+            }),
+            method: "GET".to_string(),
+            path: "/probe".to_string(),
+            headers: Vec::new(),
+            secret_headers: Vec::new(),
+            body: None,
+            default_json_ct: false,
+            deadline: Instant::now() + Duration::from_secs(3),
+            max_body: 4096,
+        };
+
+        let out = execute(spec, None, &pool);
+        srv.join().unwrap();
+        assert_eq!(out.retries, 1);
+        assert!(matches!(out.result, HttpResult::Ok { status: 200, .. }));
+        assert_eq!(pool.generation(), 1);
+        let (_, pooled) = pool.take(0, ka, Instant::now());
+        assert!(
+            pooled.is_none(),
+            "worker dispatched under pre-SIGHUP tls_gen must not insert socket into post-SIGHUP pool"
+        );
     }
 }

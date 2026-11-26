@@ -74,13 +74,20 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
+    fn emit_opt_expr(&mut self, argument: Option<&'a Expression<'a>>) -> Allowed<()> {
+        match argument {
+            Some(value) => self.expression(value),
+            None => {
+                self.emit(Op::Undefined);
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn emit_return(&mut self, argument: Option<&'a Expression<'a>>) -> Allowed<()> {
         if self.finalizers.is_empty() {
             if let Some(res_slot) = self.callback.as_ref().map(|cb| cb.res_slot) {
-                match argument {
-                    Some(value) => self.expression(value)?,
-                    None => self.emit(Op::Undefined),
-                }
+                self.emit_opt_expr(argument)?;
                 self.emit(Op::Store(res_slot));
                 let j = self.jump(Op::Jump);
                 if let Some(cb) = self.callback.as_mut() {
@@ -89,10 +96,7 @@ impl<'a> Emitter<'a, '_, '_> {
             } else if self.cps.is_some() {
                 self.emit_terminal_return(argument)?;
             } else {
-                match argument {
-                    Some(value) => self.expression(value)?,
-                    None => self.emit(Op::Undefined),
-                }
+                self.emit_opt_expr(argument)?;
                 self.emit(Op::Return);
             }
             return Ok(());
@@ -108,10 +112,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 .fn_ret_slot
                 .expect("invariant: outermost finally allocated fn_ret_slot"),
         };
-        match argument {
-            Some(value) => self.expression(value)?,
-            None => self.emit(Op::Undefined),
-        }
+        self.emit_opt_expr(argument)?;
         self.emit(Op::Store(dest_slot));
         self.route_return_after_store();
         Ok(())
@@ -209,94 +210,81 @@ impl<'a> Emitter<'a, '_, '_> {
         } else {
             false
         };
-        let kind_slot = self.scratch_slot();
-        let exc_slot = self.scratch_slot();
-
-        self.finalizers.push(FinallyCtx {
-            kind_slot,
-            flow_depth: self.flows.len(),
-            to_finally_jumps: Vec::new(),
-            exits: Vec::new(),
-        });
-
-        let guarded_start = self.code.len() as u32;
-        let guarded_res = if let Some(catch_clause) = try_stmt.handler.as_deref() {
-            self.emit_try_catch(&try_stmt.block.body, catch_clause)
-        } else {
-            self.block(&try_stmt.block.body)
-        };
-        let fin_ctx = self
-            .finalizers
-            .pop()
-            .expect("invariant: matching FinallyCtx pop");
-        if let Err(err) = guarded_res {
-            if allocated_fn_ret {
-                self.fn_ret_slot = None;
-            }
-            self.slots = saved_slots;
-            return Err(err);
-        }
-        let guarded_end = self.code.len() as u32;
-
-        self.current_span = fin_block.span;
-        self.emit_number(0.0);
-        self.emit(Op::Store(kind_slot));
-        let normal_to_fin = self.jump(Op::Jump);
-
-        let has_rethrow_handler = guarded_start < guarded_end;
-        if has_rethrow_handler {
-            let rethrow_stub_pc = self.code.len() as u32;
-            self.handlers.push(bytecode::Handler {
-                start: guarded_start,
-                end: guarded_end,
-                target: rethrow_stub_pc,
-                stack_depth: try_depth,
+        let res = (|| -> Allowed<()> {
+            let kind_slot = self.scratch_slot();
+            let exc_slot = self.scratch_slot();
+            self.finalizers.push(FinallyCtx {
+                kind_slot,
+                flow_depth: self.flows.len(),
+                to_finally_jumps: Vec::new(),
+                exits: Vec::new(),
             });
-            self.depth = try_depth + 1;
-            self.most_depth = self.most_depth.max(self.depth);
-            self.emit(Op::Store(exc_slot));
-            self.emit_number(1.0);
+
+            let guarded_start = self.code.len() as u32;
+            let guarded_res = match try_stmt.handler.as_deref() {
+                Some(catch_clause) => self.emit_try_catch(&try_stmt.block.body, catch_clause),
+                None => self.block(&try_stmt.block.body),
+            };
+            let fin_ctx = self
+                .finalizers
+                .pop()
+                .expect("invariant: matching FinallyCtx pop");
+            guarded_res?;
+            let guarded_end = self.code.len() as u32;
+
+            self.current_span = fin_block.span;
+            self.emit_number(0.0);
             self.emit(Op::Store(kind_slot));
-        }
+            let normal_to_fin = self.jump(Op::Jump);
 
-        self.land(normal_to_fin);
-        for jump in fin_ctx.to_finally_jumps {
-            self.land(jump);
-        }
-
-        let fin_res = self.block(&fin_block.body);
-        if let Err(err) = fin_res {
-            if allocated_fn_ret {
-                self.fn_ret_slot = None;
+            let has_rethrow_handler = guarded_start < guarded_end;
+            if has_rethrow_handler {
+                let rethrow_stub_pc = self.code.len() as u32;
+                self.handlers.push(bytecode::Handler {
+                    start: guarded_start,
+                    end: guarded_end,
+                    target: rethrow_stub_pc,
+                    stack_depth: try_depth,
+                });
+                self.depth = try_depth + 1;
+                self.most_depth = self.most_depth.max(self.depth);
+                self.emit(Op::Store(exc_slot));
+                self.emit_number(1.0);
+                self.emit(Op::Store(kind_slot));
             }
-            self.slots = saved_slots;
-            return Err(err);
-        }
 
-        self.current_span = try_stmt.span;
-        if has_rethrow_handler {
-            self.emit(Op::Load(kind_slot));
-            self.emit_number(1.0);
-            self.emit(Op::Eq);
-            let not_exc = self.jump(Op::JumpIfNot);
-            self.emit(Op::Load(exc_slot));
-            self.emit(Op::Throw);
-            self.land(not_exc);
-        }
-        for (idx, exit) in fin_ctx.exits.into_iter().enumerate() {
-            let tag = (idx + 2) as f64;
-            self.emit(Op::Load(kind_slot));
-            self.emit_number(tag);
-            self.emit(Op::Eq);
-            let not_this = self.jump(Op::JumpIfNot);
-            self.emit_finally_exit(exit);
-            self.land(not_this);
-        }
+            self.land(normal_to_fin);
+            for jump in fin_ctx.to_finally_jumps {
+                self.land(jump);
+            }
+            self.block(&fin_block.body)?;
+
+            self.current_span = try_stmt.span;
+            if has_rethrow_handler {
+                self.emit(Op::Load(kind_slot));
+                self.emit_number(1.0);
+                self.emit(Op::Eq);
+                let not_exc = self.jump(Op::JumpIfNot);
+                self.emit(Op::Load(exc_slot));
+                self.emit(Op::Throw);
+                self.land(not_exc);
+            }
+            for (idx, exit) in fin_ctx.exits.into_iter().enumerate() {
+                self.emit(Op::Load(kind_slot));
+                self.emit_number((idx + 2) as f64);
+                self.emit(Op::Eq);
+                let not_this = self.jump(Op::JumpIfNot);
+                self.emit_finally_exit(exit);
+                self.land(not_this);
+            }
+            Ok(())
+        })();
 
         if allocated_fn_ret {
             self.fn_ret_slot = None;
         }
         self.slots = saved_slots;
+        res?;
         debug_assert_eq!(self.depth, try_depth);
         Ok(())
     }
@@ -319,13 +307,7 @@ impl<'a> Emitter<'a, '_, '_> {
                     return refuse(param.span, "a catch parameter must be a plain identifier");
                 };
                 let name = id.name.as_str();
-                if self.caps_name == Some(name) {
-                    return refuse(
-                        id.span,
-                        format!("the caps parameter {name} may not be shadowed"),
-                    );
-                }
-                allow::local(name, id.span, &self.context.functions)?;
+                self.check_local_name(name, id.span)?;
                 Some(name)
             }
         };

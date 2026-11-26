@@ -115,7 +115,7 @@ pub(super) fn step_global_or_ns_builtin(
         | Builtin::NumIsNaN
         | Builtin::NumIsInteger
         | Builtin::NumIsSafeInteger => {
-            for (mut st0, v0) in branch_choices(&state, &arg0) {
+            for (st0, v0) in branch_choices(&state, &arg0) {
                 let b_expr = if let SymVal::Num(n) = v0 {
                     match (builtin, ctx.lookup_frac(&n)) {
                         (Builtin::NumIsFinite, _) => format!("(num-is-finite {n})"),
@@ -132,8 +132,7 @@ pub(super) fn step_global_or_ns_builtin(
                 } else {
                     "false".to_string()
                 };
-                st0.frames[f_idx].stack.push(SymVal::Bool(b_expr));
-                q.worklist.push(st0);
+                q.push_val(st0, f_idx, SymVal::Bool(b_expr));
             }
         }
         Builtin::MathFloor
@@ -141,7 +140,7 @@ pub(super) fn step_global_or_ns_builtin(
         | Builtin::MathRound
         | Builtin::MathTrunc
         | Builtin::MathAbs => {
-            for (mut st0, v0) in branch_choices(&state, &arg0) {
+            for (st0, v0) in branch_choices(&state, &arg0) {
                 let SymVal::Num(n) = v0 else {
                     q.unsupported(ctx.program, st0);
                     continue;
@@ -155,52 +154,38 @@ pub(super) fn step_global_or_ns_builtin(
                         Builtin::MathAbs => f.abs(),
                         _ => unreachable!(),
                     };
-                    st0.frames[f_idx]
-                        .stack
-                        .push(SymVal::Num(smt_real_literal(c)));
-                    q.worklist.push(st0);
+                    q.push_val(st0, f_idx, SymVal::Num(smt_real_literal(c)));
                     continue;
                 }
-                let expr = match builtin {
-                    Builtin::MathAbs => {
-                        let res = ctx.fresh("mabs");
-                        ctx.decl_const(&res, "SymNum", false);
-                        ctx.assert_global(&format!("(= {res} (num-abs {n}))"));
-                        res
-                    }
-                    Builtin::MathFloor
-                    | Builtin::MathCeil
-                    | Builtin::MathRound
-                    | Builtin::MathTrunc => {
-                        let iv = ctx.fresh("mint");
-                        let res = ctx.fresh("mres");
-                        ctx.decl_const(&iv, "Int", false);
-                        ctx.decl_const(&res, "SymNum", false);
-                        let rel = match builtin {
-                            Builtin::MathFloor => format!(
-                                "(and (<= (to_real {iv}) (nval {n})) (< (nval {n}) (+ (to_real {iv}) 1.0)))"
-                            ),
-                            Builtin::MathCeil => format!(
-                                "(and (<= (nval {n}) (to_real {iv})) (< (- (to_real {iv}) 1.0) (nval {n})))"
-                            ),
-                            Builtin::MathRound => format!(
-                                "(and (<= (to_real {iv}) (+ (nval {n}) 0.5)) (< (+ (nval {n}) 0.5) (+ (to_real {iv}) 1.0)))"
-                            ),
-                            Builtin::MathTrunc => format!(
-                                "(ite (>= (nval {n}) 0.0) (and (<= (to_real {iv}) (nval {n})) (< (nval {n}) (+ (to_real {iv}) 1.0))) (and (< (- (to_real {iv}) 1.0) (nval {n})) (<= (nval {n}) (to_real {iv}))))"
-                            ),
-                            _ => unreachable!(),
-                        };
-                        ctx.assert_global(&format!("(=> (= (nkind {n}) 0) {rel})"));
-                        ctx.assert_global(&format!(
-                            "(= {res} (ite (= (nkind {n}) 0) (mk-num 0 (to_real {iv})) {n}))"
-                        ));
-                        res
-                    }
-                    _ => unreachable!(),
+                let expr = if builtin == Builtin::MathAbs {
+                    let res = ctx.fresh_decl("mabs", "SymNum");
+                    ctx.assert_global(&format!("(= {res} (num-abs {n}))"));
+                    res
+                } else {
+                    let iv = ctx.fresh_decl("mint", "Int");
+                    let res = ctx.fresh_decl("mres", "SymNum");
+                    let rel = match builtin {
+                        Builtin::MathFloor => format!(
+                            "(and (<= (to_real {iv}) (nval {n})) (< (nval {n}) (+ (to_real {iv}) 1.0)))"
+                        ),
+                        Builtin::MathCeil => format!(
+                            "(and (<= (nval {n}) (to_real {iv})) (< (- (to_real {iv}) 1.0) (nval {n})))"
+                        ),
+                        Builtin::MathRound => format!(
+                            "(and (<= (to_real {iv}) (+ (nval {n}) 0.5)) (< (+ (nval {n}) 0.5) (+ (to_real {iv}) 1.0)))"
+                        ),
+                        Builtin::MathTrunc => format!(
+                            "(ite (>= (nval {n}) 0.0) (and (<= (to_real {iv}) (nval {n})) (< (nval {n}) (+ (to_real {iv}) 1.0))) (and (< (- (to_real {iv}) 1.0) (nval {n})) (<= (nval {n}) (to_real {iv}))))"
+                        ),
+                        _ => unreachable!(),
+                    };
+                    ctx.assert_global(&format!("(=> (= (nkind {n}) 0) {rel})"));
+                    ctx.assert_global(&format!(
+                        "(= {res} (ite (= (nkind {n}) 0) (mk-num 0 (to_real {iv})) {n}))"
+                    ));
+                    res
                 };
-                st0.frames[f_idx].stack.push(SymVal::Num(expr));
-                q.worklist.push(st0);
+                q.push_val(st0, f_idx, SymVal::Num(expr));
             }
         }
         Builtin::MathMin | Builtin::MathMax => {
@@ -210,7 +195,7 @@ pub(super) fn step_global_or_ns_builtin(
                     q.unsupported(ctx.program, st0);
                     continue;
                 };
-                for (mut st1, v1) in branch_choices(&st0, &arg1) {
+                for (st1, v1) in branch_choices(&st0, &arg1) {
                     let SymVal::Num(b) = v1 else {
                         q.unsupported(ctx.program, st1);
                         continue;
@@ -221,22 +206,17 @@ pub(super) fn step_global_or_ns_builtin(
                         } else {
                             af.max(bf)
                         };
-                        st1.frames[f_idx]
-                            .stack
-                            .push(SymVal::Num(smt_real_literal(c)));
-                        q.worklist.push(st1);
+                        q.push_val(st1, f_idx, SymVal::Num(smt_real_literal(c)));
                         continue;
                     }
-                    let raw = if builtin == Builtin::MathMin {
-                        format!("(num-min {a} {b})")
+                    let op = if builtin == Builtin::MathMin {
+                        "num-min"
                     } else {
-                        format!("(num-max {a} {b})")
+                        "num-max"
                     };
-                    let res = ctx.fresh("mminmax");
-                    ctx.decl_const(&res, "SymNum", false);
-                    ctx.assert_global(&format!("(= {res} {raw})"));
-                    st1.frames[f_idx].stack.push(SymVal::Num(res));
-                    q.worklist.push(st1);
+                    let res = ctx.fresh_decl("mminmax", "SymNum");
+                    ctx.assert_global(&format!("(= {res} ({op} {a} {b}))"));
+                    q.push_val(st1, f_idx, SymVal::Num(res));
                 }
             }
         }
@@ -251,12 +231,10 @@ pub(super) fn step_global_or_ns_builtin(
                 } else {
                     vec![st0]
                 };
-                for mut st1 in cont_states {
+                for st1 in cont_states {
                     let res = if builtin == Builtin::ParseInt {
-                        let kv = ctx.fresh("pint_nk");
-                        let rv = ctx.fresh("pint_nv");
-                        ctx.decl_const(&kv, "Int", false);
-                        ctx.decl_const(&rv, "Real", false);
+                        let kv = ctx.fresh_decl("pint_nk", "Int");
+                        let rv = ctx.fresh_decl("pint_nv", "Real");
                         ctx.assert_global(&format!(
                             "(or (= {kv} 0) (= {kv} 1) (= {kv} (- 1)) (= {kv} 2))"
                         ));
@@ -266,8 +244,7 @@ pub(super) fn step_global_or_ns_builtin(
                     } else {
                         ctx.fresh_num("pflt", true, false).0
                     };
-                    st1.frames[f_idx].stack.push(res);
-                    q.worklist.push(st1);
+                    q.push_val(st1, f_idx, res);
                 }
             }
         }
@@ -278,27 +255,22 @@ pub(super) fn step_global_or_ns_builtin(
                     SymVal::Obj(oid) => {
                         let fields = &st0.heap.objs[oid];
                         let sorted_keys = sort_obj_keys(ctx.names, fields.keys().copied());
-                        if fields.values().all(|f| f.present == "true") {
-                            let items: Vec<SymVal> = sorted_keys
+                        let aid = if fields.values().all(|f| f.present == "true") {
+                            let items = sorted_keys
                                 .into_iter()
                                 .map(|k| SymVal::Str(smt_string_literal(ctx.names.units(k))))
                                 .collect();
-                            let aid = st0.heap.alloc_arr(SymArr::Exact(items));
-                            st0.frames[f_idx].stack.push(SymVal::Arr(aid));
+                            st0.heap.alloc_arr(SymArr::Exact(items))
                         } else {
-                            let max_n = fields.len();
-                            let lv = ctx.fresh("okeys_len");
-                            ctx.decl_const(&lv, "Int", false);
-                            ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} {max_n}))"));
-                            let aid = st0.heap.alloc_arr(SymArr::Symbolic {
-                                len_var: lv,
-                                origin: ElemOrigin::FreshString,
-                                writes: Vec::new(),
-                                pushed: Vec::new(),
-                            });
-                            st0.frames[f_idx].stack.push(SymVal::Arr(aid));
-                        }
-                        q.worklist.push(st0);
+                            let max_n = fields.len().to_string();
+                            ctx.alloc_bounded_arr(
+                                &mut st0.heap,
+                                "okeys_len",
+                                Some(&max_n),
+                                ElemOrigin::FreshString,
+                            )
+                        };
+                        q.push_val(st0, f_idx, SymVal::Arr(aid));
                     }
                     _ => q.unsupported(ctx.program, st0),
                 }
@@ -392,21 +364,17 @@ pub(super) fn step_map_builtin(
                 let val = args.get(1).cloned().unwrap_or(SymVal::Undefined);
                 stk.heap.maps[mid].deleted.retain(|d| d != &ks);
                 stk.heap.maps[mid].entries.push((ks, val));
-                stk.frames[f_idx].stack.push(SymVal::Map(mid));
-                q.worklist.push(stk);
+                q.push_val(stk, f_idx, SymVal::Map(mid));
             }
             Builtin::MapDelete => {
                 stk.heap.maps[mid].deleted.push(ks);
                 let res = ctx.fresh_bool("mdel", false).0;
-                stk.frames[f_idx].stack.push(res);
-                q.worklist.push(stk);
+                q.push_val(stk, f_idx, res);
             }
             Builtin::MapHas => {
                 let map_snapshot = stk.heap.maps[mid].clone();
                 let mut acc = if map_snapshot.val_schema.is_some() {
-                    let hb = ctx.fresh("mhas");
-                    ctx.decl_const(&hb, "Bool", false);
-                    hb
+                    ctx.fresh_decl("mhas", "Bool")
                 } else {
                     "false".to_string()
                 };
@@ -416,18 +384,15 @@ pub(super) fn step_map_builtin(
                 for (ek, _) in &map_snapshot.entries {
                     acc = format!("(ite (= {ks} {ek}) true {acc})");
                 }
-                stk.frames[f_idx].stack.push(SymVal::Bool(acc));
-                q.worklist.push(stk);
+                q.push_val(stk, f_idx, SymVal::Bool(acc));
             }
             Builtin::MapGet => {
                 let map_snapshot = stk.heap.maps[mid].clone();
                 let mut acc = if let Some(vty) = map_snapshot.val_schema {
                     let schema = ctx.meta.state_schema.clone();
                     let (fv, _) = ctx.instantiate_state_node(&schema, vty, &mut stk.heap, false, 2);
-                    let hb = ctx.fresh("mget_has");
-                    ctx.decl_const(&hb, "Bool", false);
                     SymVal::Choice {
-                        cond: hb,
+                        cond: ctx.fresh_decl("mget_has", "Bool"),
                         then_val: Box::new(fv),
                         else_val: Box::new(SymVal::Undefined),
                     }
@@ -448,8 +413,7 @@ pub(super) fn step_map_builtin(
                         else_val: Box::new(acc),
                     };
                 }
-                stk.frames[f_idx].stack.push(acc);
-                q.worklist.push(stk);
+                q.push_val(stk, f_idx, acc);
             }
             _ => unreachable!(),
         }
@@ -463,45 +427,31 @@ pub(super) fn step_length(
     q: &mut StepQueues<'_, '_>,
 ) {
     let target = state.frames[f_idx].stack.pop().unwrap();
-    for (mut st, leaf) in branch_choices(&state, &target) {
-        match leaf {
-            SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
-            SymVal::Obj(oid) => {
-                let v = st.heap.objs[oid]
-                    .get(&LENGTH)
-                    .map_or(SymVal::Undefined, SymField::get_val);
-                st.frames[f_idx].stack.push(v);
-                q.worklist.push(st);
+    for (st, leaf) in branch_choices(&state, &target) {
+        let out = match leaf {
+            SymVal::Null | SymVal::Undefined => {
+                q.catchable_error(ctx, st);
+                continue;
             }
-            SymVal::Arr(aid) => {
-                let n_expr = match &st.heap.arrays[aid] {
-                    SymArr::Exact(items) => smt_real_literal(items.len() as f64),
-                    SymArr::Symbolic {
-                        len_var, pushed, ..
-                    } => {
-                        if pushed.is_empty() {
-                            format!("(num-finite (to_real {len_var}))")
-                        } else {
-                            format!("(num-finite (+ (to_real {len_var}) {}.0))", pushed.len())
-                        }
-                    }
-                };
-                st.frames[f_idx].stack.push(SymVal::Num(n_expr));
-                q.worklist.push(st);
-            }
-            SymVal::Str(s) => {
-                let n_expr = match resolve_concrete_smt_str(&s, &st.conds) {
-                    Some(u) => smt_real_literal(u.len() as f64),
-                    None => format!("(num-finite (to_real (str.len {s})))"),
-                };
-                st.frames[f_idx].stack.push(SymVal::Num(n_expr));
-                q.worklist.push(st);
-            }
-            _ => {
-                st.frames[f_idx].stack.push(SymVal::Undefined);
-                q.worklist.push(st);
-            }
-        }
+            SymVal::Obj(oid) => st.heap.objs[oid]
+                .get(&LENGTH)
+                .map_or(SymVal::Undefined, SymField::get_val),
+            SymVal::Arr(aid) => SymVal::Num(match &st.heap.arrays[aid] {
+                SymArr::Exact(items) => smt_real_literal(items.len() as f64),
+                SymArr::Symbolic {
+                    len_var, pushed, ..
+                } if pushed.is_empty() => format!("(num-finite (to_real {len_var}))"),
+                SymArr::Symbolic {
+                    len_var, pushed, ..
+                } => format!("(num-finite (+ (to_real {len_var}) {}.0))", pushed.len()),
+            }),
+            SymVal::Str(s) => SymVal::Num(match resolve_concrete_smt_str(&s, &st.conds) {
+                Some(u) => smt_real_literal(u.len() as f64),
+                None => format!("(num-finite (to_real (str.len {s})))"),
+            }),
+            _ => SymVal::Undefined,
+        };
+        q.push_val(st, f_idx, out);
     }
 }
 
@@ -512,26 +462,19 @@ pub(super) fn step_size(
     q: &mut StepQueues<'_, '_>,
 ) {
     let target = state.frames[f_idx].stack.pop().unwrap();
-    for (mut st, leaf) in branch_choices(&state, &target) {
-        match leaf {
-            SymVal::Null | SymVal::Undefined => q.catchable_error(ctx, st),
-            SymVal::Obj(oid) => {
-                let v = st.heap.objs[oid]
-                    .get(&SIZE)
-                    .map_or(SymVal::Undefined, SymField::get_val);
-                st.frames[f_idx].stack.push(v);
-                q.worklist.push(st);
+    for (st, leaf) in branch_choices(&state, &target) {
+        let out = match leaf {
+            SymVal::Null | SymVal::Undefined => {
+                q.catchable_error(ctx, st);
+                continue;
             }
-            SymVal::Map(mid) => {
-                let sz = sym_map_size(ctx, &st.heap.maps[mid]);
-                st.frames[f_idx].stack.push(SymVal::Num(sz));
-                q.worklist.push(st);
-            }
-            _ => {
-                st.frames[f_idx].stack.push(SymVal::Undefined);
-                q.worklist.push(st);
-            }
-        }
+            SymVal::Obj(oid) => st.heap.objs[oid]
+                .get(&SIZE)
+                .map_or(SymVal::Undefined, SymField::get_val),
+            SymVal::Map(mid) => SymVal::Num(sym_map_size(ctx, &st.heap.maps[mid])),
+            _ => SymVal::Undefined,
+        };
+        q.push_val(st, f_idx, out);
     }
 }
 
@@ -539,8 +482,7 @@ fn sym_map_size(ctx: &mut SymCtx<'_>, m: &SymMap) -> String {
     if m.entries.is_empty() && m.val_schema.is_none() {
         return "(num-finite 0.0)".to_string();
     }
-    let sz = ctx.fresh("map_sz");
-    ctx.decl_const(&sz, "Int", false);
+    let sz = ctx.fresh_decl("map_sz", "Int");
     ctx.assert_global(&format!("(>= {sz} 0)"));
     format!("(num-finite (to_real {sz}))")
 }
@@ -619,16 +561,13 @@ fn emit_obj_values_or_entries(
         }
     } else {
         let mut st_b = st0;
-        let max_n = sorted_keys.len();
-        let lv = ctx.fresh("oent_len");
-        ctx.decl_const(&lv, "Int", false);
-        ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} {max_n}))"));
-        let aid = st_b.heap.alloc_arr(SymArr::Symbolic {
-            len_var: lv,
-            origin: ElemOrigin::FreshString,
-            writes: Vec::new(),
-            pushed: Vec::new(),
-        });
+        let max_n = sorted_keys.len().to_string();
+        let aid = ctx.alloc_bounded_arr(
+            &mut st_b.heap,
+            "oent_len",
+            Some(&max_n),
+            ElemOrigin::FreshString,
+        );
         st_b.frames[f_idx].stack.push(SymVal::Arr(aid));
         worklist.push(st_b);
     }
@@ -645,6 +584,43 @@ pub(super) fn parse_const_slice_bound(s: &str) -> Option<i64> {
     }
 }
 
+pub(super) fn clamp_slice_bounds(len: usize, sr: i64, eo: Option<i64>) -> (usize, usize) {
+    let n = len as i64;
+    let clamp = |v: i64| (if v < 0 { (n + v).max(0) } else { v.min(n) }) as usize;
+    (clamp(sr), clamp(eo.unwrap_or(n)))
+}
+
+pub(super) fn for_each_slice_bounds(
+    program: &Program,
+    st: &PathState,
+    start_raw: &SymVal,
+    end_raw: &SymVal,
+    q: &mut StepQueues<'_, '_>,
+    mut body: impl FnMut(PathState, Option<i64>, Option<Option<i64>>, &mut StepQueues<'_, '_>),
+) {
+    for (st0, v0) in branch_choices(st, start_raw) {
+        let start_i64 = match &v0 {
+            SymVal::Undefined => Some(0),
+            SymVal::Num(n) => parse_const_slice_bound(n),
+            _ => {
+                q.unsupported(program, st0);
+                continue;
+            }
+        };
+        for (st1, v1) in branch_choices(&st0, end_raw) {
+            let end_opt = match &v1 {
+                SymVal::Undefined => Some(None),
+                SymVal::Num(n) => parse_const_slice_bound(n).map(Some),
+                _ => {
+                    q.unsupported(program, st1);
+                    continue;
+                }
+            };
+            body(st1, start_i64, end_opt, q);
+        }
+    }
+}
+
 pub(super) fn step_arr_slice(
     ctx: &mut SymCtx<'_>,
     st: PathState,
@@ -655,57 +631,34 @@ pub(super) fn step_arr_slice(
 ) {
     let a0 = args.first().cloned().unwrap_or(SymVal::Undefined);
     let a1 = args.get(1).cloned().unwrap_or(SymVal::Undefined);
-    for (st0, v0) in branch_choices(&st, &a0) {
-        let start_i64 = match &v0 {
-            SymVal::Undefined => Some(0),
-            SymVal::Num(n) => parse_const_slice_bound(n),
-            _ => {
-                q.unsupported(ctx.program, st0);
-                continue;
-            }
-        };
-        for (mut st1, v1) in branch_choices(&st0, &a1) {
-            let end_opt: Option<Option<i64>> = match &v1 {
-                SymVal::Undefined => Some(None),
-                SymVal::Num(n) => parse_const_slice_bound(n).map(Some),
-                _ => {
-                    q.unsupported(ctx.program, st1);
-                    continue;
-                }
-            };
+    for_each_slice_bounds(
+        ctx.program,
+        &st,
+        &a0,
+        &a1,
+        q,
+        |mut st1, start_i64, end_opt, q| {
             let src_arr = st1.heap.arrays[src_aid].clone();
             match src_arr {
                 SymArr::Exact(items) => {
-                    if let (Some(sr), Some(eo)) = (start_i64, end_opt) {
-                        let n = items.len() as i64;
-                        let s = if sr < 0 { (n + sr).max(0) } else { sr.min(n) } as usize;
-                        let e_raw = eo.unwrap_or(n);
-                        let e = if e_raw < 0 {
-                            (n + e_raw).max(0)
-                        } else {
-                            e_raw.min(n)
-                        } as usize;
+                    let dst = if let (Some(sr), Some(eo)) = (start_i64, end_opt) {
+                        let (s, e) = clamp_slice_bounds(items.len(), sr, eo);
                         let sliced = if s < e {
                             items[s..e].to_vec()
                         } else {
                             Vec::new()
                         };
-                        let dst = st1.heap.alloc_arr(SymArr::Exact(sliced));
-                        st1.frames[f_idx].stack.push(SymVal::Arr(dst));
+                        st1.heap.alloc_arr(SymArr::Exact(sliced))
                     } else {
-                        let max_n = items.len();
-                        let lv = ctx.fresh("slice_len");
-                        ctx.decl_const(&lv, "Int", false);
-                        ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} {max_n}))"));
-                        let dst = st1.heap.alloc_arr(SymArr::Symbolic {
-                            len_var: lv,
-                            origin: ElemOrigin::FreshNumber,
-                            writes: Vec::new(),
-                            pushed: Vec::new(),
-                        });
-                        st1.frames[f_idx].stack.push(SymVal::Arr(dst));
-                    }
-                    q.worklist.push(st1);
+                        let max_n = items.len().to_string();
+                        ctx.alloc_bounded_arr(
+                            &mut st1.heap,
+                            "slice_len",
+                            Some(&max_n),
+                            ElemOrigin::FreshNumber,
+                        )
+                    };
+                    q.push_val(st1, f_idx, SymVal::Arr(dst));
                 }
                 ref sym @ SymArr::Symbolic {
                     ref origin,
@@ -714,8 +667,7 @@ pub(super) fn step_arr_slice(
                     ..
                 } => {
                     let src_len = sym.sym_len_smt();
-                    let lv = ctx.fresh("slice_len");
-                    ctx.decl_const(&lv, "Int", false);
+                    let lv = ctx.fresh_decl("slice_len", "Int");
                     let mut alias_k: Option<usize> = None;
                     if start_i64 == Some(0)
                         && let Some(Some(k)) = end_opt
@@ -743,21 +695,15 @@ pub(super) fn step_arr_slice(
                     } else {
                         ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} {src_len}))"));
                     }
-                    let dst = st1.heap.alloc_arr(SymArr::Symbolic {
-                        len_var: lv,
-                        origin: origin.clone(),
-                        writes: Vec::new(),
-                        pushed: Vec::new(),
-                    });
+                    let dst = st1.heap.alloc_arr(SymArr::symbolic(lv, origin.clone()));
                     if let Some(cnt) = alias_k {
                         ctx.alias_slice_elems(src_aid, dst, origin, cnt);
                     }
-                    st1.frames[f_idx].stack.push(SymVal::Arr(dst));
-                    q.worklist.push(st1);
+                    q.push_val(st1, f_idx, SymVal::Arr(dst));
                 }
             }
-        }
-    }
+        },
+    );
 }
 
 fn decode_smt_str_lit(lit: &str) -> Option<Vec<u16>> {

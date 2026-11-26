@@ -91,24 +91,15 @@ pub(super) fn step_at_builtin(
                         Some(k) => {
                             let n = items.len() as i64;
                             let r = if k < 0 { n + k } else { k };
-                            if r >= 0 && (r as usize) < items.len() {
-                                items[r as usize].clone()
-                            } else {
-                                SymVal::Undefined
-                            }
+                            items
+                                .get(usize::try_from(r).unwrap_or(usize::MAX))
+                                .cloned()
+                                .unwrap_or(SymVal::Undefined)
                         }
                         None => {
-                            let mut acc = SymVal::Undefined;
-                            for item in items.into_iter().rev() {
-                                let c = ctx.fresh("aat_c");
-                                ctx.decl_const(&c, "Bool", false);
-                                acc = SymVal::Choice {
-                                    cond: c,
-                                    then_val: Box::new(item),
-                                    else_val: Box::new(acc),
-                                };
-                            }
-                            acc
+                            let mut variants = vec![SymVal::Undefined];
+                            variants.extend(items);
+                            ctx.fold_val_choices("aat_c", variants)
                         }
                     },
                     ref sym @ SymArr::Symbolic { ref origin, .. } => {
@@ -123,10 +114,8 @@ pub(super) fn step_at_builtin(
                                 )
                             }
                             None => {
-                                let ib = ctx.fresh("aat_ib");
-                                let iv = ctx.fresh("aat_i");
-                                ctx.decl_const(&ib, "Bool", false);
-                                ctx.decl_const(&iv, "Int", false);
+                                let ib = ctx.fresh_decl("aat_ib", "Bool");
+                                let iv = ctx.fresh_decl("aat_i", "Int");
                                 ctx.assert_global(&format!(
                                     "(and (>= {iv} 0) (=> {ib} (> {total_len} 0)))"
                                 ));
@@ -144,8 +133,7 @@ pub(super) fn step_at_builtin(
             }
             _ => SymVal::Undefined,
         };
-        st0.frames[f_idx].stack.push(out);
-        q.worklist.push(st0);
+        q.push_val(st0, f_idx, out);
     }
 }
 
@@ -220,40 +208,22 @@ pub(super) fn step_arr_flat(
             q.unsupported(ctx.program, st0);
             continue;
         };
-        let next_arr = match st0.heap.arrays[aid].clone() {
+        let out_id = match st0.heap.arrays[aid].clone() {
             SymArr::Exact(items) => {
                 if let Some(d) = depth_known
                     && let Some(flat) = try_flatten_exact(&st0.heap, &items, d)
                 {
-                    SymArr::Exact(flat)
+                    st0.heap.alloc_arr(SymArr::Exact(flat))
                 } else {
-                    let lv = ctx.fresh("flat_len");
-                    ctx.decl_const(&lv, "Int", false);
-                    ctx.assert_global(&format!("(>= {lv} 0)"));
-                    SymArr::Symbolic {
-                        len_var: lv,
-                        origin: ElemOrigin::FreshNumber,
-                        writes: Vec::new(),
-                        pushed: Vec::new(),
-                    }
+                    ctx.alloc_bounded_arr(&mut st0.heap, "flat_len", None, ElemOrigin::FreshNumber)
                 }
             }
             SymArr::Symbolic { origin, .. } => {
                 let unwrapped = unwrap_array_origin(ctx, &origin, depth_known.unwrap_or(1));
-                let lv = ctx.fresh("flat_len");
-                ctx.decl_const(&lv, "Int", false);
-                ctx.assert_global(&format!("(>= {lv} 0)"));
-                SymArr::Symbolic {
-                    len_var: lv,
-                    origin: unwrapped,
-                    writes: Vec::new(),
-                    pushed: Vec::new(),
-                }
+                ctx.alloc_bounded_arr(&mut st0.heap, "flat_len", None, unwrapped)
             }
         };
-        let out_id = st0.heap.alloc_arr(next_arr);
-        st0.frames[f_idx].stack.push(SymVal::Arr(out_id));
-        q.worklist.push(st0);
+        q.push_val(st0, f_idx, SymVal::Arr(out_id));
     }
 }
 

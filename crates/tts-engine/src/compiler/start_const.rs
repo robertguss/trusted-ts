@@ -148,6 +148,21 @@ pub(super) fn find_in_stmts<'a>(
     stmts.iter().find_map(|st| find_in_stmt(st, pred))
 }
 
+fn const_err<T>(span: Span) -> Allowed<T> {
+    refuse(span, "the starting state must be constant data")
+}
+
+fn find_in_call<'a>(
+    c: &'a oxc_ast::ast::CallExpression<'a>,
+    pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
+) -> Option<Span> {
+    find_in_expr(&c.callee, pred).or_else(|| {
+        c.arguments
+            .iter()
+            .find_map(|a| a.as_expression().and_then(|e| find_in_expr(e, pred)))
+    })
+}
+
 fn find_in_expr<'a>(
     expr: &'a Expression<'a>,
     pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
@@ -156,11 +171,7 @@ fn find_in_expr<'a>(
         return Some(sp);
     }
     match expr {
-        Expression::CallExpression(c) => find_in_expr(&c.callee, pred).or_else(|| {
-            c.arguments
-                .iter()
-                .find_map(|a| a.as_expression().and_then(|e| find_in_expr(e, pred)))
-        }),
+        Expression::CallExpression(c) => find_in_call(c, pred),
         Expression::StaticMemberExpression(m) => find_in_expr(&m.object, pred),
         Expression::ComputedMemberExpression(m) => {
             find_in_expr(&m.object, pred).or_else(|| find_in_expr(&m.expression, pred))
@@ -189,23 +200,18 @@ fn find_in_expr<'a>(
             }
         }),
         Expression::TemplateLiteral(t) => t.expressions.iter().find_map(|e| find_in_expr(e, pred)),
-        Expression::ArrowFunctionExpression(arrow) => {
-            if let Some(e) = arrow.body.as_expression() {
-                find_in_expr(e, pred)
-            } else if let Some(fb) = arrow.body.as_function_body() {
-                find_in_stmts(&fb.statements, pred)
-            } else {
-                None
-            }
-        }
+        Expression::ArrowFunctionExpression(arrow) => arrow
+            .body
+            .as_expression()
+            .and_then(|e| find_in_expr(e, pred))
+            .or_else(|| {
+                arrow
+                    .body
+                    .as_function_body()
+                    .and_then(|fb| find_in_stmts(&fb.statements, pred))
+            }),
         Expression::ChainExpression(ch) => match &ch.expression {
-            oxc_ast::ast::ChainElement::CallExpression(c) => {
-                find_in_expr(&c.callee, pred).or_else(|| {
-                    c.arguments
-                        .iter()
-                        .find_map(|a| a.as_expression().and_then(|e| find_in_expr(e, pred)))
-                })
-            }
+            oxc_ast::ast::ChainElement::CallExpression(c) => find_in_call(c, pred),
             oxc_ast::ast::ChainElement::StaticMemberExpression(m) => find_in_expr(&m.object, pred),
             oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
                 find_in_expr(&m.object, pred).or_else(|| find_in_expr(&m.expression, pred))
@@ -273,7 +279,7 @@ fn constant_at(
         Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
             match &unary.argument {
                 Expression::NumericLiteral(literal) => Value::number(-allow::number(literal)?),
-                other => return refuse(other.span(), "the starting state must be constant data"),
+                other => return const_err(other.span()),
             }
         }
         Expression::ObjectExpression(object) => {
@@ -292,21 +298,19 @@ fn constant_at(
             image.object(entries.into_iter())
         }
         Expression::ArrayExpression(array) => {
-            let mut items = Vec::new();
+            let mut items = Vec::with_capacity(array.elements.len());
             for element in &array.elements {
-                match element.as_expression() {
-                    Some(item) => items.push(constant_at(
-                        item,
-                        image,
-                        names,
-                        aliases,
-                        map_shadowed,
-                        depth + 1,
-                    )?),
-                    None => {
-                        return refuse(element.span(), "the starting state must be constant data");
-                    }
-                }
+                let Some(item) = element.as_expression() else {
+                    return const_err(element.span());
+                };
+                items.push(constant_at(
+                    item,
+                    image,
+                    names,
+                    aliases,
+                    map_shadowed,
+                    depth + 1,
+                )?);
             }
             image.array(&items)
         }
@@ -325,31 +329,22 @@ fn constant_at(
                 [] => image.map(&[]),
                 [arg] => {
                     let Some(Expression::ArrayExpression(arr)) = arg.as_expression() else {
-                        return refuse(arg.span(), "the starting state must be constant data");
+                        return const_err(arg.span());
                     };
                     let mut keys_seen: Vec<Vec<u16>> = Vec::new();
                     let mut entries: Vec<(Value, Value)> = Vec::new();
                     for element in &arr.elements {
                         let Some(Expression::ArrayExpression(pair_arr)) = element.as_expression()
                         else {
-                            return refuse(
-                                element.span(),
-                                "the starting state must be constant data",
-                            );
+                            return const_err(element.span());
                         };
                         let [k_el, v_el] = pair_arr.elements.as_slice() else {
-                            return refuse(
-                                pair_arr.span,
-                                "the starting state must be constant data",
-                            );
+                            return const_err(pair_arr.span);
                         };
                         let (Some(Expression::StringLiteral(k_lit)), Some(v_expr)) =
                             (k_el.as_expression(), v_el.as_expression())
                         else {
-                            return refuse(
-                                pair_arr.span,
-                                "the starting state must be constant data",
-                            );
+                            return const_err(pair_arr.span);
                         };
                         let units: Vec<u16> = k_lit.value.encode_utf16().collect();
                         let val =
@@ -364,9 +359,9 @@ fn constant_at(
                     }
                     image.map(&entries)
                 }
-                _ => return refuse(made.span, "the starting state must be constant data"),
+                _ => return const_err(made.span),
             }
         }
-        other => return refuse(other.span(), "the starting state must be constant data"),
+        other => return const_err(other.span()),
     })
 }

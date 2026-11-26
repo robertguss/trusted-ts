@@ -244,9 +244,9 @@ impl Router {
         id
     }
 
-    pub fn open_listen_frame(
+    fn alloc_root_frame(
         &mut self,
-        conn_id: u64,
+        origin: Origin,
         actor: ActorId,
         workflow_id: u64,
         traceparent: Option<String>,
@@ -256,7 +256,7 @@ impl Router {
         self.frames.insert(
             id,
             Frame {
-                origin: Origin::Listen { conn_id },
+                origin,
                 actor,
                 depth: 0,
                 workflow_id,
@@ -264,6 +264,16 @@ impl Router {
             },
         );
         id
+    }
+
+    pub fn open_listen_frame(
+        &mut self,
+        conn_id: u64,
+        actor: ActorId,
+        workflow_id: u64,
+        traceparent: Option<String>,
+    ) -> FrameId {
+        self.alloc_root_frame(Origin::Listen { conn_id }, actor, workflow_id, traceparent)
     }
 
     pub(crate) fn open_mcp_http_frame(
@@ -275,39 +285,16 @@ impl Router {
         workflow_id: u64,
         traceparent: Option<String>,
     ) -> FrameId {
-        let id = self.next_frame;
-        self.next_frame += 1;
-        self.frames.insert(
-            id,
-            Frame {
-                origin: Origin::McpHttp {
-                    conn_id,
-                    rpc_id,
-                    session_id,
-                },
-                actor,
-                depth: 0,
-                workflow_id,
-                traceparent,
-            },
-        );
-        id
+        let origin = Origin::McpHttp {
+            conn_id,
+            rpc_id,
+            session_id,
+        };
+        self.alloc_root_frame(origin, actor, workflow_id, traceparent)
     }
 
     pub fn open_recovered_frame(&mut self, actor: ActorId, workflow_id: u64) -> FrameId {
-        let id = self.next_frame;
-        self.next_frame += 1;
-        self.frames.insert(
-            id,
-            Frame {
-                origin: Origin::Recovered,
-                actor,
-                depth: 0,
-                workflow_id,
-                traceparent: None,
-            },
-        );
-        id
+        self.alloc_root_frame(Origin::Recovered, actor, workflow_id, None)
     }
 
     pub fn open_peer_frame(
@@ -360,11 +347,11 @@ impl Router {
     }
 
     pub(crate) fn pending_workflows(&self) -> usize {
-        let mut seen = std::collections::HashSet::with_capacity(self.frames.len());
-        for frame in self.frames.values() {
-            seen.insert(frame.workflow_id);
-        }
-        seen.len()
+        self.frames
+            .values()
+            .map(|f| f.workflow_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
     }
 
     pub fn take_frame(&mut self, id: FrameId) -> Option<Frame> {

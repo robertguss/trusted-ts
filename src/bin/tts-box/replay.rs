@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{self, Write, stdout};
+use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -45,20 +45,10 @@ pub fn sync_call(
 }
 
 pub(crate) fn start_pure_engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
-    let failed = |error: io::Error| error.to_string();
-    let mut programs: Vec<&Path> = Vec::new();
-    for process in &manifest.processes {
-        if !programs.contains(&process.program.as_path()) {
-            programs.push(&process.program);
-        }
-    }
-    for pool in &manifest.pools {
-        if !programs.contains(&pool.program.as_path()) {
-            programs.push(&pool.program);
-        }
-    }
     let mut cmd = Command::new(&manifest.tts);
-    cmd.arg("run").args(&manifest.flags).args(programs);
+    cmd.arg("run")
+        .args(&manifest.flags)
+        .args(manifest.unique_programs());
     for origin in &manifest.http {
         for secret_var in &origin.secret_envs {
             cmd.env_remove(secret_var);
@@ -70,7 +60,7 @@ pub(crate) fn start_pure_engine(manifest: &Manifest) -> Result<(Child, Writer, L
         }
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = cmd.spawn().map_err(failed)?;
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let input = Writer::new(child.stdin.take().unwrap().into());
     let output = Lines::new(child.stdout.take().unwrap().into(), manifest.line);
     Ok((child, input, output))
@@ -126,7 +116,17 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
 
     let result = (|| -> Result<(), String> {
         let mut req_id: u64 = 1;
+        let mut call_engine = |body: &str| -> Result<String, String> {
+            let line = format!(r#"{{"id":{req_id},{body}}}"#);
+            req_id += 1;
+            sync_call(&mut engine, &mut input, &mut output, &line, manifest.depth)
+        };
+        let is_ok = |resp: &str| {
+            Json::parse(resp, manifest.depth)
+                .is_some_and(|j| matches!(j.get("ok").map(|v| &v.kind), Some(Kind::Bool(true))))
+        };
         for proc_name in &targets {
+            let q_proc = quoted(proc_name);
             let Some((snap, turns)) = wal.process_plan(proc_name, target_seq)? else {
                 // If `--process=<name>` names a static process at seq 0 with no WAL turns yet, spawn from `start`.
                 if target_seq == 0
@@ -135,41 +135,18 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
                 {
                     let file = static_def.program.file_name().unwrap().to_string_lossy();
                     let kind = file.strip_suffix(".ts").unwrap_or(&file);
-                    let spawn_line = format!(
-                        r#"{{"id":{req_id},"op":"spawn","kind":{},"name":{}}}"#,
-                        quoted(kind),
-                        quoted(proc_name)
-                    );
-                    req_id += 1;
-                    let resp = sync_call(
-                        &mut engine,
-                        &mut input,
-                        &mut output,
-                        &spawn_line,
-                        manifest.depth,
-                    )?;
-                    let ok = Json::parse(&resp, manifest.depth)
-                        .and_then(|j| matches!(j.get("ok")?.kind, Kind::Bool(true)).then_some(()));
-                    if ok.is_none() {
+                    let resp = call_engine(&format!(
+                        r#""op":"spawn","kind":{},"name":{q_proc}"#,
+                        quoted(kind)
+                    ))?;
+                    if !is_ok(&resp) {
                         return Err(format!("replay failed to spawn {proc_name}: {resp}"));
                     }
-                    let snap_req = format!(
-                        r#"{{"id":{req_id},"op":"snapshot","name":{}}}"#,
-                        quoted(proc_name)
-                    );
-                    req_id += 1;
-                    let snap_resp = sync_call(
-                        &mut engine,
-                        &mut input,
-                        &mut output,
-                        &snap_req,
-                        manifest.depth,
-                    )?;
+                    let snap_resp = call_engine(&format!(r#""op":"snapshot","name":{q_proc}"#))?;
                     let parsed_snap = Json::parse(&snap_resp, manifest.depth).unwrap();
                     let state_raw = parsed_snap.get("state").map_or("null", |v| v.raw);
                     out_lines.push(format!(
-                        r#"{{"process":{},"seq":0,"state":{state_raw}}}"#,
-                        quoted(proc_name)
+                        r#"{{"process":{q_proc},"seq":0,"state":{state_raw}}}"#
                     ));
                     continue;
                 }
@@ -184,23 +161,12 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
 
             if let Some(s) = &snap {
                 let cap_field = s.cap.map_or(String::new(), |c| format!(r#","cap":{c}"#));
-                let spawn_line = format!(
-                    r#"{{"id":{req_id},"op":"spawn","kind":{},"name":{}{cap_field},"state":{}}}"#,
+                let resp = call_engine(&format!(
+                    r#""op":"spawn","kind":{},"name":{q_proc}{cap_field},"state":{}"#,
                     quoted(&s.kind),
-                    quoted(proc_name),
                     s.state_json
-                );
-                req_id += 1;
-                let resp = sync_call(
-                    &mut engine,
-                    &mut input,
-                    &mut output,
-                    &spawn_line,
-                    manifest.depth,
-                )?;
-                let ok = Json::parse(&resp, manifest.depth)
-                    .and_then(|j| matches!(j.get("ok")?.kind, Kind::Bool(true)).then_some(()));
-                if ok.is_none() {
+                ))?;
+                if !is_ok(&resp) {
                     return Err(format!("replay failed to restore {proc_name}: {resp}"));
                 }
                 alive = true;
@@ -210,113 +176,56 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
                 last_seq = turn.seq;
                 if !alive {
                     let cap_field = turn.cap.map_or(String::new(), |c| format!(r#","cap":{c}"#));
-                    let spawn_line = format!(
-                        r#"{{"id":{req_id},"op":"spawn","kind":{},"name":{}{cap_field}}}"#,
-                        quoted(&turn.kind),
-                        quoted(proc_name)
-                    );
-                    req_id += 1;
-                    let resp = sync_call(
-                        &mut engine,
-                        &mut input,
-                        &mut output,
-                        &spawn_line,
-                        manifest.depth,
-                    )?;
-                    let ok = Json::parse(&resp, manifest.depth)
-                        .and_then(|j| matches!(j.get("ok")?.kind, Kind::Bool(true)).then_some(()));
-                    if ok.is_none() {
+                    let resp = call_engine(&format!(
+                        r#""op":"spawn","kind":{},"name":{q_proc}{cap_field}"#,
+                        quoted(&turn.kind)
+                    ))?;
+                    if !is_ok(&resp) {
                         return Err(format!("replay failed to spawn {proc_name}: {resp}"));
                     }
                     alive = true;
                     ended_reason = None;
                 }
 
-                let send_line = format!(
-                    r#"{{"id":{req_id},"op":"send","to":{},"msg":{}}}"#,
-                    quoted(proc_name),
+                let resp = call_engine(&format!(
+                    r#""op":"send","to":{q_proc},"msg":{}"#,
                     turn.envelope_json
-                );
-                req_id += 1;
-                let resp = sync_call(
-                    &mut engine,
-                    &mut input,
-                    &mut output,
-                    &send_line,
-                    manifest.depth,
-                )?;
+                ))?;
                 let parsed_resp = Json::parse(&resp, manifest.depth).unwrap();
-                if let Some(err) = parsed_resp.get("error").and_then(Json::text)
-                    && err == "ended"
-                {
-                    let reason = parsed_resp
-                        .get("reason")
-                        .and_then(Json::text)
-                        .unwrap_or("error")
-                        .to_string();
-                    ended_reason = Some(reason);
-                    // Remove ended slot so a pool respawn can reuse the name if needed.
-                    let stop_line = format!(
-                        r#"{{"id":{req_id},"op":"stop","name":{}}}"#,
-                        quoted(proc_name)
+                if parsed_resp.get("error").and_then(Json::text) == Some("ended") {
+                    ended_reason = Some(
+                        parsed_resp
+                            .get("reason")
+                            .and_then(Json::text)
+                            .unwrap_or("error")
+                            .to_string(),
                     );
-                    req_id += 1;
-                    let _ = sync_call(
-                        &mut engine,
-                        &mut input,
-                        &mut output,
-                        &stop_line,
-                        manifest.depth,
-                    )?;
+                    let _ = call_engine(&format!(r#""op":"stop","name":{q_proc}"#))?;
                     alive = false;
                     continue;
                 }
 
                 if turn.effect_kind == "stop" {
-                    let stop_line = format!(
-                        r#"{{"id":{req_id},"op":"stop","name":{}}}"#,
-                        quoted(proc_name)
-                    );
-                    req_id += 1;
-                    let _ = sync_call(
-                        &mut engine,
-                        &mut input,
-                        &mut output,
-                        &stop_line,
-                        manifest.depth,
-                    )?;
+                    let _ = call_engine(&format!(r#""op":"stop","name":{q_proc}"#))?;
                     alive = false;
                     ended_reason = Some("stopped".to_string());
                 }
             }
 
             if alive {
-                let snap_req = format!(
-                    r#"{{"id":{req_id},"op":"snapshot","name":{}}}"#,
-                    quoted(proc_name)
-                );
-                req_id += 1;
-                let snap_resp = sync_call(
-                    &mut engine,
-                    &mut input,
-                    &mut output,
-                    &snap_req,
-                    manifest.depth,
-                )?;
+                let snap_resp = call_engine(&format!(r#""op":"snapshot","name":{q_proc}"#))?;
                 let parsed_snap = Json::parse(&snap_resp, manifest.depth).unwrap();
                 if let Some(err) = parsed_snap.get("error").and_then(Json::text) {
                     return Err(format!("replay snapshot of {proc_name} failed: {err}"));
                 }
                 let state_raw = parsed_snap.get("state").map_or("null", |v| v.raw);
                 out_lines.push(format!(
-                    r#"{{"process":{},"seq":{last_seq},"state":{state_raw}}}"#,
-                    quoted(proc_name)
+                    r#"{{"process":{q_proc},"seq":{last_seq},"state":{state_raw}}}"#
                 ));
             } else {
                 let reason = ended_reason.as_deref().unwrap_or("stopped");
                 out_lines.push(format!(
-                    r#"{{"process":{},"seq":{last_seq},"ended":{}}}"#,
-                    quoted(proc_name),
+                    r#"{{"process":{q_proc},"seq":{last_seq},"ended":{}}}"#,
                     quoted(reason)
                 ));
             }

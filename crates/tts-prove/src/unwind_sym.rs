@@ -9,6 +9,35 @@ use tts_kernel::names::{MESSAGE, NAME};
 use super::domain::{ElemOrigin, SymArr, SymCtx, SymField, SymHeap, SymVal};
 use super::interp_sym::{FaultPath, Frame, PathState, RunMode, UnwindPath, format_loc};
 
+impl SymCtx<'_> {
+    pub(super) fn alloc_bounded_arr(
+        &mut self,
+        heap: &mut SymHeap,
+        prefix: &str,
+        max_expr: Option<&str>,
+        origin: ElemOrigin,
+    ) -> usize {
+        let lv = self.fresh_decl(prefix, "Int");
+        match max_expr {
+            Some(mx) => self.assert_global(&format!("(and (>= {lv} 0) (<= {lv} {mx}))")),
+            None => self.assert_global(&format!("(>= {lv} 0)")),
+        }
+        heap.alloc_arr(SymArr::symbolic(lv, origin))
+    }
+
+    pub(super) fn fold_val_choices(&mut self, prefix: &str, mut variants: Vec<SymVal>) -> SymVal {
+        let mut cur = variants.pop().unwrap_or(SymVal::Undefined);
+        while let Some(v) = variants.pop() {
+            cur = SymVal::Choice {
+                cond: self.fresh_decl(prefix, "Bool"),
+                then_val: Box::new(v),
+                else_val: Box::new(cur),
+            };
+        }
+        cur
+    }
+}
+
 pub(super) struct StepQueues<'a, 'f> {
     pub cur_fn: u32,
     pub cur_pc: u32,
@@ -23,6 +52,11 @@ pub(super) struct StepQueues<'a, 'f> {
 impl<'a, 'f> StepQueues<'a, 'f> {
     pub fn loc(&self, program: &Program) -> String {
         format_loc(program, self.cur_fn, self.cur_pc)
+    }
+
+    pub(super) fn push_val(&mut self, mut st: PathState, f_idx: usize, val: SymVal) {
+        st.frames[f_idx].stack.push(val);
+        self.worklist.push(st);
     }
 
     pub fn catchable_error(&mut self, ctx: &SymCtx<'_>, state: PathState) {
@@ -246,17 +280,9 @@ pub(super) fn record_catchable_error(
 }
 
 pub(super) fn fresh_json_val(ctx: &mut SymCtx<'_>, heap: &mut SymHeap) -> SymVal {
-    let lv = ctx.fresh("jp_alen");
-    ctx.decl_const(&lv, "Int", false);
-    ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} 4294967295))"));
-    let aid = heap.alloc_arr(SymArr::Symbolic {
-        len_var: lv,
-        origin: ElemOrigin::FreshString,
-        writes: Vec::new(),
-        pushed: Vec::new(),
-    });
+    let aid = ctx.alloc_bounded_arr(heap, "jp_alen", Some("4294967295"), ElemOrigin::FreshString);
     let oid = heap.alloc_obj(BTreeMap::new());
-    let mut variants = vec![
+    let variants = vec![
         SymVal::Null,
         ctx.fresh_bool("jp_b", false).0,
         ctx.fresh_num("jp_n", false, false).0,
@@ -264,17 +290,7 @@ pub(super) fn fresh_json_val(ctx: &mut SymCtx<'_>, heap: &mut SymHeap) -> SymVal
         SymVal::Arr(aid),
         SymVal::Obj(oid),
     ];
-    let mut cur = variants.pop().expect("invariant: non-empty JSON variants");
-    while let Some(v) = variants.pop() {
-        let cv = ctx.fresh("jp_k");
-        ctx.decl_const(&cv, "Bool", false);
-        cur = SymVal::Choice {
-            cond: cv,
-            then_val: Box::new(v),
-            else_val: Box::new(cur),
-        };
-    }
-    cur
+    ctx.fold_val_choices("jp_k", variants)
 }
 
 pub(super) fn sym_val_has_cycle(

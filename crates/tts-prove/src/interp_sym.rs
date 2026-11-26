@@ -9,10 +9,12 @@ use super::builtins_sym::{step_builtin, step_new_map};
 use super::builtins_sym_ext::{step_length, step_size};
 use super::domain::{
     SymArr, SymCtx, SymField, SymHeap, SymVal, branch_choices, push_conds, smt_and_all, smt_not,
-    smt_or_all, sym_add, sym_equal, sym_mul, sym_sub, sym_truthy,
+    smt_or_all, sym_equal, sym_truthy,
 };
 use super::loop_inv::{InductOutcome, maybe_resume_await, try_induct_loop};
-use super::smt::{num_to_smt_str, smt_real_literal, smt_string_literal, sym_rem};
+use super::smt::{
+    num_to_smt_str, smt_real_literal, smt_string_literal, sym_add, sym_mul, sym_rem, sym_sub,
+};
 use super::unwind_sym::StepQueues;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +60,7 @@ pub(super) struct UnwindPath {
     pub location: String,
 }
 
+#[derive(Default)]
 pub(super) struct ExecSummary {
     pub returns: Vec<(Vec<String>, SymHeap, SymVal)>,
     pub faults: Vec<FaultPath>,
@@ -66,6 +69,23 @@ pub(super) struct ExecSummary {
     pub exits: Vec<PathState>,
     pub caller_returns: Vec<PathState>,
     pub paths_checked: usize,
+}
+
+impl ExecSummary {
+    pub(super) fn absorb(
+        &mut self,
+        other: Self,
+        include_exits: bool,
+        worklist: &mut Vec<PathState>,
+    ) {
+        self.faults.extend(other.faults);
+        self.unwinds.extend(other.unwinds);
+        self.returns.extend(other.returns);
+        worklist.extend(other.caller_returns);
+        if include_exits {
+            worklist.extend(other.exits);
+        }
+    }
 }
 
 pub(super) fn format_loc(program: &Program, fn_id: u32, pc: u32) -> String {
@@ -183,13 +203,7 @@ pub(super) fn run_states(
     mode: RunMode<'_>,
     unwind: usize,
 ) -> ExecSummary {
-    let mut returns = Vec::new();
-    let mut faults = Vec::new();
-    let mut unwinds = Vec::new();
-    let mut back_edges = Vec::new();
-    let mut exits = Vec::new();
-    let mut caller_returns = Vec::new();
-    let mut paths_checked = 0usize;
+    let mut out = ExecSummary::default();
     let is_dry = matches!(
         mode,
         RunMode::LoopBody {
@@ -206,10 +220,10 @@ pub(super) fn run_states(
     };
 
     while let Some(mut state) = pop_merged_state(&mut worklist) {
-        let total_done = paths_checked + back_edges.len() + exits.len();
+        let total_done = out.paths_checked + out.back_edges.len() + out.exits.len();
         if total_done > path_cap {
             let top = state.frames.last().unwrap();
-            unwinds.push(UnwindPath {
+            out.unwinds.push(UnwindPath {
                 conds: state.conds,
                 location: format_loc(ctx.program, top.fn_id, top.pc),
             });
@@ -230,7 +244,7 @@ pub(super) fn run_states(
             && cur_fn == fn_id
         {
             if cur_pc == exit_pc {
-                exits.push(state);
+                out.exits.push(state);
                 continue;
             }
             if cur_pc == head_pc
@@ -241,7 +255,7 @@ pub(super) fn run_states(
                     .unwrap_or(0)
                     > 0
             {
-                back_edges.push(state);
+                out.back_edges.push(state);
                 continue;
             }
         }
@@ -250,17 +264,7 @@ pub(super) fn run_states(
             && !matches!(mode, RunMode::CustomFn(_))
             && !state.inducted_pcs.contains(&(cur_fn, cur_pc))
         {
-            match try_induct_loop(
-                ctx,
-                state,
-                cur_fn,
-                cur_pc,
-                unwind,
-                &mut worklist,
-                &mut returns,
-                &mut faults,
-                &mut unwinds,
-            ) {
+            match try_induct_loop(ctx, state, cur_fn, cur_pc, unwind, &mut worklist, &mut out) {
                 InductOutcome::Handled => continue,
                 InductOutcome::NotInducted(mut orig) => {
                     orig.inducted_pcs.insert((cur_fn, cur_pc));
@@ -279,10 +283,10 @@ pub(super) fn run_states(
             cur_pc,
             mode,
             worklist: &mut worklist,
-            faults: &mut faults,
-            unwinds: &mut unwinds,
-            exits: &mut exits,
-            caller_returns: &mut caller_returns,
+            faults: &mut out.faults,
+            unwinds: &mut out.unwinds,
+            exits: &mut out.exits,
+            caller_returns: &mut out.caller_returns,
         };
 
         match op {
@@ -458,8 +462,8 @@ pub(super) fn run_states(
                         q.worklist.push(state);
                     }
                 } else {
-                    paths_checked += 1;
-                    returns.push((state.conds, state.heap, ret));
+                    out.paths_checked += 1;
+                    out.returns.push((state.conds, state.heap, ret));
                 }
             }
             Op::Throw => {
@@ -503,15 +507,7 @@ pub(super) fn run_states(
         }
     }
 
-    ExecSummary {
-        returns,
-        faults,
-        unwinds,
-        back_edges,
-        exits,
-        caller_returns,
-        paths_checked,
-    }
+    out
 }
 
 fn step_jump_if_not(

@@ -67,6 +67,33 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn parse_comma_seq<T>(
+        &mut self,
+        close: u8,
+        err_msg: &str,
+        mut parse_elem: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.bytes.get(self.pos) == Some(&close) {
+            self.pos += 1;
+            return Ok(items);
+        }
+        loop {
+            items.push(parse_elem(self)?);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(&c) if c == close => {
+                    self.pos += 1;
+                    return Ok(items);
+                }
+                _ => return Err(err_msg.to_string()),
+            }
+        }
+    }
+
     fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
         if depth > 64 {
             return Err("JSON exceeds maximum nesting depth".to_string());
@@ -89,59 +116,26 @@ impl<'a> JsonParser<'a> {
                 Ok(JsonVal::Bool(false))
             }
             b'"' => self.parse_string().map(JsonVal::Str),
-            b'[' => {
-                self.pos += 1;
-                self.skip_ws();
-                let mut items = Vec::new();
-                if self.bytes.get(self.pos) == Some(&b']') {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                loop {
-                    items.push(self.parse_value(depth + 1)?);
-                    self.skip_ws();
-                    match self.bytes.get(self.pos) {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(JsonVal::Arr(items));
-                        }
-                        _ => return Err("expected ',' or ']' in JSON array".to_string()),
-                    }
-                }
-            }
-            b'{' => {
-                self.pos += 1;
-                self.skip_ws();
-                let mut entries = Vec::new();
-                if self.bytes.get(self.pos) == Some(&b'}') {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(entries));
-                }
-                loop {
-                    self.skip_ws();
-                    if self.bytes.get(self.pos) != Some(&b'"') {
+            b'[' => self
+                .parse_comma_seq(b']', "expected ',' or ']' in JSON array", |p| {
+                    p.parse_value(depth + 1)
+                })
+                .map(JsonVal::Arr),
+            b'{' => self
+                .parse_comma_seq(b'}', "expected ',' or '}' in JSON object", |p| {
+                    p.skip_ws();
+                    if p.bytes.get(p.pos) != Some(&b'"') {
                         return Err("expected string key in JSON object".to_string());
                     }
-                    let key = self.parse_string()?;
-                    self.skip_ws();
-                    if self.bytes.get(self.pos) != Some(&b':') {
+                    let key = p.parse_string()?;
+                    p.skip_ws();
+                    if p.bytes.get(p.pos) != Some(&b':') {
                         return Err("expected ':' after object key".to_string());
                     }
-                    self.pos += 1;
-                    let val = self.parse_value(depth + 1)?;
-                    entries.push((key, val));
-                    self.skip_ws();
-                    match self.bytes.get(self.pos) {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Ok(JsonVal::Obj(entries));
-                        }
-                        _ => return Err("expected ',' or '}' in JSON object".to_string()),
-                    }
-                }
-            }
+                    p.pos += 1;
+                    Ok((key, p.parse_value(depth + 1)?))
+                })
+                .map(JsonVal::Obj),
             b'-' | b'0'..=b'9' => {
                 let start = self.pos;
                 if self.bytes[self.pos] == b'-' {
@@ -157,10 +151,9 @@ impl<'a> JsonParser<'a> {
                 }
                 let raw = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid UTF-8 in number".to_string())?;
-                let num: f64 = raw
-                    .parse()
-                    .map_err(|_| format!("invalid JSON number {raw}"))?;
-                Ok(JsonVal::Num(num))
+                raw.parse::<f64>()
+                    .map(JsonVal::Num)
+                    .map_err(|_| format!("invalid JSON number {raw}"))
             }
             _ => Err("invalid JSON token".to_string()),
         }
@@ -181,28 +174,29 @@ impl<'a> JsonParser<'a> {
                     return Err("unterminated escape in JSON string".to_string());
                 };
                 self.pos += 1;
-                match esc {
-                    b'"' => units.push(b'"' as u16),
-                    b'\\' => units.push(b'\\' as u16),
-                    b'/' => units.push(b'/' as u16),
-                    b'b' => units.push(0x08),
-                    b'f' => units.push(0x0c),
-                    b'n' => units.push(b'\n' as u16),
-                    b'r' => units.push(b'\r' as u16),
-                    b't' => units.push(b'\t' as u16),
+                let unit = match esc {
+                    b'"' | b'\\' | b'/' => u16::from(esc),
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => u16::from(b'\n'),
+                    b'r' => u16::from(b'\r'),
+                    b't' => u16::from(b'\t'),
                     b'u' => {
-                        if self.pos + 4 > self.bytes.len() {
-                            return Err("short \\u escape".to_string());
-                        }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|_| "invalid \\u escape".to_string())?;
+                        let hex = self
+                            .bytes
+                            .get(self.pos..self.pos + 4)
+                            .ok_or_else(|| "short \\u escape".to_string())
+                            .and_then(|s| {
+                                std::str::from_utf8(s).map_err(|_| "invalid \\u escape".to_string())
+                            })?;
                         let code = u16::from_str_radix(hex, 16)
                             .map_err(|_| "invalid \\u hex digits".to_string())?;
                         self.pos += 4;
-                        units.push(code);
+                        code
                     }
                     _ => return Err("invalid escape character in JSON string".to_string()),
-                }
+                };
+                units.push(unit);
             } else {
                 if b < 0x20 {
                     return Err("control character in JSON string".to_string());
@@ -329,28 +323,19 @@ fn label_list(val: Option<&JsonVal>, place: &str) -> Result<Vec<String>, String>
 
 fn is_header_token_spec(name: &str) -> bool {
     !name.is_empty()
-        && name.bytes().all(|b| {
-            matches!(
-                b,
-                b'!' | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-                    | b'0'..=b'9'
-                    | b'A'..=b'Z'
-                    | b'a'..=b'z'
-            )
-        })
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn u64_in(val: Option<&JsonVal>, range: std::ops::RangeInclusive<u64>) -> bool {
+    val.and_then(JsonVal::as_u64)
+        .is_some_and(|n| range.contains(&n))
+}
+
+fn opt_u64_ok(obj: &JsonVal, key: &str, range: std::ops::RangeInclusive<u64>) -> bool {
+    obj.get(key)
+        .is_none_or(|v| v.as_u64().is_some_and(|n| range.contains(&n)))
 }
 
 fn is_exact_origin_spec(origin: &str) -> bool {
@@ -465,13 +450,7 @@ fn validate_keep_alive_spec(val: &JsonVal, name: &str) -> Result<(), String> {
         &["maxIdle", "idleTimeoutMs"],
         &format!("http {name}: keepAlive"),
     )?;
-    if val
-        .get("maxIdle")
-        .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=32).contains(&n)))
-        || val
-            .get("idleTimeoutMs")
-            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1000..=300_000).contains(&n)))
-    {
+    if !opt_u64_ok(val, "maxIdle", 1..=32) || !opt_u64_ok(val, "idleTimeoutMs", 1000..=300_000) {
         return Err(format!("http {name}: keepAlive out of range"));
     }
     Ok(())
@@ -488,27 +467,20 @@ fn validate_retry_spec(val: &JsonVal, name: &str) -> Result<(), String> {
         ],
         &format!("http {name}: retry"),
     )?;
-    if !val
-        .get("maxAttempts")
-        .and_then(JsonVal::as_u64)
-        .is_some_and(|n| (2..=5).contains(&n))
+    if !u64_in(val.get("maxAttempts"), 2..=5)
+        || !opt_u64_ok(val, "initialBackoffMs", 10..=5000)
+        || !opt_u64_ok(val, "maxBackoffMs", 10..=30_000)
     {
-        return Err(format!("http {name}: invalid retry.maxAttempts"));
+        return Err(format!("http {name}: invalid retry field"));
     }
-    let init_ms = match val.get("initialBackoffMs") {
-        None => 50,
-        Some(v) => v
-            .as_u64()
-            .filter(|&n| (10..=5000).contains(&n))
-            .ok_or_else(|| format!("http {name}: invalid retry.initialBackoffMs"))?,
-    };
-    let max_ms = match val.get("maxBackoffMs") {
-        None => 2000,
-        Some(v) => v
-            .as_u64()
-            .filter(|&n| (10..=30_000).contains(&n))
-            .ok_or_else(|| format!("http {name}: invalid retry.maxBackoffMs"))?,
-    };
+    let init_ms = val
+        .get("initialBackoffMs")
+        .and_then(JsonVal::as_u64)
+        .unwrap_or(50);
+    let max_ms = val
+        .get("maxBackoffMs")
+        .and_then(JsonVal::as_u64)
+        .unwrap_or(2000);
     if init_ms > max_ms {
         return Err(format!(
             "http {name}: retry.initialBackoffMs exceeds maxBackoffMs"
@@ -539,17 +511,9 @@ fn validate_circuit_breaker_spec(val: &JsonVal, name: &str) -> Result<(), String
         &["failureThreshold", "resetTimeoutMs", "halfOpenMaxCalls"],
         &format!("http {name}: circuitBreaker"),
     )?;
-    if !val
-        .get("failureThreshold")
-        .and_then(JsonVal::as_u64)
-        .is_some_and(|n| (1..=100).contains(&n))
-        || !val
-            .get("resetTimeoutMs")
-            .and_then(JsonVal::as_u64)
-            .is_some_and(|n| (100..=300_000).contains(&n))
-        || val
-            .get("halfOpenMaxCalls")
-            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=10).contains(&n)))
+    if !u64_in(val.get("failureThreshold"), 1..=100)
+        || !u64_in(val.get("resetTimeoutMs"), 100..=300_000)
+        || !opt_u64_ok(val, "halfOpenMaxCalls", 1..=10)
     {
         return Err(format!("http {name}: invalid circuitBreaker"));
     }
@@ -566,13 +530,8 @@ fn is_valid_cidr_spec(raw: &str) -> bool {
     let Ok(prefix) = prefix_str.parse::<u8>() else {
         return false;
     };
-    if ip_str.parse::<std::net::Ipv4Addr>().is_ok() {
-        prefix <= 32
-    } else if ip_str.parse::<std::net::Ipv6Addr>().is_ok() {
-        prefix <= 128
-    } else {
-        false
-    }
+    (ip_str.parse::<std::net::Ipv4Addr>().is_ok() && prefix <= 32)
+        || (ip_str.parse::<std::net::Ipv6Addr>().is_ok() && prefix <= 128)
 }
 
 fn validate_allow_cidrs_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
@@ -595,10 +554,7 @@ fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<()
         &["maxAgeSeconds", "includeSubDomains"],
         &format!("listen {listener}: hsts"),
     )?;
-    if !val
-        .get("maxAgeSeconds")
-        .and_then(JsonVal::as_u64)
-        .is_some_and(|n| n <= 63_072_000)
+    if !u64_in(val.get("maxAgeSeconds"), 0..=63_072_000)
         || val
             .get("includeSubDomains")
             .is_some_and(|v| v.as_bool().is_none())
@@ -804,19 +760,12 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         for h in http_arr {
             let name = req_str(h, "name", "an http entry is missing name")?;
             let origin = req_str(h, "origin", "an http entry is missing origin")?;
-            let timeout_ms = match h.get("timeoutMs") {
-                None => None,
-                Some(t_val) => Some(
-                    t_val
-                        .as_u64()
-                        .filter(|&n| (100..=300_000).contains(&n))
-                        .ok_or_else(|| {
-                            format!(
-                                "http {name}: timeoutMs must be a whole number from 100 to 300000"
-                            )
-                        })?,
-                ),
-            };
+            if !opt_u64_ok(h, "timeoutMs", 100..=300_000) {
+                return Err(format!(
+                    "http {name}: timeoutMs must be a whole number from 100 to 300000"
+                ));
+            }
+            let timeout_ms = h.get("timeoutMs").and_then(JsonVal::as_u64);
             if let Some(ka_val) = h.get("keepAlive") {
                 validate_keep_alive_spec(ka_val, &name)?;
             }
@@ -826,24 +775,23 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             if let Some(cb_val) = h.get("circuitBreaker") {
                 validate_circuit_breaker_spec(cb_val, &name)?;
             }
-            let tls = match h.get("tls") {
-                None => None,
-                Some(tls_val) => {
-                    if !origin.starts_with("https://") {
-                        return Err(format!(
-                            "http {name}: tls is only allowed on https:// origins"
-                        ));
-                    }
-                    let place = format!("http {name}: tls");
-                    check_obj_keys(tls_val, &["ca", "cert", "key"], &place)?;
-                    let ca = opt_nonempty_path(tls_val, "ca", base, &place)?;
-                    let cert = opt_nonempty_path(tls_val, "cert", base, &place)?;
-                    let key = opt_nonempty_path(tls_val, "key", base, &place)?;
-                    if cert.is_some() != key.is_some() || (ca.is_none() && cert.is_none()) {
-                        return Err(format!("http {name}: invalid tls ca/cert/key combination"));
-                    }
-                    Some(HttpTlsSpec { ca, cert, key })
+            let tls = if let Some(tls_val) = h.get("tls") {
+                if !origin.starts_with("https://") {
+                    return Err(format!(
+                        "http {name}: tls is only allowed on https:// origins"
+                    ));
                 }
+                let place = format!("http {name}: tls");
+                check_obj_keys(tls_val, &["ca", "cert", "key"], &place)?;
+                let ca = opt_nonempty_path(tls_val, "ca", base, &place)?;
+                let cert = opt_nonempty_path(tls_val, "cert", base, &place)?;
+                let key = opt_nonempty_path(tls_val, "key", base, &place)?;
+                if cert.is_some() != key.is_some() || (ca.is_none() && cert.is_none()) {
+                    return Err(format!("http {name}: invalid tls ca/cert/key combination"));
+                }
+                Some(HttpTlsSpec { ca, cert, key })
+            } else {
+                None
             };
             let allow_labels =
                 label_list(h.get("allowLabels"), &format!("http {name} allowLabels"))?;
@@ -898,35 +846,28 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             let name = req_str(l, "name", "listen missing name")?;
             let bind = req_str(l, "bind", "listen missing bind")?;
             let mode = l.get("mode").and_then(JsonVal::as_str).unwrap_or("http");
+            let has_any = |keys: &[&str]| keys.iter().any(|k| l.get(k).is_some());
             let to = match mode {
-                "http" if l.get("path").is_none() && l.get("allowedOrigins").is_none() => {
+                "http" if !has_any(&["path", "allowedOrigins"]) => {
                     req_str(l, "to", "listen missing to")?
                 }
-                "mcp"
-                    if l.get("to").is_none()
-                        && l.get("parse").is_none()
-                        && l.get("cors").is_none() =>
-                {
-                    String::new()
-                }
+                "mcp" if !has_any(&["to", "parse", "cors"]) => String::new(),
                 "admin"
-                    if l.get("to").is_none()
-                        && l.get("parse").is_none()
-                        && l.get("path").is_none()
-                        && l.get("allowedOrigins").is_none()
-                        && l.get("cors").is_none()
-                        && l.get("rateLimit").is_none()
-                        && l.get("maxBodyBytes").is_none() =>
+                    if !has_any(&[
+                        "to",
+                        "parse",
+                        "path",
+                        "allowedOrigins",
+                        "cors",
+                        "rateLimit",
+                        "maxBodyBytes",
+                    ]) =>
                 {
                     String::new()
                 }
                 _ => return Err("invalid listen mode or listener field".to_string()),
             };
-            if let Some(mb_val) = l.get("maxBodyBytes")
-                && !mb_val
-                    .as_u64()
-                    .is_some_and(|n| (1..=(config.line as u64)).contains(&n))
-            {
+            if !opt_u64_ok(l, "maxBodyBytes", 1..=(config.line as u64)) {
                 return Err(format!("listen {name}: invalid maxBodyBytes"));
             }
             if let Some(auth_val) = l.get("auth") {
@@ -951,40 +892,30 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                         .filter(|&k| matches!(k, "global" | "ip"))
                         .ok_or_else(|| format!("listen {name}: invalid rateLimit.key"))?,
                 };
-                let bad_max_keys = match (key, rl_val.get("maxKeys")) {
-                    (_, None) => false,
-                    ("ip", Some(mk)) => !mk.as_u64().is_some_and(|n| (16..=65_536).contains(&n)),
-                    _ => true,
+                let max_keys_ok = match (key, rl_val.get("maxKeys")) {
+                    (_, None) => true,
+                    ("ip", Some(_)) => opt_u64_ok(rl_val, "maxKeys", 16..=65_536),
+                    _ => false,
                 };
-                if rl_val
-                    .get("requestsPerSecond")
-                    .and_then(JsonVal::as_u64)
-                    .is_none_or(|n| n < 1)
-                    || rl_val
-                        .get("burst")
-                        .and_then(JsonVal::as_u64)
-                        .is_none_or(|n| n < 1)
-                    || bad_max_keys
+                if !u64_in(rl_val.get("requestsPerSecond"), 1..=u64::MAX)
+                    || !u64_in(rl_val.get("burst"), 1..=u64::MAX)
+                    || !max_keys_ok
                 {
                     return Err(format!("listen {name}: invalid rateLimit"));
                 }
             }
-            let tls = match l.get("tls") {
-                None => None,
-                Some(tls_val) => {
-                    let place = format!("listen {name}: tls");
-                    check_obj_keys(tls_val, &["cert", "key", "clientCa"], &place)?;
-                    let cert = opt_nonempty_path(tls_val, "cert", base, &place)?
-                        .ok_or_else(|| format!("{place}.cert is required"))?;
-                    let key = opt_nonempty_path(tls_val, "key", base, &place)?
-                        .ok_or_else(|| format!("{place}.key is required"))?;
-                    let client_ca = opt_nonempty_path(tls_val, "clientCa", base, &place)?;
-                    Some(ListenTlsSpec {
-                        cert,
-                        key,
-                        client_ca,
-                    })
-                }
+            let tls = if let Some(tls_val) = l.get("tls") {
+                let place = format!("listen {name}: tls");
+                check_obj_keys(tls_val, &["cert", "key", "clientCa"], &place)?;
+                Some(ListenTlsSpec {
+                    cert: opt_nonempty_path(tls_val, "cert", base, &place)?
+                        .ok_or_else(|| format!("{place}.cert is required"))?,
+                    key: opt_nonempty_path(tls_val, "key", base, &place)?
+                        .ok_or_else(|| format!("{place}.key is required"))?,
+                    client_ca: opt_nonempty_path(tls_val, "clientCa", base, &place)?,
+                })
+            } else {
+                None
             };
             if let Some(hsts_val) = l.get("hsts") {
                 validate_hsts_spec(hsts_val, tls.is_some(), &name)?;

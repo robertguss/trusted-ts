@@ -158,10 +158,11 @@ fn decode_chunked_body(
         .map_err(|_| ParseOutcome::BadRequest)
 }
 
-pub(super) fn parse_http_request(
+fn parse_http_request_for_peer(
     buf: &[u8],
     max_line: usize,
     max_body_bytes: Option<usize>,
+    skip_body: bool,
 ) -> ParseOutcome {
     let Some(hdr_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if buf.len() > max_line {
@@ -190,13 +191,10 @@ pub(super) fn parse_http_request(
     if !matches!(
         method,
         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-    ) {
-        return ParseOutcome::BadRequest;
-    }
-    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        return ParseOutcome::BadRequest;
-    }
-    if !path.starts_with('/') || path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    ) || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b <= b' ' || b == 0x7f)
+    {
         return ParseOutcome::BadRequest;
     }
 
@@ -224,14 +222,23 @@ pub(super) fn parse_http_request(
             let Ok(parsed_len) = val.parse::<usize>() else {
                 return ParseOutcome::BadRequest;
             };
-            if let Some(prev) = content_length
-                && prev != parsed_len
-            {
+            if content_length.is_some_and(|prev| prev != parsed_len) {
                 return ParseOutcome::BadRequest;
             }
             content_length = Some(parsed_len);
         }
         headers.push((lower, val.to_string()));
+    }
+
+    if skip_body {
+        return ParseOutcome::Ready(ParsedRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers,
+            body: String::new(),
+            consumed: headers_end,
+            keep_alive: false,
+        });
     }
 
     let keep_alive = client_wants_keep_alive(version, &headers);
@@ -251,17 +258,15 @@ pub(super) fn parse_http_request(
     }
 
     let want_body = content_length.unwrap_or(0);
-    if let Some(max_body) = max_body_bytes
-        && want_body > max_body
-    {
+    if max_body_bytes.is_some_and(|max_body| want_body > max_body) {
         return ParseOutcome::TooLarge;
     }
-    let Some(total_needed) = headers_end.checked_add(want_body) else {
+    let Some(total_needed) = headers_end
+        .checked_add(want_body)
+        .filter(|&n| n <= max_line)
+    else {
         return ParseOutcome::TooLarge;
     };
-    if total_needed > max_line {
-        return ParseOutcome::TooLarge;
-    }
     if buf.len() < total_needed {
         return ParseOutcome::NeedMore;
     }
@@ -588,23 +593,29 @@ impl ListenHub {
                     conn.deadline = now + self.deadline;
                 }
                 let max_body = self.listeners[idx].max_body_bytes;
-                let mut req = match parse_http_request(buf, self.max_line, max_body) {
-                    ParseOutcome::NeedMore => {
-                        if saw_eof {
-                            self.close_conn(conn_id);
+                let peer_ip = conn.peer_ip;
+                let ip_denied = self.listeners[idx]
+                    .allow_cidrs
+                    .as_ref()
+                    .is_some_and(|cidrs| !cidr_list_allows(cidrs, peer_ip));
+                let mut req =
+                    match parse_http_request_for_peer(buf, self.max_line, max_body, ip_denied) {
+                        ParseOutcome::NeedMore => {
+                            if saw_eof {
+                                self.close_conn(conn_id);
+                            }
+                            return None;
                         }
-                        return None;
-                    }
-                    ParseOutcome::BadRequest => {
-                        self.fail_parse(conn_id, 400, now);
-                        return None;
-                    }
-                    ParseOutcome::TooLarge => {
-                        self.fail_parse(conn_id, 413, now);
-                        return None;
-                    }
-                    ParseOutcome::Ready(r) => r,
-                };
+                        ParseOutcome::BadRequest => {
+                            self.fail_parse(conn_id, 400, now);
+                            return None;
+                        }
+                        ParseOutcome::TooLarge => {
+                            self.fail_parse(conn_id, 413, now);
+                            return None;
+                        }
+                        ParseOutcome::Ready(r) => r,
+                    };
                 let leftover = buf[req.consumed..].to_vec();
                 if let Some(client_req_id) = extract_request_id(&req.headers) {
                     conn.request_id = client_req_id.to_string();
@@ -621,13 +632,12 @@ impl ListenHub {
                 conn.method = Some(req.method.clone());
                 conn.path = Some(req.path.clone());
                 self.http_requests_total += 1;
-                let peer_ip = conn.peer_ip;
                 let allow_ka =
                     req.keep_alive && conn.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
                 let hsts = self.listeners[idx].hsts.clone();
-                if let Some(ref cidrs) = self.listeners[idx].allow_cidrs
-                    && !cidr_list_allows(cidrs, peer_ip)
-                {
+                let short_dl = now + Duration::from_secs(1);
+                let is_head = req.method == "HEAD";
+                if ip_denied {
                     self.http_ip_denied_total += 1;
                     if let Some(c) = self.conns.get_mut(&conn_id) {
                         c.logged = true;
@@ -642,22 +652,17 @@ impl ListenHub {
                             c.traceparent.as_deref(),
                         );
                     }
-                    let wire = build_http_response(
+                    self.respond_built(
+                        conn_id,
                         403,
                         &req_id,
                         &[("Content-Type", "application/json")],
                         br#"{"error":"ip_denied"}"#,
                         false,
-                        req.method == "HEAD",
+                        is_head,
                         hsts.as_deref(),
-                    );
-                    self.start_response(
-                        conn_id,
-                        403,
-                        wire,
-                        false,
                         Vec::new(),
-                        now + Duration::from_secs(1),
+                        short_dl,
                     );
                     return None;
                 }
@@ -692,8 +697,11 @@ impl ListenHub {
                                 );
                                 (204, allow_ka, leftover, w)
                             }
-                            PreflightOutcome::Forbidden => {
-                                let w = build_http_response(
+                            PreflightOutcome::Forbidden => (
+                                403,
+                                false,
+                                Vec::new(),
+                                build_http_response(
                                     403,
                                     &req_id,
                                     &[("Vary", "Origin")],
@@ -701,18 +709,10 @@ impl ListenHub {
                                     false,
                                     false,
                                     hsts.as_deref(),
-                                );
-                                (403, false, Vec::new(), w)
-                            }
+                                ),
+                            ),
                         };
-                        self.start_response(
-                            conn_id,
-                            status,
-                            wire,
-                            ka,
-                            rem,
-                            now + Duration::from_secs(1),
-                        );
+                        self.start_response(conn_id, status, wire, ka, rem, short_dl);
                         return None;
                     }
                     let matched = cors.match_origin(&req.headers).map(str::to_string);
@@ -734,22 +734,17 @@ impl ListenHub {
                             .iter()
                             .map(|(k, v)| (k.as_str(), v.as_str()))
                             .collect();
-                        let wire = build_http_response(
+                        self.respond_built(
+                            conn_id,
                             401,
                             &req_id,
                             &refs,
                             &[],
                             false,
-                            req.method == "HEAD",
+                            is_head,
                             hsts.as_deref(),
-                        );
-                        self.start_response(
-                            conn_id,
-                            401,
-                            wire,
-                            false,
                             Vec::new(),
-                            now + Duration::from_secs(1),
+                            short_dl,
                         );
                         return None;
                     }
@@ -776,18 +771,11 @@ impl ListenHub {
                         &req_id,
                         retry_after,
                         allow_ka,
-                        req.method == "HEAD",
+                        is_head,
                         cors_origin.as_deref(),
                         hsts.as_deref(),
                     );
-                    self.start_response(
-                        conn_id,
-                        429,
-                        wire,
-                        allow_ka,
-                        leftover,
-                        now + Duration::from_secs(1),
-                    );
+                    self.start_response(conn_id, 429, wire, allow_ka, leftover, short_dl);
                     return None;
                 }
                 match &self.listeners[idx].kind {
@@ -814,7 +802,7 @@ impl ListenHub {
                                     ),
                                     false,
                                     Vec::new(),
-                                    now + Duration::from_secs(1),
+                                    short_dl,
                                 );
                                 None
                             }
@@ -828,7 +816,7 @@ impl ListenHub {
                                 );
                                 if let Some(c) = self.conns.get_mut(&conn_id) {
                                     c.phase = ConnPhase::WaitingActor {
-                                        is_head: req.method == "HEAD",
+                                        is_head,
                                         keep_alive: allow_ka,
                                         leftover,
                                     };
@@ -851,43 +839,33 @@ impl ListenHub {
                             "/readyz" => AdminRoute::Readyz,
                             "/metrics" => AdminRoute::Metrics,
                             _ => {
-                                let wire = build_http_response(
+                                self.respond_built(
+                                    conn_id,
                                     404,
                                     &req_id,
                                     &[],
                                     &[],
                                     allow_ka,
-                                    req.method == "HEAD",
+                                    is_head,
                                     hsts.as_deref(),
-                                );
-                                self.start_response(
-                                    conn_id,
-                                    404,
-                                    wire,
-                                    allow_ka,
                                     leftover,
-                                    now + Duration::from_secs(1),
+                                    short_dl,
                                 );
                                 return None;
                             }
                         };
                         if req.method != "GET" {
-                            let wire = build_http_response(
+                            self.respond_built(
+                                conn_id,
                                 405,
                                 &req_id,
                                 &[("Allow", "GET")],
                                 &[],
                                 allow_ka,
-                                req.method == "HEAD",
+                                is_head,
                                 hsts.as_deref(),
-                            );
-                            self.start_response(
-                                conn_id,
-                                405,
-                                wire,
-                                allow_ka,
                                 leftover,
-                                now + Duration::from_secs(1),
+                                short_dl,
                             );
                             return None;
                         }
@@ -909,8 +887,16 @@ impl ListenHub {
 #[cfg(test)]
 mod tests {
     use super::super::http_resp::{compact_validated_json, is_body_bad_message};
-    use super::{ParseOutcome, ParsedRequest, parse_http_request};
+    use super::{ParseOutcome, ParsedRequest, parse_http_request_for_peer};
     use crate::json::Json;
+
+    fn parse_http_request(
+        buf: &[u8],
+        max_line: usize,
+        max_body_bytes: Option<usize>,
+    ) -> ParseOutcome {
+        parse_http_request_for_peer(buf, max_line, max_body_bytes, false)
+    }
 
     #[test]
     fn chunked_keep_alive_and_json_compaction_work_accurately() {

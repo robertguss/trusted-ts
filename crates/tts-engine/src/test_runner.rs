@@ -68,6 +68,10 @@ fn parse_pos_u64(raw: &str, flag: &str) -> Result<u64, String> {
     Ok(val)
 }
 
+fn parse_int_flag<T: TryFrom<u64>>(raw: &str, flag: &str, name: &str) -> Result<T, String> {
+    T::try_from(parse_pos_u64(raw, flag)?).map_err(|_| format!("{flag}: {name} out of range"))
+}
+
 fn parse_args(arguments: &[OsString]) -> Result<TestOptions, String> {
     let mut opts = TestOptions::default();
     let mut seen_jobs = false;
@@ -76,17 +80,13 @@ fn parse_args(arguments: &[OsString]) -> Result<TestOptions, String> {
             .to_str()
             .ok_or_else(|| "invalid non-UTF-8 argument to tts test".to_string())?;
         if let Some(v) = s.strip_prefix("--cap=") {
-            let n = parse_pos_u64(v, s)?;
-            opts.cap = usize::try_from(n).map_err(|_| format!("{s}: cap out of range"))?;
+            opts.cap = parse_int_flag(v, s, "cap")?;
         } else if let Some(v) = s.strip_prefix("--alloc=") {
-            let n = parse_pos_u64(v, s)?;
-            opts.alloc = usize::try_from(n).map_err(|_| format!("{s}: alloc out of range"))?;
+            opts.alloc = parse_int_flag(v, s, "alloc")?;
         } else if let Some(v) = s.strip_prefix("--depth=") {
-            let n = parse_pos_u64(v, s)?;
-            opts.depth = u32::try_from(n).map_err(|_| format!("{s}: depth out of range"))?;
+            opts.depth = parse_int_flag(v, s, "depth")?;
         } else if let Some(v) = s.strip_prefix("--fuel=") {
-            let n = parse_pos_u64(v, s)?;
-            opts.fuel = i64::try_from(n).map_err(|_| format!("{s}: fuel out of range"))?;
+            opts.fuel = parse_int_flag(v, s, "fuel")?;
         } else if let Some(v) = s.strip_prefix("--jobs=") {
             if seen_jobs {
                 return Err(format!("{s}: --jobs specified more than once"));
@@ -122,17 +122,22 @@ fn parse_args(arguments: &[OsString]) -> Result<TestOptions, String> {
     Ok(opts)
 }
 
+fn push_unique_file(path: PathBuf, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if seen.insert(key) {
+        out.push(path);
+    }
+}
+
 fn walk_dir_sorted(
     dir: &Path,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-        entries.push(entry.path());
-    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .map(|e| Ok(e.map_err(|e| format!("{}: {e}", dir.display()))?.path()))
+        .collect::<Result<_, String>>()?;
     entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     for path in entries {
         let name = path
@@ -146,10 +151,7 @@ fn walk_dir_sorted(
         if meta.is_dir() {
             walk_dir_sorted(&path, seen, out)?;
         } else if meta.is_file() && name.ends_with(".test.ts") {
-            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if seen.insert(key) {
-                out.push(path);
-            }
+            push_unique_file(path, seen, out);
         }
     }
     Ok(())
@@ -163,20 +165,17 @@ fn discover_files(targets: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         if meta.is_dir() {
             walk_dir_sorted(target, &mut seen, &mut out)?;
         } else if meta.is_file() {
-            let is_ts = target
+            if !target
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".ts"));
-            if !is_ts {
+                .is_some_and(|n| n.ends_with(".ts"))
+            {
                 return Err(format!(
                     "{}: test target must be a .ts file or directory",
                     target.display()
                 ));
             }
-            let key = fs::canonicalize(target).unwrap_or_else(|_| target.clone());
-            if seen.insert(key) {
-                out.push(target.clone());
-            }
+            push_unique_file(target.clone(), &mut seen, &mut out);
         } else {
             return Err(format!(
                 "{}: not a regular file or directory",
@@ -512,36 +511,33 @@ fn run_single_case(
 
 /// CLI entrypoint for `tts test` (`contract/contract.md` §10.3).
 pub fn cli(arguments: &[OsString]) -> i32 {
-    let opts = match parse_args(arguments) {
-        Ok(o) => o,
+    match run_cli(arguments) {
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("{msg}");
-            return 2;
+            2
         }
-    };
-    let files = match discover_files(&opts.targets) {
-        Ok(f) => f,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return 2;
-        }
-    };
+    }
+}
+
+fn run_cli(arguments: &[OsString]) -> Result<i32, String> {
+    let opts = parse_args(arguments)?;
+    let files = discover_files(&opts.targets)?;
     if files.is_empty() {
         let _ = emit_summary(&[], false, opts.json);
         if !opts.json {
             eprintln!("tts test: no test files discovered");
         }
-        return 1;
+        return Ok(1);
     }
     if opts.typecheck && !typecheck_files(&files) {
-        return 1;
+        return Ok(1);
     }
     if !region::reserved() {
-        eprintln!(
+        return Err(format!(
             "cannot reserve {} bytes of address space for process memory",
             region::RESERVE
-        );
-        return 2;
+        ));
     }
     let cwd = env::current_dir().ok();
     let mut suites: Vec<CompiledSuite> = Vec::with_capacity(files.len());
@@ -549,13 +545,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
     let mut total_tests = 0usize;
     for path in &files {
         let mut names = Names::default();
-        let (program, test_fns) = match compile_test_file(path, &mut names) {
-            Ok(res) => res,
-            Err(msg) => {
-                eprintln!("{msg}");
-                return 2;
-            }
-        };
+        let (program, test_fns) = compile_test_file(path, &mut names)?;
         total_tests += test_fns.len();
         let name_table: Vec<Box<[u16]>> = (0..names.count())
             .map(|id| Box::from(names.units(id)))
@@ -576,7 +566,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
         if !opts.json {
             eprintln!("tts test: no test_* functions found");
         }
-        return 1;
+        return Ok(1);
     }
 
     let mut cases: Vec<(usize, usize)> = Vec::with_capacity(total_tests);
@@ -663,5 +653,5 @@ pub fn cli(arguments: &[OsString]) -> i32 {
     };
 
     let (_, failed) = emit_summary(&results, true, opts.json);
-    i32::from(failed > 0)
+    Ok(i32::from(failed > 0))
 }

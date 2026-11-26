@@ -32,6 +32,35 @@ pub(crate) fn mcp_error_json(rpc_id: &str, code: i32, message: &str) -> String {
     )
 }
 
+pub(crate) fn mcp_init_json(rpc_id: &str, version: &str) -> String {
+    let commit = env!("TTS_COMMIT");
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"protocolVersion":"{version}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"tts-box","version":"{commit}"}}}}}}"#
+    )
+}
+
+pub(crate) fn parse_mcp_envelope<'a>(
+    json: &'a Json<'a>,
+) -> Result<(Option<&'a str>, &'a str), (&'a str, i32, &'static str)> {
+    if !matches!(json.kind, Kind::Object(_)) {
+        return Err(("null", -32600, "Invalid Request"));
+    }
+    let rpc_id = match json.get("id") {
+        None => None,
+        Some(v) if matches!(v.kind, Kind::Number(_) | Kind::String(_) | Kind::Null) => Some(v.raw),
+        Some(_) => return Err(("null", -32600, "Invalid Request")),
+    };
+    let valid_rpc = json.get("jsonrpc").and_then(Json::text) == Some("2.0");
+    match json
+        .get("method")
+        .and_then(Json::text)
+        .filter(|_| valid_rpc)
+    {
+        Some(method) => Ok((rpc_id, method)),
+        None => Err((rpc_id.unwrap_or("null"), -32600, "Invalid Request")),
+    }
+}
+
 pub(crate) fn mcp_tool_result_json(rpc_id: &str, text_payload: &str, is_error: bool) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{}}}],"isError":{is_error}}}}}"#,
@@ -149,43 +178,41 @@ pub(super) fn is_loopback_origin(origin: &str) -> bool {
     false
 }
 
-enum SessionHdr<'a> {
-    Missing,
-    One(&'a str),
-    Duplicate,
+impl McpDispatch {
+    fn empty(status: u16) -> Self {
+        McpDispatch::Respond {
+            status,
+            extra: Vec::new(),
+            body: Vec::new(),
+        }
+    }
 }
 
-fn extract_session_hdr(headers: &[(String, String)]) -> SessionHdr<'_> {
-    let mut found: Option<&str> = None;
+fn single_exact_hdr<'a>(
+    headers: &'a [(String, String)],
+    name: &str,
+) -> Result<Option<&'a str>, ()> {
+    let mut found = None;
     for (k, v) in headers {
-        if k == "mcp-session-id" {
+        if k == name {
             if found.is_some() {
-                return SessionHdr::Duplicate;
+                return Err(());
             }
             found = Some(v.as_str());
         }
     }
-    match found {
-        Some(s) => SessionHdr::One(s),
-        None => SessionHdr::Missing,
-    }
+    Ok(found)
 }
 
 fn has_json_content_type(headers: &[(String, String)]) -> bool {
-    let mut found: Option<&str> = None;
-    for (k, v) in headers {
-        if k == "content-type" {
-            if found.is_some() {
-                return false;
-            }
-            found = Some(v.as_str());
-        }
-    }
-    let Some(ct) = found else {
+    let Ok(Some(ct)) = single_exact_hdr(headers, "content-type") else {
         return false;
     };
-    let media = ct.split(';').next().unwrap_or(ct).trim_matches([' ', '\t']);
-    media.eq_ignore_ascii_case("application/json")
+    ct.split(';')
+        .next()
+        .unwrap_or(ct)
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("application/json")
 }
 
 fn json_ok(extra_session: Option<&str>, body: String) -> McpDispatch {
@@ -211,19 +238,11 @@ impl McpEndpoint {
     }
 
     fn check_origin(&self, headers: &[(String, String)]) -> bool {
-        let mut seen = false;
-        for (k, v) in headers {
-            if k == "origin" {
-                if seen {
-                    return false;
-                }
-                seen = true;
-                if !is_loopback_origin(v) && !self.allowed_origins.iter().any(|a| a == v) {
-                    return false;
-                }
-            }
+        match single_exact_hdr(headers, "origin") {
+            Ok(None) => true,
+            Ok(Some(v)) => is_loopback_origin(v) || self.allowed_origins.iter().any(|a| a == v),
+            Err(()) => false,
         }
-        true
     }
 
     fn create_session(&mut self) -> String {
@@ -257,32 +276,17 @@ impl McpEndpoint {
         json_depth: usize,
     ) -> McpDispatch {
         if !self.check_origin(headers) {
-            return McpDispatch::Respond {
-                status: 403,
-                extra: Vec::new(),
-                body: Vec::new(),
-            };
+            return McpDispatch::empty(403);
         }
         let route_path = req_path.split('?').next().unwrap_or(req_path);
         if route_path != self.path {
-            return McpDispatch::Respond {
-                status: 404,
-                extra: Vec::new(),
-                body: Vec::new(),
-            };
+            return McpDispatch::empty(404);
         }
 
-        let session_hdr = extract_session_hdr(headers);
+        let session_hdr = single_exact_hdr(headers, "mcp-session-id");
         if method == "DELETE" {
-            let deleted = match session_hdr {
-                SessionHdr::One(sid) => self.remove_session(sid),
-                SessionHdr::Missing | SessionHdr::Duplicate => false,
-            };
-            return McpDispatch::Respond {
-                status: if deleted { 204 } else { 404 },
-                extra: Vec::new(),
-                body: Vec::new(),
-            };
+            let deleted = matches!(session_hdr, Ok(Some(sid)) if self.remove_session(sid));
+            return McpDispatch::empty(if deleted { 204 } else { 404 });
         }
         if method != "POST" {
             return McpDispatch::Respond {
@@ -292,36 +296,15 @@ impl McpEndpoint {
             };
         }
         if !has_json_content_type(headers) {
-            return McpDispatch::Respond {
-                status: 415,
-                extra: Vec::new(),
-                body: Vec::new(),
-            };
+            return McpDispatch::empty(415);
         }
 
         let Some(json) = Json::parse(body, json_depth) else {
             return json_ok(None, mcp_error_json("null", -32700, "Parse error"));
         };
-        if !matches!(json.kind, Kind::Object(_)) {
-            return json_ok(None, mcp_error_json("null", -32600, "Invalid Request"));
-        }
-        let rpc_id = match json.get("id") {
-            None => None,
-            Some(v) if matches!(v.kind, Kind::Number(_) | Kind::String(_) | Kind::Null) => {
-                Some(v.raw)
-            }
-            Some(_) => return json_ok(None, mcp_error_json("null", -32600, "Invalid Request")),
-        };
-        let valid_rpc = json.get("jsonrpc").and_then(Json::text) == Some("2.0");
-        let Some(rpc_method) = json
-            .get("method")
-            .and_then(Json::text)
-            .filter(|_| valid_rpc)
-        else {
-            return json_ok(
-                None,
-                mcp_error_json(rpc_id.unwrap_or("null"), -32600, "Invalid Request"),
-            );
+        let (rpc_id, rpc_method) = match parse_mcp_envelope(&json) {
+            Ok(pair) => pair,
+            Err((id, code, msg)) => return json_ok(None, mcp_error_json(id, code, msg)),
         };
 
         if rpc_method == "initialize"
@@ -336,31 +319,17 @@ impl McpEndpoint {
                 Some("2024-11-05") => "2024-11-05",
                 _ => "2025-03-26",
             };
-            let commit = env!("TTS_COMMIT");
-            let payload = format!(
-                r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"protocolVersion":"{version}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"tts-box","version":"{commit}"}}}}}}"#
-            );
-            return json_ok(Some(&sid), payload);
+            return json_ok(Some(&sid), mcp_init_json(id_raw, version));
         }
 
         let active_sid = match session_hdr {
-            SessionHdr::Missing => None,
-            SessionHdr::One(sid) if self.has_session(sid) => Some(sid.to_string()),
-            SessionHdr::One(_) | SessionHdr::Duplicate => {
-                return McpDispatch::Respond {
-                    status: 404,
-                    extra: Vec::new(),
-                    body: Vec::new(),
-                };
-            }
+            Ok(None) => None,
+            Ok(Some(sid)) if self.has_session(sid) => Some(sid.to_string()),
+            Ok(Some(_)) | Err(()) => return McpDispatch::empty(404),
         };
 
         let Some(id_raw) = rpc_id else {
-            return McpDispatch::Respond {
-                status: 202,
-                extra: Vec::new(),
-                body: Vec::new(),
-            };
+            return McpDispatch::empty(202);
         };
 
         match rpc_method {
@@ -419,7 +388,8 @@ impl super::ListenHub {
         if let Some(sid) = session_id {
             hdrs.push(("Mcp-Session-Id", sid));
         }
-        let bytes = super::http_resp::build_http_response(
+        self.respond_built(
+            conn_id,
             200,
             &w.request_id,
             &hdrs,
@@ -427,12 +397,6 @@ impl super::ListenHub {
             ka,
             false,
             w.hsts.as_deref(),
-        );
-        self.start_response(
-            conn_id,
-            200,
-            bytes,
-            ka,
             w.leftover,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
@@ -472,7 +436,8 @@ impl super::ListenHub {
             } => {
                 let ka = allow_ka && !super::http_resp::status_forces_close(status);
                 let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                let wire = super::http_resp::build_http_response(
+                self.respond_built(
+                    conn_id,
                     status,
                     req_id,
                     &refs,
@@ -480,12 +445,6 @@ impl super::ListenHub {
                     ka,
                     req.method == "HEAD",
                     hsts.as_deref(),
-                );
-                self.start_response(
-                    conn_id,
-                    status,
-                    wire,
-                    ka,
                     leftover,
                     now + std::time::Duration::from_secs(2),
                 );

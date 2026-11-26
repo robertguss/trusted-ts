@@ -22,6 +22,21 @@ struct DoctorCheck {
     detail: String,
 }
 
+impl DoctorCheck {
+    fn new(name: &'static str, ok: bool, required: bool, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            ok,
+            required,
+            detail: detail.into(),
+        }
+    }
+
+    fn req(name: &'static str, ok: bool, detail: impl Into<String>) -> Self {
+        Self::new(name, ok, true, detail)
+    }
+}
+
 fn parse_doctor_args(args: &[OsString]) -> Result<(bool, Option<PathBuf>), String> {
     let mut json_mode = false;
     let mut manifest_path: Option<PathBuf> = None;
@@ -45,84 +60,59 @@ fn parse_doctor_args(args: &[OsString]) -> Result<(bool, Option<PathBuf>), Strin
     Ok((json_mode, manifest_path))
 }
 
+fn run_version_cmd(bin: &Path) -> Result<String, String> {
+    match Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).trim().into()),
+        Ok(out) => Err(format!("{}: exited {}", bin.display(), out.status)),
+        Err(e) => Err(format!("{}: {e}", bin.display())),
+    }
+}
+
 fn check_tts_binary() -> DoctorCheck {
     let expected = env!("TTS_COMMIT");
     let exe = match env::current_exe() {
         Ok(p) => p.with_file_name("tts"),
         Err(e) => {
-            return DoctorCheck {
-                name: "tts_binary",
-                ok: false,
-                required: true,
-                detail: format!("cannot locate current executable: {e}"),
-            };
+            return DoctorCheck::req(
+                "tts_binary",
+                false,
+                format!("cannot locate current executable: {e}"),
+            );
         }
     };
     if !exe.is_file() {
-        return DoctorCheck {
-            name: "tts_binary",
-            ok: false,
-            required: true,
-            detail: format!("sibling tts binary not found at {}", exe.display()),
-        };
+        return DoctorCheck::req(
+            "tts_binary",
+            false,
+            format!("sibling tts binary not found at {}", exe.display()),
+        );
     }
-    match Command::new(&exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if got == expected {
-                DoctorCheck {
-                    name: "tts_binary",
-                    ok: true,
-                    required: true,
-                    detail: format!("{} ({got})", exe.display()),
-                }
-            } else {
-                DoctorCheck {
-                    name: "tts_binary",
-                    ok: false,
-                    required: true,
-                    detail: format!(
-                        "{}: commit {got} does not match tts-box {expected}",
-                        exe.display()
-                    ),
-                }
-            }
+    match run_version_cmd(&exe) {
+        Ok(got) if got == expected => {
+            DoctorCheck::req("tts_binary", true, format!("{} ({got})", exe.display()))
         }
-        Ok(out) => DoctorCheck {
-            name: "tts_binary",
-            ok: false,
-            required: true,
-            detail: format!("{}: exited {}", exe.display(), out.status),
-        },
-        Err(e) => DoctorCheck {
-            name: "tts_binary",
-            ok: false,
-            required: true,
-            detail: format!("{}: {e}", exe.display()),
-        },
+        Ok(got) => DoctorCheck::req(
+            "tts_binary",
+            false,
+            format!(
+                "{}: commit {got} does not match tts-box {expected}",
+                exe.display()
+            ),
+        ),
+        Err(msg) => DoctorCheck::req("tts_binary", false, msg),
     }
 }
 
 fn check_node(required: bool) -> DoctorCheck {
     let Ok(node_path) = lockfile::node() else {
-        return DoctorCheck {
-            name: "node",
-            ok: false,
-            required,
-            detail: "node not found on PATH".to_string(),
-        };
+        return DoctorCheck::new("node", false, required, "node not found on PATH");
     };
-    match Command::new(&node_path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match run_version_cmd(&node_path) {
+        Ok(ver) => {
             let major = ver
                 .strip_prefix('v')
                 .unwrap_or(&ver)
@@ -131,75 +121,44 @@ fn check_node(required: bool) -> DoctorCheck {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
             if major >= 24 {
-                DoctorCheck {
-                    name: "node",
-                    ok: true,
+                DoctorCheck::new(
+                    "node",
+                    true,
                     required,
-                    detail: format!("{} ({ver})", node_path.display()),
-                }
+                    format!("{} ({ver})", node_path.display()),
+                )
             } else {
-                DoctorCheck {
-                    name: "node",
-                    ok: false,
+                DoctorCheck::new(
+                    "node",
+                    false,
                     required,
-                    detail: format!("{} is {ver} (Node 24+ required)", node_path.display()),
-                }
+                    format!("{} is {ver} (Node 24+ required)", node_path.display()),
+                )
             }
         }
-        Ok(out) => DoctorCheck {
-            name: "node",
-            ok: false,
-            required,
-            detail: format!("{}: exited {}", node_path.display(), out.status),
-        },
-        Err(e) => DoctorCheck {
-            name: "node",
-            ok: false,
-            required,
-            detail: format!("{}: {e}", node_path.display()),
-        },
+        Err(msg) => DoctorCheck::new("node", false, required, msg),
     }
 }
 
 fn check_tsc() -> DoctorCheck {
     let tsc_bin = find_tsc();
-    match Command::new(&tsc_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            DoctorCheck {
-                name: "tsc",
-                ok: true,
-                required: false,
-                detail: format!("{} ({ver})", tsc_bin.display()),
-            }
-        }
-        _ => DoctorCheck {
-            name: "tsc",
-            ok: false,
-            required: false,
-            detail: "tsc not found (install typescript for tts check)".to_string(),
-        },
+    match run_version_cmd(&tsc_bin) {
+        Ok(ver) => DoctorCheck::new("tsc", true, false, format!("{} ({ver})", tsc_bin.display())),
+        Err(_) => DoctorCheck::new(
+            "tsc",
+            false,
+            false,
+            "tsc not found (install typescript for tts check)",
+        ),
     }
 }
 
 fn check_z3() -> DoctorCheck {
     match find_z3() {
-        Ok((path, ver)) => DoctorCheck {
-            name: "z3",
-            ok: true,
-            required: false,
-            detail: format!("{} ({ver})", path.display()),
-        },
-        Err(err) => DoctorCheck {
-            name: "z3",
-            ok: false,
-            required: false,
-            detail: err,
-        },
+        Ok((path, ver)) => {
+            DoctorCheck::new("z3", true, false, format!("{} ({ver})", path.display()))
+        }
+        Err(err) => DoctorCheck::new("z3", false, false, err),
     }
 }
 
@@ -214,63 +173,43 @@ fn check_sandbox(has_boxes: bool, needs_cgroup: bool) -> DoctorCheck {
     let systemd_ok = cgroup_v2 && group::guarded().is_ok();
 
     if abi >= 6 && seccomp_ok && systemd_ok {
-        DoctorCheck {
-            name: "sandbox",
-            ok: true,
-            required: true,
-            detail: format!("landlock v{abi}, seccomp-bpf ok, cgroup v2 + user systemd ready"),
-        }
+        DoctorCheck::req(
+            "sandbox",
+            true,
+            format!("landlock v{abi}, seccomp-bpf ok, cgroup v2 + user systemd ready"),
+        )
     } else if abi >= 6 && seccomp_ok {
-        DoctorCheck {
-            name: "sandbox",
-            ok: !needs_cgroup,
-            required: needs_cgroup,
-            detail: format!(
-                "landlock v{abi}, seccomp-bpf ok (cgroup v2 / user systemd unavailable)"
-            ),
-        }
+        DoctorCheck::new(
+            "sandbox",
+            !needs_cgroup,
+            needs_cgroup,
+            format!("landlock v{abi}, seccomp-bpf ok (cgroup v2 / user systemd unavailable)"),
+        )
     } else {
-        DoctorCheck {
-            name: "sandbox",
-            ok: false,
-            required: has_boxes,
-            detail: format!("landlock abi={abi} (need >= 6), seccomp={seccomp_ok}"),
-        }
+        DoctorCheck::new(
+            "sandbox",
+            false,
+            has_boxes,
+            format!("landlock abi={abi} (need >= 6), seccomp={seccomp_ok}"),
+        )
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn check_sandbox(has_boxes: bool, _needs_cgroup: bool) -> DoctorCheck {
     if has_boxes {
-        DoctorCheck {
-            name: "sandbox",
-            ok: false,
-            required: true,
-            detail: lockfile::linux_only_refusal("boxes"),
-        }
+        DoctorCheck::req("sandbox", false, lockfile::linux_only_refusal("boxes"))
     } else {
-        DoctorCheck {
-            name: "sandbox",
-            ok: true,
-            required: true,
-            detail: "POSIX strict-actor-only mode (boxes require Linux Landlock + seccomp)"
-                .to_string(),
-        }
+        DoctorCheck::req(
+            "sandbox",
+            true,
+            "POSIX strict-actor-only mode (boxes require Linux Landlock + seccomp)",
+        )
     }
 }
 
 fn compile_manifest_actors(m: &manifest::Manifest) -> Result<usize, String> {
-    let mut programs: Vec<&Path> = Vec::new();
-    for p in &m.processes {
-        if !programs.contains(&p.program.as_path()) {
-            programs.push(&p.program);
-        }
-    }
-    for pool in &m.pools {
-        if !programs.contains(&pool.program.as_path()) {
-            programs.push(&pool.program);
-        }
-    }
+    let programs = m.unique_programs();
     let mut names = Names::default();
     for prog in &programs {
         compile_file(prog, &mut names)?;
@@ -309,12 +248,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
         && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
     let mut checks = vec![
-        DoctorCheck {
-            name: "platform",
-            ok: supported_platform,
-            required: true,
-            detail: platform.clone(),
-        },
+        DoctorCheck::req("platform", supported_platform, platform.clone()),
         check_tts_binary(),
         check_node(has_boxes),
         check_tsc(),
@@ -324,18 +258,12 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
 
     if let (Some(mpath), Some(res)) = (manifest_path.as_deref(), manifest_res) {
         match res {
-            Err(err) => checks.push(DoctorCheck {
-                name: "manifest",
-                ok: false,
-                required: true,
-                detail: err,
-            }),
+            Err(err) => checks.push(DoctorCheck::req("manifest", false, err)),
             Ok(m) => {
-                checks.push(DoctorCheck {
-                    name: "manifest",
-                    ok: true,
-                    required: true,
-                    detail: format!(
+                checks.push(DoctorCheck::req(
+                    "manifest",
+                    true,
+                    format!(
                         "{} ({} process(es), {} pool(s), {} listen, {} box(es))",
                         mpath.display(),
                         m.processes.len(),
@@ -343,20 +271,14 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                         m.listen.len(),
                         m.boxes.len()
                     ),
-                });
+                ));
                 match compile_manifest_actors(&m) {
-                    Ok(n) => checks.push(DoctorCheck {
-                        name: "actors",
-                        ok: true,
-                        required: true,
-                        detail: format!("compiled {n} actor program(s)"),
-                    }),
-                    Err(err) => checks.push(DoctorCheck {
-                        name: "actors",
-                        ok: false,
-                        required: true,
-                        detail: err,
-                    }),
+                    Ok(n) => checks.push(DoctorCheck::req(
+                        "actors",
+                        true,
+                        format!("compiled {n} actor program(s)"),
+                    )),
+                    Err(err) => checks.push(DoctorCheck::req("actors", false, err)),
                 }
                 let listen_tls = m.listen.iter().filter(|l| l.tls.is_some()).count();
                 let http_tls = m.http.iter().filter(|h| h.tls.is_some()).count();
@@ -385,12 +307,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                         ),
                         (false, false) => unreachable!(),
                     };
-                    checks.push(DoctorCheck {
-                        name: "tls",
-                        ok: true,
-                        required: true,
-                        detail,
-                    });
+                    checks.push(DoctorCheck::req("tls", true, detail));
                 }
                 let auth_vars: usize = m
                     .listen
@@ -400,15 +317,14 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                     .sum();
                 let http_vars: usize = m.http.iter().map(|h| h.secret_envs.len()).sum();
                 if auth_vars + http_vars > 0 {
-                    checks.push(DoctorCheck {
-                        name: "secrets",
-                        ok: true,
-                        required: true,
-                        detail: format!(
+                    checks.push(DoctorCheck::req(
+                        "secrets",
+                        true,
+                        format!(
                             "validated {} secret environment variable(s)",
                             auth_vars + http_vars
                         ),
-                    });
+                    ));
                 }
             }
         }

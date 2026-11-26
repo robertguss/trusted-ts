@@ -4,7 +4,6 @@ use super::builtins::check_str_capacity;
 use super::interp::Machine;
 use tts_kernel::End;
 use tts_kernel::names::{Names, key_index};
-use tts_kernel::object::{object_words, write_object};
 use tts_kernel::value::{Tag, Value};
 
 struct RawEntry {
@@ -204,13 +203,7 @@ impl Machine {
             return Err(End::Memory);
         }
         *fuel -= n as i64;
-        let at = self.region.alloc(&mut self.meter, object_words(n))?;
-        write_object(self.region.words_mut(at, 2), n);
-        for (i, entry) in entries.into_iter().enumerate() {
-            self.region.set(at + 2 + 2 * i, entry.key);
-            self.region.set(at + 3 + 2 * i, entry.value.bits());
-        }
-        Ok(Value::reference(Tag::Obj, at))
+        self.alloc_obj_entries(entries.into_iter().map(|e| (e.key, e.value)), n)
     }
 
     pub(super) fn builtin_json_parse(
@@ -302,11 +295,7 @@ impl Machine {
                             0x005D => {
                                 cur.pos += 1;
                                 *fuel -= items.len() as i64;
-                                let arr = self.region.new_array(&mut self.meter, items.len())?;
-                                for (i, item) in items.into_iter().enumerate() {
-                                    self.region.set_item(arr, i, item);
-                                }
-                                val = arr;
+                                val = self.alloc_array_from(items.len(), |_, i| items[i])?;
                             }
                             _ => return Err(End::Error),
                         }

@@ -91,7 +91,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Return);
     }
 
-    fn emit_is_wrapped_state(&mut self, slot: u32, k_frames: u32) {
+    fn emit_is_not_nullish(&mut self, slot: u32) {
         self.emit(Op::Load(slot));
         self.emit(Op::Null);
         self.emit(Op::Ne);
@@ -99,13 +99,17 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Load(slot));
         self.emit(Op::Undefined);
         self.emit(Op::Ne);
-        let not_undef = self.jump(Op::And);
+        self.land(not_null);
+    }
+
+    fn emit_is_wrapped_state(&mut self, slot: u32, k_frames: u32) {
+        self.emit_is_not_nullish(slot);
+        let not_nullish = self.jump(Op::And);
         self.emit(Op::Load(slot));
         self.emit(Op::Get(k_frames));
         self.emit(Op::Undefined);
         self.emit(Op::Ne);
-        self.land(not_undef);
-        self.land(not_null);
+        self.land(not_nullish);
     }
 
     fn emit_wrap_state_obj(&mut self) {
@@ -158,14 +162,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let k_ok = self.context.names.intern_str("ok");
         let k_error = self.context.names.intern_str("error");
 
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Null);
-        self.emit(Op::Ne);
-        let j_null = self.jump(Op::And);
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Undefined);
-        self.emit(Op::Ne);
-        self.land(j_null);
+        self.emit_is_not_nullish(SLOT_MSG);
         let not_obj = self.jump(Op::JumpIfNot);
 
         self.emit_get_to_slot(SLOT_MSG, k_from, from_slot);

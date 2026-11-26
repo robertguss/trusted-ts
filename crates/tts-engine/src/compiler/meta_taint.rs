@@ -16,16 +16,7 @@ use super::meta_taint_expr::{extract_peer_target_prop, extract_string_prop};
 pub(super) struct ValSummary {
     pub(super) taint: TaintVal,
     pub(super) effects: Vec<CrossingEffect>,
-    pub(super) turn_sites: Vec<TurnReturnItem>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct TurnReturnItem {
-    pub(super) file: String,
-    pub(super) line: u32,
-    pub(super) col: u32,
-    pub(super) next_state_taint: TaintVal,
-    pub(super) effect: CrossingEffect,
+    pub(super) turn_sites: Vec<HandleReturnSite>,
 }
 
 impl ValSummary {
@@ -59,13 +50,7 @@ impl ValSummary {
             turn_sites: self
                 .turn_sites
                 .iter()
-                .map(|item| TurnReturnItem {
-                    file: item.file.clone(),
-                    line: item.line,
-                    col: item.col,
-                    next_state_taint: item.next_state_taint.strip_labels(stripped),
-                    effect: item.effect.strip_labels(stripped),
-                })
+                .map(|item| item.strip_labels(stripped))
                 .collect(),
         }
     }
@@ -346,6 +331,58 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         }
     }
 
+    fn eval_decls(
+        &mut self,
+        mod_idx: usize,
+        decls: &[oxc_ast::ast::VariableDeclarator<'a>],
+        env: &mut HashMap<String, ValSummary>,
+        call_stack: &mut HashSet<usize>,
+    ) {
+        for d in decls {
+            let sv = d.init.as_ref().map_or_else(ValSummary::default, |e| {
+                self.eval_expr(mod_idx, e, env, call_stack)
+            });
+            self.bind_pattern(mod_idx, &d.id, &sv, env, call_stack);
+        }
+    }
+
+    pub(super) fn collect_tuple_turn_sites(
+        &mut self,
+        mod_idx: usize,
+        span_start: u32,
+        arr: &oxc_ast::ast::ArrayExpression<'a>,
+        default_empty_reply: bool,
+        env: &mut HashMap<String, ValSummary>,
+        call_stack: &mut HashSet<usize>,
+    ) -> Vec<HandleReturnSite> {
+        let s_tv = arr
+            .elements
+            .first()
+            .and_then(|e| e.as_expression())
+            .map_or_else(TaintVal::default, |e| {
+                self.eval_expr(mod_idx, e, env, call_stack).taint
+            });
+        let eff_list = match arr.elements.get(1).and_then(|e| e.as_expression()) {
+            Some(e) => self.classify_effects(mod_idx, e, env, call_stack),
+            None if default_empty_reply => {
+                vec![CrossingEffect::StandaloneReply(TaintVal::default())]
+            }
+            None => return Vec::new(),
+        };
+        let (line, col) = line_col(self.modules[mod_idx].source, span_start);
+        let file = self.modules[mod_idx].shown.clone();
+        eff_list
+            .into_iter()
+            .map(|effect| HandleReturnSite {
+                file: file.clone(),
+                line,
+                col,
+                next_state_taint: s_tv.clone(),
+                effect,
+            })
+            .collect()
+    }
+
     pub(super) fn eval_stmts(
         &mut self,
         mod_idx: usize,
@@ -383,12 +420,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 join_env(env, &inner);
             }
             Statement::VariableDeclaration(decl) => {
-                for d in &decl.declarations {
-                    let sv = d.init.as_ref().map_or_else(ValSummary::default, |e| {
-                        self.eval_expr(mod_idx, e, env, call_stack)
-                    });
-                    self.bind_pattern(mod_idx, &d.id, &sv, env, call_stack);
-                }
+                self.eval_decls(mod_idx, &decl.declarations, env, call_stack);
             }
             Statement::ExpressionStatement(es) => {
                 self.eval_expr_or_assign(mod_idx, &es.expression, env, call_stack);
@@ -452,12 +484,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 if let Some(init) = &fs.init {
                     match init {
                         ForStatementInit::VariableDeclaration(vd) => {
-                            for d in &vd.declarations {
-                                let sv = d.init.as_ref().map_or_else(ValSummary::default, |e| {
-                                    self.eval_expr(mod_idx, e, &mut loop_env, call_stack)
-                                });
-                                self.bind_pattern(mod_idx, &d.id, &sv, &mut loop_env, call_stack);
-                            }
+                            self.eval_decls(mod_idx, &vd.declarations, &mut loop_env, call_stack);
                         }
                         other => {
                             if let Some(expr) = other.as_expression() {
@@ -595,8 +622,6 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 let mut sv = ret.argument.as_ref().map_or_else(ValSummary::default, |e| {
                     self.eval_expr(mod_idx, e, env, call_stack)
                 });
-                let (line, col) = line_col(self.modules[mod_idx].source, ret.span.start);
-                let file = self.modules[mod_idx].shown.clone();
                 if sv.turn_sites.is_empty()
                     && let Some(Expression::ArrayExpression(arr)) = &ret.argument
                     && !arr
@@ -604,41 +629,22 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                         .iter()
                         .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
                 {
-                    let s_tv = arr
-                        .elements
-                        .first()
-                        .and_then(|e| e.as_expression())
-                        .map_or_else(TaintVal::default, |e| {
-                            self.eval_expr(mod_idx, e, env, call_stack).taint
-                        });
-                    let eff_list = match arr.elements.get(1).and_then(|e| e.as_expression()) {
-                        Some(e) => self.classify_effects(mod_idx, e, env, call_stack),
-                        None => vec![CrossingEffect::StandaloneReply(TaintVal::default())],
-                    };
-                    for effect in eff_list {
-                        sv.turn_sites.push(TurnReturnItem {
-                            file: file.clone(),
-                            line,
-                            col,
-                            next_state_taint: s_tv.clone(),
-                            effect,
-                        });
-                    }
+                    sv.turn_sites = self.collect_tuple_turn_sites(
+                        mod_idx,
+                        ret.span.start,
+                        arr,
+                        true,
+                        env,
+                        call_stack,
+                    );
                 }
                 if is_handle && ret.argument.is_some() {
                     if !sv.turn_sites.is_empty() {
-                        for item in &sv.turn_sites {
-                            self.handle_returns.push(HandleReturnSite {
-                                file: item.file.clone(),
-                                line: item.line,
-                                col: item.col,
-                                next_state_taint: item.next_state_taint.clone(),
-                                effect: item.effect.clone(),
-                            });
-                        }
+                        self.handle_returns.extend(sv.turn_sites.iter().cloned());
                     } else {
+                        let (line, col) = line_col(self.modules[mod_idx].source, ret.span.start);
                         self.handle_returns.push(HandleReturnSite {
-                            file,
+                            file: self.modules[mod_idx].shown.clone(),
                             line,
                             col,
                             next_state_taint: sv.taint.get_field("0"),
