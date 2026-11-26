@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::exit;
 use std::time::Instant;
 
-use super::super::http::HttpResult;
+use super::super::http::HttpOutcome;
 use super::super::json::{Json, Kind, clipped, quoted};
 use super::super::listen::{
     self, AdminRoute, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json,
@@ -60,11 +60,6 @@ fn body(json: &Json) -> Option<String> {
 fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
     let text = std::str::from_utf8(line.as_deref()?).ok()?;
     Json::parse(text, depth)
-}
-
-struct StagedTls {
-    listen: Vec<(usize, std::sync::Arc<rustls::ServerConfig>)>,
-    http: Vec<(usize, std::sync::Arc<rustls::ClientConfig>)>,
 }
 
 impl Host {
@@ -395,13 +390,20 @@ impl Host {
             return self.listen.respond_status(req.conn_id, 502);
         }
         let wf_id = self.alloc_workflow();
-        let frame = self.router.open_listen_frame(req.conn_id, actor_id, wf_id);
+        let frame = self
+            .router
+            .open_listen_frame(req.conn_id, actor_id, wf_id, req.traceparent);
         self.deliver(frame, &req.envelope);
     }
 
     fn dispatch_mcp_http(&mut self, call: InboundMcpCall) {
         self.mcp_calls_total += 1;
-        listen::log::log_mcp_call(self.log_format, &call.tool_name, &call.request_id);
+        listen::log::log_mcp_call(
+            self.log_format,
+            &call.tool_name,
+            &call.request_id,
+            call.traceparent.as_deref(),
+        );
         let Some(actor_id) = self.router.lookup_static(&call.tool_name) else {
             let body = mcp_error_json(&call.rpc_id, -32602, "Unknown tool");
             return self
@@ -425,6 +427,7 @@ impl Host {
             call.session_id,
             actor_id,
             wf_id,
+            call.traceparent,
         );
         let envelope = format!(r#"{{"from":"caller","msg":{}}}"#, call.arguments_raw);
         self.deliver(frame, &envelope);
@@ -459,6 +462,7 @@ impl Host {
             AdminRoute::Metrics => {
                 let (http_reqs, http_auth_fails, http_rate_limited) =
                     self.listen.request_counters();
+                let wal_bytes = self.wal.as_ref().map_or(0, |w| w.disk_bytes());
                 let body = format!(
                     "# TYPE tts_box_http_requests_total counter\n\
                      tts_box_http_requests_total {http_reqs}\n\
@@ -470,6 +474,8 @@ impl Host {
                      tts_box_http_outbound_requests_total {http_outbound_reqs}\n\
                      # TYPE tts_box_http_outbound_errors_total counter\n\
                      tts_box_http_outbound_errors_total {http_outbound_errs}\n\
+                     # TYPE tts_box_http_outbound_pool_reuses_total counter\n\
+                     tts_box_http_outbound_pool_reuses_total {http_pool_reuses}\n\
                      # TYPE tts_box_mcp_calls_total counter\n\
                      tts_box_mcp_calls_total {mcp_calls}\n\
                      # TYPE tts_box_actors_live gauge\n\
@@ -484,12 +490,15 @@ impl Host {
                      tts_box_wal_turns {wal_turns}\n\
                      # TYPE tts_box_wal_snapshots gauge\n\
                      tts_box_wal_snapshots {wal_snapshots}\n\
+                     # TYPE tts_box_wal_bytes gauge\n\
+                     tts_box_wal_bytes {wal_bytes}\n\
                      # TYPE tts_box_reloads_total counter\n\
                      tts_box_reloads_total {reloads}\n\
                      # TYPE tts_box_reload_failures_total counter\n\
                      tts_box_reload_failures_total {reload_failures}\n",
                     http_outbound_reqs = self.http_outbound_requests_total,
                     http_outbound_errs = self.http_outbound_errors_total,
+                    http_pool_reuses = self.http_outbound_pool_reuses_total,
                     mcp_calls = self.mcp_calls_total,
                     box_restarts = self.box_restarts_total,
                     reloads = self.reloads_total,
@@ -612,7 +621,7 @@ impl Host {
                     Mode::Line | Mode::Serve => unreachable!(),
                 };
                 let req_id = format!("req-{caller}");
-                listen::log::log_mcp_call(self.log_format, name, &req_id);
+                listen::log::log_mcp_call(self.log_format, name, &req_id, None);
                 if self.router.lookup_static(name).is_none() {
                     return mcp_error(rpc_id, -32602, "Unknown tool");
                 }
@@ -623,39 +632,6 @@ impl Host {
                 self.dispatch_caller(caller, name, args_raw);
             }
             _ => mcp_error(rpc_id, -32601, "Method not found"),
-        }
-    }
-
-    fn stage_all_tls(&self) -> Result<StagedTls, String> {
-        let listen = self.listen.stage_tls_reload()?;
-        let mut http = Vec::new();
-        for (idx, origin) in self.manifest.http.iter().enumerate() {
-            if let Some(loaded) = &origin.tls {
-                let cfg = listen::tls::load_client_config(&loaded.spec, &origin.name)?;
-                http.push((idx, cfg));
-            }
-        }
-        Ok(StagedTls { listen, http })
-    }
-
-    fn check_reload(&mut self) {
-        if listen::take_reload_signals() == 0 {
-            return;
-        }
-        match self.stage_all_tls() {
-            Ok(staged) => {
-                let count = staged.listen.len() + staged.http.len();
-                self.listen.commit_tls_reload(staged.listen);
-                for (idx, cfg) in staged.http {
-                    self.http_tls.insert(idx, cfg);
-                }
-                self.reloads_total += 1;
-                listen::log::log_reload(self.log_format, count);
-            }
-            Err(err) => {
-                self.reload_failures_total += 1;
-                listen::log::log_reload_error(self.log_format, &err);
-            }
         }
     }
 
@@ -773,14 +749,14 @@ impl Host {
             let ready = |index: usize| fds[index].revents != 0;
             if ready(HTTP_WAKE) {
                 while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}
-                let completed: Vec<(u64, HttpResult)> = self
+                let completed: Vec<(u64, HttpOutcome)> = self
                     .http_done
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .drain(..)
                     .collect();
-                for (call_id, result) in completed {
-                    self.http_answered(call_id, result);
+                for (call_id, outcome) in completed {
+                    self.http_answered(call_id, outcome);
                 }
             }
             for index in 0..self.boxes.len() {

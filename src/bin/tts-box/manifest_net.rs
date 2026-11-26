@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::http::{
     HttpOrigin, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
 };
+use super::http_pool::KeepAliveSpec;
 use super::json::{Json, Kind};
 use super::listen::auth::parse_listen_auth;
 use super::listen::cors::parse_listen_cors;
@@ -81,6 +82,60 @@ fn parse_http_tls(
     Ok(Some(LoadedOutboundTls { spec, config }))
 }
 
+pub(crate) fn parse_http_keep_alive(
+    val: Option<&Json>,
+    name: &str,
+) -> Result<Option<KeepAliveSpec>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    match &val.kind {
+        Kind::Bool(false) => Ok(None),
+        Kind::Bool(true) => Ok(Some(KeepAliveSpec {
+            max_idle: 4,
+            idle_timeout: Duration::from_secs(30),
+        })),
+        Kind::Object(_) => {
+            let ka_obj = object(
+                val,
+                &format!("http {name} keepAlive"),
+                &[],
+                &["maxIdle", "idleTimeoutMs"],
+            )?;
+            let max_idle = match ka_obj.get("maxIdle") {
+                None => 4usize,
+                Some(v) => v
+                    .whole()
+                    .filter(|&n| (1..=32).contains(&n))
+                    .map(|n| n as usize)
+                    .ok_or_else(|| {
+                        format!(
+                            "http {name}: keepAlive.maxIdle must be a whole number from 1 to 32"
+                        )
+                    })?,
+            };
+            let idle_ms = match ka_obj.get("idleTimeoutMs") {
+                None => 30_000u64,
+                Some(v) => v
+                    .whole()
+                    .filter(|&n| (1000..=300_000).contains(&n))
+                    .ok_or_else(|| {
+                        format!(
+                            "http {name}: keepAlive.idleTimeoutMs must be a whole number from 1000 to 300000"
+                        )
+                    })?,
+            };
+            Ok(Some(KeepAliveSpec {
+                max_idle,
+                idle_timeout: Duration::from_millis(idle_ms),
+            }))
+        }
+        _ => Err(format!(
+            "http {name}: keepAlive must be true, false, or an object"
+        )),
+    }
+}
+
 pub(crate) fn parse_http_origins(
     json: Option<&Json>,
     base: &Path,
@@ -95,7 +150,14 @@ pub(crate) fn parse_http_origins(
             item,
             "an http entry",
             &["name", "origin"],
-            &["headers", "allowPrivate", "timeoutMs", "tls", "allowLabels"],
+            &[
+                "headers",
+                "allowPrivate",
+                "timeoutMs",
+                "keepAlive",
+                "tls",
+                "allowLabels",
+            ],
         )?;
         let name = text(
             item.get("name").ok_or("missing name")?,
@@ -123,6 +185,7 @@ pub(crate) fn parse_http_origins(
             }
         };
 
+        let keep_alive = parse_http_keep_alive(item.get("keepAlive"), &name)?;
         let tls = parse_http_tls(item.get("tls"), https, base, &name)?;
         if let Some(ref loaded) = tls {
             let mut tls_paths: Vec<&PathBuf> = Vec::new();
@@ -198,6 +261,7 @@ pub(crate) fn parse_http_origins(
             host_header,
             allow_private,
             timeout,
+            keep_alive,
             tls,
             secret_headers,
             secret_envs,
@@ -298,6 +362,7 @@ pub(crate) fn parse_listen_entries(
     listen_json: Option<&Json>,
     base: &Path,
     processes: &[Process],
+    max_line: usize,
     guarded: &mut Vec<PathBuf>,
 ) -> Result<Vec<Listener>, String> {
     let mut listen = Vec::new();
@@ -319,6 +384,7 @@ pub(crate) fn parse_listen_entries(
                 "tls",
                 "cors",
                 "rateLimit",
+                "maxBodyBytes",
             ],
         )?;
         let name = text(
@@ -412,12 +478,28 @@ pub(crate) fn parse_listen_entries(
                     || found.get("allowedOrigins").is_some()
                     || found.get("cors").is_some()
                     || found.get("rateLimit").is_some()
+                    || found.get("maxBodyBytes").is_some()
                 {
                     return Err(format!(
-                        "listen {name}: to, parse, path, allowedOrigins, cors and rateLimit are refused in \"admin\" mode"
+                        "listen {name}: to, parse, path, allowedOrigins, cors, rateLimit and maxBodyBytes are refused in \"admin\" mode"
                     ));
                 }
                 ListenTarget::Admin
+            }
+        };
+        let max_body_bytes = match found.get("maxBodyBytes") {
+            None => None,
+            Some(v) => {
+                let max_u64 = max_line as u64;
+                let n = v
+                    .whole()
+                    .filter(|&n| (1..=max_u64).contains(&n))
+                    .ok_or_else(|| {
+                        format!(
+                            "listen {name}: maxBodyBytes must be a whole number from 1 to {max_line}"
+                        )
+                    })?;
+                Some(n as usize)
             }
         };
         let auth = parse_listen_auth(found.get("auth"), &name)?;
@@ -441,6 +523,7 @@ pub(crate) fn parse_listen_entries(
             tls,
             cors,
             rate_limit,
+            max_body_bytes,
         });
     }
     unique(listen.iter().map(|l| &l.name), "listen entries")?;

@@ -387,22 +387,43 @@ fn is_exact_origin_spec(origin: &str) -> bool {
     }
 }
 
-fn validate_cors_spec(cors_val: &JsonVal, listener: &str) -> Result<(), String> {
-    let JsonVal::Obj(entries) = cors_val else {
-        return Err(format!("listen {listener}: cors must be an object"));
+fn check_obj_keys(val: &JsonVal, allowed: &[&str], place: &str) -> Result<(), String> {
+    let JsonVal::Obj(entries) = val else {
+        return Err(format!("{place} must be an object"));
     };
-    let allowed_keys = [
-        "allowedOrigins",
-        "allowedMethods",
-        "allowedHeaders",
-        "maxAgeSeconds",
-    ];
-    if let Some((unknown, _)) = entries
-        .iter()
-        .find(|(k, _)| !allowed_keys.contains(&k.as_str()))
-    {
-        return Err(format!("listen {listener}: cors has unknown key {unknown}"));
+    if let Some((unknown, _)) = entries.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        return Err(format!("{place} has unknown key {unknown}"));
     }
+    Ok(())
+}
+
+fn opt_nonempty_path(
+    obj: &JsonVal,
+    key: &str,
+    base: &Path,
+    place: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(v) = obj.get(key) else {
+        return Ok(None);
+    };
+    let s = v
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{place}.{key} must be a non-empty string"))?;
+    Ok(Some(base.join(s)))
+}
+
+fn validate_cors_spec(cors_val: &JsonVal, listener: &str) -> Result<(), String> {
+    check_obj_keys(
+        cors_val,
+        &[
+            "allowedOrigins",
+            "allowedMethods",
+            "allowedHeaders",
+            "maxAgeSeconds",
+        ],
+        &format!("listen {listener}: cors"),
+    )?;
     let origins = cors_val
         .get("allowedOrigins")
         .ok_or_else(|| format!("listen {listener}: cors missing allowedOrigins"))?;
@@ -411,41 +432,159 @@ fn validate_cors_spec(cors_val: &JsonVal, listener: &str) -> Result<(), String> 
         &format!("listen {listener} cors.allowedOrigins"),
     )?;
     if origins_list.is_empty() || !origins_list.iter().all(|o| is_exact_origin_spec(o)) {
-        return Err(format!(
-            "listen {listener}: cors.allowedOrigins must hold one or more exact http(s) origins"
-        ));
+        return Err(format!("listen {listener}: invalid cors.allowedOrigins"));
     }
     if let Some(methods_val) = cors_val.get("allowedMethods") {
-        let methods = string_list(
-            Some(methods_val),
-            &format!("listen {listener} cors.allowedMethods"),
-        )?;
+        let methods = string_list(Some(methods_val), "cors.allowedMethods")?;
         const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
         if methods.is_empty() || !methods.iter().all(|m| METHODS.contains(&m.as_str())) {
-            return Err(format!(
-                "listen {listener}: cors.allowedMethods must hold valid HTTP methods"
-            ));
+            return Err(format!("listen {listener}: invalid cors.allowedMethods"));
         }
     }
     if let Some(hdrs_val) = cors_val.get("allowedHeaders") {
-        let hdrs = string_list(
-            Some(hdrs_val),
-            &format!("listen {listener} cors.allowedHeaders"),
-        )?;
+        let hdrs = string_list(Some(hdrs_val), "cors.allowedHeaders")?;
         if !hdrs.iter().all(|h| is_header_token_spec(h)) {
-            return Err(format!(
-                "listen {listener}: cors.allowedHeaders must hold valid HTTP header tokens"
-            ));
+            return Err(format!("listen {listener}: invalid cors.allowedHeaders"));
         }
     }
-    if let Some(age_val) = cors_val.get("maxAgeSeconds")
-        && age_val.as_u64().is_none_or(|n| n > 86_400)
+    if cors_val
+        .get("maxAgeSeconds")
+        .is_some_and(|v| v.as_u64().is_none_or(|n| n > 86_400))
     {
-        return Err(format!(
-            "listen {listener}: cors.maxAgeSeconds must be a whole number from 0 to 86400"
-        ));
+        return Err(format!("listen {listener}: invalid cors.maxAgeSeconds"));
     }
     Ok(())
+}
+
+fn validate_keep_alive_spec(val: &JsonVal, name: &str) -> Result<(), String> {
+    if matches!(val, JsonVal::Bool(_)) {
+        return Ok(());
+    }
+    check_obj_keys(
+        val,
+        &["maxIdle", "idleTimeoutMs"],
+        &format!("http {name}: keepAlive"),
+    )?;
+    if val
+        .get("maxIdle")
+        .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=32).contains(&n)))
+        || val
+            .get("idleTimeoutMs")
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1000..=300_000).contains(&n)))
+    {
+        return Err(format!("http {name}: keepAlive out of range"));
+    }
+    Ok(())
+}
+
+fn validate_auth_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
+    let allowed: &[&str] = match val.get("type").and_then(JsonVal::as_str) {
+        Some("bearer") => &["type", "env", "prevEnv", "header", "prefix", "stripHeader"],
+        Some("hmac-sha256") if val.get("header").is_some() => &[
+            "type",
+            "header",
+            "env",
+            "prevEnv",
+            "prefix",
+            "encoding",
+            "stripHeader",
+        ],
+        _ => return Err(format!("listen {listener}: invalid auth type or header")),
+    };
+    check_obj_keys(val, allowed, &format!("listen {listener}: auth"))?;
+    let env_name = val
+        .get("env")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("listen {listener}: invalid auth env"))?;
+    if val
+        .get("prevEnv")
+        .is_some_and(|p| !p.as_str().is_some_and(|s| !s.is_empty() && s != env_name))
+        || val
+            .get("header")
+            .is_some_and(|h| !h.as_str().is_some_and(is_header_token_spec))
+        || val.get("prefix").is_some_and(|p| {
+            !p.as_str()
+                .is_some_and(|s| !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')))
+        })
+        || val
+            .get("encoding")
+            .is_some_and(|e| !matches!(e.as_str(), Some("hex" | "base64")))
+        || val
+            .get("stripHeader")
+            .is_some_and(|s| s.as_bool().is_none())
+    {
+        return Err(format!("listen {listener}: invalid auth field"));
+    }
+    Ok(())
+}
+
+fn parse_actor_entry(
+    name: String,
+    p: &JsonVal,
+    is_pool: bool,
+    base: &Path,
+    boxes: &BTreeMap<String, BoxGrantSpec>,
+    http: &BTreeMap<String, HttpGrantSpec>,
+) -> Result<ActorSpec, String> {
+    let role = if is_pool { "pool" } else { "process" };
+    let prog_rel = p
+        .get("program")
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| format!("a {role} is missing program"))?;
+    let program = base.join(prog_rel);
+    let stem = program
+        .file_name()
+        .ok_or("invalid program path")?
+        .to_string_lossy();
+    let kind = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
+    let cap = if is_pool {
+        match p.get("cap") {
+            None => None,
+            Some(v) => Some(v.as_u64().filter(|&c| c >= 1).ok_or("invalid pool cap")?),
+        }
+    } else {
+        None
+    };
+    let actor_boxes = if is_pool {
+        Vec::new()
+    } else {
+        let bs = string_list(p.get("boxes"), "boxes")?;
+        for bx in &bs {
+            if !boxes.contains_key(bx) {
+                return Err(format!("process {name} names unknown box {bx}"));
+            }
+        }
+        bs
+    };
+    let actor_http = string_list(p.get("http"), "http")?;
+    for ho in &actor_http {
+        if !http.contains_key(ho) {
+            return Err(format!("{role} {name} names unknown http origin {ho}"));
+        }
+    }
+    let peers = string_list(p.get("peers"), "peers")?;
+    let timer = match p.get("timer") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("{role} timer must be boolean"))?,
+    };
+    let allow_labels = label_list(p.get("allowLabels"), &format!("{role} {name} allowLabels"))?;
+    let reply_labels = label_list(p.get("replyLabels"), &format!("{role} {name} replyLabels"))?;
+    Ok(ActorSpec {
+        name,
+        kind,
+        program,
+        is_pool,
+        cap,
+        boxes: actor_boxes,
+        http: actor_http,
+        peers,
+        timer,
+        allow_labels,
+        reply_labels,
+    })
 }
 
 pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
@@ -530,6 +669,9 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                         })?,
                 ),
             };
+            if let Some(ka_val) = h.get("keepAlive") {
+                validate_keep_alive_spec(ka_val, &name)?;
+            }
             let tls = match h.get("tls") {
                 None => None,
                 Some(tls_val) => {
@@ -538,36 +680,13 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                             "http {name}: tls is only allowed on https:// origins"
                         ));
                     }
-                    let JsonVal::Obj(entries) = tls_val else {
-                        return Err(format!("http {name}: tls must be an object"));
-                    };
-                    if let Some((unknown, _)) = entries
-                        .iter()
-                        .find(|(k, _)| k != "ca" && k != "cert" && k != "key")
-                    {
-                        return Err(format!("http {name}: tls has unknown key {unknown}"));
-                    }
-                    let opt_p = |key: &str| -> Result<Option<PathBuf>, String> {
-                        let Some(v) = tls_val.get(key) else {
-                            return Ok(None);
-                        };
-                        let s = v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                            format!("http {name}: tls.{key} must be a non-empty string")
-                        })?;
-                        Ok(Some(base.join(s)))
-                    };
-                    let ca = opt_p("ca")?;
-                    let cert = opt_p("cert")?;
-                    let key = opt_p("key")?;
-                    if cert.is_some() != key.is_some() {
-                        return Err(format!(
-                            "http {name}: tls.cert and tls.key must be specified together"
-                        ));
-                    }
-                    if ca.is_none() && cert.is_none() {
-                        return Err(format!(
-                            "http {name}: tls must specify ca and/or cert and key"
-                        ));
+                    let place = format!("http {name}: tls");
+                    check_obj_keys(tls_val, &["ca", "cert", "key"], &place)?;
+                    let ca = opt_nonempty_path(tls_val, "ca", base, &place)?;
+                    let cert = opt_nonempty_path(tls_val, "cert", base, &place)?;
+                    let key = opt_nonempty_path(tls_val, "key", base, &place)?;
+                    if cert.is_some() != key.is_some() || (ca.is_none() && cert.is_none()) {
+                        return Err(format!("http {name}: invalid tls ca/cert/key combination"));
                     }
                     Some(HttpTlsSpec { ca, cert, key })
                 }
@@ -617,109 +736,23 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         if !seen_proc_names.insert(name.clone()) {
             return Err(format!("two processes are named {name}"));
         }
-        let prog_rel = p
-            .get("program")
-            .and_then(JsonVal::as_str)
-            .ok_or("a process is missing program")?;
-        let program = base.join(prog_rel);
-        let stem = program
-            .file_name()
-            .ok_or("invalid program path")?
-            .to_string_lossy();
-        let kind = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
-        let proc_boxes = string_list(p.get("boxes"), "boxes")?;
-        for bx in &proc_boxes {
-            if !boxes.contains_key(bx) {
-                return Err(format!("process {name} names unknown box {bx}"));
-            }
-        }
-        let proc_http = string_list(p.get("http"), "http")?;
-        for ho in &proc_http {
-            if !http.contains_key(ho) {
-                return Err(format!("process {name} names unknown http origin {ho}"));
-            }
-        }
-        let peers = string_list(p.get("peers"), "peers")?;
-        let timer = match p.get("timer") {
-            None => false,
-            Some(v) => v.as_bool().ok_or("process timer must be boolean")?,
-        };
-        let allow_labels =
-            label_list(p.get("allowLabels"), &format!("process {name} allowLabels"))?;
-        let reply_labels =
-            label_list(p.get("replyLabels"), &format!("process {name} replyLabels"))?;
-        actors.push(ActorSpec {
-            name,
-            kind,
-            program,
-            is_pool: false,
-            cap: None,
-            boxes: proc_boxes,
-            http: proc_http,
-            peers,
-            timer,
-            allow_labels,
-            reply_labels,
-        });
+        actors.push(parse_actor_entry(name, p, false, base, &boxes, &http)?);
     }
 
     if let Some(pools_val) = root.get("pools") {
-        let pools_arr = pools_val.as_arr().ok_or("pools must be an array")?;
-        for p in pools_arr {
+        for p in pools_val.as_arr().ok_or("pools must be an array")? {
             let name = p
                 .get("name")
                 .and_then(JsonVal::as_str)
                 .ok_or("a pool is missing name")?
                 .to_string();
-            let prog_rel = p
-                .get("program")
-                .and_then(JsonVal::as_str)
-                .ok_or("a pool is missing program")?;
-            let program = base.join(prog_rel);
-            let stem = program
-                .file_name()
-                .ok_or("invalid pool program path")?
-                .to_string_lossy();
-            let kind = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
-            let cap = match p.get("cap") {
-                None => None,
-                Some(v) => Some(v.as_u64().filter(|&c| c >= 1).ok_or("invalid pool cap")?),
-            };
-            let pool_http = string_list(p.get("http"), "http")?;
-            for ho in &pool_http {
-                if !http.contains_key(ho) {
-                    return Err(format!("pool {name} names unknown http origin {ho}"));
-                }
-            }
-            let peers = string_list(p.get("peers"), "peers")?;
-            let timer = match p.get("timer") {
-                None => false,
-                Some(v) => v.as_bool().ok_or("pool timer must be boolean")?,
-            };
-            let allow_labels =
-                label_list(p.get("allowLabels"), &format!("pool {name} allowLabels"))?;
-            let reply_labels =
-                label_list(p.get("replyLabels"), &format!("pool {name} replyLabels"))?;
-            actors.push(ActorSpec {
-                name,
-                kind,
-                program,
-                is_pool: true,
-                cap,
-                boxes: Vec::new(),
-                http: pool_http,
-                peers,
-                timer,
-                allow_labels,
-                reply_labels,
-            });
+            actors.push(parse_actor_entry(name, p, true, base, &boxes, &http)?);
         }
     }
 
     let mut listen = Vec::new();
     if let Some(listen_val) = root.get("listen") {
-        let listen_arr = listen_val.as_arr().ok_or("listen must be an array")?;
-        for l in listen_arr {
+        for l in listen_val.as_arr().ok_or("listen must be an array")? {
             let name = l
                 .get("name")
                 .and_then(JsonVal::as_str)
@@ -750,85 +783,57 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                         && l.get("path").is_none()
                         && l.get("allowedOrigins").is_none()
                         && l.get("cors").is_none()
-                        && l.get("rateLimit").is_none() =>
+                        && l.get("rateLimit").is_none()
+                        && l.get("maxBodyBytes").is_none() =>
                 {
                     String::new()
                 }
                 _ => return Err("invalid listen mode or listener field".to_string()),
             };
+            if let Some(mb_val) = l.get("maxBodyBytes")
+                && !mb_val
+                    .as_u64()
+                    .is_some_and(|n| (1..=(config.line as u64)).contains(&n))
+            {
+                return Err(format!("listen {name}: invalid maxBodyBytes"));
+            }
+            if let Some(auth_val) = l.get("auth") {
+                validate_auth_spec(auth_val, &name)?;
+            }
             if let Some(cors_val) = l.get("cors") {
                 validate_cors_spec(cors_val, &name)?;
             }
             if let Some(rl_val) = l.get("rateLimit") {
-                let JsonVal::Obj(entries) = rl_val else {
-                    return Err(format!("listen {name}: rateLimit must be an object"));
-                };
-                if let Some((unknown, _)) = entries
-                    .iter()
-                    .find(|(k, _)| k != "requestsPerSecond" && k != "burst")
-                {
-                    return Err(format!(
-                        "listen {name}: rateLimit has unknown key {unknown}"
-                    ));
-                }
-                let _ = rl_val
+                check_obj_keys(
+                    rl_val,
+                    &["requestsPerSecond", "burst"],
+                    &format!("listen {name}: rateLimit"),
+                )?;
+                if rl_val
                     .get("requestsPerSecond")
                     .and_then(JsonVal::as_u64)
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| {
-                        format!(
-                            "listen {name}: rateLimit.requestsPerSecond must be a whole number >= 1"
-                        )
-                    })?;
-                let _ = rl_val
-                    .get("burst")
-                    .and_then(JsonVal::as_u64)
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| {
-                        format!("listen {name}: rateLimit.burst must be a whole number >= 1")
-                    })?;
+                    .is_none_or(|n| n < 1)
+                    || rl_val
+                        .get("burst")
+                        .and_then(JsonVal::as_u64)
+                        .is_none_or(|n| n < 1)
+                {
+                    return Err(format!("listen {name}: invalid rateLimit"));
+                }
             }
             let tls = match l.get("tls") {
                 None => None,
                 Some(tls_val) => {
-                    let JsonVal::Obj(entries) = tls_val else {
-                        return Err(format!("listen {name}: tls must be an object"));
-                    };
-                    if let Some((unknown, _)) = entries
-                        .iter()
-                        .find(|(k, _)| k != "cert" && k != "key" && k != "clientCa")
-                    {
-                        return Err(format!("listen {name}: tls has unknown key {unknown}"));
-                    }
-                    let cert = tls_val
-                        .get("cert")
-                        .and_then(JsonVal::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            format!("listen {name}: tls.cert must be a non-empty string")
-                        })?;
-                    let key = tls_val
-                        .get("key")
-                        .and_then(JsonVal::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            format!("listen {name}: tls.key must be a non-empty string")
-                        })?;
-                    let client_ca = match tls_val.get("clientCa") {
-                        None => None,
-                        Some(ca_val) => {
-                            let ca =
-                                ca_val.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                                    format!(
-                                        "listen {name}: tls.clientCa must be a non-empty string"
-                                    )
-                                })?;
-                            Some(base.join(ca))
-                        }
-                    };
+                    let place = format!("listen {name}: tls");
+                    check_obj_keys(tls_val, &["cert", "key", "clientCa"], &place)?;
+                    let cert = opt_nonempty_path(tls_val, "cert", base, &place)?
+                        .ok_or_else(|| format!("{place}.cert is required"))?;
+                    let key = opt_nonempty_path(tls_val, "key", base, &place)?
+                        .ok_or_else(|| format!("{place}.key is required"))?;
+                    let client_ca = opt_nonempty_path(tls_val, "clientCa", base, &place)?;
                     Some(ListenTlsSpec {
-                        cert: base.join(cert),
-                        key: base.join(key),
+                        cert,
+                        key,
                         client_ca,
                     })
                 }

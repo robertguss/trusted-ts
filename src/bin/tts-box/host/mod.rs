@@ -15,7 +15,8 @@ use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::http::HttpResult;
+use super::http::HttpOutcome;
+use super::http_pool::HttpPool;
 use super::listen::ListenHub;
 use super::listen::log::LogFormat;
 use super::manifest::Manifest;
@@ -159,7 +160,8 @@ pub(super) struct Host {
     pub(super) boxes: Vec<Held>,
     pub(super) http_rx: OwnedFd,
     pub(super) http_tx: Arc<OwnedFd>,
-    pub(super) http_done: Arc<Mutex<VecDeque<(u64, HttpResult)>>>,
+    pub(super) http_done: Arc<Mutex<VecDeque<(u64, HttpOutcome)>>>,
+    pub(super) http_pool: Arc<HttpPool>,
     pub(super) http_open: BTreeMap<u64, PendingHttp>,
     pub(super) http_counts: Vec<usize>,
     pub(super) tls: Option<Arc<rustls::ClientConfig>>,
@@ -171,6 +173,7 @@ pub(super) struct Host {
     pub(super) log_format: LogFormat,
     pub(super) http_outbound_requests_total: u64,
     pub(super) http_outbound_errors_total: u64,
+    pub(super) http_outbound_pool_reuses_total: u64,
     pub(super) mcp_calls_total: u64,
     pub(super) box_restarts_total: u64,
     pub(super) reloads_total: u64,

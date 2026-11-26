@@ -68,6 +68,17 @@ fn emit_stderr_line(line: &str) {
     let _ = writeln!(err, "{line}");
 }
 
+fn traceparent_field(traceparent: Option<&str>) -> String {
+    match traceparent {
+        Some(tp) => format!(r#","traceparent":{}"#, quoted(tp)),
+        None => String::new(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "structured JSON HTTP request formatter formats scalar telemetry fields without intermediary heap struct"
+)]
 pub(crate) fn format_http_request_json(
     ts: &str,
     listener: &str,
@@ -76,6 +87,7 @@ pub(crate) fn format_http_request_json(
     status: u16,
     duration_ms: u64,
     req_id: &str,
+    traceparent: Option<&str>,
 ) -> String {
     let level = if status >= 500 {
         "error"
@@ -84,8 +96,9 @@ pub(crate) fn format_http_request_json(
     } else {
         "info"
     };
+    let tp = traceparent_field(traceparent);
     format!(
-        r#"{{"ts":{},"level":"{level}","event":"http_request","listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}}}"#,
+        r#"{{"ts":{},"level":"{level}","event":"http_request","listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}{tp}}}"#,
         quoted(ts),
         quoted(listener),
         quoted(method),
@@ -101,9 +114,11 @@ pub(crate) fn format_rate_limited_json(
     path: &str,
     duration_ms: u64,
     req_id: &str,
+    traceparent: Option<&str>,
 ) -> String {
+    let tp = traceparent_field(traceparent);
     format!(
-        r#"{{"ts":{},"level":"warn","event":"rate_limited","listener":{},"method":{},"path":{},"status":429,"durationMs":{duration_ms},"requestId":{}}}"#,
+        r#"{{"ts":{},"level":"warn","event":"rate_limited","listener":{},"method":{},"path":{},"status":429,"durationMs":{duration_ms},"requestId":{}{tp}}}"#,
         quoted(ts),
         quoted(listener),
         quoted(method),
@@ -133,6 +148,10 @@ impl Logger {
         format!("req-{id}")
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HTTP access logger emits borrowed telemetry fields directly without allocating an event wrapper"
+    )]
     pub(crate) fn log_http_request(
         &self,
         listener: &str,
@@ -141,6 +160,7 @@ impl Logger {
         status: u16,
         duration_ms: u64,
         req_id: &str,
+        traceparent: Option<&str>,
     ) {
         match self.format {
             LogFormat::Json => {
@@ -153,6 +173,7 @@ impl Logger {
                     status,
                     duration_ms,
                     req_id,
+                    traceparent,
                 ));
             }
             LogFormat::Plain if self.log_http_plain => {
@@ -171,6 +192,7 @@ impl Logger {
         path: &str,
         duration_ms: u64,
         req_id: &str,
+        traceparent: Option<&str>,
     ) {
         match self.format {
             LogFormat::Json => {
@@ -182,6 +204,7 @@ impl Logger {
                     path,
                     duration_ms,
                     req_id,
+                    traceparent,
                 ));
             }
             LogFormat::Plain if self.log_http_plain => {
@@ -194,11 +217,12 @@ impl Logger {
     }
 }
 
-pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str) {
+pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str, traceparent: Option<&str>) {
     if format == LogFormat::Json {
         let ts = now_iso8601();
+        let tp = traceparent_field(traceparent);
         emit_stderr_line(&format!(
-            r#"{{"ts":{},"level":"info","event":"mcp_call","tool":{},"requestId":{}}}"#,
+            r#"{{"ts":{},"level":"info","event":"mcp_call","tool":{},"requestId":{}{tp}}}"#,
             quoted(&ts),
             quoted(tool),
             quoted(req_id),
@@ -296,6 +320,7 @@ mod tests {
             200,
             7,
             "req-42",
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
         );
         let parsed = Json::parse(&line, DEPTH).unwrap();
         assert_eq!(parsed.get("level").and_then(Json::text), Some("info"));
@@ -304,6 +329,10 @@ mod tests {
             Some("http_request")
         );
         assert_eq!(parsed.get("requestId").and_then(Json::text), Some("req-42"));
+        assert_eq!(
+            parsed.get("traceparent").and_then(Json::text),
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        );
 
         let rl = format_rate_limited_json(
             "2026-11-25T02:06:10.123Z",
@@ -312,6 +341,7 @@ mod tests {
             "/hook",
             1,
             "trace-1",
+            None,
         );
         let rl_parsed = Json::parse(&rl, DEPTH).unwrap();
         assert_eq!(rl_parsed.get("level").and_then(Json::text), Some("warn"));

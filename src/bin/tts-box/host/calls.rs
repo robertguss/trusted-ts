@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::super::http::{
-    self, HttpResult, HttpSpec, is_header_token, is_header_value, is_reserved_header, valid_path,
+    self, HttpOutcome, HttpResult, HttpSpec, is_header_token, is_header_value, is_reserved_header,
+    valid_path,
 };
 use super::super::json::{Json, Kind, fits, quoted};
 use super::super::peer::read;
@@ -534,7 +535,11 @@ impl Host {
     }
 
     pub(super) fn http_call(&mut self, frame: FrameId, call: &Json) {
-        let Some(actor_id) = self.router.frame(frame).map(|f| f.actor) else {
+        let Some((actor_id, traceparent)) = self
+            .router
+            .frame(frame)
+            .map(|f| (f.actor, f.traceparent.clone()))
+        else {
             return;
         };
         if !matches!(call.kind, Kind::Object(_)) {
@@ -636,6 +641,14 @@ impl Host {
         if bad_hdr {
             return self.http_answer(frame, tag.raw, r#""error":"forbidden_header""#, false);
         }
+        if let Some(tp) = traceparent
+            && !req_headers
+                .iter()
+                .chain(origin.secret_headers.iter())
+                .any(|(k, _)| k.eq_ignore_ascii_case("traceparent"))
+        {
+            req_headers.push(("traceparent".to_string(), tp));
+        }
         if self.http_counts[origin_idx] >= self.manifest.waiting {
             return self.http_answer(frame, tag.raw, r#""error":"http_busy""#, false);
         }
@@ -657,11 +670,13 @@ impl Host {
         );
 
         let spec = HttpSpec {
+            origin_idx,
             https: origin.https,
             host: origin.host.clone(),
             port: origin.port,
             host_header: origin.host_header.clone(),
             allow_private: origin.allow_private,
+            keep_alive: origin.keep_alive,
             method: method.to_string(),
             path: path.to_string(),
             headers: req_headers,
@@ -676,15 +691,16 @@ impl Host {
             .get(&origin_idx)
             .cloned()
             .or_else(|| self.tls.clone());
+        let pool = Arc::clone(&self.http_pool);
         let done = Arc::clone(&self.http_done);
         let wake = Arc::clone(&self.http_tx);
         let spawned = thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                let result = http::execute(spec, tls.as_ref());
+                let outcome = http::execute(spec, tls.as_ref(), &pool);
                 done.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push_back((call_id, result));
+                    .push_back((call_id, outcome));
                 // SAFETY: `wake` is an `Arc<OwnedFd>` keeping the pipe write end open across this call.
                 let _ = unsafe { libc::write(wake.as_raw_fd(), b"!".as_ptr().cast(), 1) };
             });
@@ -695,12 +711,15 @@ impl Host {
         }
     }
 
-    pub(super) fn http_answered(&mut self, call_id: u64, result: HttpResult) {
+    pub(super) fn http_answered(&mut self, call_id: u64, outcome: HttpOutcome) {
         let Some(pending) = self.http_open.remove(&call_id) else {
             return;
         };
+        if outcome.reused {
+            self.http_outbound_pool_reuses_total += 1;
+        }
         self.http_counts[pending.origin] -= 1;
-        match result {
+        match outcome.result {
             HttpResult::Err(code) => {
                 let err = format!(r#""error":"{code}""#);
                 self.http_answer(pending.frame, &pending.tag, &err, false);

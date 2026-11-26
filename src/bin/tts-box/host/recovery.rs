@@ -15,9 +15,10 @@ use std::time::Instant;
 #[cfg(target_os = "linux")]
 use super::super::group;
 use super::super::http;
+use super::super::http_pool::HttpPool;
 use super::super::json::{Json, Kind, quoted};
-use super::super::listen::ListenHub;
 use super::super::listen::log::LogFormat;
+use super::super::listen::{self, ListenHub};
 #[cfg(target_os = "linux")]
 use super::super::lockfile::node;
 #[cfg(target_os = "linux")]
@@ -32,7 +33,46 @@ use super::super::timer::TimerWheel;
 use super::super::wal::{PendingWorkflow, WalStore};
 use super::{ConformLog, DurabilityConformLog, Held, Host, Mode, StartMode};
 
+struct StagedTls {
+    listen: Vec<(usize, Arc<rustls::ServerConfig>)>,
+    http: Vec<(usize, Arc<rustls::ClientConfig>)>,
+}
+
 impl Host {
+    fn stage_all_tls(&self) -> Result<StagedTls, String> {
+        let listen = self.listen.stage_tls_reload()?;
+        let mut http = Vec::new();
+        for (idx, origin) in self.manifest.http.iter().enumerate() {
+            if let Some(loaded) = &origin.tls {
+                let cfg = listen::tls::load_client_config(&loaded.spec, &origin.name)?;
+                http.push((idx, cfg));
+            }
+        }
+        Ok(StagedTls { listen, http })
+    }
+
+    pub(super) fn check_reload(&mut self) {
+        if listen::take_reload_signals() == 0 {
+            return;
+        }
+        match self.stage_all_tls() {
+            Ok(staged) => {
+                let count = staged.listen.len() + staged.http.len();
+                self.listen.commit_tls_reload(staged.listen);
+                for (idx, cfg) in staged.http {
+                    self.http_tls.insert(idx, cfg);
+                }
+                self.http_pool.clear_all();
+                self.reloads_total += 1;
+                listen::log::log_reload(self.log_format, count);
+            }
+            Err(err) => {
+                self.reload_failures_total += 1;
+                listen::log::log_reload_error(self.log_format, &err);
+            }
+        }
+    }
+
     fn redrive_pending(&mut self, pending: Vec<PendingWorkflow>) {
         for wf in pending {
             let mut cur_frame: Option<FrameId> = None;
@@ -108,6 +148,9 @@ fn engine_with_recovery(
     for listener in &manifest.listen {
         if let Some(auth) = &listener.auth {
             engine.env_remove(auth.env_name());
+            if let Some(prev) = auth.prev_env_name() {
+                engine.env_remove(prev);
+            }
         }
     }
     engine.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -545,6 +588,7 @@ pub(super) fn start_with_mode(
         http_rx,
         http_tx,
         http_done: Arc::new(Mutex::new(VecDeque::new())),
+        http_pool: Arc::new(HttpPool::new()),
         http_open: BTreeMap::new(),
         http_counts,
         tls,
@@ -556,6 +600,7 @@ pub(super) fn start_with_mode(
         log_format,
         http_outbound_requests_total: 0,
         http_outbound_errors_total: 0,
+        http_outbound_pool_reuses_total: 0,
         mcp_calls_total: 0,
         box_restarts_total: 0,
         reloads_total: 0,

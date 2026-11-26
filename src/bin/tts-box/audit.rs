@@ -332,11 +332,13 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                 None
             };
             let spec = HttpSpec {
+                origin_idx: 0,
                 https,
                 host,
                 port,
                 host_header,
                 allow_private,
+                keep_alive: None,
                 method: "POST".to_string(),
                 path,
                 headers: Vec::new(),
@@ -346,7 +348,8 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                 deadline: Instant::now() + Duration::from_secs(15),
                 max_body: 16 * 1024 * 1024,
             };
-            match http::execute(spec, tls.as_ref()) {
+            let pool = super::http_pool::HttpPool::new();
+            match http::execute(spec, tls.as_ref(), &pool).result {
                 HttpResult::Ok {
                     status: 200, body, ..
                 } => {

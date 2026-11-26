@@ -9,8 +9,9 @@ use super::super::manifest::ListenParse;
 use super::super::peer::{read, unblock};
 use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
 use super::http_resp::{
-    build_http_response, compact_validated_json, extract_request_id, format_listen_envelope,
-    plain_response, plain_response_cors, rate_limited_response, try_write_bytes,
+    build_http_response, compact_validated_json, extract_request_id, extract_traceparent,
+    format_listen_envelope, plain_response, plain_response_cors, rate_limited_response,
+    try_write_bytes,
 };
 use super::{AdminRoute, Conn, ConnPhase, InboundEvent, InboundRequest, ListenHub, ListenerKind};
 
@@ -53,6 +54,7 @@ fn decode_chunked_body(
     buf: &[u8],
     headers_end: usize,
     max_line: usize,
+    max_body_bytes: Option<usize>,
 ) -> Result<Option<(String, usize)>, ParseOutcome> {
     let mut cursor = headers_end;
     let mut decoded: Vec<u8> = Vec::new();
@@ -121,11 +123,15 @@ fn decode_chunked_body(
             break;
         }
 
-        let Some(next_decoded) = decoded
-            .len()
-            .checked_add(size)
-            .and_then(|n| headers_end.checked_add(n))
-        else {
+        let Some(body_len) = decoded.len().checked_add(size) else {
+            return Err(ParseOutcome::TooLarge);
+        };
+        if let Some(max_body) = max_body_bytes
+            && body_len > max_body
+        {
+            return Err(ParseOutcome::TooLarge);
+        }
+        let Some(next_decoded) = headers_end.checked_add(body_len) else {
             return Err(ParseOutcome::TooLarge);
         };
         if next_decoded > max_line {
@@ -152,7 +158,11 @@ fn decode_chunked_body(
         .map_err(|_| ParseOutcome::BadRequest)
 }
 
-pub(super) fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
+pub(super) fn parse_http_request(
+    buf: &[u8],
+    max_line: usize,
+    max_body_bytes: Option<usize>,
+) -> ParseOutcome {
     let Some(hdr_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if buf.len() > max_line {
             ParseOutcome::TooLarge
@@ -226,7 +236,7 @@ pub(super) fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
 
     let keep_alive = client_wants_keep_alive(version, &headers);
     if chunked {
-        return match decode_chunked_body(buf, headers_end, max_line) {
+        return match decode_chunked_body(buf, headers_end, max_line, max_body_bytes) {
             Ok(Some((body, consumed))) => ParseOutcome::Ready(ParsedRequest {
                 method: method.to_string(),
                 path: path.to_string(),
@@ -241,6 +251,11 @@ pub(super) fn parse_http_request(buf: &[u8], max_line: usize) -> ParseOutcome {
     }
 
     let want_body = content_length.unwrap_or(0);
+    if let Some(max_body) = max_body_bytes
+        && want_body > max_body
+    {
+        return ParseOutcome::TooLarge;
+    }
     let Some(total_needed) = headers_end.checked_add(want_body) else {
         return ParseOutcome::TooLarge;
     };
@@ -281,6 +296,25 @@ pub(super) fn peek_request_line(buf: &[u8]) -> Option<(String, String)> {
 const MAX_KEEP_ALIVE_REQS: usize = 100;
 
 impl ListenHub {
+    pub(crate) fn is_json_conn(&self, conn_id: u64) -> bool {
+        self.conns.get(&conn_id).is_some_and(|c| {
+            matches!(
+                self.listeners[c.listener_idx].kind,
+                ListenerKind::Http {
+                    parse: ListenParse::Json,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        if self.conns.values().any(|c| c.ready_buffered) {
+            return Some(Instant::now());
+        }
+        self.conns.values().map(|c| c.deadline).min()
+    }
+
     pub(crate) fn drive(&mut self, pollfds: &[libc::pollfd], now: Instant) -> Vec<InboundEvent> {
         let mut events = Vec::new();
         let num_listeners = self.listeners.len();
@@ -327,6 +361,7 @@ impl ListenHub {
                         503,
                         0,
                         &request_id,
+                        None,
                     );
                     let resp = plain_response(503, &request_id, false);
                     let phase = if tls.is_some() {
@@ -370,6 +405,7 @@ impl ListenHub {
                             method: None,
                             path: None,
                             cors_origin: None,
+                            traceparent: None,
                             phase,
                         },
                     );
@@ -395,6 +431,7 @@ impl ListenHub {
                         method: None,
                         path: None,
                         cors_origin: None,
+                        traceparent: None,
                         phase: ConnPhase::Reading { buf: Vec::new() },
                     },
                 );
@@ -527,7 +564,8 @@ impl ListenHub {
                     conn.req_started_at = now;
                     conn.deadline = now + self.deadline;
                 }
-                let mut req = match parse_http_request(buf, self.max_line) {
+                let max_body = self.listeners[idx].max_body_bytes;
+                let mut req = match parse_http_request(buf, self.max_line, max_body) {
                     ParseOutcome::NeedMore => {
                         if saw_eof {
                             self.close_conn(conn_id);
@@ -548,6 +586,12 @@ impl ListenHub {
                 if let Some(client_req_id) = extract_request_id(&req.headers) {
                     conn.request_id = client_req_id.to_string();
                 }
+                let traceparent = if matches!(self.listeners[idx].kind, ListenerKind::Admin) {
+                    None
+                } else {
+                    extract_traceparent(&req.headers).map(str::to_string)
+                };
+                conn.traceparent = traceparent.clone();
                 let req_id = conn.request_id.clone();
                 conn.requests_handled += 1;
                 conn.deadline = now + self.deadline;
@@ -655,6 +699,7 @@ impl ListenHub {
                             &req.path,
                             dur_ms,
                             &req_id,
+                            c.traceparent.as_deref(),
                         );
                     }
                     let wire = rate_limited_response(
@@ -715,6 +760,7 @@ impl ListenHub {
                                     conn_id,
                                     to_process: to,
                                     envelope,
+                                    traceparent,
                                 }))
                             }
                         }
@@ -790,7 +836,7 @@ mod tests {
     #[test]
     fn chunked_keep_alive_and_json_compaction_work_accurately() {
         let wire = b"POST /items HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: Chunked\r\n\r\n5;ext=1\r\nhello\r\n7 ;b=2\r\n\nworld!\r\n0;done\r\nX-Check: ok\r\n\r\nGET /next HTTP/1.0\r\n\r\n";
-        let ok = parse_http_request(wire, 4096);
+        let ok = parse_http_request(wire, 4096, None);
         let first_len = wire.len() - b"GET /next HTTP/1.0\r\n\r\n".len();
         assert_eq!(
             ok,
@@ -806,7 +852,19 @@ mod tests {
                 keep_alive: true,
             })
         );
-        let second = parse_http_request(&wire[first_len..], 4096);
+        assert_eq!(
+            parse_http_request(wire, 4096, Some(11)),
+            ParseOutcome::TooLarge
+        );
+        assert_eq!(
+            parse_http_request(
+                b"POST /cl HTTP/1.1\r\nContent-Length: 12\r\n\r\nhello world!",
+                4096,
+                Some(11)
+            ),
+            ParseOutcome::TooLarge
+        );
+        let second = parse_http_request(&wire[first_len..], 4096, None);
         assert_eq!(
             second,
             ParseOutcome::Ready(ParsedRequest {
@@ -822,6 +880,7 @@ mod tests {
         let close_11 = parse_http_request(
             b"GET /bye HTTP/1.1\r\nConnection: keep-alive, Close\r\n\r\n",
             4096,
+            None,
         );
         assert!(matches!(
             close_11,
@@ -830,7 +889,11 @@ mod tests {
                 ..
             })
         ));
-        let ka_10 = parse_http_request(b"GET /hi HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n", 4096);
+        let ka_10 = parse_http_request(
+            b"GET /hi HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n",
+            4096,
+            None,
+        );
         assert!(matches!(
             ka_10,
             ParseOutcome::Ready(ParsedRequest {
@@ -848,13 +911,14 @@ mod tests {
             &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nbad-trailer\r\n\r\n"[..],
             &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\xfe\r\n0\r\n\r\n"[..],
         ] {
-            assert_eq!(parse_http_request(bad, 4096), ParseOutcome::BadRequest);
+            assert_eq!(parse_http_request(bad, 4096, None), ParseOutcome::BadRequest);
         }
 
         assert_eq!(
             parse_http_request(
                 b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Long: 12345678901234567890\r\n\r\n",
-                80
+                80,
+                None
             ),
             ParseOutcome::TooLarge
         );

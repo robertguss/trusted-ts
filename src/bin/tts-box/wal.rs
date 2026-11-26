@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
@@ -51,6 +51,7 @@ pub struct RecoveryPlan {
 }
 
 pub struct WalStore {
+    path: PathBuf,
     conn: Connection,
     turns_since_snap: HashMap<String, u64>,
     next_workflow: u64,
@@ -98,6 +99,7 @@ impl WalStore {
         let next_workflow = max_wf.map_or(1, |m| (m.max(0) as u64) + 1);
 
         Ok(WalStore {
+            path: path.to_path_buf(),
             conn,
             turns_since_snap: HashMap::new(),
             next_workflow,
@@ -108,6 +110,13 @@ impl WalStore {
         let id = self.next_workflow;
         self.next_workflow += 1;
         id
+    }
+
+    pub(crate) fn disk_bytes(&self) -> u64 {
+        let main_bytes = fs::metadata(&self.path).map_or(0, |m| m.len());
+        let wal_bytes = fs::metadata(beside(&self.path, "-wal")).map_or(0, |m| m.len());
+        let shm_bytes = fs::metadata(beside(&self.path, "-shm")).map_or(0, |m| m.len());
+        main_bytes + wal_bytes + shm_bytes
     }
 
     pub(crate) fn counts(&self) -> (u64, u64) {

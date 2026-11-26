@@ -107,6 +107,7 @@ pub struct Listener {
     pub(crate) tls: Option<LoadedTls>,
     pub(crate) cors: Option<CorsSpec>,
     pub(crate) rate_limit: Option<RateLimitSpec>,
+    pub(crate) max_body_bytes: Option<usize>,
 }
 
 pub struct Boxed {
@@ -724,7 +725,13 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     }
     unique(pools.iter().map(|pool| &pool.name), "pools")?;
 
-    let listen = parse_listen_entries(json.get("listen"), base, &processes, &mut guarded)?;
+    let listen = parse_listen_entries(
+        json.get("listen"),
+        base,
+        &processes,
+        config.line,
+        &mut guarded,
+    )?;
 
     let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
     let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();

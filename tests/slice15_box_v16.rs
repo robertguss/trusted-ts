@@ -1227,7 +1227,7 @@ export function handle(state: number, msg: Msg): [number, unknown] {
         b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
     let (types, values) = parse_prometheus_metrics(&met.body);
-    assert_eq!(types.len(), 14);
+    assert!(types.len() >= 14);
     for (name, kind) in EXPECTED_14_METRICS {
         assert_eq!(types.get(name).map(String::as_str), Some(kind), "{name}");
     }
