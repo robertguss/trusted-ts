@@ -345,13 +345,20 @@ test("slice 8 interface, export interface, and readonly properties work in fits.
     () => messageType(program("A", "type A = { x: number };\ninterface A { y: string }\n")),
     /the type A is declared twice/,
   );
+  const extendedIface = messageType(program("B", "interface A { x: number }\ninterface B extends A { y: string }\n"));
+  assert.equal(misfit(extendedIface, { x: 1, y: "ok" }), undefined);
+  assert.deepEqual(misfit(extendedIface, { y: "ok" }), ["x"]);
   assert.throws(
-    () => messageType(program("B", "interface A { x: number }\ninterface B extends A { y: string }\n")),
-    /interface type parameters and extends are not allowed/,
+    () => messageType(program("C", "interface C extends C { x: number }\n")),
+    /the interface C extends itself/,
+  );
+  assert.throws(
+    () => messageType(program("B", "type A = { x: number };\ninterface B extends A { y: string }\n")),
+    /interface extends target A must be an interface/,
   );
   assert.throws(
     () => messageType(program("Box", "interface Box<T> { val: T }\n")),
-    /interface type parameters and extends are not allowed/,
+    /interface type parameters are not allowed/,
   );
   assert.throws(
     () => messageType(program('{ a: number; readonly __label?: "secret" }')),
