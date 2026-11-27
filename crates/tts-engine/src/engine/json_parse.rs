@@ -1,7 +1,7 @@
 //! Region-metered ECMA-262 / RFC 8259 `JSON.parse` over VM UTF-16 strings (`contract/contract.md` §3.3, §3.5, §6).
 
-use super::builtins::check_str_capacity;
-use super::interp::Machine;
+use super::alloc::check_str_capacity;
+use super::machine::Machine;
 use tts_kernel::End;
 use tts_kernel::names::{Names, key_index};
 use tts_kernel::value::{Tag, Value};
@@ -223,7 +223,7 @@ impl Machine {
             }
             units.to_vec()
         };
-        let max_depth = self.json_depth;
+        let max_depth = self.json_depth();
         let mut cur = Cursor {
             src: &src,
             pos: 0,

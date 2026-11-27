@@ -9,8 +9,8 @@ use oxc_ast::ast::{
 use oxc_span::Span;
 use tts_kernel::bytecode::{self, Op};
 
-use super::allow::{self, Allowed, refuse};
-use super::emit::{Emitter, FlowKind, Scope, declared_in};
+use super::super::diag::{Allowed, MAX_NESTING, refuse, too_deep};
+use super::{Emitter, FlowKind, Scope, declared_in};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FinallyExit {
@@ -230,8 +230,8 @@ impl<'a> Emitter<'a, '_, '_> {
         if try_stmt.handler.is_none() && try_stmt.finalizer.is_none() {
             return refuse(try_stmt.span, "try statement requires catch or finally");
         }
-        if self.finalizers.len() >= allow::MAX_NESTING {
-            return allow::too_deep(try_stmt.span.start as usize);
+        if self.finalizers.len() >= MAX_NESTING {
+            return too_deep(try_stmt.span.start as usize);
         }
 
         let saved_slots = self.slots;

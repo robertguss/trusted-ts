@@ -1,29 +1,11 @@
 //! Pure ECMA-262 / Node 24 built-in dispatch, search, case, and math (`contract.md` §2.3, §3.3, §3.6).
 
-use super::interp::Machine;
+use super::alloc::{is_ecma_ws, push_u16_checked, require_tag};
+use super::machine::Machine;
 use tts_kernel::End;
 use tts_kernel::bytecode::{Builtin, Program};
 use tts_kernel::names::Names;
-use tts_kernel::object::str_words;
-use tts_kernel::region::Region;
 use tts_kernel::value::{Tag, Value};
-
-pub(super) fn is_ecma_ws(u: u16) -> bool {
-    matches!(
-        u,
-        0x0009..=0x000D
-            | 0x0020
-            | 0x00A0
-            | 0x1680
-            | 0x2000..=0x200A
-            | 0x2028
-            | 0x2029
-            | 0x202F
-            | 0x205F
-            | 0x3000
-            | 0xFEFF
-    )
-}
 
 fn is_cased(c: char) -> bool {
     c.is_lowercase()
@@ -99,24 +81,6 @@ fn preserve_neg_zero(res: f64, src: f64) -> f64 {
     }
 }
 
-pub(super) fn check_str_capacity(units_len: usize, max_alloc_bytes: usize) -> Result<(), End> {
-    if units_len > u32::MAX as usize || str_words(units_len).saturating_mul(8) > max_alloc_bytes {
-        Err(End::Memory)
-    } else {
-        Ok(())
-    }
-}
-
-pub(super) fn push_u16_checked(
-    out: &mut Vec<u16>,
-    slice: &[u16],
-    max_alloc: usize,
-) -> Result<(), End> {
-    check_str_capacity(out.len() + slice.len(), max_alloc)?;
-    out.extend_from_slice(slice);
-    Ok(())
-}
-
 enum CodeItem {
     Char(char),
     Surrogate(u16),
@@ -132,72 +96,6 @@ fn decode_items(units: &[u16]) -> Vec<CodeItem> {
 }
 
 impl Machine {
-    pub(super) fn alloc_array_from(
-        &mut self,
-        len: usize,
-        mut item_at: impl FnMut(&Region, usize) -> Value,
-    ) -> Result<Value, End> {
-        let out = self.region.new_array(&mut self.meter, len)?;
-        for i in 0..len {
-            let item = item_at(&self.region, i);
-            self.region.set_item(out, i, item);
-        }
-        Ok(out)
-    }
-
-    pub(super) fn relative_index(
-        &self,
-        program: &Program,
-        arg: Option<Value>,
-        default: usize,
-        len: usize,
-    ) -> Result<usize, End> {
-        let Some(val) = arg.filter(|&v| v != Value::UNDEFINED) else {
-            return Ok(default);
-        };
-        let Some(n) = val.as_number() else {
-            return Err(self.unsupported(program, 8));
-        };
-        if n.is_nan() || n == 0.0 || n == f64::NEG_INFINITY {
-            return Ok(0);
-        }
-        if n == f64::INFINITY {
-            return Ok(len);
-        }
-        let t = n.trunc();
-        if t <= -(len as f64) {
-            Ok(0)
-        } else if t < 0.0 {
-            Ok((len as i64 + (t as i64)) as usize)
-        } else if t >= len as f64 {
-            Ok(len)
-        } else {
-            Ok(t as usize)
-        }
-    }
-
-    pub(super) fn clamped_pos(
-        &self,
-        program: &Program,
-        arg: Option<Value>,
-        default: usize,
-        len: usize,
-    ) -> Result<usize, End> {
-        let Some(val) = arg.filter(|&v| v != Value::UNDEFINED) else {
-            return Ok(default);
-        };
-        let Some(n) = val.as_number() else {
-            return Err(self.unsupported(program, 8));
-        };
-        if n.is_nan() || n <= 0.0 {
-            Ok(0)
-        } else if n >= len as f64 {
-            Ok(len)
-        } else {
-            Ok(n.trunc() as usize)
-        }
-    }
-
     fn same_value_zero(&self, a: Value, b: Value, fuel: &mut i64) -> bool {
         if let (Some(x), Some(y)) = (a.as_number(), b.as_number())
             && x.is_nan()
@@ -206,67 +104,6 @@ impl Machine {
             return true;
         }
         self.equal(a, b, fuel)
-    }
-
-    fn array_from_index(
-        &self,
-        program: &Program,
-        arg: Option<Value>,
-        len: usize,
-    ) -> Result<Option<usize>, End> {
-        match arg.filter(|&v| v != Value::UNDEFINED) {
-            None => Ok(Some(0)),
-            Some(v) => {
-                let Some(n) = v.as_number() else {
-                    return Err(self.unsupported(program, 8));
-                };
-                if n == f64::INFINITY {
-                    Ok(None)
-                } else if n.is_nan() || n == 0.0 || n == f64::NEG_INFINITY {
-                    Ok(Some(0))
-                } else {
-                    let t = n.trunc();
-                    if t >= len as f64 {
-                        Ok(None)
-                    } else if t >= 0.0 {
-                        Ok(Some(t as usize))
-                    } else if t <= -(len as f64) {
-                        Ok(Some(0))
-                    } else {
-                        Ok(Some((len as i64 + (t as i64)) as usize))
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn indexed_pos(
-        &self,
-        program: &Program,
-        arg: Value,
-        len: usize,
-        allow_negative: bool,
-    ) -> Result<Option<usize>, End> {
-        if arg == Value::UNDEFINED {
-            return Ok((len > 0).then_some(0));
-        }
-        let Some(n) = arg.as_number() else {
-            return Err(self.unsupported(program, 8));
-        };
-        if n.is_nan() || n == 0.0 {
-            Ok((len > 0).then_some(0))
-        } else if !n.is_finite() {
-            Ok(None)
-        } else {
-            let t = n.trunc();
-            if t >= 0.0 {
-                Ok((t < len as f64).then_some(t as usize))
-            } else if allow_negative && -t <= len as f64 {
-                Ok(Some((len as i64 + (t as i64)) as usize))
-            } else {
-                Ok(None)
-            }
-        }
     }
 
     pub(super) fn builtin(
@@ -286,9 +123,7 @@ impl Machine {
 
         match builtin {
             Builtin::Pop => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 Ok(self.region.pop_array(recv))
             }
             Builtin::At => {
@@ -329,21 +164,21 @@ impl Machine {
                 } else {
                     Value::number(-1.0)
                 };
+                let hit = |pos: usize| {
+                    if inc {
+                        Value::TRUE
+                    } else {
+                        Value::number(pos as f64)
+                    }
+                };
                 match recv.tag() {
                     Tag::Str => {
-                        if args[0].tag() != Tag::Str {
-                            return Err(self.unsupported(program, 8));
-                        }
+                        self.require_str_arg(program, args[0], 8)?;
                         let hay_len = self.region.units(recv).len();
                         let start = self.clamped_pos(program, arg(1), 0, hay_len)?;
-                        let hay = self.region.units(recv);
-                        let needle = self.region.units(args[0]);
+                        let (hay, needle) = (self.region.units(recv), self.region.units(args[0]));
                         if needle.is_empty() {
-                            return Ok(if inc {
-                                Value::TRUE
-                            } else {
-                                Value::number(start as f64)
-                            });
+                            return Ok(hit(start));
                         }
                         if start + needle.len() > hay.len() {
                             return Ok(miss);
@@ -351,35 +186,24 @@ impl Machine {
                         for pos in start..=hay.len() - needle.len() {
                             *fuel -= 1 + (needle.len() as i64 / 32);
                             if &hay[pos..pos + needle.len()] == needle {
-                                return Ok(if inc {
-                                    Value::TRUE
-                                } else {
-                                    Value::number(pos as f64)
-                                });
+                                return Ok(hit(pos));
                             }
                         }
                         Ok(miss)
                     }
                     Tag::Arr => {
                         let len = self.region.array_len(recv);
-                        let Some(start) = self.array_from_index(program, arg(1), len)? else {
-                            return Ok(miss);
-                        };
-                        let search = args[0];
+                        let start = self.relative_index(program, arg(1), 0, len)?;
                         for idx in start..len {
                             *fuel -= 1;
                             let item = self.region.item(recv, idx);
                             let eq = if inc {
-                                self.same_value_zero(item, search, fuel)
+                                self.same_value_zero(item, args[0], fuel)
                             } else {
-                                self.equal(item, search, fuel)
+                                self.equal(item, args[0], fuel)
                             };
                             if eq {
-                                return Ok(if inc {
-                                    Value::TRUE
-                                } else {
-                                    Value::number(idx as f64)
-                                });
+                                return Ok(hit(idx));
                             }
                         }
                         Ok(miss)
@@ -389,16 +213,12 @@ impl Machine {
             }
             Builtin::LastIndexOf => match recv.tag() {
                 Tag::Str => {
-                    if args[0].tag() != Tag::Str {
-                        return Err(self.unsupported(program, 8));
-                    }
+                    self.require_str_arg(program, args[0], 8)?;
                     let hay_len = self.region.units(recv).len();
                     let start = match arg(1).filter(|&v| v != Value::UNDEFINED) {
                         None => hay_len,
                         Some(v) => {
-                            let Some(n) = v.as_number() else {
-                                return Err(self.unsupported(program, 8));
-                            };
+                            let n = self.require_num(program, v, 8)?;
                             if n.is_nan() || n >= hay_len as f64 {
                                 hay_len
                             } else if n <= 0.0 {
@@ -408,16 +228,14 @@ impl Machine {
                             }
                         }
                     };
-                    let hay = self.region.units(recv);
-                    let needle = self.region.units(args[0]);
+                    let (hay, needle) = (self.region.units(recv), self.region.units(args[0]));
                     if needle.is_empty() {
                         return Ok(Value::number(start as f64));
                     }
                     if needle.len() > hay.len() {
                         return Ok(Value::number(-1.0));
                     }
-                    let max_pos = start.min(hay.len() - needle.len());
-                    for pos in (0..=max_pos).rev() {
+                    for pos in (0..=start.min(hay.len() - needle.len())).rev() {
                         *fuel -= 1 + (needle.len() as i64 / 32);
                         if &hay[pos..pos + needle.len()] == needle {
                             return Ok(Value::number(pos as f64));
@@ -441,9 +259,7 @@ impl Machine {
                             0
                         }
                         Some(v) => {
-                            let Some(n) = v.as_number() else {
-                                return Err(self.unsupported(program, 8));
-                            };
+                            let n = self.require_num(program, v, 8)?;
                             if len == 0 || n == f64::NEG_INFINITY {
                                 return Ok(Value::number(-1.0));
                             }
@@ -463,11 +279,10 @@ impl Machine {
                             }
                         }
                     };
-                    let search = args[0];
                     for idx in (0..=k).rev() {
                         *fuel -= 1;
                         let item = self.region.item(recv, idx);
-                        if self.equal(item, search, fuel) {
+                        if self.equal(item, args[0], fuel) {
                             return Ok(Value::number(idx as f64));
                         }
                     }
@@ -476,30 +291,22 @@ impl Machine {
                 _ => Err(End::Error),
             },
             Builtin::StartsWith | Builtin::EndsWith => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
-                if args[0].tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
+                require_tag(recv, Tag::Str)?;
+                self.require_str_arg(program, args[0], 8)?;
                 let hay_len = self.region.units(recv).len();
                 let is_start = builtin == Builtin::StartsWith;
                 let bound =
                     self.clamped_pos(program, arg(1), if is_start { 0 } else { hay_len }, hay_len)?;
-                let hay = self.region.units(recv);
-                let needle = self.region.units(args[0]);
+                let (hay, needle) = (self.region.units(recv), self.region.units(args[0]));
                 *fuel -= needle.len() as i64 / 16;
-                let ok = if is_start {
+                Ok(Value::boolean(if is_start {
                     hay[bound..].starts_with(needle)
                 } else {
                     hay[..bound].ends_with(needle)
-                };
-                Ok(Value::boolean(ok))
+                }))
             }
             Builtin::StrCharAt => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Str)?;
                 let len = self.region.units(recv).len();
                 match self.indexed_pos(program, args[0], len, false)? {
                     Some(k) => self.region.slice_string(&mut self.meter, recv, k, 1),
@@ -507,28 +314,18 @@ impl Machine {
                 }
             }
             Builtin::StrSubstring => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Str)?;
                 let len = self.region.units(recv).len();
                 let start = self.clamped_pos(program, arg(0), 0, len)?;
                 let end = self.clamped_pos(program, arg(1), len, len)?;
-                let (from, to) = if start <= end {
-                    (start, end)
-                } else {
-                    (end, start)
-                };
+                let (from, to) = (start.min(end), start.max(end));
                 let count = to - from;
                 *fuel -= count as i64 / 8;
                 self.region.slice_string(&mut self.meter, recv, from, count)
             }
             Builtin::CharCodeAt => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
-                let Some(n) = args[0].as_number() else {
-                    return Err(self.unsupported(program, 8));
-                };
+                require_tag(recv, Tag::Str)?;
+                let n = self.require_num(program, args[0], 8)?;
                 let units = self.region.units(recv);
                 let code = if n.is_nan() || n == 0.0 {
                     units.first().map_or(f64::NAN, |&u| f64::from(u))
@@ -545,9 +342,7 @@ impl Machine {
                 Ok(Value::number(code))
             }
             Builtin::Trim | Builtin::TrimStart | Builtin::TrimEnd => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Str)?;
                 let units = self.region.units(recv);
                 *fuel -= units.len() as i64 / 16;
                 let start = if matches!(builtin, Builtin::Trim | Builtin::TrimStart) {
@@ -570,9 +365,7 @@ impl Machine {
                     .slice_string(&mut self.meter, recv, start, end - start)
             }
             Builtin::ToLowerCase | Builtin::ToUpperCase => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Str)?;
                 let max_alloc = self.meter.largest();
                 let items = {
                     let units = self.region.units(recv);
@@ -635,9 +428,7 @@ impl Machine {
             Builtin::ArrJoin => self.builtin_join(program, recv, arg(0), fuel),
             Builtin::ArrFlat => self.builtin_arr_flat(program, recv, arg(0), fuel),
             Builtin::ArrToReversed => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let len = self.region.array_len(recv);
                 *fuel -= len as i64;
                 self.alloc_array_from(len, |reg, i| reg.item(recv, len - 1 - i))
@@ -646,37 +437,30 @@ impl Machine {
                 if recv.tag() == Tag::Str {
                     return Err(self.unsupported(program, 9));
                 }
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 if args[0].tag() != Tag::Arr {
                     return Err(self.unsupported(program, 9));
                 }
-                let len1 = self.region.array_len(recv);
-                let len2 = self.region.array_len(args[0]);
+                let (len1, len2) = (self.region.array_len(recv), self.region.array_len(args[0]));
                 let total = len1
                     .checked_add(len2)
                     .filter(|&n| n <= u32::MAX as usize)
                     .ok_or(End::Memory)?;
                 *fuel -= total as i64;
-                let out = self.region.new_array(&mut self.meter, total)?;
-                for i in 0..len1 {
-                    let v = self.region.item(recv, i);
-                    self.region.set_item(out, i, v);
-                }
-                for i in 0..len2 {
-                    let v = self.region.item(args[0], i);
-                    self.region.set_item(out, len1 + i, v);
-                }
-                Ok(out)
+                self.alloc_array_from(total, |reg, i| {
+                    if i < len1 {
+                        reg.item(recv, i)
+                    } else {
+                        reg.item(args[0], i - len1)
+                    }
+                })
             }
             Builtin::ArrSpread => {
                 let xs = args[0];
                 match xs.tag() {
                     Tag::Null | Tag::Undefined => Err(End::Error),
                     Tag::Arr => {
-                        let len = self.region.array_len(xs);
-                        for i in 0..len {
+                        for i in 0..self.region.array_len(xs) {
                             *fuel -= 1;
                             let v = self.region.item(xs, i);
                             self.region.push(&mut self.meter, recv, v, fuel)?;
@@ -685,8 +469,7 @@ impl Machine {
                     }
                     Tag::Set => {
                         let mv = xs.as_map_view();
-                        let used = self.region.map_used(mv);
-                        for i in 0..used {
+                        for i in 0..self.region.map_used(mv) {
                             let (k, _) = self.region.map_entry(mv, i);
                             if k != Value::UNDEFINED {
                                 *fuel -= 1;
@@ -749,22 +532,14 @@ impl Machine {
                     Tag::Str => (3, b"string"),
                     Tag::Null | Tag::Obj | Tag::Arr | Tag::Map | Tag::Set => (4, b"object"),
                 };
-                if let Some(cached) = self.typeof_strs[slot] {
-                    return Ok(cached);
-                }
-                let units: Vec<u16> = ascii.iter().map(|&b| u16::from(b)).collect();
-                let s = self.region.new_string(&mut self.meter, &units)?;
-                self.typeof_strs[slot] = Some(s);
-                Ok(s)
+                self.typeof_str(slot, ascii)
             }
             Builtin::MathFloor
             | Builtin::MathCeil
             | Builtin::MathRound
             | Builtin::MathTrunc
             | Builtin::MathAbs => {
-                let Some(x) = args[0].as_number() else {
-                    return Err(self.unsupported(program, 10));
-                };
+                let x = self.require_num(program, args[0], 10)?;
                 let out = match builtin {
                     Builtin::MathFloor => x.floor(),
                     Builtin::MathCeil => preserve_neg_zero(x.ceil(), x),
@@ -776,9 +551,10 @@ impl Machine {
                 Ok(Value::number(out))
             }
             Builtin::MathMin | Builtin::MathMax => {
-                let (Some(a), Some(b)) = (args[0].as_number(), args[1].as_number()) else {
-                    return Err(self.unsupported(program, 10));
-                };
+                let (a, b) = (
+                    self.require_num(program, args[0], 10)?,
+                    self.require_num(program, args[1], 10)?,
+                );
                 let is_min = builtin == Builtin::MathMin;
                 let out = if a.is_nan() || b.is_nan() {
                     f64::NAN
@@ -813,12 +589,8 @@ impl Machine {
             Builtin::JsonStringify => self.builtin_json_stringify(program, names, args[0], fuel),
             Builtin::JsonParse => self.builtin_json_parse(names, args[0], fuel),
             Builtin::MapGet | Builtin::MapSet => {
-                if recv.tag() != Tag::Map {
-                    return Err(End::Error);
-                }
-                if args[0].tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
+                require_tag(recv, Tag::Map)?;
+                self.require_str_arg(program, args[0], 8)?;
                 match builtin {
                     Builtin::MapGet => Ok(self.region.map_get(recv, args[0], fuel)),
                     Builtin::MapSet => {
@@ -832,17 +604,14 @@ impl Machine {
                 if !matches!(recv.tag(), Tag::Map | Tag::Set) {
                     return Err(End::Error);
                 }
-                if args[0].tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
+                self.require_str_arg(program, args[0], 8)?;
                 let mv = recv.as_map_view();
-                match builtin {
-                    Builtin::MapHas => Ok(Value::boolean(self.region.map_has(mv, args[0], fuel))),
-                    Builtin::MapDelete => {
-                        Ok(Value::boolean(self.region.map_delete(mv, args[0], fuel)))
-                    }
+                let res = match builtin {
+                    Builtin::MapHas => self.region.map_has(mv, args[0], fuel),
+                    Builtin::MapDelete => self.region.map_delete(mv, args[0], fuel),
                     _ => unreachable!(),
-                }
+                };
+                Ok(Value::boolean(res))
             }
             Builtin::MapEntries => match recv.tag() {
                 Tag::Arr => Ok(recv),

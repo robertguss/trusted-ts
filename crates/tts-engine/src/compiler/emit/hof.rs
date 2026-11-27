@@ -6,8 +6,10 @@ use oxc_ast::ast::{Argument, ArrowFunctionExpression, Expression, Statement};
 use oxc_span::{GetSpan, Span};
 use tts_kernel::bytecode::{Builtin, Op};
 
-use super::allow::{self, Allowed, refuse, refuse_kind};
-use super::emit::{CallbackCtx, Emitter, Scope, declared_in};
+use super::super::check::allow;
+use super::super::diag::{Allowed, refuse, refuse_kind};
+use super::super::loop_meta::LoopKindMeta;
+use super::{CallbackCtx, Emitter, Scope, declared_in};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HofKind {
@@ -395,7 +397,7 @@ impl<'a> Emitter<'a, '_, '_> {
             Some(exit_jump as u32),
             body_pc,
             live_slots,
-            super::loop_meta::LoopKindMeta::Hof,
+            LoopKindMeta::Hof,
             call_span.start,
             None,
         );

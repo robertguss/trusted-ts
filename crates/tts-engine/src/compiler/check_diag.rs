@@ -9,7 +9,7 @@ use std::process::Command;
 use tts_kernel::names::Names;
 
 use super::bundle::display_path_from;
-use super::{TSC_FLAGS, compile_file, compile_test_file, find_tsc};
+use super::parse::{TSC_FLAGS, compile_file, compile_test_file, find_tsc};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CheckDiagnostic {

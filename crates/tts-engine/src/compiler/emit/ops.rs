@@ -1,13 +1,15 @@
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, CallExpression, ChainElement,
-    ChainExpression, ComputedMemberExpression, Expression, IdentifierReference, ObjectExpression,
-    ObjectPropertyKind, StaticMemberExpression, TemplateLiteral,
+    ChainExpression, Expression, IdentifierReference, ObjectExpression, ObjectPropertyKind,
+    StaticMemberExpression, TemplateLiteral,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
-use super::allow::{self, Allowed, PrimConst, refuse, refuse_kind, refuse_operator};
-use super::emit::Emitter;
+use super::super::check::allow::{self, PrimConst};
+use super::super::diag::{Allowed, refuse, refuse_kind, refuse_operator};
+use super::Emitter;
+use super::hof::HofKind;
 use tts_kernel::bytecode::{Builtin, Op};
 
 fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
@@ -58,7 +60,7 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
 fn is_method_only_property(name: &str) -> bool {
     !matches!(name, "get" | "set" | "add" | "has" | "delete" | "clear")
         && (method_builtin(name).is_some()
-            || super::emit_hof::HofKind::parse(name).is_some()
+            || HofKind::parse(name).is_some()
             || matches!(name, "toSorted" | "sort" | "fill" | "splice" | "toSpliced"))
 }
 
@@ -201,6 +203,29 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
+    fn emit_args(&mut self, arguments: &'a [Argument<'a>]) -> Allowed<()> {
+        for argument in arguments {
+            self.argument(argument)?;
+        }
+        Ok(())
+    }
+
+    fn emit_checked_builtin(
+        &mut self,
+        span: Span,
+        label: &str,
+        recv: Op,
+        builtin: Builtin,
+        bounds: (usize, usize),
+        arguments: &'a [Argument<'a>],
+    ) -> Allowed<()> {
+        Self::check_argc(span, label, arguments.len(), bounds.0, bounds.1)?;
+        self.emit(recv);
+        self.emit_args(arguments)?;
+        self.emit(Op::Builtin(builtin, arguments.len() as u8));
+        Ok(())
+    }
+
     fn emit_method_after_receiver(
         &mut self,
         call_span: Span,
@@ -208,7 +233,7 @@ impl<'a> Emitter<'a, '_, '_> {
         method_name: &str,
         arguments: &'a [Argument<'a>],
     ) -> Allowed<()> {
-        if let Some(hof) = super::emit_hof::HofKind::parse(method_name) {
+        if let Some(hof) = HofKind::parse(method_name) {
             return self.emit_array_hof(call_span, hof, arguments);
         }
         if matches!(method_name, "toSorted" | "sort") {
@@ -233,77 +258,60 @@ impl<'a> Emitter<'a, '_, '_> {
                 return refuse_kind(argument);
             }
         }
-        if method_name == "push" {
-            let [argument] = arguments else {
-                return refuse(call_span, "push takes exactly one argument");
-            };
-            self.emit(Op::Receiver);
-            self.argument(argument)?;
-            self.emit(Op::Push);
-            return Ok(());
-        }
-        if method_name == "fill" {
-            Self::check_argc(call_span, "fill", arguments.len(), 1, 3)?;
-            self.emit(Op::Receiver);
-            self.argument(&arguments[0])?;
-            for idx in 1..=2 {
-                match arguments.get(idx) {
-                    Some(arg) => self.argument(arg)?,
-                    None => self.emit(Op::Undefined),
+        match method_name {
+            "push" => {
+                let [argument] = arguments else {
+                    return refuse(call_span, "push takes exactly one argument");
+                };
+                self.emit(Op::Receiver);
+                self.argument(argument)?;
+                self.emit(Op::Push);
+                Ok(())
+            }
+            "fill" => {
+                Self::check_argc(call_span, "fill", arguments.len(), 1, 3)?;
+                self.emit(Op::Receiver);
+                self.argument(&arguments[0])?;
+                for idx in 1..=2 {
+                    match arguments.get(idx) {
+                        Some(arg) => self.argument(arg)?,
+                        None => self.emit(Op::Undefined),
+                    }
                 }
+                self.emit(Op::Array(2));
+                self.emit(Op::Builtin(Builtin::ArrFill, 2));
+                Ok(())
             }
-            self.emit(Op::Array(2));
-            self.emit(Op::Builtin(Builtin::ArrFill, 2));
-            return Ok(());
-        }
-        if matches!(method_name, "splice" | "toSpliced") {
-            Self::check_argc(call_span, method_name, arguments.len(), 1, 3)?;
-            self.emit(Op::Receiver);
-            self.argument(&arguments[0])?;
-            for arg in &arguments[1..] {
-                self.argument(arg)?;
+            "splice" | "toSpliced" => {
+                Self::check_argc(call_span, method_name, arguments.len(), 1, 3)?;
+                self.emit(Op::Receiver);
+                self.emit_args(arguments)?;
+                self.emit(Op::Array((arguments.len() - 1) as u32));
+                let b = if method_name == "splice" {
+                    Builtin::ArrSplice
+                } else {
+                    Builtin::ArrToSpliced
+                };
+                self.emit(Op::Builtin(b, 2));
+                Ok(())
             }
-            self.emit(Op::Array((arguments.len() - 1) as u32));
-            let b = if method_name == "splice" {
-                Builtin::ArrSplice
-            } else {
-                Builtin::ArrToSpliced
-            };
-            self.emit(Op::Builtin(b, 2));
-            return Ok(());
+            _ => {
+                let Some((builtin, min_args, max_args)) = method_builtin(method_name) else {
+                    return refuse(
+                        callee_span,
+                        "only a declared function or built-in method may be called",
+                    );
+                };
+                self.emit_checked_builtin(
+                    call_span,
+                    method_name,
+                    Op::Receiver,
+                    builtin,
+                    (min_args, max_args),
+                    arguments,
+                )
+            }
         }
-        let Some((builtin, min_args, max_args)) = method_builtin(method_name) else {
-            return refuse(
-                callee_span,
-                "only a declared function or built-in method may be called",
-            );
-        };
-        let argc = arguments.len();
-        Self::check_argc(call_span, method_name, argc, min_args, max_args)?;
-        self.emit(Op::Receiver);
-        for argument in arguments {
-            self.argument(argument)?;
-        }
-        self.emit(Op::Builtin(builtin, argc as u8));
-        Ok(())
-    }
-
-    fn emit_undef_builtin_call(
-        &mut self,
-        span: Span,
-        label: &str,
-        builtin: Builtin,
-        bounds: (usize, usize),
-        arguments: &'a [Argument<'a>],
-    ) -> Allowed<()> {
-        let argc = arguments.len();
-        Self::check_argc(span, label, argc, bounds.0, bounds.1)?;
-        self.emit(Op::Undefined);
-        for argument in arguments {
-            self.argument(argument)?;
-        }
-        self.emit(Op::Builtin(builtin, argc as u8));
-        Ok(())
     }
 
     fn call(&mut self, call: &'a CallExpression<'a>) -> Allowed<()> {
@@ -342,9 +350,10 @@ impl<'a> Emitter<'a, '_, '_> {
                     return Ok(());
                 }
                 if let Some((builtin, min_args, max_args)) = global_builtin(name.name.as_str()) {
-                    return self.emit_undef_builtin_call(
+                    return self.emit_checked_builtin(
                         call.span,
                         &name.name,
+                        Op::Undefined,
                         builtin,
                         (min_args, max_args),
                         &call.arguments,
@@ -362,9 +371,7 @@ impl<'a> Emitter<'a, '_, '_> {
                     if let Some((b, extra_argc)) = recv_namespace_builtin(ns, prop) {
                         let req = 1 + usize::from(extra_argc);
                         Self::check_argc(call.span, &label, call.arguments.len(), req, req)?;
-                        for argument in &call.arguments {
-                            self.argument(argument)?;
-                        }
+                        self.emit_args(&call.arguments)?;
                         self.emit(Op::Builtin(b, extra_argc));
                         return Ok(());
                     }
@@ -374,9 +381,10 @@ impl<'a> Emitter<'a, '_, '_> {
                             format!("{label} is not an allowed built-in call"),
                         );
                     };
-                    return self.emit_undef_builtin_call(
+                    return self.emit_checked_builtin(
                         call.span,
                         &label,
+                        Op::Undefined,
                         builtin,
                         (min_args, max_args),
                         &call.arguments,
@@ -449,26 +457,6 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn emit_chain_static_member(
-        &mut self,
-        member: &'a StaticMemberExpression<'a>,
-        short_jumps: &mut Vec<usize>,
-    ) -> Allowed<()> {
-        self.emit_chain_receiver(&member.object, member.optional, short_jumps)?;
-        self.emit_static_read_after_receiver(member)
-    }
-
-    fn emit_chain_computed_member(
-        &mut self,
-        member: &'a ComputedMemberExpression<'a>,
-        short_jumps: &mut Vec<usize>,
-    ) -> Allowed<()> {
-        self.emit_chain_receiver(&member.object, member.optional, short_jumps)?;
-        self.expression(&member.expression)?;
-        self.emit(Op::Index);
-        Ok(())
-    }
-
     fn emit_chain_call(
         &mut self,
         call: &'a CallExpression<'a>,
@@ -508,12 +496,17 @@ impl<'a> Emitter<'a, '_, '_> {
     ) -> Allowed<()> {
         match expr {
             Expression::StaticMemberExpression(m) => self.with_span_nesting(expr.span(), |this| {
-                this.emit_chain_static_member(m, short_jumps)
+                this.emit_chain_receiver(&m.object, m.optional, short_jumps)?;
+                this.emit_static_read_after_receiver(m)
             }),
-            Expression::ComputedMemberExpression(m) => self
-                .with_span_nesting(expr.span(), |this| {
-                    this.emit_chain_computed_member(m, short_jumps)
-                }),
+            Expression::ComputedMemberExpression(m) => {
+                self.with_span_nesting(expr.span(), |this| {
+                    this.emit_chain_receiver(&m.object, m.optional, short_jumps)?;
+                    this.expression(&m.expression)?;
+                    this.emit(Op::Index);
+                    Ok(())
+                })
+            }
             Expression::CallExpression(c)
                 if matches!(&c.callee, Expression::StaticMemberExpression(_)) =>
             {
@@ -524,19 +517,19 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn chain_expression(&mut self, chain: &'a ChainExpression<'a>) -> Allowed<()> {
-        let saved_slots = self.slots;
-        let base_depth = self.depth;
+        let (saved_slots, base_depth) = (self.slots, self.depth);
         let mut short_jumps = Vec::new();
         match &chain.expression {
             ChainElement::StaticMemberExpression(m) => {
-                self.emit_chain_static_member(m, &mut short_jumps)?;
+                self.emit_chain_receiver(&m.object, m.optional, &mut short_jumps)?;
+                self.emit_static_read_after_receiver(m)?;
             }
             ChainElement::ComputedMemberExpression(m) => {
-                self.emit_chain_computed_member(m, &mut short_jumps)?;
+                self.emit_chain_receiver(&m.object, m.optional, &mut short_jumps)?;
+                self.expression(&m.expression)?;
+                self.emit(Op::Index);
             }
-            ChainElement::CallExpression(c) => {
-                self.emit_chain_call(c, &mut short_jumps)?;
-            }
+            ChainElement::CallExpression(c) => self.emit_chain_call(c, &mut short_jumps)?,
             other => return refuse_kind(other),
         }
         if !short_jumps.is_empty() {
@@ -723,15 +716,16 @@ impl<'a> Emitter<'a, '_, '_> {
                     return refuse_kind(expression);
                 }
                 let is_set = cname == "Set";
-                let req_targs = if is_set { 1 } else { 2 };
                 if let Some(targs) = &made.type_arguments {
-                    if targs.params.len() != req_targs {
-                        let msg = if is_set {
-                            "Set requires exactly one type argument"
-                        } else {
-                            "Map requires exactly two type arguments"
-                        };
-                        return refuse(targs.span, msg);
+                    if targs.params.len() != if is_set { 1 } else { 2 } {
+                        return refuse(
+                            targs.span,
+                            if is_set {
+                                "Set requires exactly one type argument"
+                            } else {
+                                "Map requires exactly two type arguments"
+                            },
+                        );
                     }
                     for param in &targs.params {
                         allow::type_of(param, &self.context.aliases)?;
@@ -742,28 +736,21 @@ impl<'a> Emitter<'a, '_, '_> {
                         )?;
                     }
                 }
-                match made.arguments.as_slice() {
-                    [] if is_set => {
-                        self.emit(Op::Undefined);
-                        self.emit(Op::Builtin(Builtin::SetNew, 0));
-                    }
-                    [] => self.emit(Op::NewMap(0)),
-                    [arg] if is_set => {
-                        self.emit(Op::Undefined);
-                        self.argument(arg)?;
-                        self.emit(Op::Builtin(Builtin::SetNew, 1));
-                    }
-                    [arg] => {
-                        self.argument(arg)?;
-                        self.emit(Op::NewMap(1));
-                    }
-                    _ => {
-                        return refuse(
-                            made.span,
-                            format!("new {cname} takes at most one argument"),
-                        );
-                    }
+                if made.arguments.len() > 1 {
+                    return refuse(made.span, format!("new {cname} takes at most one argument"));
                 }
+                if is_set {
+                    self.emit(Op::Undefined);
+                }
+                if let Some(arg) = made.arguments.first() {
+                    self.argument(arg)?;
+                }
+                let argc = made.arguments.len() as u8;
+                self.emit(if is_set {
+                    Op::Builtin(Builtin::SetNew, argc)
+                } else {
+                    Op::NewMap(argc)
+                });
             }
             Expression::ChainExpression(chain) => self.chain_expression(chain)?,
             Expression::StaticMemberExpression(member) if !member.optional => {

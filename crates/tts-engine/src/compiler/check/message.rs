@@ -7,57 +7,13 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
-use super::allow::{self, Allowed, refuse};
-use super::cps_caps::{SynthEnvelope, SynthField};
+pub use super::super::diag::{AliasEntry, AliasTarget};
+use super::super::diag::{
+    Allowed, MAX_NESTING, ResolvedNode, SynthEnvelope, SynthField, label_brand, refuse, too_deep,
+};
+use super::allow;
 use tts_kernel::message::{Field, Literal, Member, MessageType, Object, TagKey, Type};
 use tts_kernel::names::Names;
-
-#[derive(Clone, Copy)]
-pub enum AliasTarget<'a> {
-    Type(&'a TSType<'a>),
-    Interface(&'a TSInterfaceDeclaration<'a>),
-}
-
-impl<'a> AliasTarget<'a> {
-    pub(super) fn ptr_eq(self, other: Self) -> bool {
-        match (self, other) {
-            (AliasTarget::Type(a), AliasTarget::Type(b)) => std::ptr::eq(a, b),
-            (AliasTarget::Interface(a), AliasTarget::Interface(b)) => std::ptr::eq(a, b),
-            _ => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum AliasEntry<'a> {
-    Defined {
-        module: usize,
-        target: AliasTarget<'a>,
-    },
-    Duplicate,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ResolvedNode<'a> {
-    Type(&'a TSType<'a>),
-    Interface(&'a TSInterfaceDeclaration<'a>),
-}
-
-impl<'a> ResolvedNode<'a> {
-    fn ptr_key(self) -> usize {
-        match self {
-            ResolvedNode::Type(t) => t as *const TSType<'a> as usize,
-            ResolvedNode::Interface(iface) => iface as *const TSInterfaceDeclaration<'a> as usize,
-        }
-    }
-
-    fn span(self) -> Span {
-        match self {
-            ResolvedNode::Type(t) => t.span(),
-            ResolvedNode::Interface(iface) => iface.body.span,
-        }
-    }
-}
 
 struct Prop<'a> {
     name: &'a str,
@@ -80,6 +36,22 @@ struct Builder<'a, 's, 'n> {
     ready: HashMap<(usize, usize), u32>,
 }
 
+impl<'a, 's, 'n> Builder<'a, 's, 'n> {
+    fn new(
+        sources: &'s [&'a str],
+        aliases: &'s [HashMap<&'a str, AliasEntry<'a>>],
+        names: &'n mut Names,
+    ) -> Self {
+        Self {
+            sources,
+            aliases,
+            names,
+            types: Vec::new(),
+            ready: HashMap::new(),
+        }
+    }
+}
+
 pub fn build<'a>(
     sources: &[&'a str],
     entry_mod: usize,
@@ -90,25 +62,18 @@ pub fn build<'a>(
     build_with_envelopes(sources, entry_mod, handle, aliases, &[], names)
 }
 
-pub(super) fn validate_crossing_type<'a>(
+pub(crate) fn validate_crossing_type<'a>(
     sources: &[&'a str],
     mod_id: usize,
     ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
     names: &mut Names,
 ) -> Allowed<()> {
-    let mut builder = Builder {
-        sources,
-        aliases,
-        names,
-        types: Vec::new(),
-        ready: HashMap::new(),
-    };
-    let _ = builder.prepare(mod_id, ty, 0)?;
-    Ok(())
+    let mut builder = Builder::new(sources, aliases, names);
+    builder.prepare(mod_id, ty, 0).map(|_| ())
 }
 
-pub(super) fn build_with_envelopes<'a>(
+pub(crate) fn build_with_envelopes<'a>(
     sources: &[&'a str],
     entry_mod: usize,
     handle: &'a Function<'a>,
@@ -132,13 +97,7 @@ pub(super) fn build_with_envelopes<'a>(
             format!("the message parameter {name} of handle has no type"),
         );
     };
-    let mut builder = Builder {
-        sources,
-        aliases,
-        names,
-        types: Vec::new(),
-        ready: HashMap::new(),
-    };
+    let mut builder = Builder::new(sources, aliases, names);
     let root = if envelopes.is_empty() {
         builder.prepare(entry_mod, &annotation.type_annotation, 0)?
     } else {
@@ -190,7 +149,7 @@ fn describe(source: &str, span: Span) -> String {
         .join(" ")
 }
 
-pub(super) fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
+pub(crate) fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
     match literal {
         TSLiteral::BooleanLiteral(value) => Ok(Literal::Bool(value.value)),
         TSLiteral::StringLiteral(value) => Ok(Literal::Text(value.value.encode_utf16().collect())),
@@ -205,10 +164,10 @@ pub(super) fn literal_of(literal: &TSLiteral) -> Allowed<Literal> {
     }
 }
 
-pub(super) fn object_props<'a>(
+pub(crate) fn object_props<'a>(
     literal: &'a TSTypeLiteral<'a>,
 ) -> Allowed<Vec<(&'a str, bool, &'a TSType<'a>)>> {
-    if allow::label_brand(literal)?.is_some() {
+    if label_brand(literal)?.is_some() {
         return refuse(literal.span, "a __label brand must intersect a base type");
     }
     object_signatures(&literal.members)
@@ -243,7 +202,7 @@ fn signature_prop<'a>(member: &'a TSSignature<'a>) -> Allowed<(&'a str, bool, &'
     Ok((name, property.optional, &annotation.type_annotation))
 }
 
-pub(super) fn object_signatures<'a>(
+pub(crate) fn object_signatures<'a>(
     members: &'a [TSSignature<'a>],
 ) -> Allowed<Vec<(&'a str, bool, &'a TSType<'a>)>> {
     let mut props: Vec<(&'a str, bool, &'a TSType<'a>)> = Vec::with_capacity(members.len());
@@ -257,7 +216,7 @@ pub(super) fn object_signatures<'a>(
     Ok(props)
 }
 
-pub(super) fn flatten_interface_sigs<'a>(
+pub(crate) fn flatten_interface_sigs<'a>(
     mod_id: usize,
     iface: &'a TSInterfaceDeclaration<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
@@ -277,8 +236,8 @@ fn flatten_iface_into<'a>(
     out: &mut Vec<(usize, &'a TSSignature<'a>)>,
     depth: usize,
 ) -> Allowed<()> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(iface.span.start as usize);
+    if depth > MAX_NESTING {
+        return too_deep(iface.span.start as usize);
     }
     if iface.declare || iface.type_parameters.is_some() {
         return refuse(iface.span, "interface type parameters are not allowed");
@@ -312,7 +271,7 @@ fn flatten_iface_into<'a>(
     Ok(())
 }
 
-pub(super) fn flatten_interface_props<'a>(
+pub(crate) fn flatten_interface_props<'a>(
     mod_id: usize,
     iface: &'a TSInterfaceDeclaration<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
@@ -369,7 +328,7 @@ struct FlattenWalk<'a> {
     out: Vec<(usize, ResolvedNode<'a>)>,
 }
 
-pub(super) fn flatten_union_nodes<'a>(
+pub(crate) fn flatten_union_nodes<'a>(
     mod_id: usize,
     ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
@@ -389,8 +348,8 @@ fn flatten_into<'a>(
     walk: &mut FlattenWalk<'a>,
     depth: usize,
 ) -> Allowed<()> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(ty.span().start as usize);
+    if depth > MAX_NESTING {
+        return too_deep(ty.span().start as usize);
     }
     match ty {
         TSType::TSParenthesizedType(inner) => flatten_into(
@@ -474,7 +433,7 @@ fn flatten_into<'a>(
     }
 }
 
-pub(super) fn unwrap_alias_node<'a>(
+pub(crate) fn unwrap_alias_node<'a>(
     mut mod_id: usize,
     mut ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
@@ -731,8 +690,8 @@ impl<'a> Builder<'a, '_, '_> {
     }
 
     fn prepare(&mut self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) -> Allowed<u32> {
-        if depth > allow::MAX_NESTING {
-            return allow::too_deep(ty.span().start as usize);
+        if depth > MAX_NESTING {
+            return too_deep(ty.span().start as usize);
         }
         let (unwrapped_mod, unwrapped_node) = self.unwrap_key(mod_id, ty);
         let key = (unwrapped_mod, unwrapped_node.ptr_key());
@@ -884,8 +843,8 @@ pub fn verify_brand_rhs<'a>(
     path: &mut Vec<(usize, &'a str)>,
     depth: usize,
 ) -> Allowed<&'a str> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(ty.span().start as usize);
+    if depth > MAX_NESTING {
+        return too_deep(ty.span().start as usize);
     }
     let bad = |sp| refuse(sp, "only __label brand intersections are allowed");
     let mut local_path = Vec::new();
@@ -893,7 +852,7 @@ pub fn verify_brand_rhs<'a>(
         match ty {
             TSType::TSParenthesizedType(paren) => ty = &paren.type_annotation,
             TSType::TSTypeLiteral(literal) => {
-                return match allow::label_brand(literal)? {
+                return match label_brand(literal)? {
                     Some(tag) => Ok(tag),
                     None => bad(literal.span),
                 };
@@ -938,8 +897,8 @@ pub fn check_type_brands<'a>(
     allow_bare_brand: bool,
     depth: usize,
 ) -> Allowed<()> {
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(ty.span().start as usize);
+    if depth > MAX_NESTING {
+        return too_deep(ty.span().start as usize);
     }
     match ty {
         TSType::TSParenthesizedType(paren) => check_type_brands(
@@ -964,7 +923,7 @@ pub fn check_type_brands<'a>(
             } else if !allow_bare_brand
                 && let ResolvedNode::Type(TSType::TSTypeLiteral(lit)) =
                     unwrap_alias_node(mod_id, ty, aliases, false).1
-                && allow::label_brand(lit)?.is_some()
+                && label_brand(lit)?.is_some()
             {
                 return refuse(reference.span, "a __label brand must intersect a base type");
             }
@@ -988,7 +947,7 @@ pub fn check_type_brands<'a>(
             check_type_brands(mod_id, el.to_ts_type(), aliases, false, depth + 1)
         }),
         TSType::TSTypeLiteral(lit) => {
-            if allow::label_brand(lit)?.is_some() {
+            if label_brand(lit)?.is_some() {
                 if allow_bare_brand {
                     return Ok(());
                 }

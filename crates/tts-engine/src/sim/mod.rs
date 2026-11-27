@@ -1,5 +1,6 @@
 //! User-facing `tts sim` CLI and library interface (`contract.md` §1, §10.1).
 
+mod json_doc;
 pub mod manifest_spec;
 pub mod runner;
 pub mod synth;
