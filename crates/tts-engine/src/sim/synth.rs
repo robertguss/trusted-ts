@@ -138,20 +138,43 @@ pub fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bo
     from_ok && tag_str
 }
 
+fn is_schedule_member(mt: &MessageType, names: &Names, ty_id: u32) -> bool {
+    let Some(Type::Object(obj)) = mt.types.get(ty_id as usize) else {
+        return false;
+    };
+    obj.fields.iter().any(|f| {
+        !f.optional
+            && units_eq_str(names.units(f.key), "from")
+            && matches!(mt.types.get(f.ty as usize), Some(Type::Literal(Literal::Text(l))) if units_eq_str(l, "schedule"))
+    })
+}
+
 pub(crate) fn gen_entry_json(
     mt: &MessageType,
     names: &Names,
     async_handle: bool,
+    exclude_schedule: bool,
     rng: &mut Rng,
     step_hint: usize,
 ) -> Option<String> {
-    if async_handle && let Some(Type::Union(members)) = mt.types.get(mt.root as usize) {
+    if exclude_schedule && is_schedule_member(mt, names, mt.root) {
+        return None;
+    }
+    if (async_handle || exclude_schedule)
+        && let Some(Type::Union(members)) = mt.types.get(mt.root as usize)
+    {
         let entry_idxs: Vec<usize> = members
             .iter()
             .enumerate()
-            .filter(|(_, m)| !is_async_answer_member(mt, names, m.ty))
+            .filter(|(_, m)| {
+                !(async_handle && is_async_answer_member(mt, names, m.ty))
+                    && !(exclude_schedule && is_schedule_member(mt, names, m.ty))
+            })
             .map(|(i, _)| i)
             .collect();
+        if entry_idxs.is_empty() && exclude_schedule {
+            return None;
+        }
         if !entry_idxs.is_empty() {
             let start = step_hint % entry_idxs.len();
             return (0..entry_idxs.len()).find_map(|off| {

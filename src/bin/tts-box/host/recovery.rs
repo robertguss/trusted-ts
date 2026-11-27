@@ -30,7 +30,7 @@ use super::super::peer::{Lines, Writer, unblock};
 use super::super::replay::sync_call;
 use super::super::router::{ActorKind, ActorState, FrameId, Router};
 use super::super::supervise::{self, Supervisor};
-use super::super::timer::TimerWheel;
+use super::super::timer::{ScheduleState, TimerWheel};
 use super::super::wal::{PendingWorkflow, WalStore};
 use super::{ConformLog, DurabilityConformLog, Held, Host, Mode, StartMode};
 
@@ -83,6 +83,7 @@ impl Host {
     }
 
     fn redrive_pending(&mut self, pending: Vec<PendingWorkflow>) {
+        let now = Instant::now();
         for wf in pending {
             let mut cur_frame: Option<FrameId> = None;
             for (depth, step) in wf.stack.iter().enumerate() {
@@ -95,7 +96,23 @@ impl Host {
                     break;
                 }
                 let frame_id = match cur_frame {
-                    None => self.router.open_recovered_frame(actor_id, wf.workflow_id),
+                    None => match wf.schedule.as_ref().and_then(|(sn, _)| {
+                        self.manifest
+                            .schedule
+                            .iter()
+                            .position(|s| s.name == *sn && s.to == actor_id)
+                    }) {
+                        Some(s_idx) => {
+                            self.schedules[s_idx].in_flight = true;
+                            if self.schedules[s_idx].next_due <= now {
+                                self.schedules[s_idx].next_due =
+                                    now + self.manifest.schedule[s_idx].every;
+                            }
+                            self.router
+                                .open_schedule_frame(s_idx, actor_id, wf.workflow_id)
+                        }
+                        None => self.router.open_recovered_frame(actor_id, wf.workflow_id),
+                    },
                     Some(parent) => {
                         let tag = step
                             .peer_tag_in_parent
@@ -136,19 +153,11 @@ fn engine_with_recovery(
     wal: Option<&mut WalStore>,
 ) -> Result<(Child, Writer, Lines, Vec<PendingWorkflow>, bool), String> {
     let failed = |error: io::Error| error.to_string();
-    let mut programs: Vec<&Path> = Vec::new();
-    for process in &manifest.processes {
-        if !programs.contains(&process.program.as_path()) {
-            programs.push(&process.program);
-        }
-    }
-    for pool in &manifest.pools {
-        if !programs.contains(&pool.program.as_path()) {
-            programs.push(&pool.program);
-        }
-    }
     let mut engine = Command::new(&manifest.tts);
-    engine.arg("run").args(&manifest.flags).args(programs);
+    engine
+        .arg("run")
+        .args(&manifest.flags)
+        .args(manifest.unique_programs());
     for origin in &manifest.http {
         for secret_var in &origin.secret_envs {
             engine.env_remove(secret_var);
@@ -508,8 +517,13 @@ pub(super) fn start_with_mode(
     let manifest_path =
         env::current_dir().map_or_else(|_| file.to_path_buf(), |cwd| cwd.join(file));
     let manifest = manifest::read_with_db(file, db_file)?;
-    if matches!(start_mode, StartMode::Serve) && manifest.listen.is_empty() {
-        return Err("serve requires at least one listen entry in the manifest".to_string());
+    if matches!(start_mode, StartMode::Serve)
+        && manifest.listen.is_empty()
+        && manifest.schedule.is_empty()
+    {
+        return Err(
+            "serve requires at least one listen or schedule entry in the manifest".to_string(),
+        );
     }
     let mut wal = match db_file {
         Some(db) => Some(WalStore::open(db)?),
@@ -590,6 +604,22 @@ pub(super) fn start_with_mode(
     if had_prior_history && let Some(dlog) = durability_conform.as_mut() {
         dlog.write(r#"{"instance":"Host","key":"recover"}"#);
     }
+    let started_at = Instant::now();
+    let schedules = manifest
+        .schedule
+        .iter()
+        .map(|entry| ScheduleState {
+            next_tick: wal
+                .as_ref()
+                .map_or(1, |w| w.next_schedule_tick(&entry.name)),
+            next_due: if entry.start_immediately {
+                started_at
+            } else {
+                started_at + entry.every
+            },
+            in_flight: false,
+        })
+        .collect();
     let mut host = Host {
         manifest_path,
         manifest,
@@ -599,6 +629,7 @@ pub(super) fn start_with_mode(
         router,
         listen,
         timers: TimerWheel::default(),
+        schedules,
         wal,
         engine,
         input,
@@ -616,7 +647,7 @@ pub(super) fn start_with_mode(
         chains: HashMap::new(),
         conform: ConformLog::from_env(),
         durability_conform,
-        started_at: Instant::now(),
+        started_at,
         log_format,
         http_outbound_requests_total: 0,
         http_outbound_errors_total: 0,
@@ -628,6 +659,7 @@ pub(super) fn start_with_mode(
         compact_armed: false,
         deferred_frames: Vec::new(),
         mcp_calls_total: 0,
+        schedule_ticks_total: 0,
         box_restarts_total: 0,
         reloads_total: 0,
         reload_failures_total: 0,

@@ -322,6 +322,21 @@ pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str, tracepar
     });
 }
 
+pub(crate) fn format_schedule_tick_json(ts: &str, schedule: &str, to: &str, tick: u64) -> String {
+    format!(
+        r#"{{"ts":{},"level":"info","event":"schedule_tick","schedule":{},"to":{},"tick":{tick}}}"#,
+        quoted(ts),
+        quoted(schedule),
+        quoted(to),
+    )
+}
+
+pub(crate) fn log_schedule_tick(format: LogFormat, schedule: &str, to: &str, tick: u64) {
+    emit_json(format, |ts| {
+        format_schedule_tick_json(ts, schedule, to, tick)
+    });
+}
+
 pub(crate) fn log_reload(format: LogFormat, listeners: usize) {
     emit_json(format, |ts| {
         format!(
@@ -404,7 +419,8 @@ pub(crate) fn log_shutdown(format: LogFormat, status: i32) {
 mod tests {
     use super::{
         LogFormat, format_circuit_event_json, format_http_request_json, format_ip_denied_json,
-        format_rate_limited_json, format_utc_iso8601, format_wal_compact_json,
+        format_rate_limited_json, format_schedule_tick_json, format_utc_iso8601,
+        format_wal_compact_json,
     };
     use crate::json::{DEPTH, Json};
 
@@ -509,5 +525,19 @@ mod tests {
             Some("circuit_open")
         );
         assert_eq!(cbo_parsed.get("origin").and_then(Json::text), Some("svc"));
+
+        let st = format_schedule_tick_json("2026-11-27T00:00:00.000Z", "heartbeat", "worker", 7);
+        let st_parsed = Json::parse(&st, DEPTH).unwrap();
+        assert_eq!(st_parsed.get("level").and_then(Json::text), Some("info"));
+        assert_eq!(
+            st_parsed.get("event").and_then(Json::text),
+            Some("schedule_tick")
+        );
+        assert_eq!(
+            st_parsed.get("schedule").and_then(Json::text),
+            Some("heartbeat")
+        );
+        assert_eq!(st_parsed.get("to").and_then(Json::text), Some("worker"));
+        assert_eq!(st_parsed.get("tick").and_then(Json::whole), Some(7));
     }
 }

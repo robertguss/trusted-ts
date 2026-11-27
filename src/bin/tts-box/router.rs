@@ -20,6 +20,7 @@ pub enum Origin {
         rpc_id: String,
         session_id: Option<String>,
     },
+    Schedule(usize),
     Recovered,
     Peer {
         parent: FrameId,
@@ -293,6 +294,15 @@ impl Router {
         self.alloc_root_frame(origin, actor, workflow_id, traceparent)
     }
 
+    pub(crate) fn open_schedule_frame(
+        &mut self,
+        schedule_idx: usize,
+        actor: ActorId,
+        workflow_id: u64,
+    ) -> FrameId {
+        self.alloc_root_frame(Origin::Schedule(schedule_idx), actor, workflow_id, None)
+    }
+
     pub fn open_recovered_frame(&mut self, actor: ActorId, workflow_id: u64) -> FrameId {
         self.alloc_root_frame(Origin::Recovered, actor, workflow_id, None)
     }
@@ -376,12 +386,9 @@ impl Router {
     pub fn caller_ids(&self) -> Vec<u64> {
         self.frames
             .values()
-            .filter_map(|frame| match frame.origin {
+            .filter_map(|f| match f.origin {
                 Origin::Caller(caller) => Some(caller),
-                Origin::Listen { .. }
-                | Origin::McpHttp { .. }
-                | Origin::Recovered
-                | Origin::Peer { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -389,12 +396,9 @@ impl Router {
     pub fn listen_conn_ids(&self) -> Vec<u64> {
         self.frames
             .values()
-            .filter_map(|frame| match frame.origin {
+            .filter_map(|f| match f.origin {
                 Origin::Listen { conn_id } => Some(conn_id),
-                Origin::Caller(_)
-                | Origin::McpHttp { .. }
-                | Origin::Recovered
-                | Origin::Peer { .. } => None,
+                _ => None,
             })
             .collect()
     }

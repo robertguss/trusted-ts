@@ -61,6 +61,7 @@ impl Host {
                     .respond_mcp_json(conn_id, session_id.as_deref(), &body);
             }
             Origin::Recovered => {}
+            Origin::Schedule(idx) => self.schedules[idx].in_flight = false,
             Origin::Peer { parent, tag } => {
                 let err = format!(r#""error":"{peer_code}""#);
                 self.crossing_answer("peer", parent, &tag, &err, false);
@@ -95,6 +96,7 @@ impl Host {
                     .respond_mcp_json(conn_id, session_id.as_deref(), &body);
             }
             Origin::Recovered => {}
+            Origin::Schedule(idx) => self.schedules[idx].in_flight = false,
             Origin::Peer { parent, tag } => {
                 let ok_body = format!(r#""ok":{value_raw}"#);
                 self.crossing_answer("peer", parent, &tag, &ok_body, true);
@@ -357,6 +359,44 @@ impl Host {
         for timer in self.timers.pop_expired(now) {
             let envelope = format!(r#"{{"from":"timer","tag":{}}}"#, timer.tag);
             self.deliver(timer.frame, &envelope);
+        }
+    }
+
+    pub(super) fn next_schedule_due(&self) -> Option<Instant> {
+        self.schedules
+            .iter()
+            .zip(&self.manifest.schedule)
+            .filter(|(_, e)| matches!(self.router.actors[e.to].state, ActorState::Live))
+            .map(|(s, _)| s.next_due)
+            .min()
+    }
+
+    pub(super) fn fire_schedules(&mut self, now: Instant) {
+        for idx in 0..self.schedules.len() {
+            if now < self.schedules[idx].next_due {
+                continue;
+            }
+            self.schedules[idx].next_due = now + self.manifest.schedule[idx].every;
+            let actor_id = self.manifest.schedule[idx].to;
+            if self.schedules[idx].in_flight
+                || !matches!(self.router.actors[actor_id].state, ActorState::Live)
+            {
+                continue;
+            }
+            let tick = self.schedules[idx].next_tick;
+            self.schedules[idx].next_tick += 1;
+            self.schedules[idx].in_flight = true;
+            self.schedule_ticks_total += 1;
+            let wf_id = self.alloc_workflow();
+            let frame = self.router.open_schedule_frame(idx, actor_id, wf_id);
+            let sched_name = self.manifest.schedule[idx].name.clone();
+            let proc_name = &self.manifest.processes[actor_id].name;
+            listen::log::log_schedule_tick(self.log_format, &sched_name, proc_name, tick);
+            let envelope = format!(
+                r#"{{"from":"schedule","name":{},"tick":{tick}}}"#,
+                quoted(&sched_name)
+            );
+            self.deliver(frame, &envelope);
         }
     }
 
@@ -825,10 +865,7 @@ impl Host {
                     .frame(child_frame)
                     .and_then(|f| match &f.origin {
                         Origin::Peer { tag, .. } => Some(tag.clone()),
-                        Origin::Caller(_)
-                        | Origin::Listen { .. }
-                        | Origin::McpHttp { .. }
-                        | Origin::Recovered => None,
+                        _ => None,
                     })
                 else {
                     continue;

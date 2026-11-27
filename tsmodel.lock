@@ -17,9 +17,9 @@
     "src/bin/tts-box/host/mcp_rpc.rs#Host::answered": "b59206682ae8",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::asked": "f30768040462",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::replied": "65d1cac6ffb8",
-    "src/bin/tts-box/host/mcp_rpc.rs#Host::serve": "b5b1b6445918",
+    "src/bin/tts-box/host/mcp_rpc.rs#Host::serve": "1da07de4598e",
     "src/bin/tts-box/host/mcp_rpc.rs#say": "187b985cb5f1",
-    "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "3db7af01b0ab",
+    "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "66fe9d01b6cc",
     "src/bin/tts-box/peer.rs#Lines::pull": "5ee6a3397a65",
     "src/bin/tts-box/peer.rs#Writer::flush": "d179f6499c70",
     "src/bin/tts-box/replay.rs#compact_wal": "fd818480891c",
@@ -30,9 +30,9 @@
     "src/bin/tts-box/supervise.rs#Supervisor::on_death": "e797ee77602d",
     "src/bin/tts-box/supervise.rs#Supervisor::take_ready": "0b64f5c8920a",
     "src/bin/tts-box/supervise.rs#stamp_matches": "65ac89b01c69",
-    "src/bin/tts-box/wal.rs#WalStore::load_recovery_plan": "a4cb926734ff",
-    "src/bin/tts-box/wal.rs#WalStore::open": "e8d342592cdf",
-    "src/bin/tts-box/wal.rs#WalStore::record_turn": "e4fadd841edc",
+    "src/bin/tts-box/wal.rs#WalStore::load_recovery_plan": "4008c261a3bb",
+    "src/bin/tts-box/wal.rs#WalStore::open": "596f2b23e7c9",
+    "src/bin/tts-box/wal.rs#WalStore::record_turn": "1f35709f92bb",
     "src/bin/tts-box/wal.rs#WalStore::save_snapshot": "336597377d4d"
   }
 }
