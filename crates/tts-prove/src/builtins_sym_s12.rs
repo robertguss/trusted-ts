@@ -227,7 +227,7 @@ pub(super) fn step_arr_flat(
     }
 }
 
-fn msg_type_is_str(mt: &MessageType, id: u32, seen: &mut HashSet<u32>) -> bool {
+pub(super) fn msg_type_is_str(mt: &MessageType, id: u32, seen: &mut HashSet<u32>) -> bool {
     if !seen.insert(id) {
         return true;
     }
@@ -253,7 +253,7 @@ fn msg_type_is_valid_entry(mt: &MessageType, id: u32, seen: &mut HashSet<u32>) -
     }
 }
 
-fn schema_is_str(sc: &ShapeSchema, id: u32, seen: &mut HashSet<u32>) -> bool {
+pub(super) fn schema_is_str(sc: &ShapeSchema, id: u32, seen: &mut HashSet<u32>) -> bool {
     if !seen.insert(id) {
         return true;
     }

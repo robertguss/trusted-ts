@@ -101,6 +101,14 @@ inductive Builtin where
   | strCodePointAt
   | strFromCodePoint
   | mathClz32
+  | setNew
+  | setAdd
+  | setValues
+  | arrToSpliced
+  | arrSplice
+  | strIsWellFormed
+  | strToWellFormed
+  | mathFround
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where

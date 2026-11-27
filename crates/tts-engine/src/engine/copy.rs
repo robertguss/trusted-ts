@@ -67,7 +67,7 @@ fn forward_saving(
             }
             (made, array_words(len))
         }
-        Tag::Map => new.copy_map_from(meter, old, at)?,
+        Tag::Map | Tag::Set => new.copy_map_from(meter, old, at)?,
         _ => {
             let keys = chunks(old, at).map(|(_, used)| used).sum();
             let to = new.alloc(meter, object_words(keys))?;
@@ -228,10 +228,16 @@ pub(crate) fn clone_in_region(
                 }
                 c
             }
-            Tag::Map => {
-                let size = region.map_size(val);
+            Tag::Map | Tag::Set => {
+                let mv = val.as_map_view();
+                let size = region.map_size(mv);
                 *fuel -= (3 + 2 * size) as i64 / 2;
-                let c = region.new_map(meter)?;
+                let m = region.new_map(meter)?;
+                let c = if val.tag() == Tag::Set {
+                    Value::reference(Tag::Set, m.index())
+                } else {
+                    m
+                };
                 if size > 0 {
                     work.push((val, c));
                 }
@@ -265,17 +271,19 @@ pub(crate) fn clone_in_region(
                     region.set_item(dst, i, ci);
                 }
             }
-            Tag::Map => {
-                let used = region.map_used(src);
+            Tag::Map | Tag::Set => {
+                let src_m = src.as_map_view();
+                let dst_m = dst.as_map_view();
+                let used = region.map_used(src_m);
                 for idx in 0..used {
-                    let (k, v) = region.map_entry(src, idx);
+                    let (k, v) = region.map_entry(src_m, idx);
                     if k == Value::UNDEFINED {
                         continue;
                     }
                     *fuel -= 1;
                     let ck = shallow(region, meter, fuel, &mut seen, &mut work, k)?;
                     let cv = shallow(region, meter, fuel, &mut seen, &mut work, v)?;
-                    region.map_set(meter, dst, ck, cv, fuel)?;
+                    region.map_set(meter, dst_m, ck, cv, fuel)?;
                 }
             }
             _ => {

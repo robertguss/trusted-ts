@@ -459,8 +459,8 @@ export function handle(state: number, msg: Msg): [number, string] {
             "Math.FOO is not an allowed constant",
         ),
         (
-            "export const start = 0;\nexport function handle(s: number, _m: number) { return [s, Number.MAX_VALUE]; }",
-            "Number.MAX_VALUE is not an allowed constant",
+            "export const start = 0;\nexport function handle(s: number, _m: number) { return [s, Number.FOO]; }",
+            "Number.FOO is not an allowed constant",
         ),
         (
             "export const start = 0;\nexport function handle(s: number, _m: number) { const f = Math.floor; return [s, f]; }",
@@ -762,7 +762,7 @@ export function handle(state: number, msg: Msg): [number, string] {
         .path();
     let cache_raw = fs::read_to_string(cache_entry).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v7""#),
+        cache_raw.contains(r#""format":"tts-prove-cache-v8""#),
         "{cache_raw}"
     );
 

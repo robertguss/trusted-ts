@@ -10,6 +10,23 @@ use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
 
 impl Machine {
+    pub(super) fn set_elements_array(&mut self, mv: Value, fuel: &mut i64) -> Result<Value, End> {
+        let size = self.region.map_size(mv);
+        let used = self.region.map_used(mv);
+        let out = self.region.new_array(&mut self.meter, size)?;
+        let mut wi = 0usize;
+        for i in 0..used {
+            let (k, _) = self.region.map_entry(mv, i);
+            if k != Value::UNDEFINED {
+                *fuel -= 1;
+                self.region.set_item(out, wi, k);
+                wi += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn builtin_s15(
         &mut self,
         program: &Program,
@@ -17,6 +34,7 @@ impl Machine {
         builtin: Builtin,
         recv: Value,
         args: [Value; 2],
+        argc: u8,
         fuel: &mut i64,
     ) -> Result<Value, End> {
         let arg0 = args[0];
@@ -127,7 +145,7 @@ impl Machine {
                             Some(units_of(el.as_number().unwrap_or(0.0), &mut digits).to_vec())
                         }
                         Tag::Str => Some(self.region.units(el).to_vec()),
-                        Tag::Obj | Tag::Arr | Tag::Map => {
+                        Tag::Obj | Tag::Arr | Tag::Map | Tag::Set => {
                             return Err(self.unsupported(program, 9));
                         }
                     };
@@ -172,21 +190,22 @@ impl Machine {
                 self.alloc_obj_entries(kept, n)
             }
             Builtin::MapClear => {
-                if recv.tag() != Tag::Map {
+                if !matches!(recv.tag(), Tag::Map | Tag::Set) {
                     return Err(End::Error);
                 }
-                let used = self.region.map_used(recv);
+                let mv = recv.as_map_view();
+                let used = self.region.map_used(mv);
                 if used > 0 {
-                    let cap = self.region.map_cap(recv);
+                    let cap = self.region.map_cap(mv);
                     *fuel -= (used + cap / 4) as i64;
                     for i in 0..used {
                         self.region
-                            .set_map_entry(recv, i, Value::UNDEFINED, Value::UNDEFINED);
+                            .set_map_entry(mv, i, Value::UNDEFINED, Value::UNDEFINED);
                     }
                     for b in 0..cap {
-                        self.region.set_map_bucket(recv, b, 0);
+                        self.region.set_map_bucket(mv, b, 0);
                     }
-                    self.region.set_map_counts(recv, 0, 0);
+                    self.region.set_map_counts(mv, 0, 0);
                 }
                 Ok(Value::UNDEFINED)
             }
@@ -316,6 +335,204 @@ impl Machine {
                     return Err(self.unsupported(program, 10));
                 };
                 Ok(Value::number(f64::from(ecma_to_uint32(x).leading_zeros())))
+            }
+            Builtin::MathFround => {
+                let Some(x) = recv.as_number() else {
+                    return Err(self.unsupported(program, 10));
+                };
+                Ok(Value::number(f64::from(x as f32)))
+            }
+            Builtin::SetNew => {
+                let raw_map = self.region.new_map(&mut self.meter)?;
+                let set = Value::reference(Tag::Set, raw_map.index());
+                if argc == 0 || arg0 == Value::UNDEFINED {
+                    return Ok(set);
+                }
+                if arg0 == Value::NULL {
+                    return Err(End::Error);
+                }
+                match arg0.tag() {
+                    Tag::Arr => {
+                        let len = self.region.array_len(arg0);
+                        for i in 0..len {
+                            *fuel -= 1;
+                            let item = self.region.item(arg0, i);
+                            if item.tag() != Tag::Str {
+                                return Err(self.unsupported(program, 8));
+                            }
+                            self.region.map_set(
+                                &mut self.meter,
+                                raw_map,
+                                item,
+                                Value::UNDEFINED,
+                                fuel,
+                            )?;
+                        }
+                        Ok(set)
+                    }
+                    Tag::Set => {
+                        let src_mv = arg0.as_map_view();
+                        let used = self.region.map_used(src_mv);
+                        for i in 0..used {
+                            let (k, _) = self.region.map_entry(src_mv, i);
+                            if k != Value::UNDEFINED {
+                                *fuel -= 1;
+                                self.region.map_set(
+                                    &mut self.meter,
+                                    raw_map,
+                                    k,
+                                    Value::UNDEFINED,
+                                    fuel,
+                                )?;
+                            }
+                        }
+                        Ok(set)
+                    }
+                    _ => Err(self.unsupported(program, 8)),
+                }
+            }
+            Builtin::SetAdd => {
+                if recv.tag() != Tag::Set {
+                    return Err(End::Error);
+                }
+                if arg0.tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                self.region.map_set(
+                    &mut self.meter,
+                    recv.as_map_view(),
+                    arg0,
+                    Value::UNDEFINED,
+                    fuel,
+                )?;
+                Ok(recv)
+            }
+            Builtin::SetValues => {
+                let mode = arg0.as_number().unwrap_or(0.0) as u8;
+                match recv.tag() {
+                    Tag::Map if mode >= 2 => {
+                        self.region.map_entries_array(&mut self.meter, recv, fuel)
+                    }
+                    Tag::Set if mode < 2 => self.set_elements_array(recv.as_map_view(), fuel),
+                    Tag::Map | Tag::Set => {
+                        let is_set = recv.tag() == Tag::Set;
+                        let mv = recv.as_map_view();
+                        let (size, used) = (self.region.map_size(mv), self.region.map_used(mv));
+                        let out = self.region.new_array(&mut self.meter, size)?;
+                        let mut wi = 0usize;
+                        for i in 0..used {
+                            let (k, v) = self.region.map_entry(mv, i);
+                            if k == Value::UNDEFINED {
+                                continue;
+                            }
+                            *fuel -= 1;
+                            let item = if is_set {
+                                let pair = self.region.new_array(&mut self.meter, 2)?;
+                                self.region.set_item(pair, 0, k);
+                                self.region.set_item(pair, 1, k);
+                                pair
+                            } else if mode == 0 {
+                                k
+                            } else {
+                                v
+                            };
+                            self.region.set_item(out, wi, item);
+                            wi += 1;
+                        }
+                        Ok(out)
+                    }
+                    _ => Err(End::Error),
+                }
+            }
+            Builtin::ArrToSpliced | Builtin::ArrSplice => {
+                if recv.tag() != Tag::Arr {
+                    return Err(End::Error);
+                }
+                let rest = args[1];
+                if rest.tag() != Tag::Arr {
+                    return Err(self.unsupported(program, 8));
+                }
+                let len = self.region.array_len(recv);
+                let actual_start = self.relative_index(program, Some(arg0), 0, len)?;
+                let rest_len = self.region.array_len(rest);
+                let max_del = len - actual_start;
+                let (actual_del, ins_opt) = if rest_len == 0 {
+                    (max_del, None)
+                } else {
+                    let d =
+                        self.clamped_pos(program, Some(self.region.item(rest, 0)), 0, max_del)?;
+                    (d, (rest_len >= 2).then(|| self.region.item(rest, 1)))
+                };
+                let ins_count = usize::from(ins_opt.is_some());
+                let new_len = (len - actual_del)
+                    .checked_add(ins_count)
+                    .filter(|&n| n <= u32::MAX as usize)
+                    .ok_or(End::Memory)?;
+                *fuel -= (len.max(new_len) as i64).max(1);
+                if builtin == Builtin::ArrToSpliced {
+                    return self.alloc_array_from(new_len, |reg, i| {
+                        if i < actual_start {
+                            reg.item(recv, i)
+                        } else if i < actual_start + ins_count {
+                            ins_opt.unwrap()
+                        } else {
+                            reg.item(recv, i - ins_count + actual_del)
+                        }
+                    });
+                }
+                let removed =
+                    self.alloc_array_from(actual_del, |reg, i| reg.item(recv, actual_start + i))?;
+                if ins_count > actual_del {
+                    self.region
+                        .push(&mut self.meter, recv, Value::UNDEFINED, fuel)?;
+                    for i in (actual_start..len).rev() {
+                        self.region.set_item(recv, i + 1, self.region.item(recv, i));
+                    }
+                    self.region.set_item(recv, actual_start, ins_opt.unwrap());
+                } else {
+                    let shrink = actual_del - ins_count;
+                    if let Some(iv) = ins_opt {
+                        self.region.set_item(recv, actual_start, iv);
+                    }
+                    for i in (actual_start + actual_del)..len {
+                        self.region
+                            .set_item(recv, i - shrink, self.region.item(recv, i));
+                    }
+                    for _ in 0..shrink {
+                        let _ = self.region.pop_array(recv);
+                    }
+                }
+                Ok(removed)
+            }
+            Builtin::StrIsWellFormed => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                let units = self.region.units(recv);
+                *fuel -= (units.len() as i64 / 16).max(1);
+                let ok = char::decode_utf16(units.iter().copied()).all(|r| r.is_ok());
+                Ok(Value::boolean(ok))
+            }
+            Builtin::StrToWellFormed => {
+                if recv.tag() != Tag::Str {
+                    return Err(End::Error);
+                }
+                let max_alloc = self.meter.largest();
+                let out: Vec<u16> = {
+                    let units = self.region.units(recv);
+                    *fuel -= (units.len() as i64 / 8).max(1);
+                    check_str_capacity(units.len(), max_alloc)?;
+                    let mut buf = Vec::with_capacity(units.len());
+                    let mut ch_buf = [0u16; 2];
+                    for item in char::decode_utf16(units.iter().copied()) {
+                        match item {
+                            Ok(ch) => buf.extend_from_slice(ch.encode_utf16(&mut ch_buf)),
+                            Err(_) => buf.push(0xFFFD),
+                        }
+                    }
+                    buf
+                };
+                self.region.new_string(&mut self.meter, &out)
             }
             _ => unreachable!(),
         }

@@ -176,7 +176,7 @@ impl Machine {
         }
     }
 
-    fn clamped_pos(
+    pub(super) fn clamped_pos(
         &self,
         program: &Program,
         arg: Option<Value>,
@@ -683,6 +683,18 @@ impl Machine {
                         }
                         Ok(recv)
                     }
+                    Tag::Set => {
+                        let mv = xs.as_map_view();
+                        let used = self.region.map_used(mv);
+                        for i in 0..used {
+                            let (k, _) = self.region.map_entry(mv, i);
+                            if k != Value::UNDEFINED {
+                                *fuel -= 1;
+                                self.region.push(&mut self.meter, recv, k, fuel)?;
+                            }
+                        }
+                        Ok(recv)
+                    }
                     _ => Err(self.unsupported(program, 9)),
                 }
             }
@@ -713,7 +725,17 @@ impl Machine {
             | Builtin::ObjIs
             | Builtin::StrCodePointAt
             | Builtin::StrFromCodePoint
-            | Builtin::MathClz32 => self.builtin_s15(program, names, builtin, recv, args, fuel),
+            | Builtin::MathClz32
+            | Builtin::SetNew
+            | Builtin::SetAdd
+            | Builtin::SetValues
+            | Builtin::ArrToSpliced
+            | Builtin::ArrSplice
+            | Builtin::StrIsWellFormed
+            | Builtin::StrToWellFormed
+            | Builtin::MathFround => {
+                self.builtin_s15(program, names, builtin, recv, args, argc, fuel)
+            }
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),
@@ -725,7 +747,7 @@ impl Machine {
                     Tag::True | Tag::False => (1, b"boolean"),
                     Tag::Number => (2, b"number"),
                     Tag::Str => (3, b"string"),
-                    Tag::Null | Tag::Obj | Tag::Arr | Tag::Map => (4, b"object"),
+                    Tag::Null | Tag::Obj | Tag::Arr | Tag::Map | Tag::Set => (4, b"object"),
                 };
                 if let Some(cached) = self.typeof_strs[slot] {
                     return Ok(cached);
@@ -790,7 +812,7 @@ impl Machine {
             Builtin::ParseFloat => self.builtin_parse_float(program, args[0], fuel),
             Builtin::JsonStringify => self.builtin_json_stringify(program, names, args[0], fuel),
             Builtin::JsonParse => self.builtin_json_parse(names, args[0], fuel),
-            Builtin::MapGet | Builtin::MapSet | Builtin::MapHas | Builtin::MapDelete => {
+            Builtin::MapGet | Builtin::MapSet => {
                 if recv.tag() != Tag::Map {
                     return Err(End::Error);
                 }
@@ -803,9 +825,21 @@ impl Machine {
                         self.region
                             .map_set(&mut self.meter, recv, args[0], args[1], fuel)
                     }
-                    Builtin::MapHas => Ok(Value::boolean(self.region.map_has(recv, args[0], fuel))),
+                    _ => unreachable!(),
+                }
+            }
+            Builtin::MapHas | Builtin::MapDelete => {
+                if !matches!(recv.tag(), Tag::Map | Tag::Set) {
+                    return Err(End::Error);
+                }
+                if args[0].tag() != Tag::Str {
+                    return Err(self.unsupported(program, 8));
+                }
+                let mv = recv.as_map_view();
+                match builtin {
+                    Builtin::MapHas => Ok(Value::boolean(self.region.map_has(mv, args[0], fuel))),
                     Builtin::MapDelete => {
-                        Ok(Value::boolean(self.region.map_delete(recv, args[0], fuel)))
+                        Ok(Value::boolean(self.region.map_delete(mv, args[0], fuel)))
                     }
                     _ => unreachable!(),
                 }
@@ -813,6 +847,7 @@ impl Machine {
             Builtin::MapEntries => match recv.tag() {
                 Tag::Arr => Ok(recv),
                 Tag::Map => self.region.map_entries_array(&mut self.meter, recv, fuel),
+                Tag::Set => self.set_elements_array(recv.as_map_view(), fuel),
                 Tag::Undefined | Tag::Null => Err(End::Error),
                 _ => Err(self.unsupported(program, 8)),
             },

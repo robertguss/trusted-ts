@@ -103,6 +103,12 @@ impl Image {
         Value::reference(Tag::Map, at)
     }
 
+    pub fn set(&mut self, keys: &[Value]) -> Value {
+        let entries: Vec<(Value, Value)> = keys.iter().map(|&k| (k, Value::UNDEFINED)).collect();
+        let m = self.map(&entries);
+        Value::reference(Tag::Set, m.index())
+    }
+
     pub fn seal(&mut self, root: Value) {
         self.root = root;
         self.words.shrink_to_fit();

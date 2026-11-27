@@ -59,18 +59,17 @@ impl<'a, 'f> StepQueues<'a, 'f> {
         self.worklist.push(st);
     }
 
-    pub fn catchable_error(&mut self, ctx: &SymCtx<'_>, state: PathState) {
-        record_catchable_error(
-            ctx,
-            state,
-            self.cur_fn,
-            self.cur_pc,
-            self.mode,
-            self.worklist,
-            self.exits,
-            self.caller_returns,
-            self.faults,
-        );
+    pub fn catchable_error(&mut self, ctx: &SymCtx<'_>, mut state: PathState) {
+        if has_covering_handler(ctx.program, self.mode, &state.frames, self.cur_pc) {
+            let err_val = alloc_runtime_error_sym(&mut state.heap);
+            self.unwind(ctx, state, err_val);
+        } else {
+            self.faults.push(FaultPath {
+                conds: state.conds,
+                reason: End::Error,
+                location: self.loc(ctx.program),
+            });
+        }
     }
 
     pub fn unsupported(&mut self, program: &Program, state: PathState) {
@@ -88,19 +87,55 @@ impl<'a, 'f> StepQueues<'a, 'f> {
         });
     }
 
-    pub fn unwind(&mut self, ctx: &SymCtx<'_>, state: PathState, thrown: SymVal) {
-        unwind_sym(
-            ctx,
-            state,
-            self.cur_fn,
-            self.cur_pc,
-            thrown,
-            self.mode,
-            self.worklist,
-            self.exits,
-            self.caller_returns,
-            self.faults,
-        );
+    pub fn unwind(&mut self, ctx: &SymCtx<'_>, mut state: PathState, thrown: SymVal) {
+        let mut fault_pc = self.cur_pc;
+        while let Some(frame_idx) = state.frames.len().checked_sub(1) {
+            let cur_fn_id = state.frames[frame_idx].fn_id;
+            let func = frame_func(ctx.program, self.mode, frame_idx, cur_fn_id);
+            if let Some(h) = func
+                .handlers
+                .iter()
+                .find(|h| h.start <= fault_pc && fault_pc < h.end)
+            {
+                let frame = &mut state.frames[frame_idx];
+                frame.stack.truncate(h.stack_depth as usize);
+                frame.stack.push(thrown);
+                frame.pc = h.target;
+                if let RunMode::LoopBody {
+                    target_depth,
+                    fn_id,
+                    head_pc,
+                    exit_pc,
+                    ..
+                } = self.mode
+                {
+                    let new_depth = state.frames.len();
+                    if new_depth < target_depth {
+                        self.caller_returns.push(state);
+                        return;
+                    }
+                    if new_depth == target_depth
+                        && cur_fn_id == fn_id
+                        && !(head_pc..exit_pc).contains(&h.target)
+                    {
+                        self.exits.push(state);
+                        return;
+                    }
+                }
+                self.worklist.push(state);
+                return;
+            }
+            state.frames.pop();
+            let Some(caller) = state.frames.last() else {
+                break;
+            };
+            fault_pc = caller.pc - 1;
+        }
+        self.faults.push(FaultPath {
+            conds: state.conds,
+            reason: End::Error,
+            location: self.loc(ctx.program),
+        });
     }
 
     pub fn jump_to(
@@ -161,122 +196,17 @@ fn has_covering_handler(
 }
 
 fn alloc_runtime_error_sym(heap: &mut SymHeap) -> SymVal {
-    let mut fields = BTreeMap::new();
-    fields.insert(
-        NAME,
-        SymField::definite(SymVal::Str("\"Error\"".to_string())),
-    );
-    fields.insert(
-        MESSAGE,
-        SymField::definite(SymVal::Str("\"runtime error\"".to_string())),
-    );
+    let fields = BTreeMap::from([
+        (
+            NAME,
+            SymField::definite(SymVal::Str("\"Error\"".to_string())),
+        ),
+        (
+            MESSAGE,
+            SymField::definite(SymVal::Str("\"runtime error\"".to_string())),
+        ),
+    ]);
     SymVal::Obj(heap.alloc_obj(fields))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn unwind_sym(
-    ctx: &SymCtx<'_>,
-    mut state: PathState,
-    orig_fn: u32,
-    orig_pc: u32,
-    thrown: SymVal,
-    mode: RunMode<'_>,
-    worklist: &mut Vec<PathState>,
-    exits: &mut Vec<PathState>,
-    caller_returns: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
-) {
-    let mut fault_pc = orig_pc;
-    loop {
-        let Some(frame_idx) = state.frames.len().checked_sub(1) else {
-            faults.push(FaultPath {
-                conds: state.conds,
-                reason: End::Error,
-                location: format_loc(ctx.program, orig_fn, orig_pc),
-            });
-            return;
-        };
-        let cur_fn_id = state.frames[frame_idx].fn_id;
-        let func = frame_func(ctx.program, mode, frame_idx, cur_fn_id);
-        if let Some(h) = func
-            .handlers
-            .iter()
-            .find(|h| h.start <= fault_pc && fault_pc < h.end)
-        {
-            let frame = &mut state.frames[frame_idx];
-            frame.stack.truncate(h.stack_depth as usize);
-            frame.stack.push(thrown);
-            frame.pc = h.target;
-            if let RunMode::LoopBody {
-                target_depth,
-                fn_id,
-                head_pc,
-                exit_pc,
-                ..
-            } = mode
-            {
-                let new_depth = state.frames.len();
-                if new_depth < target_depth {
-                    caller_returns.push(state);
-                    return;
-                }
-                if new_depth == target_depth
-                    && cur_fn_id == fn_id
-                    && !(head_pc..exit_pc).contains(&h.target)
-                {
-                    exits.push(state);
-                    return;
-                }
-            }
-            worklist.push(state);
-            return;
-        }
-        state.frames.pop();
-        let Some(caller) = state.frames.last() else {
-            faults.push(FaultPath {
-                conds: state.conds,
-                reason: End::Error,
-                location: format_loc(ctx.program, orig_fn, orig_pc),
-            });
-            return;
-        };
-        fault_pc = caller.pc - 1;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn record_catchable_error(
-    ctx: &SymCtx<'_>,
-    mut state: PathState,
-    cur_fn: u32,
-    fault_pc: u32,
-    mode: RunMode<'_>,
-    worklist: &mut Vec<PathState>,
-    exits: &mut Vec<PathState>,
-    caller_returns: &mut Vec<PathState>,
-    faults: &mut Vec<FaultPath>,
-) {
-    if has_covering_handler(ctx.program, mode, &state.frames, fault_pc) {
-        let err_val = alloc_runtime_error_sym(&mut state.heap);
-        unwind_sym(
-            ctx,
-            state,
-            cur_fn,
-            fault_pc,
-            err_val,
-            mode,
-            worklist,
-            exits,
-            caller_returns,
-            faults,
-        );
-    } else {
-        faults.push(FaultPath {
-            conds: state.conds,
-            reason: End::Error,
-            location: format_loc(ctx.program, cur_fn, fault_pc),
-        });
-    }
 }
 
 pub(super) fn fresh_json_val(ctx: &mut SymCtx<'_>, heap: &mut SymHeap) -> SymVal {

@@ -1,6 +1,6 @@
 //! Symbolic value domain, heap model, schema instantiation, and JSON counterexample materializer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use tts_kernel::bytecode::Program;
@@ -23,6 +23,7 @@ pub(super) enum SymVal {
     Obj(usize),
     Arr(usize),
     Map(usize),
+    Set(usize),
     Choice {
         cond: String,
         then_val: Box<SymVal>,
@@ -208,6 +209,7 @@ pub(super) struct SymCtx<'p> {
     pub arr_elem_tpls: HashMap<(usize, usize), JsonTpl>,
     pub max_int_bounds: HashMap<String, i64>,
     pub num_frac_vars: HashMap<String, FracInfo>,
+    pub well_formed_strs: HashSet<String>,
     pub(super) loop_certs: Vec<super::loop_inv::LoopCertEntry>,
     pub(super) loop_failures: Vec<super::loop_inv::LoopFailure>,
 }
@@ -228,6 +230,7 @@ impl<'p> SymCtx<'p> {
             arr_elem_tpls: HashMap::new(),
             max_int_bounds: HashMap::new(),
             num_frac_vars: HashMap::new(),
+            well_formed_strs: HashSet::new(),
             loop_certs: Vec::new(),
             loop_failures: Vec::new(),
         }
@@ -492,6 +495,17 @@ impl<'p> SymCtx<'p> {
                     ..SymMap::empty(None)
                 }))
             }
+            Tag::Set => {
+                let entries = image
+                    .map_entries(val)
+                    .into_iter()
+                    .map(|(k, _)| (smt_string_literal(image.units(k)), SymVal::Undefined))
+                    .collect();
+                SymVal::Set(heap.alloc_map(SymMap {
+                    entries,
+                    ..SymMap::empty(None)
+                }))
+            }
         }
     }
 
@@ -552,6 +566,10 @@ impl<'p> SymCtx<'p> {
             ),
             ShapeKind::Map(val_ty) => (
                 SymVal::Map(heap.alloc_map(SymMap::empty(Some(*val_ty)))),
+                JsonTpl::Unserializable,
+            ),
+            ShapeKind::Set(elem_ty) => (
+                SymVal::Set(heap.alloc_map(SymMap::empty(Some(*elem_ty)))),
                 JsonTpl::Unserializable,
             ),
             ShapeKind::Object(fields) => {
@@ -706,6 +724,7 @@ fn rebase_elem_val(val: &SymVal, bo: usize, ba: usize, bm: usize) -> SymVal {
         SymVal::Obj(o) => SymVal::Obj(o + bo),
         SymVal::Arr(a) => SymVal::Arr(a + ba),
         SymVal::Map(m) => SymVal::Map(m + bm),
+        SymVal::Set(s) => SymVal::Set(s + bm),
         SymVal::Choice {
             cond,
             then_val,
@@ -982,7 +1001,7 @@ pub(super) fn sym_truthy(val: &SymVal) -> String {
     match val {
         SymVal::Undefined | SymVal::Null => "false".to_string(),
         SymVal::Bool(b) => b.clone(),
-        SymVal::Obj(_) | SymVal::Arr(_) | SymVal::Map(_) => "true".to_string(),
+        SymVal::Obj(_) | SymVal::Arr(_) | SymVal::Map(_) | SymVal::Set(_) => "true".to_string(),
         SymVal::Str(s) => {
             if s == "\"\"" {
                 "false".to_string()
@@ -1016,7 +1035,8 @@ pub(super) fn sym_equal(a: &SymVal, b: &SymVal) -> String {
         (SymVal::Undefined, SymVal::Undefined) | (SymVal::Null, SymVal::Null) => "true".to_string(),
         (SymVal::Obj(x), SymVal::Obj(y))
         | (SymVal::Arr(x), SymVal::Arr(y))
-        | (SymVal::Map(x), SymVal::Map(y)) => (x == y).to_string(),
+        | (SymVal::Map(x), SymVal::Map(y))
+        | (SymVal::Set(x), SymVal::Set(y)) => (x == y).to_string(),
         (SymVal::Bool(x), SymVal::Bool(y)) => {
             if x == y {
                 "true".to_string()

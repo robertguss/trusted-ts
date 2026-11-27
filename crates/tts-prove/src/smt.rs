@@ -14,108 +14,41 @@ pub const SMT_PRELUDE: &str = r#"(set-logic ALL)
 (define-fun num-nan () SymNum (mk-num 2 0.0))
 (define-fun num-pinf () SymNum (mk-num 1 0.0))
 (define-fun num-ninf () SymNum (mk-num (- 1) 0.0))
-(define-fun num-truthy ((a SymNum)) Bool
-  (and (not (= (nkind a) 2))
-       (or (not (= (nkind a) 0)) (not (= (nval a) 0.0)))))
-(define-fun num-neg ((a SymNum)) SymNum
-  (ite (= (nkind a) 2) num-nan
-  (ite (= (nkind a) 1) num-ninf
-  (ite (= (nkind a) (- 1)) num-pinf
-       (mk-num 0 (- (nval a)))))))
+(define-fun num-truthy ((a SymNum)) Bool (and (not (= (nkind a) 2)) (or (not (= (nkind a) 0)) (not (= (nval a) 0.0)))))
+(define-fun num-neg ((a SymNum)) SymNum (ite (= (nkind a) 2) num-nan (ite (= (nkind a) 1) num-ninf (ite (= (nkind a) (- 1)) num-pinf (mk-num 0 (- (nval a)))))))
 (define-fun num-add ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
-  (ite (or (and (= (nkind a) 1) (= (nkind b) (- 1)))
-           (and (= (nkind a) (- 1)) (= (nkind b) 1))) num-nan
-  (ite (or (= (nkind a) 1) (= (nkind b) 1)) num-pinf
-  (ite (or (= (nkind a) (- 1)) (= (nkind b) (- 1))) num-ninf
-       (mk-num 0 (+ (nval a) (nval b))))))))
-(define-fun num-sub ((a SymNum) (b SymNum)) SymNum
-  (num-add a (num-neg b)))
-(define-fun num-sign ((a SymNum)) Int
-  (ite (= (nkind a) 1) 1
-  (ite (= (nkind a) (- 1)) (- 1)
-  (ite (> (nval a) 0.0) 1
-  (ite (< (nval a) 0.0) (- 1) 0)))))
+  (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (= (nkind a) 1) (= (nkind b) (- 1))) (and (= (nkind a) (- 1)) (= (nkind b) 1))) num-nan
+  (ite (or (= (nkind a) 1) (= (nkind b) 1)) num-pinf (ite (or (= (nkind a) (- 1)) (= (nkind b) (- 1))) num-ninf (mk-num 0 (+ (nval a) (nval b)))))))
+(define-fun num-sub ((a SymNum) (b SymNum)) SymNum (num-add a (num-neg b)))
+(define-fun num-sign ((a SymNum)) Int (ite (= (nkind a) 1) 1 (ite (= (nkind a) (- 1)) (- 1) (ite (> (nval a) 0.0) 1 (ite (< (nval a) 0.0) (- 1) 0)))))
 (define-fun num-mul ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
-  (ite (or (and (not (= (nkind a) 0)) (= (nkind b) 0) (= (nval b) 0.0))
-           (and (not (= (nkind b) 0)) (= (nkind a) 0) (= (nval a) 0.0))) num-nan
-  (ite (or (not (= (nkind a) 0)) (not (= (nkind b) 0)))
-       (ite (= (num-sign a) (num-sign b)) num-pinf num-ninf)
-       (mk-num 0 (* (nval a) (nval b)))))))
+  (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (not (= (nkind a) 0)) (= (nkind b) 0) (= (nval b) 0.0)) (and (not (= (nkind b) 0)) (= (nkind a) 0) (= (nval a) 0.0))) num-nan
+  (ite (or (not (= (nkind a) 0)) (not (= (nkind b) 0))) (ite (= (num-sign a) (num-sign b)) num-pinf num-ninf) (mk-num 0 (* (nval a) (nval b))))))
 (define-fun num-div ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
-  (ite (and (not (= (nkind a) 0)) (not (= (nkind b) 0))) num-nan
-  (ite (not (= (nkind a) 0))
-       (ite (>= (num-sign b) 0) a (num-neg a))
+  (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (not (= (nkind a) 0)) (not (= (nkind b) 0)))) num-nan
+  (ite (not (= (nkind a) 0)) (ite (>= (num-sign b) 0) a (num-neg a))
   (ite (not (= (nkind b) 0)) (mk-num 0 0.0)
-  (ite (= (nval b) 0.0)
-       (ite (= (nval a) 0.0) num-nan
-       (ite (> (nval a) 0.0) num-pinf num-ninf))
-       (mk-num 0 (/ (nval a) (nval b)))))))))
-(define-fun num-eq ((a SymNum) (b SymNum)) Bool
-  (and (not (= (nkind a) 2))
-       (not (= (nkind b) 2))
-       (= (nkind a) (nkind b))
-       (or (not (= (nkind a) 0)) (= (nval a) (nval b)))))
+  (ite (= (nval b) 0.0) (ite (= (nval a) 0.0) num-nan (ite (> (nval a) 0.0) num-pinf num-ninf)) (mk-num 0 (/ (nval a) (nval b))))))))
+(define-fun num-eq ((a SymNum) (b SymNum)) Bool (and (not (= (nkind a) 2)) (not (= (nkind b) 2)) (= (nkind a) (nkind b)) (or (not (= (nkind a) 0)) (= (nval a) (nval b)))))
 (define-fun num-lt ((a SymNum) (b SymNum)) Bool
-  (and (not (= (nkind a) 2))
-       (not (= (nkind b) 2))
-       (or (and (= (nkind a) (- 1)) (not (= (nkind b) (- 1))))
-           (and (= (nkind b) 1) (not (= (nkind a) 1)))
-           (and (= (nkind a) 0) (= (nkind b) 0) (< (nval a) (nval b))))))
-(define-fun num-le ((a SymNum) (b SymNum)) Bool
-  (or (num-lt a b) (num-eq a b)))
-(define-fun num-gt ((a SymNum) (b SymNum)) Bool
-  (num-lt b a))
-(define-fun num-ge ((a SymNum) (b SymNum)) Bool
-  (num-le b a))
-(define-fun is-valid-index ((a SymNum)) Bool
-  (and (= (nkind a) 0)
-       (>= (nval a) 0.0)
-       (<= (nval a) 4294967294.0)
-       (is_int (nval a))))
-(define-fun num-is-int ((a SymNum)) Bool
-  (and (= (nkind a) 0) (is_int (nval a))))
-(define-fun num-is-finite ((a SymNum)) Bool
-  (= (nkind a) 0))
-(define-fun num-is-nan ((a SymNum)) Bool
-  (= (nkind a) 2))
-(define-fun num-is-safe-int ((a SymNum)) Bool
-  (and (= (nkind a) 0)
-       (is_int (nval a))
-       (<= (- 9007199254740991.0) (nval a))
-       (<= (nval a) 9007199254740991.0)))
-(define-fun num-abs ((a SymNum)) SymNum
-  (ite (= (nkind a) 2) num-nan
-  (ite (not (= (nkind a) 0)) num-pinf
-       (mk-num 0 (ite (>= (nval a) 0.0) (nval a) (- (nval a)))))))
-(define-fun num-floor ((a SymNum)) SymNum
-  (ite (not (= (nkind a) 0)) a
-       (mk-num 0 (to_real (to_int (nval a))))))
-(define-fun num-ceil ((a SymNum)) SymNum
-  (ite (not (= (nkind a) 0)) a
-       (mk-num 0 (- (to_real (to_int (- (nval a))))))))
-(define-fun num-trunc ((a SymNum)) SymNum
-  (ite (not (= (nkind a) 0)) a
-  (ite (>= (nval a) 0.0)
-       (mk-num 0 (to_real (to_int (nval a))))
-       (mk-num 0 (- (to_real (to_int (- (nval a)))))))))
-(define-fun num-round ((a SymNum)) SymNum
-  (ite (not (= (nkind a) 0)) a
-       (mk-num 0 (to_real (to_int (+ (nval a) 0.5))))))
-(define-fun num-min ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
-  (ite (num-lt a b) a b)))
-(define-fun num-max ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan
-  (ite (num-gt a b) a b)))
-(define-fun num-rem1 ((a SymNum)) SymNum
-  (ite (not (= (nkind a) 0)) num-nan
-  (ite (is_int (nval a)) (num-finite 0.0)
-  (ite (>= (nval a) 0.0)
-       (mk-num 0 (- (nval a) (to_real (to_int (nval a)))))
-       (mk-num 0 (- (to_real (to_int (- (nval a)))) (- (nval a))))))))
+  (and (not (= (nkind a) 2)) (not (= (nkind b) 2))
+       (or (and (= (nkind a) (- 1)) (not (= (nkind b) (- 1)))) (and (= (nkind b) 1) (not (= (nkind a) 1))) (and (= (nkind a) 0) (= (nkind b) 0) (< (nval a) (nval b))))))
+(define-fun num-le ((a SymNum) (b SymNum)) Bool (or (num-lt a b) (num-eq a b)))
+(define-fun num-gt ((a SymNum) (b SymNum)) Bool (num-lt b a))
+(define-fun num-ge ((a SymNum) (b SymNum)) Bool (num-le b a))
+(define-fun is-valid-index ((a SymNum)) Bool (and (= (nkind a) 0) (>= (nval a) 0.0) (<= (nval a) 4294967294.0) (is_int (nval a))))
+(define-fun num-is-int ((a SymNum)) Bool (and (= (nkind a) 0) (is_int (nval a))))
+(define-fun num-is-finite ((a SymNum)) Bool (= (nkind a) 0))
+(define-fun num-is-nan ((a SymNum)) Bool (= (nkind a) 2))
+(define-fun num-is-safe-int ((a SymNum)) Bool (and (= (nkind a) 0) (is_int (nval a)) (<= (- 9007199254740991.0) (nval a)) (<= (nval a) 9007199254740991.0)))
+(define-fun num-abs ((a SymNum)) SymNum (ite (= (nkind a) 2) num-nan (ite (not (= (nkind a) 0)) num-pinf (mk-num 0 (ite (>= (nval a) 0.0) (nval a) (- (nval a)))))))
+(define-fun num-floor ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (mk-num 0 (to_real (to_int (nval a))))))
+(define-fun num-ceil ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (mk-num 0 (- (to_real (to_int (- (nval a))))))))
+(define-fun num-trunc ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (ite (>= (nval a) 0.0) (mk-num 0 (to_real (to_int (nval a)))) (mk-num 0 (- (to_real (to_int (- (nval a)))))))))
+(define-fun num-round ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (mk-num 0 (to_real (to_int (+ (nval a) 0.5))))))
+(define-fun num-min ((a SymNum) (b SymNum)) SymNum (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan (ite (num-lt a b) a b)))
+(define-fun num-max ((a SymNum) (b SymNum)) SymNum (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan (ite (num-gt a b) a b)))
+(define-fun num-rem1 ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) num-nan (ite (is_int (nval a)) (num-finite 0.0) (ite (>= (nval a) 0.0) (mk-num 0 (- (nval a) (to_real (to_int (nval a))))) (mk-num 0 (- (to_real (to_int (- (nval a)))) (- (nval a))))))))
 "#;
 
 pub fn find_z3() -> Result<(PathBuf, String), String> {

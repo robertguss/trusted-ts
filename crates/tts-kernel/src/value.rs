@@ -16,6 +16,7 @@ pub enum Tag {
     Arr,
     Obj,
     Map,
+    Set,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -35,6 +36,7 @@ pub enum Tag {
     Arr,
     Obj,
     Map,
+    Set,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,10 +63,11 @@ verus_kernel! {
 pub const TAGGED: u64 = 0xFFF8_0000_0000_0000;
 pub const NAN: u64 = 0x7FF8_0000_0000_0000;
 pub const FIRST_REF: u64 = 0xFFFD_0000_0000_0000;
+pub const SET_BIT: u64 = 0x0000_4000_0000_0000;
 pub const MAP_BIT: u64 = 0x0000_8000_0000_0000;
 
 pub open spec fn is_ref_tag(tag: Tag) -> bool {
-    matches!(tag, Tag::Str | Tag::Arr | Tag::Obj | Tag::Map)
+    matches!(tag, Tag::Str | Tag::Arr | Tag::Obj | Tag::Map | Tag::Set)
 }
 
 pub open spec fn ref_prefix_spec(tag: Tag) -> u64 {
@@ -72,6 +75,7 @@ pub open spec fn ref_prefix_spec(tag: Tag) -> u64 {
         Tag::Str => 0xFFFD_0000_0000_0000u64,
         Tag::Arr => 0xFFFE_0000_0000_0000u64,
         Tag::Obj => 0xFFFF_0000_0000_0000u64,
+        Tag::Set => 0xFFFF_4000_0000_0000u64,
         Tag::Map => 0xFFFF_8000_0000_0000u64,
         _ => 0u64,
     }
@@ -85,6 +89,7 @@ fn ref_prefix(tag: Tag) -> (p: u64)
         Tag::Str => 0xFFFD_0000_0000_0000,
         Tag::Arr => 0xFFFE_0000_0000_0000,
         Tag::Obj => 0xFFFF_0000_0000_0000,
+        Tag::Set => 0xFFFF_4000_0000_0000,
         Tag::Map => 0xFFFF_8000_0000_0000,
         _ => 0,
     }
@@ -96,6 +101,7 @@ proof fn lemma_ref_bits(prefix: u64, idx: u64)
         prefix == 0xFFFD_0000_0000_0000u64
             || prefix == 0xFFFE_0000_0000_0000u64
             || prefix == 0xFFFF_0000_0000_0000u64
+            || prefix == 0xFFFF_4000_0000_0000u64
             || prefix == 0xFFFF_8000_0000_0000u64,
         idx <= 0xFFFF_FFFFu64,
     ensures
@@ -105,7 +111,12 @@ proof fn lemma_ref_bits(prefix: u64, idx: u64)
         prefix == 0xFFFE_0000_0000_0000u64 ==> (((prefix | idx) >> 48) & 7u64) == 6u64,
         prefix == 0xFFFF_0000_0000_0000u64
             ==> (((prefix | idx) >> 48) & 7u64) == 7u64
-                && ((prefix | idx) & 0x0000_8000_0000_0000u64) == 0u64,
+                && ((prefix | idx) & 0x0000_8000_0000_0000u64) == 0u64
+                && ((prefix | idx) & 0x0000_4000_0000_0000u64) == 0u64,
+        prefix == 0xFFFF_4000_0000_0000u64
+            ==> (((prefix | idx) >> 48) & 7u64) == 7u64
+                && ((prefix | idx) & 0x0000_8000_0000_0000u64) == 0u64
+                && ((prefix | idx) & 0x0000_4000_0000_0000u64) != 0u64,
         prefix == 0xFFFF_8000_0000_0000u64
             ==> (((prefix | idx) >> 48) & 7u64) == 7u64
                 && ((prefix | idx) & 0x0000_8000_0000_0000u64) != 0u64,
@@ -129,6 +140,8 @@ proof fn lemma_with_index_bits(bits: u64, next: u64)
         ((((bits & !0xFFFF_FFFFu64) | next) >> 48) & 7u64) == ((bits >> 48) & 7u64),
         (((bits & !0xFFFF_FFFFu64) | next) & 0x0000_8000_0000_0000u64)
             == (bits & 0x0000_8000_0000_0000u64),
+        (((bits & !0xFFFF_FFFFu64) | next) & 0x0000_4000_0000_0000u64)
+            == (bits & 0x0000_4000_0000_0000u64),
         (((bits & !0xFFFF_FFFFu64) | next) as u32 as u64) == next,
 {
 }
@@ -179,6 +192,8 @@ impl Value {
             } else if k == 7 {
                 if (self.bits_spec() & MAP_BIT) != 0 {
                     Tag::Map
+                } else if (self.bits_spec() & SET_BIT) != 0 {
+                    Tag::Set
                 } else {
                     Tag::Obj
                 }
@@ -250,12 +265,23 @@ impl Value {
             7 => {
                 if (self.0 & MAP_BIT) != 0 {
                     Tag::Map
+                } else if (self.0 & SET_BIT) != 0 {
+                    Tag::Set
                 } else {
                     Tag::Obj
                 }
             }
             _ => Tag::Number,
         }
+    }
+
+    pub fn as_map_view(self) -> (v: Value)
+        ensures
+            v.is_ref_spec(),
+            v.tag_spec() == Tag::Map,
+            v.index_spec() == self.index_spec(),
+    {
+        Value::reference(Tag::Map, self.index())
     }
 
     pub fn is_ref(self) -> (r: bool)
@@ -338,11 +364,12 @@ mod proofs {
 
     #[kani::proof]
     fn reference_and_singleton_disjointness() {
-        let tag = match kani::any::<u8>() % 4 {
+        let tag = match kani::any::<u8>() % 5 {
             0 => Tag::Str,
             1 => Tag::Arr,
             2 => Tag::Obj,
-            _ => Tag::Map,
+            3 => Tag::Map,
+            _ => Tag::Set,
         };
         let index: u32 = kani::any();
         let next: u32 = kani::any();
@@ -359,6 +386,11 @@ mod proofs {
         assert_ne!(v, Value::NULL);
         assert_ne!(v, Value::FALSE);
         assert_ne!(v, Value::TRUE);
+
+        let mv = v.as_map_view();
+        assert_eq!(mv.tag(), Tag::Map);
+        assert!(mv.is_ref());
+        assert_eq!(mv.index(), index as usize);
 
         let moved = v.with_index(next as usize);
         assert_eq!(moved.tag(), tag);

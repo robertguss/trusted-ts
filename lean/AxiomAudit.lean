@@ -2,6 +2,7 @@ import TtsProofs
 
 #print axioms TtsProofs.NanBox.mkRef_roundtrip
 #print axioms TtsProofs.NanBox.mkRef_disjoint_singletons
+#print axioms TtsProofs.NanBox.set_disjoint_and_map_view
 #print axioms TtsProofs.NanBox.u32_key_never_ref
 #print axioms TtsProofs.NanBox.withIndex_roundtrip
 #print axioms TtsProofs.NanBox.rebase_ref_roundtrip

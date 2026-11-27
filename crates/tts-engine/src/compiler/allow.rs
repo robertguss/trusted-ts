@@ -582,6 +582,16 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
                 type_at(&params[0], aliases, depth + 1)?;
                 type_at(&params[1], aliases, depth + 1)
             }
+            TSTypeName::IdentifierReference(name)
+                if name.name == "Set"
+                    && reference
+                        .type_arguments
+                        .as_ref()
+                        .is_some_and(|args| args.params.len() == 1) =>
+            {
+                let params = &reference.type_arguments.as_ref().unwrap().params;
+                type_at(&params[0], aliases, depth + 1)
+            }
             _ => refuse(
                 reference.span,
                 "a type with type arguments or a qualified name is not allowed",

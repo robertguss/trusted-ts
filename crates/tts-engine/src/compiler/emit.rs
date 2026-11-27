@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
-    BindingPattern, Expression, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft,
-    Function, PropertyKey, Statement, SwitchStatement, TSTypeAnnotation, VariableDeclaration,
+    BindingPattern, DoWhileStatement, Expression, ForOfStatement, ForStatement, ForStatementInit,
+    ForStatementLeft, Function, PropertyKey, Statement, SwitchStatement, TSTypeAnnotation,
+    VariableDeclaration, WhileStatement,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -47,7 +48,8 @@ pub(super) enum FlowKind {
     Switch,
 }
 
-pub(super) struct Flow {
+pub(super) struct Flow<'a> {
+    pub label: Option<&'a str>,
     pub kind: FlowKind,
     pub break_jumps: Vec<usize>,
 }
@@ -64,7 +66,8 @@ pub(super) struct Emitter<'a, 'c, 'n> {
     pub spans: Vec<(u32, u32)>,
     pub current_span: Span,
     pub scopes: Vec<Scope<'a>>,
-    pub flows: Vec<Flow>,
+    pub flows: Vec<Flow<'a>>,
+    pub outer_cb_labels: HashSet<&'a str>,
     pub callback: Option<CallbackCtx>,
     pub caps_name: Option<&'a str>,
     pub cps: Option<super::cps::CpsState<'a, 'c>>,
@@ -87,6 +90,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             current_span,
             scopes: vec![Scope::default()],
             flows: Vec::new(),
+            outer_cb_labels: HashSet::new(),
             callback: None,
             caps_name: None,
             cps: None,
@@ -411,8 +415,9 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
-    fn push_loop_flow(&mut self) {
+    fn push_loop_flow(&mut self, label: Option<&'a str>) {
         self.flows.push(Flow {
+            label,
             kind: FlowKind::Loop {
                 continue_jumps: Vec::new(),
             },
@@ -420,7 +425,7 @@ impl<'a> Emitter<'a, '_, '_> {
         });
     }
 
-    fn land_continues(flow: &Flow, emitter: &mut Self, target: u32) {
+    fn land_continues(flow: &Flow<'_>, emitter: &mut Self, target: u32) {
         if let FlowKind::Loop { continue_jumps } = &flow.kind {
             for &c in continue_jumps {
                 emitter.land_to(c, target);
@@ -481,53 +486,18 @@ impl<'a> Emitter<'a, '_, '_> {
                 }
             }
             Statement::WhileStatement(repeat) => {
-                let again = self.code.len() as u32;
-                let live_slots = self.slots;
-                let inv = self.compile_loop_inv(repeat.span.start)?;
-                self.expression(&repeat.test)?;
-                let exit = self.jump(Op::JumpIfNot);
-                let body_pc = self.code.len() as u32;
-                self.push_loop_flow();
-                self.block(std::slice::from_ref(&repeat.body))?;
-                let flow = self.flows.pop().unwrap();
-                Self::land_continues(&flow, self, again);
-                self.emit(Op::Jump(again));
-                self.land_breaks(Some(exit), flow.break_jumps);
-                self.finish_loop_meta(
-                    again,
-                    Some(exit as u32),
-                    body_pc,
-                    live_slots,
-                    super::loop_meta::LoopKindMeta::While,
-                    repeat.span.start,
-                    inv,
-                );
+                self.while_statement(repeat, None, repeat.span.start)?;
             }
             Statement::DoWhileStatement(repeat) => {
-                let body_pc = self.code.len() as u32;
-                let live_slots = self.slots;
-                let inv = self.compile_loop_inv(repeat.span.start)?;
-                self.push_loop_flow();
-                self.block(std::slice::from_ref(&repeat.body))?;
-                let flow = self.flows.pop().unwrap();
-                let test_pc = self.code.len() as u32;
-                Self::land_continues(&flow, self, test_pc);
-                self.expression(&repeat.test)?;
-                let exit = self.jump(Op::JumpIfNot);
-                self.emit(Op::Jump(body_pc));
-                self.land_breaks(Some(exit), flow.break_jumps);
-                self.finish_loop_meta(
-                    body_pc,
-                    None,
-                    body_pc,
-                    live_slots,
-                    super::loop_meta::LoopKindMeta::DoWhile,
-                    repeat.span.start,
-                    inv,
-                );
+                self.do_while_statement(repeat, None, repeat.span.start)?;
             }
-            Statement::ForStatement(for_stmt) => self.for_statement(for_stmt)?,
-            Statement::ForOfStatement(for_of) => self.for_of(for_of)?,
+            Statement::ForStatement(for_stmt) => {
+                self.for_statement(for_stmt, None, for_stmt.span.start)?;
+            }
+            Statement::ForOfStatement(for_of) => {
+                self.for_of(for_of, None, for_of.span.start)?;
+            }
+            Statement::LabeledStatement(labeled) => self.labeled_statement(labeled)?,
             Statement::SwitchStatement(sw) => {
                 if self.cps.is_some() {
                     super::cps::check_switch_await_fallthrough(sw)?;
@@ -535,10 +505,16 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.switch_statement(sw)?;
             }
             Statement::BreakStatement(brk) => {
-                self.emit_break(brk.span, brk.label.is_some())?;
+                self.emit_break(
+                    brk.span,
+                    brk.label.as_ref().map(|l| (l.name.as_str(), l.span)),
+                )?;
             }
             Statement::ContinueStatement(cont) => {
-                self.emit_continue(cont.span, cont.label.is_some())?;
+                self.emit_continue(
+                    cont.span,
+                    cont.label.as_ref().map(|l| (l.name.as_str(), l.span)),
+                )?;
             }
             Statement::ReturnStatement(done) => {
                 self.emit_return(done.argument.as_ref())?;
@@ -557,7 +533,72 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn for_statement(&mut self, for_stmt: &'a ForStatement<'a>) -> Allowed<()> {
+    pub(super) fn while_statement(
+        &mut self,
+        repeat: &'a WhileStatement<'a>,
+        label: Option<&'a str>,
+        stmt_start: u32,
+    ) -> Allowed<()> {
+        let again = self.code.len() as u32;
+        let live_slots = self.slots;
+        let inv = self.compile_loop_inv(stmt_start)?;
+        self.expression(&repeat.test)?;
+        let exit = self.jump(Op::JumpIfNot);
+        let body_pc = self.code.len() as u32;
+        self.push_loop_flow(label);
+        self.block(std::slice::from_ref(&repeat.body))?;
+        let flow = self.flows.pop().unwrap();
+        Self::land_continues(&flow, self, again);
+        self.emit(Op::Jump(again));
+        self.land_breaks(Some(exit), flow.break_jumps);
+        self.finish_loop_meta(
+            again,
+            Some(exit as u32),
+            body_pc,
+            live_slots,
+            super::loop_meta::LoopKindMeta::While,
+            stmt_start,
+            inv,
+        );
+        Ok(())
+    }
+
+    pub(super) fn do_while_statement(
+        &mut self,
+        repeat: &'a DoWhileStatement<'a>,
+        label: Option<&'a str>,
+        stmt_start: u32,
+    ) -> Allowed<()> {
+        let body_pc = self.code.len() as u32;
+        let live_slots = self.slots;
+        let inv = self.compile_loop_inv(stmt_start)?;
+        self.push_loop_flow(label);
+        self.block(std::slice::from_ref(&repeat.body))?;
+        let flow = self.flows.pop().unwrap();
+        let test_pc = self.code.len() as u32;
+        Self::land_continues(&flow, self, test_pc);
+        self.expression(&repeat.test)?;
+        let exit = self.jump(Op::JumpIfNot);
+        self.emit(Op::Jump(body_pc));
+        self.land_breaks(Some(exit), flow.break_jumps);
+        self.finish_loop_meta(
+            body_pc,
+            None,
+            body_pc,
+            live_slots,
+            super::loop_meta::LoopKindMeta::DoWhile,
+            stmt_start,
+            inv,
+        );
+        Ok(())
+    }
+
+    pub(super) fn for_statement(
+        &mut self,
+        for_stmt: &'a ForStatement<'a>,
+        label: Option<&'a str>,
+        stmt_start: u32,
+    ) -> Allowed<()> {
         let saved_slots = self.slots;
         let mut init_later = HashSet::new();
         if let Some(ForStatementInit::VariableDeclaration(decl)) = &for_stmt.init {
@@ -588,7 +629,7 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         let head = self.code.len() as u32;
         let live_slots = self.slots;
-        let inv = self.compile_loop_inv(for_stmt.span.start)?;
+        let inv = self.compile_loop_inv(stmt_start)?;
         let exit = if let Some(test) = &for_stmt.test {
             self.expression(test)?;
             Some(self.jump(Op::JumpIfNot))
@@ -596,7 +637,7 @@ impl<'a> Emitter<'a, '_, '_> {
             None
         };
         let body_pc = self.code.len() as u32;
-        self.push_loop_flow();
+        self.push_loop_flow(label);
         self.block(std::slice::from_ref(&for_stmt.body))?;
         let flow = self.flows.pop().unwrap();
         let update_pc = self.code.len() as u32;
@@ -612,7 +653,7 @@ impl<'a> Emitter<'a, '_, '_> {
             body_pc,
             live_slots,
             super::loop_meta::LoopKindMeta::For,
-            for_stmt.span.start,
+            stmt_start,
             inv,
         );
         self.scopes.pop();
@@ -826,7 +867,12 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit_pattern_bind(&declarator.id, constant)
     }
 
-    fn for_of(&mut self, for_of: &'a ForOfStatement<'a>) -> Allowed<()> {
+    pub(super) fn for_of(
+        &mut self,
+        for_of: &'a ForOfStatement<'a>,
+        label: Option<&'a str>,
+        stmt_start: u32,
+    ) -> Allowed<()> {
         if for_of.r#await {
             return refuse(for_of.span, "for await ... of is not allowed");
         }
@@ -846,8 +892,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.check_annotation(&declarator.type_annotation)?;
 
         let saved_slots = self.slots;
-        let map_iter = self.try_emit_map_iter_entries(&for_of.right)?;
-        if map_iter.is_none() {
+        if !self.try_emit_map_iter_entries(&for_of.right)? {
             self.expression(&for_of.right)?;
             self.emit(Op::Builtin(Builtin::MapEntries, 0));
         }
@@ -859,7 +904,7 @@ impl<'a> Emitter<'a, '_, '_> {
 
         let head = self.code.len() as u32;
         let live_slots = self.slots;
-        let inv = self.compile_loop_inv(for_of.span.start)?;
+        let inv = self.compile_loop_inv(stmt_start)?;
         self.emit(Op::Load(idx_slot));
         self.emit(Op::Load(items_slot));
         self.emit(Op::Length);
@@ -882,20 +927,9 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Load(items_slot));
         self.emit(Op::Load(idx_slot));
         self.emit(Op::Index);
-        if let Some(
-            k @ (super::emit_ops::MapIterKind::Keys | super::emit_ops::MapIterKind::Values),
-        ) = map_iter
-        {
-            self.emit_number(if k == super::emit_ops::MapIterKind::Keys {
-                0.0
-            } else {
-                1.0
-            });
-            self.emit(Op::Index);
-        }
         self.emit_pattern_bind(&declarator.id, constant)?;
 
-        self.push_loop_flow();
+        self.push_loop_flow(label);
         for stmt in body_stmts {
             self.statement(stmt)?;
         }
@@ -918,7 +952,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 idx_slot,
                 items_slot,
             },
-            for_of.span.start,
+            stmt_start,
             inv,
         );
         self.slots = saved_slots;
@@ -963,6 +997,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let unmatched = self.jump(Op::Jump);
 
         self.flows.push(Flow {
+            label: None,
             kind: FlowKind::Switch,
             break_jumps: Vec::new(),
         });

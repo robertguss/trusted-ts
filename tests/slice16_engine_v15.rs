@@ -689,7 +689,7 @@ export function handle(s: { nonNeg: number }, msg: UpdateMsg): [{ nonNeg: number
         .path();
     let cache_raw = fs::read_to_string(cache_entry).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v7""#),
+        cache_raw.contains(r#""format":"tts-prove-cache-v8""#),
         "{cache_raw}"
     );
 

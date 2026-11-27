@@ -534,6 +534,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     join_env(env, &body_env);
                 }
             }
+            Statement::LabeledStatement(ls) => {
+                self.eval_stmt(mod_idx, &ls.body, env, ret_acc, is_handle, call_stack);
+            }
             Statement::SwitchStatement(sw) => {
                 let _ = self.eval_expr(mod_idx, &sw.discriminant, env, call_stack);
                 let orig = env.clone();

@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use oxc_ast::ast::{
-    BindingPattern, CatchClause, Expression, Statement, ThrowStatement, TryStatement,
+    BindingPattern, CatchClause, Expression, LabeledStatement, Statement, ThrowStatement,
+    TryStatement,
 };
 use oxc_span::Span;
 use tts_kernel::bytecode::{self, Op};
@@ -48,27 +49,71 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn emit_break(&mut self, span: Span, label_present: bool) -> Allowed<()> {
-        if label_present {
-            return refuse(span, "labelled break is not allowed");
+    pub(super) fn labeled_statement(&mut self, labeled: &'a LabeledStatement<'a>) -> Allowed<()> {
+        let name = labeled.label.name.as_str();
+        if self.outer_cb_labels.contains(name) || self.flows.iter().any(|f| f.label == Some(name)) {
+            return refuse(
+                labeled.label.span,
+                format!("duplicate label {name} in enclosing scope"),
+            );
         }
-        let Some(target_flow_idx) = self.flows.len().checked_sub(1) else {
-            return refuse(span, "break is only allowed inside a loop or switch");
+        let start = labeled.span.start;
+        match &labeled.body {
+            Statement::WhileStatement(w) => self.while_statement(w, Some(name), start),
+            Statement::DoWhileStatement(d) => self.do_while_statement(d, Some(name), start),
+            Statement::ForStatement(f) => self.for_statement(f, Some(name), start),
+            Statement::ForOfStatement(fo) => self.for_of(fo, Some(name), start),
+            _ => refuse(
+                labeled.span,
+                "labels are only allowed on while, do-while, for, and for-of loops",
+            ),
+        }
+    }
+
+    fn resolve_target_label(&self, lbl: &str, lbl_span: Span) -> Allowed<usize> {
+        if let Some(idx) = self.flows.iter().rposition(|f| f.label == Some(lbl)) {
+            return Ok(idx);
+        }
+        if self.outer_cb_labels.contains(lbl) {
+            return refuse(
+                lbl_span,
+                format!("label {lbl} cannot be targeted across a callback boundary"),
+            );
+        }
+        refuse(lbl_span, format!("unknown label {lbl}"))
+    }
+
+    pub(super) fn emit_break(&mut self, span: Span, label: Option<(&'a str, Span)>) -> Allowed<()> {
+        let target_flow_idx = match label {
+            Some((lbl, lbl_span)) => self.resolve_target_label(lbl, lbl_span)?,
+            None => {
+                let Some(idx) = self.flows.len().checked_sub(1) else {
+                    return refuse(span, "break is only allowed inside a loop or switch");
+                };
+                idx
+            }
         };
         self.route_break(target_flow_idx);
         Ok(())
     }
 
-    pub(super) fn emit_continue(&mut self, span: Span, label_present: bool) -> Allowed<()> {
-        if label_present {
-            return refuse(span, "labelled continue is not allowed");
-        }
-        let Some(target_flow_idx) = self
-            .flows
-            .iter()
-            .rposition(|f| matches!(f.kind, FlowKind::Loop { .. }))
-        else {
-            return refuse(span, "continue is only allowed inside a loop");
+    pub(super) fn emit_continue(
+        &mut self,
+        span: Span,
+        label: Option<(&'a str, Span)>,
+    ) -> Allowed<()> {
+        let target_flow_idx = match label {
+            Some((lbl, lbl_span)) => self.resolve_target_label(lbl, lbl_span)?,
+            None => {
+                let Some(idx) = self
+                    .flows
+                    .iter()
+                    .rposition(|f| matches!(f.kind, FlowKind::Loop { .. }))
+                else {
+                    return refuse(span, "continue is only allowed inside a loop");
+                };
+                idx
+            }
         };
         self.route_continue(target_flow_idx);
         Ok(())

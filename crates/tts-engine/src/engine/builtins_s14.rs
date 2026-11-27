@@ -89,7 +89,7 @@ impl Machine {
             Tag::Undefined | Tag::Null | Tag::Number | Tag::Str | Tag::True | Tag::False => {
                 Err(End::Error)
             }
-            Tag::Arr | Tag::Map => Err(self.unsupported(program, 9)),
+            Tag::Arr | Tag::Map | Tag::Set => Err(self.unsupported(program, 9)),
             Tag::Obj => {
                 if k.tag() != Tag::Str {
                     return Err(self.unsupported(program, 9));

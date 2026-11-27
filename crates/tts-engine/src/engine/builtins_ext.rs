@@ -441,7 +441,9 @@ impl Machine {
                         max_alloc,
                     )?,
                     Tag::Str => push_u16_checked(&mut acc, self.region.units(el), max_alloc)?,
-                    Tag::Obj | Tag::Arr | Tag::Map => return Err(self.unsupported(program, 9)),
+                    Tag::Obj | Tag::Arr | Tag::Map | Tag::Set => {
+                        return Err(self.unsupported(program, 9));
+                    }
                 }
             }
             *fuel -= acc.len() as i64 / 8;
@@ -790,7 +792,7 @@ impl Machine {
                         *fuel -= u.len() as i64 / 8;
                         quote_json_units(u, acc, max_alloc)?;
                     }
-                    Tag::Map => return Err(self.unsupported(program, 10)),
+                    Tag::Map | Tag::Set => return Err(self.unsupported(program, 10)),
                     Tag::Arr | Tag::Obj => {
                         let head = val.index();
                         *fuel -= stack.len() as i64 / 8;

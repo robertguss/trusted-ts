@@ -219,7 +219,7 @@ impl Machine {
             Tag::Number => value.as_number().is_some_and(|n| n != 0.0 && !n.is_nan()),
             Tag::Undefined | Tag::Null | Tag::False => false,
             Tag::Str => !self.region.units(value).is_empty(),
-            Tag::True | Tag::Arr | Tag::Obj | Tag::Map => true,
+            Tag::True | Tag::Arr | Tag::Obj | Tag::Map | Tag::Set => true,
         }
     }
 
@@ -526,7 +526,9 @@ impl Machine {
                 self.push(match target.tag() {
                     Tag::Undefined | Tag::Null => return Err(End::Error),
                     Tag::Obj => self.region.field(target, SIZE, fuel),
-                    Tag::Map => Value::number(self.region.map_size(target) as f64),
+                    Tag::Map | Tag::Set => {
+                        Value::number(self.region.map_size(target.as_map_view()) as f64)
+                    }
                     _ => Value::UNDEFINED,
                 });
             }
@@ -535,7 +537,7 @@ impl Machine {
                 let target = self.pop();
                 match target.tag() {
                     Tag::Obj => self.region.put(&mut self.meter, target, key, value, fuel)?,
-                    Tag::Arr | Tag::Map => return Err(self.unsupported(program, 7)),
+                    Tag::Arr | Tag::Map | Tag::Set => return Err(self.unsupported(program, 7)),
                     _ => return Err(End::Error),
                 }
             }

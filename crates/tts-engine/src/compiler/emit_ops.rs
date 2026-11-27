@@ -10,13 +10,6 @@ use super::allow::{self, Allowed, PrimConst, refuse, refuse_kind, refuse_operato
 use super::emit::Emitter;
 use tts_kernel::bytecode::{Builtin, Op};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MapIterKind {
-    Keys,
-    Values,
-    Entries,
-}
-
 fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
     Some(match name {
         "pop" => (Builtin::Pop, 0, 0),
@@ -39,6 +32,8 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
         "charCodeAt" => (Builtin::CharCodeAt, 1, 1),
         "codePointAt" => (Builtin::StrCodePointAt, 1, 1),
         "substring" => (Builtin::StrSubstring, 1, 2),
+        "isWellFormed" => (Builtin::StrIsWellFormed, 0, 0),
+        "toWellFormed" => (Builtin::StrToWellFormed, 0, 0),
         "trim" => (Builtin::Trim, 0, 0),
         "trimStart" => (Builtin::TrimStart, 0, 0),
         "trimEnd" => (Builtin::TrimEnd, 0, 0),
@@ -52,6 +47,7 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
         "repeat" => (Builtin::Repeat, 1, 1),
         "get" => (Builtin::MapGet, 1, 1),
         "set" => (Builtin::MapSet, 2, 2),
+        "add" => (Builtin::SetAdd, 1, 1),
         "has" => (Builtin::MapHas, 1, 1),
         "delete" => (Builtin::MapDelete, 1, 1),
         "clear" => (Builtin::MapClear, 0, 0),
@@ -60,10 +56,10 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
 }
 
 fn is_method_only_property(name: &str) -> bool {
-    !matches!(name, "get" | "set" | "has" | "delete" | "clear")
+    !matches!(name, "get" | "set" | "add" | "has" | "delete" | "clear")
         && (method_builtin(name).is_some()
             || super::emit_hof::HofKind::parse(name).is_some()
-            || matches!(name, "toSorted" | "sort" | "fill"))
+            || matches!(name, "toSorted" | "sort" | "fill" | "splice" | "toSpliced"))
 }
 
 fn recv_namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, u8)> {
@@ -71,6 +67,7 @@ fn recv_namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, u8)> {
         ("Math", "sqrt") => (Builtin::MathSqrt, 0),
         ("Math", "sign") => (Builtin::MathSign, 0),
         ("Math", "clz32") => (Builtin::MathClz32, 0),
+        ("Math", "fround") => (Builtin::MathFround, 0),
         ("Math", "pow") => (Builtin::Pow, 1),
         ("Math", "imul") => (Builtin::MathImul, 1),
         ("String", "fromCodePoint") => (Builtin::StrFromCodePoint, 0),
@@ -90,6 +87,8 @@ fn namespace_const(ns: &str, prop: &str) -> Option<f64> {
         ("Number", "MAX_SAFE_INTEGER") => 9_007_199_254_740_991.0,
         ("Number", "MIN_SAFE_INTEGER") => -9_007_199_254_740_991.0,
         ("Number", "EPSILON") => f64::EPSILON,
+        ("Number", "MAX_VALUE") => f64::MAX,
+        ("Number", "MIN_VALUE") => f64::from_bits(1),
         ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
         ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
         ("Number", "NaN") => f64::NAN,
@@ -255,6 +254,22 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             self.emit(Op::Array(2));
             self.emit(Op::Builtin(Builtin::ArrFill, 2));
+            return Ok(());
+        }
+        if matches!(method_name, "splice" | "toSpliced") {
+            Self::check_argc(call_span, method_name, arguments.len(), 1, 3)?;
+            self.emit(Op::Receiver);
+            self.argument(&arguments[0])?;
+            for arg in &arguments[1..] {
+                self.argument(arg)?;
+            }
+            self.emit(Op::Array((arguments.len() - 1) as u32));
+            let b = if method_name == "splice" {
+                Builtin::ArrSplice
+            } else {
+                Builtin::ArrToSpliced
+            };
+            self.emit(Op::Builtin(b, 2));
             return Ok(());
         }
         let Some((builtin, min_args, max_args)) = method_builtin(method_name) else {
@@ -590,24 +605,21 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn try_emit_map_iter_entries(
-        &mut self,
-        expr: &'a Expression<'a>,
-    ) -> Allowed<Option<MapIterKind>> {
+    pub(super) fn try_emit_map_iter_entries(&mut self, expr: &'a Expression<'a>) -> Allowed<bool> {
         let Expression::CallExpression(call) = expr else {
-            return Ok(None);
+            return Ok(false);
         };
         let Expression::StaticMemberExpression(member) = &call.callee else {
-            return Ok(None);
+            return Ok(false);
         };
-        let kind = match member.property.name.as_str() {
-            "keys" => MapIterKind::Keys,
-            "values" => MapIterKind::Values,
-            "entries" => MapIterKind::Entries,
-            _ => return Ok(None),
+        let mode = match member.property.name.as_str() {
+            "keys" => 0.0,
+            "values" => 1.0,
+            "entries" => 2.0,
+            _ => return Ok(false),
         };
         if self.unshadowed_ns(&member.object)?.is_some() {
-            return Ok(None);
+            return Ok(false);
         }
         if call.optional || call.type_arguments.is_some() || member.optional {
             return refuse(
@@ -621,18 +633,10 @@ impl<'a> Emitter<'a, '_, '_> {
                 format!("{} takes 0 arguments", member.property.name),
             );
         }
-        let saved = self.slots;
         self.expression(&member.object)?;
-        let m_slot = self.scratch_slot();
-        self.emit(Op::Store(m_slot));
-        self.emit(Op::Load(m_slot));
-        self.emit_text_units(Box::from([]));
-        self.emit(Op::Builtin(Builtin::MapHas, 1));
-        self.emit(Op::Pop);
-        self.emit(Op::Load(m_slot));
-        self.emit(Op::Builtin(Builtin::MapEntries, 0));
-        self.slots = saved;
-        Ok(Some(kind))
+        self.emit_number(mode);
+        self.emit(Op::Builtin(Builtin::SetValues, 1));
+        Ok(true)
     }
 
     fn array_expression(&mut self, array: &'a ArrayExpression<'a>) -> Allowed<()> {
@@ -664,59 +668,12 @@ impl<'a> Emitter<'a, '_, '_> {
         for element in &array.elements {
             match element {
                 ArrayExpressionElement::SpreadElement(spread) => {
-                    match self.try_emit_map_iter_entries(&spread.argument)? {
-                        None => {
-                            self.emit(Op::Load(arr_slot));
-                            self.expression(&spread.argument)?;
-                            self.emit(Op::Builtin(Builtin::ArrSpread, 1));
-                            self.emit(Op::Pop);
-                        }
-                        Some(MapIterKind::Entries) => {
-                            let entries_slot = self.scratch_slot();
-                            self.emit(Op::Store(entries_slot));
-                            self.emit(Op::Load(arr_slot));
-                            self.emit(Op::Load(entries_slot));
-                            self.emit(Op::Builtin(Builtin::ArrSpread, 1));
-                            self.emit(Op::Pop);
-                        }
-                        Some(kind @ (MapIterKind::Keys | MapIterKind::Values)) => {
-                            let loop_saved = self.slots;
-                            let entries_slot = self.scratch_slot();
-                            self.emit(Op::Store(entries_slot));
-                            let i_slot = self.scratch_slot();
-                            self.emit_number(0.0);
-                            self.emit(Op::Store(i_slot));
-                            let head = self.code.len() as u32;
-                            let live_slots = self.slots;
-                            self.emit(Op::Load(i_slot));
-                            self.emit(Op::Load(entries_slot));
-                            self.emit(Op::Length);
-                            self.emit(Op::Lt);
-                            let exit = self.jump(Op::JumpIfNot);
-                            let body_pc = self.code.len() as u32;
-                            self.emit(Op::Load(arr_slot));
-                            self.emit(Op::Load(entries_slot));
-                            self.emit(Op::Load(i_slot));
-                            self.emit(Op::Index);
-                            self.emit_number(if kind == MapIterKind::Keys { 0.0 } else { 1.0 });
-                            self.emit(Op::Index);
-                            self.emit(Op::Push);
-                            self.emit(Op::Pop);
-                            self.emit_inc_slot(i_slot);
-                            self.emit(Op::Jump(head));
-                            self.land(exit);
-                            self.finish_loop_meta(
-                                head,
-                                Some(exit as u32),
-                                body_pc,
-                                live_slots,
-                                super::loop_meta::LoopKindMeta::Hof,
-                                spread.span.start,
-                                None,
-                            );
-                            self.slots = loop_saved;
-                        }
+                    self.emit(Op::Load(arr_slot));
+                    if !self.try_emit_map_iter_entries(&spread.argument)? {
+                        self.expression(&spread.argument)?;
                     }
+                    self.emit(Op::Builtin(Builtin::ArrSpread, 1));
+                    self.emit(Op::Pop);
                 }
                 other => {
                     let item = other
@@ -759,12 +716,22 @@ impl<'a> Emitter<'a, '_, '_> {
                 let Expression::Identifier(name) = &made.callee else {
                     return refuse_kind(expression);
                 };
-                if name.name != "Map" || !self.is_unshadowed_global("Map", name.span)? {
+                let cname = name.name.as_str();
+                if !matches!(cname, "Map" | "Set")
+                    || !self.is_unshadowed_global(cname, name.span)?
+                {
                     return refuse_kind(expression);
                 }
+                let is_set = cname == "Set";
+                let req_targs = if is_set { 1 } else { 2 };
                 if let Some(targs) = &made.type_arguments {
-                    if targs.params.len() != 2 {
-                        return refuse(targs.span, "Map requires exactly two type arguments");
+                    if targs.params.len() != req_targs {
+                        let msg = if is_set {
+                            "Set requires exactly one type argument"
+                        } else {
+                            "Map requires exactly two type arguments"
+                        };
+                        return refuse(targs.span, msg);
                     }
                     for param in &targs.params {
                         allow::type_of(param, &self.context.aliases)?;
@@ -776,12 +743,26 @@ impl<'a> Emitter<'a, '_, '_> {
                     }
                 }
                 match made.arguments.as_slice() {
+                    [] if is_set => {
+                        self.emit(Op::Undefined);
+                        self.emit(Op::Builtin(Builtin::SetNew, 0));
+                    }
                     [] => self.emit(Op::NewMap(0)),
+                    [arg] if is_set => {
+                        self.emit(Op::Undefined);
+                        self.argument(arg)?;
+                        self.emit(Op::Builtin(Builtin::SetNew, 1));
+                    }
                     [arg] => {
                         self.argument(arg)?;
                         self.emit(Op::NewMap(1));
                     }
-                    _ => return refuse(made.span, "new Map takes at most one argument"),
+                    _ => {
+                        return refuse(
+                            made.span,
+                            format!("new {cname} takes at most one argument"),
+                        );
+                    }
                 }
             }
             Expression::ChainExpression(chain) => self.chain_expression(chain)?,

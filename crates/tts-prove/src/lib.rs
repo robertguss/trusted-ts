@@ -4,6 +4,7 @@ mod builtins_sym;
 mod builtins_sym_ext;
 mod builtins_sym_s12;
 mod builtins_sym_s15;
+mod builtins_sym_s20;
 mod cache;
 pub mod cert;
 mod domain;
