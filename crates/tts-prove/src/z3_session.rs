@@ -185,6 +185,17 @@ impl Z3Session {
         }
     }
 
+    fn run_with_retry<T>(
+        &mut self,
+        mut attempt: impl FnMut(&mut Self, bool) -> Result<T, ()>,
+        fallback: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let had_proc = self.proc.is_some();
+        attempt(self, false)
+            .or_else(|()| attempt(self, had_proc))
+            .or_else(|()| fallback(&self.z3_bin))
+    }
+
     /// Evaluates one SMT-LIB2 query inside a `(push 1) ... (pop 1)` frame, respawning on stream fault.
     pub fn query(
         &mut self,
@@ -192,19 +203,9 @@ impl Z3Session {
         declarations_and_asserts: &str,
         model_vars: &[String],
     ) -> Result<CheckResult, String> {
-        let had_proc = self.proc.is_some();
-        if let Ok(res) = self.query_once(timeout_ms, declarations_and_asserts, model_vars, false) {
-            return Ok(res);
-        }
-        if let Ok(res) = self.query_once(timeout_ms, declarations_and_asserts, model_vars, had_proc)
-        {
-            return Ok(res);
-        }
-        run_z3_oneshot(
-            &self.z3_bin,
-            timeout_ms,
-            declarations_and_asserts,
-            model_vars,
+        self.run_with_retry(
+            |s, retry| s.query_once(timeout_ms, declarations_and_asserts, model_vars, retry),
+            |bin| run_z3_oneshot(bin, timeout_ms, declarations_and_asserts, model_vars),
         )
     }
 
@@ -215,9 +216,6 @@ impl Z3Session {
         exprs: &[String],
         is_retry: bool,
     ) -> Result<Vec<String>, ()> {
-        if exprs.is_empty() {
-            return Ok(Vec::new());
-        }
         self.ensure_proc(is_retry)?;
         let per_q_ms = timeout_ms.clamp(1, 2000);
         let mut cmd = String::with_capacity(declarations.len() + exprs.len() * 96 + 64);
@@ -250,14 +248,10 @@ impl Z3Session {
         if exprs.is_empty() {
             return Ok(Vec::new());
         }
-        let had_proc = self.proc.is_some();
-        if let Ok(res) = self.batch_once(timeout_ms, declarations, exprs, false) {
-            return Ok(res);
-        }
-        if let Ok(res) = self.batch_once(timeout_ms, declarations, exprs, had_proc) {
-            return Ok(res);
-        }
-        run_z3_batch_oneshot(&self.z3_bin, timeout_ms, declarations, exprs)
+        self.run_with_retry(
+            |s, retry| s.batch_once(timeout_ms, declarations, exprs, retry),
+            |bin| run_z3_batch_oneshot(bin, timeout_ms, declarations, exprs),
+        )
     }
 }
 

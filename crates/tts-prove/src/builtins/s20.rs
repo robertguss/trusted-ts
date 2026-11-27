@@ -1,21 +1,17 @@
 //! Symbolic execution models for Engine Contract v18 (`Set`, `toSpliced`/`splice`, `isWellFormed`/`toWellFormed`, `Math.fround`, `contract/contract.md` §3.3, §10.2).
 
-use std::collections::HashSet;
-
 use tts_kernel::bytecode::Builtin;
 
-use super::builtins_sym_ext::{
-    clamp_slice_bounds, parse_const_slice_bound, resolve_concrete_smt_str,
+use super::helpers::{
+    OriginCheck, arg_or_undef, clamp_slice_bounds, fork_empty_sym_arr, fresh_int_eq, fresh_str,
+    is_all_str, origin_matches, parse_const_slice_bound, resolve_concrete_smt_str,
 };
-use super::builtins_sym_s12::{msg_type_is_str, schema_is_str};
-use super::builtins_sym_s15::const_f64;
-use super::domain::{
-    ElemOrigin, SymArr, SymCtx, SymHeap, SymMap, SymVal, branch_choices, flatten_choices,
-    push_conds,
+use crate::domain::SymCtx;
+use crate::smt::{const_f64, parse_const_finite, push_conds, smt_real_literal};
+use crate::types::{ElemOrigin, InstSource, IntConstraint, SymArr, SymHeap, SymMap, SymVal};
+use crate::unwind_sym::{
+    PathState, StepQueues, alloc_bounded_arr, branch_choices, flatten_choices,
 };
-use super::interp_sym::{PathState, parse_const_finite};
-use super::smt::{smt_real_literal, smt_string_literal};
-use super::unwind_sym::StepQueues;
 
 const SYM_STR_SET_SENTINEL: u32 = u32::MAX;
 
@@ -32,6 +28,16 @@ fn dedup_lit_entries(entries: &[(String, SymVal)]) -> Option<Vec<(String, SymVal
         }
     }
     Some(out)
+}
+
+fn push_unique_set_key(entries: &mut Vec<(String, SymVal)>, no_deleted: bool, ks: String) {
+    let dup = ks.starts_with('"')
+        && no_deleted
+        && entries.iter().all(|(ek, _)| ek.starts_with('"'))
+        && entries.iter().any(|(ek, _)| ek == &ks);
+    if !dup {
+        entries.push((ks, SymVal::Undefined));
+    }
 }
 
 pub(super) fn materialize_set_elements(
@@ -57,15 +63,11 @@ pub(super) fn materialize_set_elements(
         .val_schema
         .filter(|&vty| vty != SYM_STR_SET_SENTINEL)
         .map_or(ElemOrigin::FreshString, ElemOrigin::StateSchema);
-    let lv = ctx.fresh_decl("set_len", "Int");
-    ctx.assert_global(&format!("(and (>= {lv} 0) (<= {lv} 4294967295))"));
+    let lv = ctx.fresh_int(
+        "set_len",
+        IntConstraint::Range(0, Some(4_294_967_295), false),
+    );
     SymArr::symbolic(lv, origin)
-}
-
-fn is_all_str(v: &SymVal) -> bool {
-    flatten_choices(v)
-        .into_iter()
-        .all(|(_, l)| matches!(l, SymVal::Str(_)))
 }
 
 #[derive(Clone, Copy)]
@@ -84,36 +86,31 @@ pub(super) fn step_s20_builtin(
     recv: SymVal,
     args: &[SymVal],
     argc: u8,
-    q: &mut StepQueues<'_, '_>,
+    q: &mut StepQueues<'_, '_, '_>,
 ) {
     match builtin {
-        Builtin::SetNew => step_set_new(ctx, st, f_idx, args, argc, q),
+        Builtin::SetNew => step_set_new(st, f_idx, args, argc, q),
         Builtin::SetAdd => {
             let SymVal::Set(mid) = recv else {
-                return q.catchable_error(ctx, st);
+                return q.catchable_error(st);
             };
-            let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
+            let arg0 = arg_or_undef(args, 0);
             for (mut stk, v) in branch_choices(&st, &arg0) {
                 let SymVal::Str(ks) = v else {
-                    q.unsupported(ctx.program, stk);
+                    q.unsupported(stk);
                     continue;
                 };
                 let m = &mut stk.heap.maps[mid];
                 m.deleted.retain(|d| d != &ks);
-                let dup = ks.starts_with('"')
-                    && m.deleted.is_empty()
-                    && m.entries.iter().all(|(ek, _)| ek.starts_with('"'))
-                    && m.entries.iter().any(|(ek, _)| ek == &ks);
-                if !dup {
-                    m.entries.push((ks, SymVal::Undefined));
-                }
+                let no_deleted = m.deleted.is_empty();
+                push_unique_set_key(&mut m.entries, no_deleted, ks);
                 q.push_val(stk, f_idx, SymVal::Set(mid));
             }
         }
         Builtin::SetValues => {
             let is_set = matches!(recv, SymVal::Set(_));
             let (SymVal::Set(mid) | SymVal::Map(mid)) = recv else {
-                return q.catchable_error(ctx, st);
+                return q.catchable_error(st);
             };
             let mode = args
                 .first()
@@ -155,21 +152,20 @@ pub(super) fn step_s20_builtin(
                     0 => ElemOrigin::FreshString,
                     1 => vschema.map_or(default_v, ElemOrigin::StateSchema),
                     _ => {
-                        let k_el = ctx.fresh_str("iter_k", false).0;
+                        let k_el = fresh_str(ctx, "iter_k");
                         let v_el = if is_set {
                             k_el.clone()
                         } else if let Some(vty) = vschema {
-                            let schema = ctx.meta.state_schema.clone();
-                            ctx.instantiate_state_node(&schema, vty, &mut st.heap, false, 2)
+                            ctx.instantiate(InstSource::State(vty), &mut st.heap, false, 2)
                                 .0
                         } else {
-                            ctx.fresh_num("iter_v", true, false).0
+                            ctx.fresh_num("iter_v", true)
                         };
                         let pid = st.heap.alloc_arr(SymArr::Exact(vec![k_el, v_el]));
                         ElemOrigin::Filled(Box::new(SymVal::Arr(pid)))
                     }
                 };
-                ctx.alloc_bounded_arr(&mut st.heap, "iter_len", Some("4294967295"), origin)
+                alloc_bounded_arr(ctx, &mut st.heap, "iter_len", Some("4294967295"), origin)
             };
             q.push_val(st, f_idx, SymVal::Arr(aid));
         }
@@ -178,44 +174,15 @@ pub(super) fn step_s20_builtin(
         }
         Builtin::StrIsWellFormed | Builtin::StrToWellFormed => {
             let SymVal::Str(s) = recv else {
-                return q.catchable_error(ctx, st);
+                return q.catchable_error(st);
             };
-            let out = if builtin == Builtin::StrIsWellFormed {
-                if let Some(units) = resolve_concrete_smt_str(&s, &st.conds) {
-                    let ok = char::decode_utf16(units.iter().copied()).all(|r| r.is_ok());
-                    SymVal::Bool(ok.to_string())
-                } else if ctx.well_formed_strs.contains(&s) {
-                    SymVal::Bool("true".to_string())
-                } else {
-                    let wf = ctx.fresh_decl("str_wf", "Bool");
-                    ctx.assert_global(&format!("(=> (= {s} \"\") {wf})"));
-                    SymVal::Bool(wf)
-                }
-            } else if let Some(units) = resolve_concrete_smt_str(&s, &st.conds) {
-                let mut buf = Vec::with_capacity(units.len());
-                let mut ch_buf = [0u16; 2];
-                for item in char::decode_utf16(units.iter().copied()) {
-                    match item {
-                        Ok(ch) => buf.extend_from_slice(ch.encode_utf16(&mut ch_buf)),
-                        Err(_) => buf.push(0xFFFD),
-                    }
-                }
-                let lit = smt_string_literal(&buf);
-                ctx.well_formed_strs.insert(lit.clone());
-                SymVal::Str(lit)
-            } else if ctx.well_formed_strs.contains(&s) {
-                SymVal::Str(s)
-            } else {
-                let sv = ctx.fresh_decl("str_twf", "String");
-                ctx.assert_global(&format!("(= (str.len {sv}) (str.len {s}))"));
-                ctx.well_formed_strs.insert(sv.clone());
-                SymVal::Str(sv)
-            };
+            let concrete = resolve_concrete_smt_str(&s, &st.conds);
+            let out = ctx.step_str_well_formed(s, builtin == Builtin::StrToWellFormed, concrete);
             q.push_val(st, f_idx, out);
         }
         Builtin::MathFround => {
             let SymVal::Num(n) = recv else {
-                return q.unsupported(ctx.program, st);
+                return q.unsupported(st);
             };
             let out = if let Some(f) = const_f64(&n) {
                 SymVal::Num(smt_real_literal(f64::from(f as f32)))
@@ -243,25 +210,24 @@ pub(super) fn step_s20_builtin(
 }
 
 fn step_set_new(
-    ctx: &SymCtx<'_>,
     mut st: PathState,
     f_idx: usize,
     args: &[SymVal],
     argc: u8,
-    q: &mut StepQueues<'_, '_>,
+    q: &mut StepQueues<'_, '_, '_>,
 ) {
     if argc == 0 {
         let mid = st.heap.alloc_map(SymMap::empty(None));
         return q.push_val(st, f_idx, SymVal::Set(mid));
     }
-    let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
+    let arg0 = arg_or_undef(args, 0);
     for (mut st0, leaf) in branch_choices(&st, &arg0) {
         match leaf {
             SymVal::Undefined => {
                 let mid = st0.heap.alloc_map(SymMap::empty(None));
                 q.push_val(st0, f_idx, SymVal::Set(mid));
             }
-            SymVal::Null => q.catchable_error(ctx, st0),
+            SymVal::Null => q.catchable_error(st0),
             SymVal::Set(src_mid) => {
                 let mid = st0.heap.alloc_map(st0.heap.maps[src_mid].clone());
                 q.push_val(st0, f_idx, SymVal::Set(mid));
@@ -278,7 +244,7 @@ fn step_set_new(
                             } else {
                                 let mut bst = st0.clone();
                                 if push_conds(&mut bst.conds, &cs) {
-                                    q.unsupported(ctx.program, bst);
+                                    q.unsupported(bst);
                                 }
                                 uncond_bad |= cs.is_empty();
                             }
@@ -288,12 +254,7 @@ fn step_set_new(
                             break;
                         }
                         if let SymVal::Str(ks) = it {
-                            let dup = ks.starts_with('"')
-                                && entries.iter().all(|(ek, _)| ek.starts_with('"'))
-                                && entries.iter().any(|(ek, _)| ek == ks);
-                            if !dup {
-                                entries.push((ks.clone(), SymVal::Undefined));
-                            }
+                            push_unique_set_key(&mut entries, true, ks.clone());
                         } else {
                             has_choice = true;
                         }
@@ -322,38 +283,31 @@ fn step_set_new(
                         .chain(writes.iter().map(|(_, v)| v))
                         .all(is_all_str)
                     {
-                        q.unsupported(ctx.program, st0);
+                        q.unsupported(st0);
                         continue;
                     }
-                    let origin_str = match &origin {
-                        ElemOrigin::FreshString => true,
-                        ElemOrigin::MsgType(ty) => {
-                            msg_type_is_str(&ctx.program.message, *ty, &mut HashSet::new())
-                        }
-                        ElemOrigin::StateSchema(ty) => {
-                            schema_is_str(&ctx.meta.state_schema, *ty, &mut HashSet::new())
-                        }
-                        ElemOrigin::Filled(v) => is_all_str(v),
-                        ElemOrigin::FreshNumber => false,
-                    };
+                    let origin_str = origin_matches(q.env, &origin, OriginCheck::IsStr)
+                        .unwrap_or_else(
+                            || matches!(&origin, ElemOrigin::Filled(v) if is_all_str(v)),
+                        );
                     if origin_str {
                         let mid = st0
                             .heap
                             .alloc_map(SymMap::empty(Some(SYM_STR_SET_SENTINEL)));
                         q.push_val(st0, f_idx, SymVal::Set(mid));
                     } else {
-                        let mut empty_st = st0.clone();
-                        if push_conds(&mut empty_st.conds, &[format!("(= {len_var} 0)")]) {
-                            let mid = empty_st.heap.alloc_map(SymMap::empty(None));
-                            q.push_val(empty_st, f_idx, SymVal::Set(mid));
-                        }
-                        if push_conds(&mut st0.conds, &[format!("(> {len_var} 0)")]) {
-                            q.unsupported(ctx.program, st0);
-                        }
+                        fork_empty_sym_arr(
+                            st0,
+                            &len_var,
+                            f_idx,
+                            q,
+                            |h| SymVal::Set(h.alloc_map(SymMap::empty(None))),
+                            |st, q| q.unsupported(st),
+                        );
                     }
                 }
             },
-            _ => q.unsupported(ctx.program, st0),
+            _ => q.unsupported(st0),
         }
     }
 }
@@ -365,18 +319,18 @@ fn step_arr_splice(
     recv: SymVal,
     args: &[SymVal],
     in_place: bool,
-    q: &mut StepQueues<'_, '_>,
+    q: &mut StepQueues<'_, '_, '_>,
 ) {
     let SymVal::Arr(aid) = recv else {
-        return q.catchable_error(ctx, st);
+        return q.catchable_error(st);
     };
     let Some(SymVal::Arr(raid)) = args.get(1).cloned() else {
-        return q.unsupported(ctx.program, st);
+        return q.unsupported(st);
     };
     let SymArr::Exact(r_items) = st.heap.arrays[raid].clone() else {
-        return q.unsupported(ctx.program, st);
+        return q.unsupported(st);
     };
-    let start_raw = args.first().cloned().unwrap_or(SymVal::Undefined);
+    let start_raw = arg_or_undef(args, 0);
     let ins_opt = r_items.get(1).cloned();
 
     for (st0, sv) in branch_choices(&st, &start_raw) {
@@ -384,7 +338,7 @@ fn step_arr_splice(
             SymVal::Undefined => Some(0),
             SymVal::Num(n) => parse_const_slice_bound(n),
             _ => {
-                q.unsupported(ctx.program, st0);
+                q.unsupported(st0);
                 continue;
             }
         };
@@ -395,15 +349,14 @@ fn step_arr_splice(
             for (st1, dv) in branch_choices(&st0, &r_items[0]) {
                 let dm = match &dv {
                     SymVal::Undefined => DelMode::Const(0),
-                    SymVal::Num(n) if n == "num-nan" || n == "num-ninf" => DelMode::Const(0),
-                    SymVal::Num(n) if n == "num-pinf" => DelMode::ToEnd,
-                    SymVal::Num(n) => match parse_const_finite(n) {
-                        Some(f) if f <= 0.0 => DelMode::Const(0),
+                    SymVal::Num(n) => match const_f64(n) {
+                        Some(f) if f.is_infinite() && f.is_sign_positive() => DelMode::ToEnd,
+                        Some(f) if !f.is_finite() || f <= 0.0 => DelMode::Const(0),
                         Some(f) => DelMode::Const(f.trunc() as usize),
                         None => DelMode::Symbolic,
                     },
                     _ => {
-                        q.unsupported(ctx.program, st1);
+                        q.unsupported(st1);
                         continue;
                     }
                 };
@@ -414,61 +367,52 @@ fn step_arr_splice(
 
         for (mut st1, del_mode) in del_branches {
             let src_arr = st1.heap.arrays[aid].clone();
-            if let (SymArr::Exact(items), Some(sr), DelMode::ToEnd | DelMode::Const(_)) =
-                (&src_arr, start_opt, del_mode)
-            {
-                let actual_start = clamp_slice_bounds(items.len(), sr, None).0;
-                let max_del = items.len() - actual_start;
-                let actual_del = match del_mode {
-                    DelMode::ToEnd => max_del,
-                    DelMode::Const(d) => d.min(max_del),
-                    DelMode::Symbolic => unreachable!(),
-                };
-                let removed = items[actual_start..actual_start + actual_del].to_vec();
-                let mut spliced = items[..actual_start].to_vec();
-                spliced.extend(ins_opt.clone());
-                spliced.extend_from_slice(&items[actual_start + actual_del..]);
-                let out_id = if in_place {
-                    st1.heap.arrays[aid] = SymArr::Exact(spliced);
-                    st1.heap.alloc_arr(SymArr::Exact(removed))
+            let (next_spliced, removed) =
+                if let (SymArr::Exact(items), Some(sr), DelMode::ToEnd | DelMode::Const(_)) =
+                    (&src_arr, start_opt, del_mode)
+                {
+                    let actual_start = clamp_slice_bounds(items.len(), sr, None).0;
+                    let max_del = items.len() - actual_start;
+                    let actual_del = match del_mode {
+                        DelMode::ToEnd => max_del,
+                        DelMode::Const(d) => d.min(max_del),
+                        DelMode::Symbolic => unreachable!(),
+                    };
+                    let rem = items[actual_start..actual_start + actual_del].to_vec();
+                    let mut sp = items[..actual_start].to_vec();
+                    sp.extend(ins_opt.clone());
+                    sp.extend_from_slice(&items[actual_start + actual_del..]);
+                    (SymArr::Exact(sp), SymArr::Exact(rem))
                 } else {
-                    st1.heap.alloc_arr(SymArr::Exact(spliced))
+                    let src_len = src_arr.sym_len_smt();
+                    let base_origin = src_arr.inferred_origin();
+                    let rem_lv = ctx.fresh_decl("sp_rem", "Int");
+                    let rem_rel = match (start_opt, del_mode) {
+                        (_, DelMode::Const(0)) => format!("(= {rem_lv} 0)"),
+                        (Some(0), DelMode::ToEnd) => format!("(= {rem_lv} {src_len})"),
+                        (Some(0), DelMode::Const(d)) => {
+                            format!("(= {rem_lv} (ite (<= {src_len} {d}) {src_len} {d}))")
+                        }
+                        (_, DelMode::Const(d)) => {
+                            format!(
+                                "(and (>= {rem_lv} 0) (<= {rem_lv} {src_len}) (<= {rem_lv} {d}))"
+                            )
+                        }
+                        _ => format!("(and (>= {rem_lv} 0) (<= {rem_lv} {src_len}))"),
+                    };
+                    ctx.assert_global(&rem_rel);
+                    let kept_lv = fresh_int_eq(ctx, "sp_kept", &format!("(- {src_len} {rem_lv})"));
+                    let sp = SymArr::Symbolic {
+                        len_var: kept_lv,
+                        origin: base_origin.clone(),
+                        writes: Vec::new(),
+                        pushed: ins_opt.iter().cloned().collect(),
+                    };
+                    (sp, SymArr::symbolic(rem_lv, base_origin))
                 };
-                q.push_val(st1, f_idx, SymVal::Arr(out_id));
-                continue;
-            }
-
-            let src_len = src_arr.sym_len_smt();
-            let base_origin = match &src_arr {
-                SymArr::Symbolic { origin, .. } => origin.clone(),
-                SymArr::Exact(items) if matches!(items.first(), Some(SymVal::Str(_))) => {
-                    ElemOrigin::FreshString
-                }
-                SymArr::Exact(_) => ElemOrigin::FreshNumber,
-            };
-            let rem_lv = ctx.fresh_decl("sp_rem", "Int");
-            let rem_rel = match (start_opt, del_mode) {
-                (_, DelMode::Const(0)) => format!("(= {rem_lv} 0)"),
-                (Some(0), DelMode::ToEnd) => format!("(= {rem_lv} {src_len})"),
-                (Some(0), DelMode::Const(d)) => {
-                    format!("(= {rem_lv} (ite (<= {src_len} {d}) {src_len} {d}))")
-                }
-                (_, DelMode::Const(d)) => {
-                    format!("(and (>= {rem_lv} 0) (<= {rem_lv} {src_len}) (<= {rem_lv} {d}))")
-                }
-                _ => format!("(and (>= {rem_lv} 0) (<= {rem_lv} {src_len}))"),
-            };
-            ctx.assert_global(&rem_rel);
-            let kept_lv = ctx.fresh_int_eq("sp_kept", &format!("(- {src_len} {rem_lv})"));
-            let next_spliced = SymArr::Symbolic {
-                len_var: kept_lv,
-                origin: base_origin.clone(),
-                writes: Vec::new(),
-                pushed: ins_opt.iter().cloned().collect(),
-            };
             let out_id = if in_place {
                 st1.heap.arrays[aid] = next_spliced;
-                st1.heap.alloc_arr(SymArr::symbolic(rem_lv, base_origin))
+                st1.heap.alloc_arr(removed)
             } else {
                 st1.heap.alloc_arr(next_spliced)
             };

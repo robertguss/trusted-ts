@@ -1,4 +1,4 @@
-//! Z3 4.16.0 SMT-LIB2 solver discovery, IEEE-754/String prelude, and model parser (`contract.md` §10.2).
+//! Z3 4.16.0 SMT-LIB2 solver discovery, IEEE-754/String prelude, pure SMT builders, and model parser (`contract.md` §10.2).
 
 use std::collections::HashMap;
 use std::env;
@@ -58,22 +58,18 @@ pub fn find_z3() -> Result<(PathBuf, String), String> {
             .ok_or_else(|| format!("TTS_Z3={} could not be executed as Z3", p.display()))?;
         return Ok((p, ver));
     }
-    if let Some(path_env) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_env) {
-            let candidate = dir.join("z3");
-            if candidate.is_file()
-                && let Some(ver) = probe_z3(&candidate)
-            {
-                return Ok((candidate, ver));
-            }
-        }
-    }
-    if let Some(home) = env::var_os("HOME") {
-        let verus_z3 = Path::new(&home).join(".verus/verus-x86-linux/z3");
-        if verus_z3.is_file()
-            && let Some(ver) = probe_z3(&verus_z3)
+    let path_candidates = env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| env::split_paths(&p).collect::<Vec<_>>())
+        .map(|dir| dir.join("z3"));
+    let verus_candidate = env::var_os("HOME")
+        .into_iter()
+        .map(|h| Path::new(&h).join(".verus/verus-x86-linux/z3"));
+    for candidate in path_candidates.chain(verus_candidate) {
+        if candidate.is_file()
+            && let Some(ver) = probe_z3(&candidate)
         {
-            return Ok((verus_z3, ver));
+            return Ok((candidate, ver));
         }
     }
     Err(
@@ -84,10 +80,99 @@ pub fn find_z3() -> Result<(PathBuf, String), String> {
 
 fn probe_z3(bin: &Path) -> Option<String> {
     let out = Command::new(bin).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub(crate) fn smt_int_lit(v: i64) -> String {
+    if v < 0 {
+        format!("(- {})", v.unsigned_abs())
+    } else {
+        v.to_string()
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub(crate) fn parse_const_finite(s: &str) -> Option<f64> {
+    if let Some(neg) = s
+        .strip_prefix("(num-finite (- ")
+        .and_then(|r| r.strip_suffix("))"))
+    {
+        return neg.parse::<f64>().ok().map(|v| -v);
+    }
+    let pos = s.strip_prefix("(num-finite ")?.strip_suffix(')')?;
+    pos.parse::<f64>().ok()
+}
+
+pub(crate) fn const_f64(s: &str) -> Option<f64> {
+    match s {
+        "num-nan" => Some(f64::NAN),
+        "num-pinf" => Some(f64::INFINITY),
+        "num-ninf" => Some(f64::NEG_INFINITY),
+        _ => parse_const_finite(s),
+    }
+}
+
+pub(crate) fn smt_not(b: &str) -> String {
+    if b == "true" {
+        "false".to_string()
+    } else if b == "false" {
+        "true".to_string()
+    } else if let Some(inner) = b.strip_prefix("(not ").and_then(|s| s.strip_suffix(')')) {
+        inner.to_string()
+    } else {
+        format!("(not {b})")
+    }
+}
+
+fn smt_join_bool(op: &str, ident: &str, absorb: &str, items: &[String]) -> String {
+    let mut kept = Vec::new();
+    for item in items {
+        if item == absorb {
+            return absorb.to_string();
+        }
+        if item != ident && !kept.contains(item) {
+            kept.push(item.clone());
+        }
+    }
+    match kept.as_slice() {
+        [] => ident.to_string(),
+        [only] => only.clone(),
+        many => format!("({op} {})", many.join(" ")),
+    }
+}
+
+pub(crate) fn smt_and_all(conds: &[String]) -> String {
+    smt_join_bool("and", "true", "false", conds)
+}
+
+pub(crate) fn smt_or_all(disjuncts: &[String]) -> String {
+    smt_join_bool("or", "false", "true", disjuncts)
+}
+
+pub(crate) fn push_conds(target: &mut Vec<String>, extra: &[String]) -> bool {
+    for c in extra {
+        if c == "false" {
+            return false;
+        }
+        if c != "true" {
+            if target.iter().any(|existing| existing == &smt_not(c)) {
+                return false;
+            }
+            if !target.contains(c) {
+                target.push(c.clone());
+            }
+        }
+    }
+    true
+}
+
+fn wrap_finite(sign_neg: bool, mag: &str) -> String {
+    if sign_neg {
+        format!("(num-finite (- {mag}))")
+    } else {
+        format!("(num-finite {mag})")
+    }
 }
 
 pub fn smt_real_literal(n: f64) -> String {
@@ -96,34 +181,22 @@ pub fn smt_real_literal(n: f64) -> String {
     }
     if n.is_infinite() {
         return if n.is_sign_positive() {
-            "num-pinf".to_string()
+            "num-pinf"
         } else {
-            "num-ninf".to_string()
-        };
+            "num-ninf"
+        }
+        .to_string();
     }
     if n == 0.0 {
-        return if n.is_sign_negative() {
-            "(num-finite (- 0.0))".to_string()
-        } else {
-            "(num-finite 0.0)".to_string()
-        };
+        return wrap_finite(n.is_sign_negative(), "0.0");
     }
     let abs = n.abs();
-    if abs.fract() == 0.0 && abs <= 9_007_199_254_740_992.0 {
-        let whole = abs as u64;
-        if n < 0.0 {
-            return format!("(num-finite (- {whole}.0))");
-        }
-        return format!("(num-finite {whole}.0)");
-    }
-    // Exact decimal rational conversion for finite floats:
-    let s = tts_engine::engine::number::format_f64(abs);
-    let rational = decimal_to_smt_real(&s);
-    if n < 0.0 {
-        format!("(num-finite (- {rational}))")
+    let mag = if abs.fract() == 0.0 && abs <= 9_007_199_254_740_992.0 {
+        format!("{}.0", abs as u64)
     } else {
-        format!("(num-finite {rational})")
-    }
+        decimal_to_smt_real(&tts_engine::engine::number::format_f64(abs))
+    };
+    wrap_finite(n < 0.0, &mag)
 }
 
 fn decimal_to_smt_real(s: &str) -> String {
@@ -217,7 +290,7 @@ fn spawn_z3_lines(z3_bin: &Path, timeout_ms: u64, script: &str) -> Result<Vec<St
         .collect())
 }
 
-pub(super) fn run_z3_oneshot(
+pub(crate) fn run_z3_oneshot(
     z3_bin: &Path,
     timeout_ms: u64,
     declarations_and_asserts: &str,
@@ -242,7 +315,7 @@ pub(super) fn run_z3_oneshot(
     }
 }
 
-pub(super) fn run_z3_batch_oneshot(
+pub(crate) fn run_z3_batch_oneshot(
     z3_bin: &Path,
     timeout_ms: u64,
     declarations: &str,
@@ -266,80 +339,6 @@ pub(super) fn run_z3_batch_oneshot(
     spawn_z3_lines(z3_bin, timeout_ms, &script)
 }
 
-pub(super) fn ctx_query(
-    ctx: &mut super::domain::SymCtx<'_>,
-    timeout_ms: u64,
-    assertion: &str,
-) -> Result<CheckResult, String> {
-    if assertion == "false" {
-        return Ok(CheckResult::Unsat);
-    }
-    let mut q = ctx.decls.clone();
-    let _ = writeln!(q, "(assert {assertion})");
-    if let Some(sess) = ctx.session.as_deref_mut() {
-        return sess.query(timeout_ms, &q, &ctx.model_vars);
-    }
-    let z3_bin = ctx.z3_bin.ok_or_else(|| "missing z3 solver".to_string())?;
-    run_z3_oneshot(z3_bin, timeout_ms, &q, &ctx.model_vars)
-}
-
-pub(super) fn ctx_batch_statuses(
-    ctx: &mut super::domain::SymCtx<'_>,
-    timeout_ms: u64,
-    exprs: &[String],
-) -> Result<Vec<String>, String> {
-    if let Some(sess) = ctx.session.as_deref_mut() {
-        return sess.batch_statuses(timeout_ms, &ctx.decls, exprs);
-    }
-    let z3_bin = ctx.z3_bin.ok_or_else(|| "missing z3 solver".to_string())?;
-    run_z3_batch_oneshot(z3_bin, timeout_ms, &ctx.decls, exprs)
-}
-
-pub(super) fn ctx_check_disjuncts(
-    ctx: &mut super::domain::SymCtx<'_>,
-    timeout_ms: u64,
-    exprs: &[String],
-) -> Result<CheckResult, String> {
-    let owned: Vec<String> = exprs
-        .iter()
-        .filter(|e| e.as_str() != "false")
-        .cloned()
-        .collect();
-    if owned.is_empty() {
-        return Ok(CheckResult::Unsat);
-    }
-    if owned.len() == 1 {
-        return ctx_query(ctx, timeout_ms, &owned[0]);
-    }
-    let mut fast_or = String::from("(or");
-    for e in &owned {
-        fast_or.push(' ');
-        fast_or.push_str(e);
-    }
-    fast_or.push(')');
-    match ctx_query(ctx, timeout_ms.min(150), &fast_or)? {
-        CheckResult::Unsat => return Ok(CheckResult::Unsat),
-        CheckResult::Sat(m) => return Ok(CheckResult::Sat(m)),
-        CheckResult::Unknown(_) => {}
-    }
-    let statuses = ctx_batch_statuses(ctx, timeout_ms, &owned)?;
-    if statuses.len() == owned.len() && statuses.iter().all(|s| s == "unsat") {
-        return Ok(CheckResult::Unsat);
-    }
-    for (i, st) in statuses.iter().enumerate() {
-        if st == "sat"
-            && let Some(e) = owned.get(i)
-        {
-            return ctx_query(ctx, timeout_ms, e);
-        }
-    }
-    let reason = statuses
-        .into_iter()
-        .find(|s| s != "unsat")
-        .unwrap_or_else(|| "incomplete batch z3 output".to_string());
-    Ok(CheckResult::Unknown(reason))
-}
-
 #[derive(Debug)]
 enum Sexp {
     Atom(String),
@@ -357,33 +356,30 @@ fn parse_sexp(input: &str) -> Vec<Sexp> {
     out
 }
 
-fn parse_one(bytes: &[u8], pos: &mut usize) -> Option<Sexp> {
+fn skip_ws(bytes: &[u8], pos: &mut usize) -> bool {
     while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
         *pos += 1;
     }
-    if *pos >= bytes.len() {
+    *pos < bytes.len()
+}
+
+fn parse_one(bytes: &[u8], pos: &mut usize) -> Option<Sexp> {
+    if !skip_ws(bytes, pos) {
         return None;
     }
     match bytes[*pos] {
         b'(' => {
             *pos += 1;
             let mut items = Vec::new();
-            loop {
-                while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
-                    *pos += 1;
-                }
-                if *pos >= bytes.len() {
-                    break;
-                }
+            while skip_ws(bytes, pos) {
                 if bytes[*pos] == b')' {
                     *pos += 1;
                     break;
                 }
-                if let Some(child) = parse_one(bytes, pos) {
-                    items.push(child);
-                } else {
+                let Some(child) = parse_one(bytes, pos) else {
                     break;
-                }
+                };
+                items.push(child);
             }
             Some(Sexp::List(items))
         }
@@ -439,23 +435,23 @@ fn parse_one(bytes: &[u8], pos: &mut usize) -> Option<Sexp> {
     }
 }
 
+fn sexp_as_f64(s: &Sexp) -> Option<f64> {
+    match eval_sexp_val(s)? {
+        SmtVal::Int(i) => Some(i as f64),
+        SmtVal::Real(r) => Some(r),
+        _ => None,
+    }
+}
+
 fn eval_sexp_val(s: &Sexp) -> Option<SmtVal> {
     match s {
         Sexp::Str(st) => Some(SmtVal::Str(st.clone())),
-        Sexp::Atom(a) => {
-            if a == "true" {
-                return Some(SmtVal::Bool(true));
-            }
-            if a == "false" {
-                return Some(SmtVal::Bool(false));
-            }
-            if !a.contains('.')
-                && let Ok(i) = a.parse::<i64>()
-            {
-                return Some(SmtVal::Int(i));
-            }
-            a.parse::<f64>().ok().map(SmtVal::Real)
-        }
+        Sexp::Atom(a) => match a.as_str() {
+            "true" => Some(SmtVal::Bool(true)),
+            "false" => Some(SmtVal::Bool(false)),
+            _ if !a.contains('.') && a.parse::<i64>().is_ok() => a.parse().ok().map(SmtVal::Int),
+            _ => a.parse::<f64>().ok().map(SmtVal::Real),
+        },
         Sexp::List(items) => match items.as_slice() {
             [Sexp::Atom(op), arg] if op == "-" => match eval_sexp_val(arg)? {
                 SmtVal::Int(i) => Some(SmtVal::Int(-i)),
@@ -463,24 +459,14 @@ fn eval_sexp_val(s: &Sexp) -> Option<SmtVal> {
                 _ => None,
             },
             [Sexp::Atom(op), num, den] if op == "/" => {
-                let n = match eval_sexp_val(num)? {
-                    SmtVal::Int(i) => i as f64,
-                    SmtVal::Real(r) => r,
-                    _ => return None,
-                };
-                let d = match eval_sexp_val(den)? {
-                    SmtVal::Int(i) => i as f64,
-                    SmtVal::Real(r) => r,
-                    _ => return None,
-                };
-                Some(SmtVal::Real(n / d))
+                Some(SmtVal::Real(sexp_as_f64(num)? / sexp_as_f64(den)?))
             }
             _ => None,
         },
     }
 }
 
-pub(super) fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
+pub(crate) fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
     let mut map = HashMap::new();
     for top in parse_sexp(raw) {
         if let Sexp::List(pairs) = top {
@@ -495,147 +481,4 @@ pub(super) fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
         }
     }
     map
-}
-
-pub(super) fn num_to_smt_str(ctx: &mut super::domain::SymCtx<'_>, n: &str) -> String {
-    if let Some(f) = super::interp_sym::parse_const_finite(n)
-        && f.fract() == 0.0
-        && f.abs() <= 9_007_199_254_740_991.0
-    {
-        let units: Vec<u16> = format!("{}", f as i64).encode_utf16().collect();
-        return smt_string_literal(&units);
-    }
-    let fallback = ctx.fresh_decl("n2s", "String");
-    ctx.assert_global(&format!("(not (= {fallback} \"\"))"));
-    format!(
-        "(ite (= (nkind {n}) 2) \"NaN\" \
-         (ite (= (nkind {n}) 1) \"Infinity\" \
-         (ite (= (nkind {n}) (- 1)) \"-Infinity\" \
-         (ite (and (>= (nval {n}) 0.0) (is_int (nval {n}))) (str.from_int (to_int (nval {n}))) \
-         (ite (is_int (nval {n})) (str.++ \"-\" (str.from_int (to_int (- (nval {n}))))) {fallback})))))"
-    )
-}
-
-pub(super) fn sym_rem(ctx: &mut super::domain::SymCtx<'_>, a: &str, b: &str) -> String {
-    if b == "(num-finite 1.0)" || b == "(num-finite (- 1.0))" {
-        return format!("(num-rem1 {a})");
-    }
-    let q = ctx.fresh_decl("rem_q", "Int");
-    let r_expr = format!("(- (nval {a}) (* (to_real {q}) (nval {b})))");
-    let abs_b = format!("(ite (>= (nval {b}) 0.0) (nval {b}) (- (nval {b})))");
-    ctx.assert_global(&format!(
-        "(=> (and (= (nkind {a}) 0) (= (nkind {b}) 0) (not (= (nval {b}) 0.0))) \
-             (ite (>= (nval {a}) 0.0) \
-                  (and (>= {r_expr} 0.0) (< {r_expr} {abs_b})) \
-                  (and (<= {r_expr} 0.0) (< (- {r_expr}) {abs_b}))))"
-    ));
-    format!(
-        "(ite (or (= (nkind {a}) 2) (= (nkind {b}) 2) (not (= (nkind {a}) 0))) num-nan \
-         (ite (not (= (nkind {b}) 0)) {a} \
-         (ite (= (nval {b}) 0.0) num-nan (mk-num 0 {r_expr}))))"
-    )
-}
-
-fn sym_add_sub(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str, is_sub: bool) -> String {
-    match (
-        super::interp_sym::parse_const_finite(x),
-        super::interp_sym::parse_const_finite(y),
-    ) {
-        (Some(fx), Some(fy)) => return smt_real_literal(if is_sub { fx - fy } else { fx + fy }),
-        (Some(0.0), None) if !is_sub => return y.to_string(),
-        (_, Some(0.0)) => return x.to_string(),
-        _ => {}
-    }
-    let op = if is_sub { "num-sub" } else { "num-add" };
-    let out = format!("({op} {x} {y})");
-    if let (Some(fa), Some(fb)) = (ctx.lookup_frac(x), ctx.lookup_frac(y)) {
-        let (frac_smt, min_i, max_excl) = match (fa.frac_smt.as_str(), fb.frac_smt.as_str(), is_sub)
-        {
-            (_, "0.0", _) => (fa.frac_smt, fa.min_i, fa.max_excl),
-            ("0.0", _, true) => (format!("(- {})", fb.frac_smt), -fb.max_excl, 1 - fb.min_i),
-            ("0.0", _, false) => (fb.frac_smt, fb.min_i, fb.max_excl),
-            (_, _, true) => (
-                format!("(- {} {})", fa.frac_smt, fb.frac_smt),
-                fa.min_i - fb.max_excl,
-                fa.max_excl - fb.min_i,
-            ),
-            (_, _, false) => (
-                format!("(+ {} {})", fa.frac_smt, fb.frac_smt),
-                fa.min_i + fb.min_i,
-                fa.max_excl + fb.max_excl,
-            ),
-        };
-        ctx.insert_frac(
-            &out,
-            super::domain::smt_and_all(&[fa.kind_ok, fb.kind_ok]),
-            frac_smt,
-            min_i,
-            max_excl,
-        );
-    }
-    out
-}
-
-pub(super) fn sym_add(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str) -> String {
-    sym_add_sub(ctx, x, y, false)
-}
-
-pub(super) fn sym_sub(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str) -> String {
-    sym_add_sub(ctx, x, y, true)
-}
-
-pub(super) fn sym_mul(ctx: &mut super::domain::SymCtx<'_>, x: &str, y: &str) -> String {
-    let fx = super::interp_sym::parse_const_finite(x);
-    let fy = super::interp_sym::parse_const_finite(y);
-    if let (Some(a), Some(b)) = (fx, fy) {
-        return smt_real_literal(a * b);
-    }
-    if let Some((c, other)) = fx.map(|c| (c, y)).or_else(|| fy.map(|c| (c, x))) {
-        if c == 0.0 {
-            return format!("(ite (= (nkind {other}) 0) (num-finite 0.0) num-nan)");
-        }
-        if c == 1.0 {
-            return other.to_string();
-        }
-        if c == -1.0 {
-            return format!("(num-neg {other})");
-        }
-        if let Some(c_real) = smt_real_literal(c)
-            .strip_prefix("(num-finite ")
-            .and_then(|r| r.strip_suffix(')'))
-        {
-            let inf_arm = if c > 0.0 {
-                other.to_string()
-            } else {
-                format!("(num-neg {other})")
-            };
-            let out = format!(
-                "(ite (= (nkind {other}) 0) (mk-num 0 (* {c_real} (nval {other}))) {inf_arm})"
-            );
-            if c.fract() == 0.0
-                && c.abs() <= 16.0
-                && let Some(fo) = ctx.lookup_frac(other)
-            {
-                let ci = c as i64;
-                let (frac_smt, min_i, max_excl) = if fo.frac_smt == "0.0" {
-                    ("0.0".to_string(), 0, 1)
-                } else if ci > 0 {
-                    (
-                        format!("(* {ci}.0 {})", fo.frac_smt),
-                        ci * fo.min_i,
-                        ci * fo.max_excl,
-                    )
-                } else {
-                    (
-                        format!("(* (- {}.0) {})", -ci, fo.frac_smt),
-                        ci * fo.max_excl,
-                        ci * fo.min_i + 1,
-                    )
-                };
-                ctx.insert_frac(&out, fo.kind_ok, frac_smt, min_i, max_excl);
-            }
-            return out;
-        }
-    }
-    format!("(num-mul {x} {y})")
 }

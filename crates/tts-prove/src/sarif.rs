@@ -62,14 +62,14 @@ fn parse_location_triple(loc: &str) -> Option<(&str, u32, u32)> {
 fn format_obligation_message(actor: &str, ob: &ObligationReport) -> String {
     let mut msg = format!("{} on {}: {}", ob.name, actor, ob.detail);
     if let Some(cex) = &ob.counterexample {
-        if let Some(st) = &cex.state_json {
-            let _ = write!(msg, "; state={st}");
-        }
-        if let Some(m) = &cex.msg_json {
-            let _ = write!(msg, "; msg={m}");
-        }
-        if let Some(vc) = &cex.vm_confirmation {
-            let _ = write!(msg, "; vm={vc}");
+        for (k, v) in [
+            ("state", &cex.state_json),
+            ("msg", &cex.msg_json),
+            ("vm", &cex.vm_confirmation),
+        ] {
+            if let Some(v) = v {
+                let _ = write!(msg, "; {k}={v}");
+            }
         }
     }
     msg
