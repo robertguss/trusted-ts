@@ -33,10 +33,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (wi, c) in w[..16].iter_mut().zip(chunk.chunks_exact(4)) {
-            *wi = u32::from_be_bytes(c.try_into().unwrap());
+        for (wi, c) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *wi = u32::from_be_bytes(*c);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

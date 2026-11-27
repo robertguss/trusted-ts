@@ -58,8 +58,8 @@ pub const TSC_FLAGS: [&str; 12] = [
 ];
 
 pub fn find_tsc() -> PathBuf {
-    let beside = env::current_exe().ok();
-    [env::current_dir().ok(), beside]
+    let argv0 = env::args_os().next().map(PathBuf::from);
+    [env::current_dir().ok(), argv0, env::current_exe().ok()]
         .iter()
         .flatten()
         .flat_map(|start| start.ancestors())

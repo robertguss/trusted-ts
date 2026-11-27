@@ -3,6 +3,7 @@
 use vstd::prelude::*;
 
 use super::object::{BUF, STR, header, high, low, pair};
+pub use super::object::{MAP, MAP_WORDS};
 #[cfg(verus_keep_ghost)]
 use super::object::{high_spec, kind_spec, low_spec};
 use super::region::Region;
@@ -40,9 +41,6 @@ pub fn hash_units(units: &[u16]) -> u32 {
 }
 
 verus_kernel! {
-pub const MAP: u64 = 6;
-pub const MAP_WORDS: usize = 3;
-
 #[verifier::bit_vector]
 proof fn lemma_zero_pair()
     ensures
