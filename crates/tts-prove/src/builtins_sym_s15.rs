@@ -16,7 +16,7 @@ use super::interp_sym::{PathState, parse_const_finite};
 use super::smt::{smt_real_literal, smt_string_literal, sym_mul};
 use super::unwind_sym::StepQueues;
 
-fn const_f64(s: &str) -> Option<f64> {
+pub(super) fn const_f64(s: &str) -> Option<f64> {
     match s {
         "num-nan" => Some(f64::NAN),
         "num-pinf" => Some(f64::INFINITY),
@@ -164,7 +164,7 @@ pub(super) fn step_s15_builtin(
                 q.worklist.push(st0);
             }
         }
-        Builtin::ArrReverse => {
+        Builtin::ArrReverse | Builtin::ArrToReversed => {
             let SymVal::Arr(aid) = recv else {
                 q.catchable_error(ctx, st);
                 return;
@@ -179,8 +179,13 @@ pub(super) fn step_s15_builtin(
                     origin.clone(),
                 ),
             };
-            st.heap.arrays[aid] = next;
-            q.push_val(st, f_idx, SymVal::Arr(aid));
+            let out_id = if builtin == Builtin::ArrReverse {
+                st.heap.arrays[aid] = next;
+                aid
+            } else {
+                st.heap.alloc_arr(next)
+            };
+            q.push_val(st, f_idx, SymVal::Arr(out_id));
         }
         Builtin::ArrShift => {
             let SymVal::Arr(aid) = recv else {
@@ -321,7 +326,7 @@ pub(super) fn step_s15_builtin(
             _ => q.unsupported(ctx.program, st),
         },
         Builtin::MapClear => {
-            let SymVal::Map(mid) = recv else {
+            let (SymVal::Map(mid) | SymVal::Set(mid)) = recv else {
                 q.catchable_error(ctx, st);
                 return;
             };

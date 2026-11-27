@@ -89,12 +89,7 @@ impl Z3Session {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| ())?;
-        let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(());
-        };
-        let Some(stdout) = child.stdout.take() else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(());
@@ -171,36 +166,21 @@ impl Z3Session {
             return Err(());
         };
         match status {
-            "unsat" => {
-                self.send_and_read_until_sentinel("(pop 1)")?;
-                self.queries += 1;
-                Ok(CheckResult::Unsat)
-            }
-            "sat" => {
-                if model_vars.is_empty() {
-                    self.send_and_read_until_sentinel("(pop 1)")?;
-                    self.queries += 1;
-                    return Ok(CheckResult::Sat(HashMap::new()));
-                }
-                let mut gcmd = String::with_capacity(model_vars.len() * 12 + 32);
-                gcmd.push_str("(get-value (");
-                for (i, v) in model_vars.iter().enumerate() {
-                    if i > 0 {
-                        gcmd.push(' ');
-                    }
-                    gcmd.push_str(v);
-                }
-                gcmd.push_str("))\n(pop 1)");
+            "sat" if !model_vars.is_empty() => {
+                let gcmd = format!("(get-value ({}))\n(pop 1)", model_vars.join(" "));
                 let mlines = self.send_and_read_until_sentinel(&gcmd)?;
-                let model = parse_get_value(&mlines.join(" "));
                 self.queries += 1;
-                Ok(CheckResult::Sat(model))
+                Ok(CheckResult::Sat(parse_get_value(&mlines.join(" "))))
             }
             other => {
-                let reason = other.to_string();
+                let out = match other {
+                    "unsat" => CheckResult::Unsat,
+                    "sat" => CheckResult::Sat(HashMap::new()),
+                    _ => CheckResult::Unknown(other.to_string()),
+                };
                 self.send_and_read_until_sentinel("(pop 1)")?;
                 self.queries += 1;
-                Ok(CheckResult::Unknown(reason))
+                Ok(out)
             }
         }
     }

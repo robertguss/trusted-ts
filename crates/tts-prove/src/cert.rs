@@ -63,24 +63,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+            [hh, g, f, e, d, c, b, a] = [
+                g,
+                f,
+                e,
+                d.wrapping_add(temp1),
+                c,
+                b,
+                a,
+                temp1.wrapping_add(temp2),
+            ];
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        for (hi, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *hi = hi.wrapping_add(add);
+        }
     }
 
     let mut out = String::with_capacity(64);
@@ -107,22 +103,18 @@ pub fn render_certificate(
         .and_then(|m| m.path.parent())
         .or_else(|| target.parent());
     let verdict = if all_passed { "VERIFIED" } else { "FAILED" };
-    let _ = writeln!(md, "# Trusted-TS Proof & Capability Certificate");
-    let _ = writeln!(md);
-    let _ = writeln!(
+    let target_disp = display_path_from(target, anchor_dir);
+    let _ = write!(
         md,
-        "- **Target**: `{}`",
-        display_path_from(target, anchor_dir)
+        "# Trusted-TS Proof & Capability Certificate\n\n\
+         - **Target**: `{target_disp}`\n\
+         - **Verdict**: **{verdict}**\n\
+         - **Engine Commit**: `{}`\n\
+         - **SMT Solver**: `{z3_version}` (`--unwind={unwind}`)\n\n\
+         ## 1. Source & Lockfile Digests (SHA-256)\n\n\
+         | Artifact | SHA-256 |\n|---|---|\n",
+        env!("TTS_COMMIT"),
     );
-    let _ = writeln!(md, "- **Verdict**: **{verdict}**");
-    let _ = writeln!(md, "- **Engine Commit**: `{}`", env!("TTS_COMMIT"));
-    let _ = writeln!(md, "- **SMT Solver**: `{z3_version}` (`--unwind={unwind}`)");
-    let _ = writeln!(md);
-
-    let _ = writeln!(md, "## 1. Source & Lockfile Digests (SHA-256)");
-    let _ = writeln!(md);
-    let _ = writeln!(md, "| Artifact | SHA-256 |");
-    let _ = writeln!(md, "|---|---|");
     if let Some(m) = manifest {
         let _ = writeln!(
             md,
@@ -143,15 +135,13 @@ pub fn render_certificate(
             let _ = writeln!(md, "| box `{}` stamp | `{}` |", bx.name, bx.lockfile);
         }
     }
-    let _ = writeln!(md);
 
-    let _ = writeln!(md, "## 2. Least-Privilege Capability Matrix");
-    let _ = writeln!(md);
-    let _ = writeln!(
+    let _ = write!(
         md,
-        "| Actor | Kind | Boxes | HTTP Origins | Peers | Timer | Allowed / Reply Labels |"
+        "\n## 2. Least-Privilege Capability Matrix\n\n\
+         | Actor | Kind | Boxes | HTTP Origins | Peers | Timer | Allowed / Reply Labels |\n\
+         |---|---|---|---|---|---|---|\n"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|---|---|");
     let join_or_none = |xs: &[String]| {
         if xs.is_empty() {
             "none".to_string()
@@ -166,18 +156,16 @@ pub fn render_certificate(
             } else {
                 actor.name.clone()
             };
-            let boxes_str = join_or_none(&actor.boxes);
-            let http_str = join_or_none(&actor.http);
-            let peers_str = join_or_none(&actor.peers);
-            let labels_str = format!(
-                "in:[{}] out:[{}]",
-                actor.allow_labels.join(","),
-                actor.reply_labels.join(",")
-            );
             let _ = writeln!(
                 md,
-                "| `{role}` | `{}` | `{boxes_str}` | `{http_str}` | `{peers_str}` | `{}` | `{labels_str}` |",
-                actor.kind, actor.timer
+                "| `{role}` | `{}` | `{}` | `{}` | `{}` | `{}` | `in:[{}] out:[{}]` |",
+                actor.kind,
+                join_or_none(&actor.boxes),
+                join_or_none(&actor.http),
+                join_or_none(&actor.peers),
+                actor.timer,
+                actor.allow_labels.join(","),
+                actor.reply_labels.join(","),
             );
         }
     } else {
@@ -189,21 +177,15 @@ pub fn render_certificate(
             );
         }
     }
-    let _ = writeln!(md);
 
-    let _ = writeln!(md, "## 3. Crossing Taint & Sanitizer Audit");
-    let _ = writeln!(md);
-    let _ = writeln!(
+    let _ = write!(
         md,
-        "| Actor | Declared `__label`s | Sinks Checked | Sanitizer Call Sites | Status |"
+        "\n## 3. Crossing Taint & Sanitizer Audit\n\n\
+         | Actor | Declared `__label`s | Sinks Checked | Sanitizer Call Sites | Status |\n\
+         |---|---|---|---|---|\n"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|");
     for audit in taint_audits {
-        let lbls = if audit.declared_labels.is_empty() {
-            "none".to_string()
-        } else {
-            audit.declared_labels.join(", ")
-        };
+        let lbls = join_or_none(&audit.declared_labels);
         let sans = if audit.sanitizer_calls.is_empty() {
             "none".to_string()
         } else {
@@ -233,12 +215,12 @@ pub fn render_certificate(
             audit.actor, audit.sinks_checked
         );
     }
-    let _ = writeln!(md);
 
-    let _ = writeln!(md, "## 4. Formal Verification Obligations (Z3)");
-    let _ = writeln!(md);
-    let _ = writeln!(md, "| Actor | Obligation | Paths | Status | Detail |");
-    let _ = writeln!(md, "|---|---|---|---|---|");
+    let _ = write!(
+        md,
+        "\n## 4. Formal Verification Obligations (Z3)\n\n\
+         | Actor | Obligation | Paths | Status | Detail |\n|---|---|---|---|---|\n"
+    );
     for rep in proof_reports {
         for ob in &rep.obligations {
             let _ = writeln!(
@@ -255,10 +237,11 @@ pub fn render_certificate(
     let _ = writeln!(md);
 
     if proof_reports.iter().any(|r| !r.loop_invariants.is_empty()) {
-        let _ = writeln!(md, "### Inductive Loop Invariants (Floyd-Hoare)");
-        let _ = writeln!(md);
-        let _ = writeln!(md, "| Actor | Location | Kind | Invariant | Status |");
-        let _ = writeln!(md, "|---|---|---|---|---|");
+        let _ = write!(
+            md,
+            "### Inductive Loop Invariants (Floyd-Hoare)\n\n\
+             | Actor | Location | Kind | Invariant | Status |\n|---|---|---|---|---|\n"
+        );
         for rep in proof_reports {
             for li in &rep.loop_invariants {
                 let norm_loc = normalize_loc_path(&li.location, anchor_dir);
@@ -276,11 +259,10 @@ pub fn render_certificate(
     }
 
     if let Some(sim) = sim_summary {
-        let _ = writeln!(md, "## 5. Bounded Adversarial Simulation (`tts sim`)");
-        let _ = writeln!(md);
         let _ = writeln!(
             md,
-            "- **PASS**: {} deterministic seeds, {} turns, {} misfits rejected, 0 violations.",
+            "## 5. Bounded Adversarial Simulation (`tts sim`)\n\n\
+             - **PASS**: {} deterministic seeds, {} turns, {} misfits rejected, 0 violations.",
             sim.seeds_run, sim.turns_run, sim.misfits_rejected
         );
     }

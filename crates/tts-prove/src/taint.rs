@@ -55,46 +55,40 @@ fn check_state_persistence(
                     &mut field_allowed,
                 );
             }
-            for lbl in ftaint.all_labels() {
-                if !field_allowed.contains(&lbl) {
-                    violations.push(TaintViolation {
-                        actor: actor_name.to_string(),
-                        file: file.to_string(),
-                        line,
-                        col,
-                        sink: format!("state.{fname}"),
-                        label: lbl,
-                    });
-                }
-            }
+            check_allowed(
+                actor_name,
+                file,
+                line,
+                col,
+                &format!("state.{fname}"),
+                ftaint.all_labels(),
+                &field_allowed,
+                violations,
+            );
         }
-        for lbl in &state_taint.direct {
-            if !allowed_in_state.contains(lbl) {
-                violations.push(TaintViolation {
-                    actor: actor_name.to_string(),
-                    file: file.to_string(),
-                    line,
-                    col,
-                    sink: "state".to_string(),
-                    label: lbl.clone(),
-                });
-            }
-        }
+        check_allowed(
+            actor_name,
+            file,
+            line,
+            col,
+            "state",
+            state_taint.direct.clone(),
+            &allowed_in_state,
+            violations,
+        );
         return;
     }
 
-    for lbl in state_taint.all_labels() {
-        if !allowed_in_state.contains(&lbl) {
-            violations.push(TaintViolation {
-                actor: actor_name.to_string(),
-                file: file.to_string(),
-                line,
-                col,
-                sink: "state".to_string(),
-                label: lbl,
-            });
-        }
-    }
+    check_allowed(
+        actor_name,
+        file,
+        line,
+        col,
+        "state",
+        state_taint.all_labels(),
+        &allowed_in_state,
+        violations,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

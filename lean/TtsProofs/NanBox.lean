@@ -6,8 +6,8 @@ namespace TtsProofs.NanBox
 # 64-Bit NaN-Boxing & Heap Header Bit-Vector Proofs (`bv_decide`)
 
 Models the exact 64-bit NaN-boxed `Value` representation (`crates/tts-kernel/src/value.rs`)
-including `Tag::Map` (`MAP_BIT = 1 << 47`), and 64-bit `header` / `pair` object words
-(`crates/tts-kernel/src/object.rs`, `crates/tts-kernel/src/map.rs`).
+including `Tag::Set` (`SET_BIT = 1 << 46`) and `Tag::Map` (`MAP_BIT = 1 << 47`), and 64-bit
+`header` / `pair` object words (`crates/tts-kernel/src/object.rs`, `crates/tts-kernel/src/map.rs`).
 -/
 
 abbrev Word := BitVec 64
@@ -20,21 +20,27 @@ abbrev NULL_BITS : Word := 0xFFFA_0000_0000_0000#64
 abbrev FALSE_BITS : Word := 0xFFFB_0000_0000_0000#64
 abbrev TRUE_BITS : Word := 0xFFFC_0000_0000_0000#64
 abbrev FIRST_REF : Word := 0xFFFD_0000_0000_0000#64
+abbrev SET_BIT : Word := 0x0000_4000_0000_0000#64
 abbrev MAP_BIT : Word := 0x0000_8000_0000_0000#64
 
 abbrev PREFIX_STR : Word := 0xFFFD_0000_0000_0000#64
 abbrev PREFIX_ARR : Word := 0xFFFE_0000_0000_0000#64
 abbrev PREFIX_OBJ : Word := 0xFFFF_0000_0000_0000#64
+abbrev PREFIX_SET : Word := 0xFFFF_4000_0000_0000#64
 abbrev PREFIX_MAP : Word := 0xFFFF_8000_0000_0000#64
 
 abbrev isTagged (w : Word) : Bool :=
   (w &&& TAGGED) == TAGGED
 
-/-- Decoded `Value::tag`: `0=Number, 1=Undefined, 2=Null, 3=False, 4=True, 5=Str, 6=Arr, 7=Obj, 8=Map`. -/
+/-- Decoded `Value::tag`: `0=Number, 1=Undefined, 2=Null, 3=False, 4=True, 5=Str, 6=Arr, 7=Obj, 8=Map, 9=Set`. -/
 abbrev tagCode (w : Word) : Word :=
   if isTagged w then
     let k := (w >>> 48) &&& 7#64
-    if k == 7#64 && (w &&& MAP_BIT) != 0#64 then 8#64 else k
+    if k == 7#64 then
+      if (w &&& MAP_BIT) != 0#64 then 8#64
+      else if (w &&& SET_BIT) != 0#64 then 9#64
+      else 7#64
+    else k
   else 0#64
 
 abbrev isRef (w : Word) : Bool :=
@@ -50,10 +56,14 @@ abbrev refPrefix (code : Word) : Word :=
   if code == 5#64 then PREFIX_STR
   else if code == 6#64 then PREFIX_ARR
   else if code == 7#64 then PREFIX_OBJ
-  else PREFIX_MAP
+  else if code == 8#64 then PREFIX_MAP
+  else PREFIX_SET
 
 abbrev mkRef (code : Word) (idx : Index32) : Word :=
   refPrefix code ||| idx.zeroExtend 64
+
+abbrev asMapView (w : Word) : Word :=
+  mkRef 8#64 (indexOf w)
 
 abbrev withIndex (w : Word) (next : Index32) : Word :=
   (w &&& ~~~0xFFFF_FFFF#64) ||| next.zeroExtend 64
@@ -79,24 +89,33 @@ abbrev pairLow (w : Word) : BitVec 32 :=
 abbrev pairHigh (w : Word) : BitVec 32 :=
   (w >>> 32).truncate 32
 
-/-- Every reference tag (`5=Str`, `6=Arr`, `7=Obj`, `8=Map`) round-trips its tag code, `isRef`, and 32-bit index. -/
+/-- Every reference tag (`5=Str`, `6=Arr`, `7=Obj`, `8=Map`, `9=Set`) round-trips its tag code, `isRef`, and 32-bit index. -/
 theorem mkRef_roundtrip (code : Word) (idx : Index32)
-    (hlo : BitVec.ule 5#64 code = true) (hhi : BitVec.ule code 8#64 = true) :
+    (hlo : BitVec.ule 5#64 code = true) (hhi : BitVec.ule code 9#64 = true) :
     isRef (mkRef code idx) = true ∧
     isTagged (mkRef code idx) = true ∧
     tagCode (mkRef code idx) = code ∧
     indexOf (mkRef code idx) = idx := by
   bv_decide
 
-/-- Reference words (`Str`, `Arr`, `Obj`, `Map`) never collide with `undefined`, `null`, `false`, `true`, or canonical `NaN`. -/
+/-- Reference words (`Str`, `Arr`, `Obj`, `Map`, `Set`) never collide with `undefined`, `null`, `false`, `true`, or canonical `NaN`. -/
 theorem mkRef_disjoint_singletons (code : Word) (idx : Index32)
-    (hlo : BitVec.ule 5#64 code = true) (hhi : BitVec.ule code 8#64 = true) :
+    (hlo : BitVec.ule 5#64 code = true) (hhi : BitVec.ule code 9#64 = true) :
     mkRef code idx != UNDEFINED_BITS ∧
     mkRef code idx != NULL_BITS ∧
     mkRef code idx != FALSE_BITS ∧
     mkRef code idx != TRUE_BITS ∧
     mkRef code idx != CANON_NAN ∧
     isNullish (mkRef code idx) = false := by
+  bv_decide
+
+/-- `Tag::Set`, `Tag::Obj`, and `Tag::Map` reference words are pairwise disjoint, and `asMapView` retags `Set` to `Map` preserving index. -/
+theorem set_disjoint_and_map_view (idx : Index32) :
+    mkRef 9#64 idx != mkRef 7#64 idx ∧
+    mkRef 9#64 idx != mkRef 8#64 idx ∧
+    asMapView (mkRef 9#64 idx) = mkRef 8#64 idx ∧
+    tagCode (asMapView (mkRef 9#64 idx)) = 8#64 ∧
+    indexOf (asMapView (mkRef 9#64 idx)) = idx := by
   bv_decide
 
 /-- Zero-extended 32-bit interned object property keys are never mistaken for heap references. -/

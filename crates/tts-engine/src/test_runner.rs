@@ -233,6 +233,7 @@ fn value_kind(v: Value) -> &'static str {
         Tag::Arr => "array",
         Tag::Obj => "object",
         Tag::Map => "Map",
+        Tag::Set => "Set",
     }
 }
 

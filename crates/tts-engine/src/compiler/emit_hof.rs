@@ -154,6 +154,13 @@ impl<'a> Emitter<'a, '_, '_> {
             self.emit(Op::Store(p_slot));
         }
 
+        let mut next_outer_labels = self.outer_cb_labels.clone();
+        for fl in &self.flows {
+            if let Some(lbl) = fl.label {
+                next_outer_labels.insert(lbl);
+            }
+        }
+        let saved_outer_labels = std::mem::replace(&mut self.outer_cb_labels, next_outer_labels);
         let saved_cps = self.cps.take();
         let saved_flows = std::mem::take(&mut self.flows);
         let saved_finalizers = std::mem::take(&mut self.finalizers);
@@ -192,6 +199,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.finalizers = saved_finalizers;
         self.flows = saved_flows;
         self.cps = saved_cps;
+        self.outer_cb_labels = saved_outer_labels;
         self.scopes.pop();
         self.slots = cb_min_slot;
         body_res?;

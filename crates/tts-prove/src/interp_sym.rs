@@ -243,7 +243,7 @@ pub(super) fn run_states(
             && state.frames.len() == target_depth
             && cur_fn == fn_id
         {
-            if cur_pc == exit_pc {
+            if cur_pc == exit_pc || (head_pc != u32::MAX && !(head_pc..exit_pc).contains(&cur_pc)) {
                 out.exits.push(state);
                 continue;
             }
@@ -378,7 +378,9 @@ pub(super) fn run_states(
                             st.heap.objs[oid].insert(key, SymField::definite(val.clone()));
                             q.worklist.push(st);
                         }
-                        SymVal::Arr(_) | SymVal::Map(_) => q.unsupported(ctx.program, st),
+                        SymVal::Arr(_) | SymVal::Map(_) | SymVal::Set(_) => {
+                            q.unsupported(ctx.program, st)
+                        }
                         _ => q.catchable_error(ctx, st),
                     }
                 }

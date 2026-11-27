@@ -85,6 +85,14 @@ pub enum Builtin {
     StrCodePointAt,
     StrFromCodePoint,
     MathClz32,
+    SetNew,
+    SetAdd,
+    SetValues,
+    ArrToSpliced,
+    ArrSplice,
+    StrIsWellFormed,
+    StrToWellFormed,
+    MathFround,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

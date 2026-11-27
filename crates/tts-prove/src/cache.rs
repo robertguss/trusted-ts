@@ -20,8 +20,8 @@ use super::symexec::{
 use super::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
 use super::z3_session::Z3Session;
 
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 7;
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v7";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 8;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v8";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],
@@ -151,21 +151,16 @@ pub(crate) fn format_prove_json(
             out.push(',');
         }
         let status = json_actor_status(entry.taint_ok, entry.report);
-        out.push_str("{\"name\":");
-        push_json_str(&mut out, entry.name);
-        out.push_str(",\"file\":");
-        push_json_str(&mut out, &entry.file);
-        out.push_str(",\"status\":");
-        push_json_str(&mut out, status);
+        out_kv_str(&mut out, "{", "name", entry.name);
+        out_kv_str(&mut out, ",", "file", &entry.file);
+        out_kv_str(&mut out, ",", "status", status);
         let _ = write!(out, ",\"cached\":{},\"obligations\":[", entry.cached);
         for (oidx, ob) in entry.report.obligations.iter().enumerate() {
             if oidx > 0 {
                 out.push(',');
             }
-            out.push_str("{\"name\":");
-            push_json_str(&mut out, ob.name);
-            out.push_str(",\"status\":");
-            push_json_str(&mut out, json_obligation_status(ob.status));
+            out_kv_str(&mut out, "{", "name", ob.name);
+            out_kv_str(&mut out, ",", "status", json_obligation_status(ob.status));
             out.push('}');
         }
         out.push_str("]}");
@@ -186,22 +181,23 @@ pub(crate) fn compute_actor_cache_key(
     manifest_ctx: Option<(&ActorSpec, &ManifestSpec)>,
 ) -> String {
     let entry_dir = entry_path.parent();
-    let mut sorted_mods: BTreeMap<String, String> = BTreeMap::new();
-    for (shown, bytes) in module_sources {
-        let rel = display_path_from(Path::new(shown), entry_dir);
-        sorted_mods.insert(rel, sha256_hex(bytes));
-    }
+    let sorted_mods: BTreeMap<String, String> = module_sources
+        .iter()
+        .map(|(shown, bytes)| {
+            (
+                display_path_from(Path::new(shown), entry_dir),
+                sha256_hex(bytes),
+            )
+        })
+        .collect();
 
     let mut material = String::with_capacity(1024);
-    let _ = writeln!(
+    let _ = write!(
         material,
-        "format:{CACHE_FORMAT_TAG}:v{CACHE_SCHEMA_VERSION}"
+        "format:{CACHE_FORMAT_TAG}:v{CACHE_SCHEMA_VERSION}\ncommit:{}\nz3:{z3_version}\n\
+         unwind:{unwind}\ntimeout:{timeout_ms}\nactor:{actor_name}:{kind_name}\n",
+        env!("TTS_COMMIT")
     );
-    let _ = writeln!(material, "commit:{}", env!("TTS_COMMIT"));
-    let _ = writeln!(material, "z3:{z3_version}");
-    let _ = writeln!(material, "unwind:{unwind}");
-    let _ = writeln!(material, "timeout:{timeout_ms}");
-    let _ = writeln!(material, "actor:{actor_name}:{kind_name}");
     for (path_key, digest) in &sorted_mods {
         let _ = writeln!(material, "mod:{path_key}:{digest}");
     }
@@ -210,16 +206,19 @@ pub(crate) fn compute_actor_cache_key(
             let _ = writeln!(material, "mode:standalone");
         }
         Some((actor, manifest)) => {
-            let _ = writeln!(
+            let _ = write!(
                 material,
-                "mode:manifest:pool={}:cap={:?}:timer={}",
-                actor.is_pool, actor.cap, actor.timer
+                "mode:manifest:pool={}:cap={:?}:timer={}\nactor_boxes:{}\nactor_http:{}\n\
+                 actor_peers:{}\nactor_allow:{}\nactor_reply:{}\n",
+                actor.is_pool,
+                actor.cap,
+                actor.timer,
+                actor.boxes.join(","),
+                actor.http.join(","),
+                actor.peers.join(","),
+                actor.allow_labels.join(","),
+                actor.reply_labels.join(",")
             );
-            let _ = writeln!(material, "actor_boxes:{}", actor.boxes.join(","));
-            let _ = writeln!(material, "actor_http:{}", actor.http.join(","));
-            let _ = writeln!(material, "actor_peers:{}", actor.peers.join(","));
-            let _ = writeln!(material, "actor_allow:{}", actor.allow_labels.join(","));
-            let _ = writeln!(material, "actor_reply:{}", actor.reply_labels.join(","));
             for (bname, bx) in &manifest.boxes {
                 let _ = writeln!(
                     material,
@@ -236,13 +235,13 @@ pub(crate) fn compute_actor_cache_key(
                     ht.allow_labels.join(",")
                 );
             }
-            for peer_actor in &manifest.actors {
+            for p in &manifest.actors {
                 let _ = writeln!(
                     material,
                     "peer_policy:{}:{}:{}",
-                    peer_actor.name,
-                    peer_actor.allow_labels.join(","),
-                    peer_actor.reply_labels.join(",")
+                    p.name,
+                    p.allow_labels.join(","),
+                    p.reply_labels.join(",")
                 );
             }
         }
@@ -371,7 +370,7 @@ pub(crate) fn store_verified_report(cache_dir: &Path, key: &str, report: &ActorP
     }
 }
 
-fn out_kv_str(out: &mut String, prefix: &str, k: &str, v: &str) {
+pub(super) fn out_kv_str(out: &mut String, prefix: &str, k: &str, v: &str) {
     out.push_str(prefix);
     push_json_str(out, k);
     out.push(':');

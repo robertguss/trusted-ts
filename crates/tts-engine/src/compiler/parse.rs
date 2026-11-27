@@ -760,6 +760,8 @@ fn translate_modules_inner<'a>(
                     mod_start = true;
                     let map_shadowed =
                         context.consts.contains_key("Map") || context.functions.contains_key("Map");
+                    let set_shadowed =
+                        context.consts.contains_key("Set") || context.functions.contains_key("Set");
                     let mut ignored_img = Image::default();
                     let target_img = if module.is_entry {
                         &mut context.program.start
@@ -771,7 +773,7 @@ fn translate_modules_inner<'a>(
                         target_img,
                         context.names,
                         &context.aliases,
-                        map_shadowed,
+                        (map_shadowed, set_shadowed),
                     )
                     .map_err(|r| fail(m_idx, r, raw_out))?;
                     if module.is_entry {

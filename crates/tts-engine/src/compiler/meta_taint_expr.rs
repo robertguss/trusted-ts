@@ -241,10 +241,11 @@ impl<'a> TaintAnalyzer<'a, '_> {
                         call_stack,
                     );
                 }
+                let orig_recv_tv = recv_tv.clone();
                 if let Expression::Identifier(obj_id) = &mem.object {
-                    if matches!(method, "push" | "set") {
+                    if matches!(method, "push" | "set" | "add") {
                         let val_tv = arg_svs
-                            .get(if method == "set" { 1 } else { 0 })
+                            .get(usize::from(method == "set"))
                             .map(|s| s.taint.clone())
                             .unwrap_or_default();
                         let entry = env.entry(obj_id.name.to_string()).or_default();
@@ -252,6 +253,8 @@ impl<'a> TaintAnalyzer<'a, '_> {
                             && let Some(k_sv) = arg_svs.first()
                         {
                             entry.taint.direct.extend(k_sv.taint.all_labels());
+                        } else if method == "add" {
+                            entry.taint.direct.extend(val_tv.all_labels());
                         }
                         match &mut entry.taint.elem {
                             Some(el) => el.join(&val_tv),
@@ -260,15 +263,23 @@ impl<'a> TaintAnalyzer<'a, '_> {
                         recv_tv.join(&entry.taint);
                     } else if method == "clear" {
                         let entry = env.entry(obj_id.name.to_string()).or_default();
+                        entry.taint.direct.clear();
                         entry.taint.fields.clear();
                         entry.taint.elem = None;
-                    } else if matches!(method, "reverse" | "sort" | "shift" | "unshift" | "fill") {
+                    } else if matches!(
+                        method,
+                        "reverse" | "sort" | "shift" | "unshift" | "fill" | "splice"
+                    ) {
                         let entry = env.entry(obj_id.name.to_string()).or_default();
                         let mut elem = entry.taint.get_elem();
                         if matches!(method, "unshift" | "fill")
                             && let Some(a0) = arg_svs.first()
                         {
                             elem.join(&a0.taint);
+                        } else if method == "splice"
+                            && let Some(ins) = arg_svs.get(2)
+                        {
+                            elem.join(&ins.taint);
                         }
                         entry.taint.fields.clear();
                         entry.taint.elem = Some(Box::new(elem));
@@ -277,9 +288,30 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 }
                 let out_tv = match method {
                     "has" | "delete" | "clear" | "startsWith" | "endsWith" | "indexOf"
-                    | "lastIndexOf" | "includes" | "unshift" => TaintVal::default(),
+                    | "lastIndexOf" | "includes" | "unshift" | "isWellFormed" => {
+                        TaintVal::default()
+                    }
+                    "add" => {
+                        let mut out = recv_tv;
+                        if let Some(v_sv) = arg_svs.first() {
+                            out.direct.extend(v_sv.taint.all_labels());
+                            match &mut out.elem {
+                                Some(el) => el.join(&v_sv.taint),
+                                None => out.elem = Some(Box::new(v_sv.taint.clone())),
+                            }
+                        }
+                        out
+                    }
                     "pop" | "shift" | "get" | "at" => recv_tv.get_elem(),
                     "slice" => recv_tv,
+                    "splice" => arr_taint(orig_recv_tv.direct.clone(), orig_recv_tv.get_elem()),
+                    "toSpliced" => {
+                        let mut elem = recv_tv.get_elem();
+                        if let Some(ins) = arg_svs.get(2) {
+                            elem.join(&ins.taint);
+                        }
+                        arr_taint(recv_tv.direct, elem)
+                    }
                     "with" | "fill" => {
                         let mut elem = recv_tv.get_elem();
                         let v_idx = usize::from(method == "with");
@@ -313,9 +345,9 @@ impl<'a> TaintAnalyzer<'a, '_> {
                     "split" => {
                         arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.all_labels()))
                     }
-                    "charAt" | "charCodeAt" | "codePointAt" | "substring" | "trim"
-                    | "trimStart" | "trimEnd" | "toLowerCase" | "toUpperCase" | "repeat"
-                    | "replace" | "replaceAll" | "padStart" | "padEnd" | "join" => {
+                    "charAt" | "charCodeAt" | "codePointAt" | "substring" | "toWellFormed"
+                    | "trim" | "trimStart" | "trimEnd" | "toLowerCase" | "toUpperCase"
+                    | "repeat" | "replace" | "replaceAll" | "padStart" | "padEnd" | "join" => {
                         let mut all = recv_tv.all_labels();
                         all.extend(args_labels(&arg_svs));
                         TaintVal::from_labels(all)
@@ -514,11 +546,16 @@ impl<'a> TaintAnalyzer<'a, '_> {
                 }
             }
             Expression::NewExpression(ne) => {
+                let is_set = matches!(&ne.callee, Expression::Identifier(id) if id.name == "Set");
                 let mut tv = TaintVal::default();
                 for arg in &ne.arguments {
                     if let Some(e) = arg.as_expression() {
                         let sub = self.eval_expr(mod_idx, e, env, call_stack).taint;
-                        tv.elem = Some(Box::new(sub.get_elem()));
+                        let el = sub.get_elem();
+                        if is_set {
+                            tv.direct.extend(el.all_labels());
+                        }
+                        tv.elem = Some(Box::new(el));
                     }
                 }
                 ValSummary::from_taint(tv)

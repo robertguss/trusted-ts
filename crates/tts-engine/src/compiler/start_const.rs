@@ -126,6 +126,7 @@ pub(super) fn find_in_stmt<'a>(
         }),
         Statement::ReturnStatement(r) => r.argument.as_ref().and_then(|a| find_in_expr(a, pred)),
         Statement::ThrowStatement(t) => find_in_expr(&t.argument, pred),
+        Statement::LabeledStatement(l) => find_in_stmt(&l.body, pred),
         Statement::TryStatement(t) => find_in_stmts(&t.block.body, pred)
             .or_else(|| {
                 t.handler
@@ -252,9 +253,9 @@ pub(super) fn constant(
     image: &mut Image,
     names: &mut Names,
     aliases: &HashSet<&str>,
-    map_shadowed: bool,
+    shadowed: (bool, bool),
 ) -> Allowed<Value> {
-    constant_at(expression, image, names, aliases, map_shadowed, 0)
+    constant_at(expression, image, names, aliases, shadowed, 0)
 }
 
 fn constant_at(
@@ -262,9 +263,10 @@ fn constant_at(
     image: &mut Image,
     names: &mut Names,
     aliases: &HashSet<&str>,
-    map_shadowed: bool,
+    shadowed: (bool, bool),
     depth: usize,
 ) -> Allowed<Value> {
+    let (map_shadowed, set_shadowed) = shadowed;
     if depth > allow::MAX_NESTING {
         return allow::too_deep(expression.span().start as usize);
     }
@@ -292,7 +294,7 @@ fn constant_at(
                 }
                 entries.push((
                     key,
-                    constant_at(value, image, names, aliases, map_shadowed, depth + 1)?,
+                    constant_at(value, image, names, aliases, shadowed, depth + 1)?,
                 ));
             }
             image.object(entries.into_iter())
@@ -308,7 +310,7 @@ fn constant_at(
                     image,
                     names,
                     aliases,
-                    map_shadowed,
+                    shadowed,
                     depth + 1,
                 )?);
             }
@@ -347,8 +349,7 @@ fn constant_at(
                             return const_err(pair_arr.span);
                         };
                         let units: Vec<u16> = k_lit.value.encode_utf16().collect();
-                        let val =
-                            constant_at(v_expr, image, names, aliases, map_shadowed, depth + 1)?;
+                        let val = constant_at(v_expr, image, names, aliases, shadowed, depth + 1)?;
                         if let Some(pos) = keys_seen.iter().position(|seen| seen == &units) {
                             entries[pos].1 = val;
                         } else {
@@ -358,6 +359,39 @@ fn constant_at(
                         }
                     }
                     image.map(&entries)
+                }
+                _ => return const_err(made.span),
+            }
+        }
+        Expression::NewExpression(made)
+            if !set_shadowed
+                && matches!(&made.callee, Expression::Identifier(id) if id.name == "Set") =>
+        {
+            if let Some(targs) = &made.type_arguments {
+                if targs.params.len() != 1 {
+                    return refuse(targs.span, "Set requires exactly one type argument");
+                }
+                allow::type_of(&targs.params[0], aliases)?;
+            }
+            match made.arguments.as_slice() {
+                [] => image.set(&[]),
+                [arg] => {
+                    let Some(Expression::ArrayExpression(arr)) = arg.as_expression() else {
+                        return const_err(arg.span());
+                    };
+                    let mut keys_seen: Vec<Vec<u16>> = Vec::new();
+                    let mut keys: Vec<Value> = Vec::new();
+                    for element in &arr.elements {
+                        let Some(Expression::StringLiteral(k_lit)) = element.as_expression() else {
+                            return const_err(element.span());
+                        };
+                        let units: Vec<u16> = k_lit.value.encode_utf16().collect();
+                        if !keys_seen.contains(&units) {
+                            keys.push(image.string(&units));
+                            keys_seen.push(units);
+                        }
+                    }
+                    image.set(&keys)
                 }
                 _ => return const_err(made.span),
             }

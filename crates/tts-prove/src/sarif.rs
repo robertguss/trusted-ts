@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tts_engine::compiler::bundle::display_path_from;
 
-use super::cache::push_json_str;
+use super::cache::{out_kv_str, push_json_str};
 use super::symexec::{ActorProofReport, ObligationReport, ObligationStatus};
 use super::taint::ActorTaintAudit;
 
@@ -38,13 +38,10 @@ const RULES: [(&str, &str, &str); 5] = [
 ];
 
 fn rule_id_for_obligation(name: &str) -> &'static str {
-    match name {
-        "handle_no_panic" => "TTS001",
-        "inductive_invariant" => "TTS002",
-        "init_invariant" => "TTS003",
-        "loop_invariant" => "TTS004",
-        _ => "TTS001",
-    }
+    RULES
+        .iter()
+        .find_map(|&(id, n, _)| (n == name).then_some(id))
+        .unwrap_or("TTS001")
 }
 
 fn normalize_uri(path: &Path, anchor_dir: Option<&Path>) -> String {
@@ -91,14 +88,12 @@ fn push_sarif_result(
         out.push(',');
     }
     *first = false;
-    out.push_str("{\"ruleId\":");
-    push_json_str(out, rule_id);
-    out.push_str(",\"level\":");
-    push_json_str(out, level);
-    out.push_str(",\"message\":{\"text\":");
-    push_json_str(out, message);
-    out.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":");
-    push_json_str(out, uri);
+    out_kv_str(out, "{", "ruleId", rule_id);
+    out_kv_str(out, ",", "level", level);
+    out.push_str(",\"message\":");
+    out_kv_str(out, "{", "text", message);
+    out.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":");
+    out_kv_str(out, "{", "uri", uri);
     out.push('}');
     if let Some((line, col)) = region.filter(|&(l, c)| l >= 1 && c >= 1) {
         let _ = write!(
@@ -123,12 +118,10 @@ pub fn render_sarif(
         if idx > 0 {
             out.push(',');
         }
-        out.push_str("{\"id\":");
-        push_json_str(&mut out, id);
-        out.push_str(",\"name\":");
-        push_json_str(&mut out, name);
-        out.push_str(",\"shortDescription\":{\"text\":");
-        push_json_str(&mut out, desc);
+        out_kv_str(&mut out, "{", "id", id);
+        out_kv_str(&mut out, ",", "name", name);
+        out.push_str(",\"shortDescription\":");
+        out_kv_str(&mut out, "{", "text", desc);
         out.push_str("}}");
     }
     out.push_str("]}},\"results\":[");

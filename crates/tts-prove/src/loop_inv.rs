@@ -363,6 +363,10 @@ fn havoc_value(
                     let vs = heap.maps[mid].val_schema.or(Some(0));
                     return SymVal::Map(heap.alloc_map(SymMap::empty(vs)));
                 }
+                SymVal::Set(mid) => {
+                    let vs = heap.maps[mid].val_schema.or(Some(0));
+                    return SymVal::Set(heap.alloc_map(SymMap::empty(vs)));
+                }
                 SymVal::Obj(oid) => {
                     let fields = heap.objs[oid]
                         .clone()
@@ -545,15 +549,17 @@ fn detect_auto_counter(
     if init_f.fract() != 0.0 {
         return None;
     }
-    const MUT_BUILTINS: [Builtin; 10] = [
+    const MUT_BUILTINS: [Builtin; 12] = [
         Builtin::Pop,
         Builtin::ArrReverse,
         Builtin::ArrShift,
         Builtin::ArrUnshift,
         Builtin::ArrSort,
         Builtin::ArrFill,
+        Builtin::ArrSplice,
         Builtin::ObjAssign,
         Builtin::MapSet,
+        Builtin::SetAdd,
         Builtin::MapDelete,
         Builtin::MapClear,
     ];

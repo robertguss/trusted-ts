@@ -1,6 +1,6 @@
 //! Kani bounded model-checking proofs for `Map`, `Array`, multi-chunk `Object`, and exception-handler bytecode verifier invariants (`contract/contract.md` §3, §3.6).
 
-use super::bytecode::{Function, Handler, Op, Program};
+use super::bytecode::{Builtin, Function, Handler, Op, Program};
 use super::map::{MAP, hash_units};
 use super::object::{header, pair, str_words, write_str};
 use super::region::Region;
@@ -467,4 +467,50 @@ fn kani_verifier_rejects_catch_overflow_and_bad_throw() {
         };
         assert!(!prog.verify_function_stack(&bad_throw));
     }
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(7)]
+fn kani_verifier_slice20_builtins_and_set_view() {
+    let builtin = match kani::any::<u8>() & 7 {
+        0 => Builtin::SetNew,
+        1 => Builtin::SetAdd,
+        2 => Builtin::SetValues,
+        3 => Builtin::ArrToSpliced,
+        4 => Builtin::ArrSplice,
+        5 => Builtin::StrIsWellFormed,
+        6 => Builtin::StrToWellFormed,
+        _ => Builtin::MathFround,
+    };
+    let argc: u8 = kani::any();
+    let max_depth: u32 = kani::any();
+    kani::assume(max_depth <= 4);
+    let func = Function {
+        name: String::new(),
+        code: vec![
+            Op::Undefined,
+            Op::Undefined,
+            Op::Undefined,
+            Op::Builtin(builtin, argc),
+            Op::Return,
+        ],
+        params: 0,
+        slots: 0,
+        frame: 2 + max_depth,
+        file: 0,
+        spans: Vec::new(),
+        handlers: Vec::new(),
+    };
+    let prog = Program::default();
+    let expected = argc <= 2 && max_depth >= 3;
+    assert_eq!(prog.verify_function_stack(&func), expected);
+
+    let idx: u32 = kani::any();
+    let set_val = Value::reference(Tag::Set, idx as usize);
+    let obj_val = Value::reference(Tag::Obj, idx as usize);
+    let map_val = Value::reference(Tag::Map, idx as usize);
+    assert_ne!(set_val, obj_val);
+    assert_ne!(set_val, map_val);
+    assert_eq!(set_val.as_map_view(), map_val);
 }

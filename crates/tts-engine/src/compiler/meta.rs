@@ -38,6 +38,7 @@ pub enum ShapeKind {
     Tuple(Vec<u32>),
     Object(Vec<ShapeField>),
     Map(u32),
+    Set(u32),
     Union(Vec<u32>),
 }
 
@@ -75,7 +76,9 @@ impl ShapeSchema {
         };
         out.extend(node.labels.iter().cloned());
         match &node.kind {
-            ShapeKind::Array(e) | ShapeKind::Map(e) => self.reachable_labels(*e, seen, out),
+            ShapeKind::Array(e) | ShapeKind::Map(e) | ShapeKind::Set(e) => {
+                self.reachable_labels(*e, seen, out)
+            }
             ShapeKind::Tuple(items) | ShapeKind::Union(items) => {
                 for &item in items {
                     self.reachable_labels(item, seen, out);
@@ -406,6 +409,19 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                         tmp.reachable_labels(key_ty, &mut HashSet::new(), &mut key_labels);
                         return self.alloc(ShapeKind::Map(val_ty), key_labels);
                     }
+                    if id_ref.name == "Set"
+                        && let Some(targs) = &r.type_arguments
+                        && targs.params.len() == 1
+                    {
+                        let elem_ty = self.build(mod_id, &targs.params[0], depth + 1);
+                        let mut elem_labels = BTreeSet::new();
+                        let tmp = ShapeSchema {
+                            root: elem_ty,
+                            nodes: self.nodes.clone(),
+                        };
+                        tmp.reachable_labels(elem_ty, &mut HashSet::new(), &mut elem_labels);
+                        return self.alloc(ShapeKind::Set(elem_ty), elem_labels);
+                    }
                     if r.type_arguments.is_none()
                         && let Some(AliasEntry::Defined {
                             module: target_mod,
@@ -498,7 +514,7 @@ pub fn schema_to_taint(schema: &ShapeSchema, id: u32, depth: usize) -> TaintVal 
     };
     let mut tv = TaintVal::from_labels(node.labels.clone());
     match &node.kind {
-        ShapeKind::Array(elem) | ShapeKind::Map(elem) => {
+        ShapeKind::Array(elem) | ShapeKind::Map(elem) | ShapeKind::Set(elem) => {
             tv.elem = Some(Box::new(schema_to_taint(schema, *elem, depth + 1)));
         }
         ShapeKind::Tuple(items) => {

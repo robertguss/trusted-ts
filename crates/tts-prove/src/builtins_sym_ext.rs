@@ -27,7 +27,7 @@ fn schema_can_hold_map(schema: &ShapeSchema, id: u32, seen: &mut HashSet<u32>) -
         return false;
     };
     match &node.kind {
-        ShapeKind::Map(_) => true,
+        ShapeKind::Map(_) | ShapeKind::Set(_) => true,
         ShapeKind::Array(e) => schema_can_hold_map(schema, *e, seen),
         ShapeKind::Tuple(items) | ShapeKind::Union(items) => {
             items.iter().any(|&m| schema_can_hold_map(schema, m, seen))
@@ -47,7 +47,7 @@ fn sym_val_can_hold_map(
     seen_arrs: &mut HashSet<usize>,
 ) -> bool {
     match val {
-        SymVal::Map(_) => true,
+        SymVal::Map(_) | SymVal::Set(_) => true,
         SymVal::Choice {
             then_val, else_val, ..
         } => {
@@ -349,9 +349,13 @@ pub(super) fn step_map_builtin(
     args: &[SymVal],
     q: &mut StepQueues<'_, '_>,
 ) {
-    let SymVal::Map(mid) = recv else {
-        q.catchable_error(ctx, st);
-        return;
+    let mid = match (&builtin, &recv) {
+        (Builtin::MapGet | Builtin::MapSet, SymVal::Map(m)) => *m,
+        (Builtin::MapHas | Builtin::MapDelete, SymVal::Map(m) | SymVal::Set(m)) => *m,
+        _ => {
+            q.catchable_error(ctx, st);
+            return;
+        }
     };
     let arg0 = args.first().cloned().unwrap_or(SymVal::Undefined);
     for (mut stk, kv) in branch_choices(&st, &arg0) {
@@ -367,8 +371,19 @@ pub(super) fn step_map_builtin(
                 q.push_val(stk, f_idx, SymVal::Map(mid));
             }
             Builtin::MapDelete => {
-                stk.heap.maps[mid].deleted.push(ks);
-                let res = ctx.fresh_bool("mdel", false).0;
+                let map_ref = &mut stk.heap.maps[mid];
+                let all_lit = ks.starts_with('"')
+                    && map_ref.val_schema.is_none()
+                    && map_ref.deleted.is_empty()
+                    && map_ref.entries.iter().all(|(ek, _)| ek.starts_with('"'));
+                let res = if all_lit {
+                    let had = map_ref.entries.iter().any(|(ek, _)| ek == &ks);
+                    map_ref.entries.retain(|(ek, _)| ek != &ks);
+                    SymVal::Bool(had.to_string())
+                } else {
+                    map_ref.deleted.push(ks);
+                    ctx.fresh_bool("mdel", false).0
+                };
                 q.push_val(stk, f_idx, res);
             }
             Builtin::MapHas => {
@@ -471,7 +486,9 @@ pub(super) fn step_size(
             SymVal::Obj(oid) => st.heap.objs[oid]
                 .get(&SIZE)
                 .map_or(SymVal::Undefined, SymField::get_val),
-            SymVal::Map(mid) => SymVal::Num(sym_map_size(ctx, &st.heap.maps[mid])),
+            SymVal::Map(mid) | SymVal::Set(mid) => {
+                SymVal::Num(sym_map_size(ctx, &st.heap.maps[mid]))
+            }
             _ => SymVal::Undefined,
         };
         q.push_val(st, f_idx, out);
@@ -479,11 +496,55 @@ pub(super) fn step_size(
 }
 
 fn sym_map_size(ctx: &mut SymCtx<'_>, m: &SymMap) -> String {
-    if m.entries.is_empty() && m.val_schema.is_none() {
-        return "(num-finite 0.0)".to_string();
+    let mut uniq_keys: Vec<&str> = Vec::with_capacity(m.entries.len());
+    let mut uniq_lits: HashSet<&str> = HashSet::new();
+    for (k, _) in &m.entries {
+        if !uniq_keys.contains(&k.as_str()) {
+            uniq_keys.push(k.as_str());
+        }
+        if k.starts_with('"') {
+            uniq_lits.insert(k.as_str());
+        }
     }
+    if m.val_schema.is_none() && m.deleted.is_empty() {
+        if uniq_keys.is_empty() {
+            return "(num-finite 0.0)".to_string();
+        }
+        if uniq_keys.len() == uniq_lits.len() {
+            return smt_real_literal(uniq_keys.len() as f64);
+        }
+        if uniq_keys.len() <= 8 {
+            let mut terms = vec!["1".to_string()];
+            for i in 1..uniq_keys.len() {
+                let ki = uniq_keys[i];
+                let eqs: Vec<String> = (0..i)
+                    .filter(|&j| !(ki.starts_with('"') && uniq_keys[j].starts_with('"')))
+                    .map(|j| format!("(= {ki} {})", uniq_keys[j]))
+                    .collect();
+                match eqs.as_slice() {
+                    [] => terms.push("1".to_string()),
+                    [only] => terms.push(format!("(ite {only} 0 1)")),
+                    many => terms.push(format!("(ite (or {}) 0 1)", many.join(" "))),
+                }
+            }
+            let sz = ctx.fresh_int_eq("map_sz", &format!("(+ {})", terms.join(" ")));
+            return format!("(num-finite (to_real {sz}))");
+        }
+    }
+    let min_sz = if m.deleted.is_empty() {
+        uniq_lits.len().max(usize::from(!uniq_keys.is_empty()))
+    } else {
+        0
+    };
     let sz = ctx.fresh_decl("map_sz", "Int");
-    ctx.assert_global(&format!("(>= {sz} 0)"));
+    if m.val_schema.is_none() {
+        ctx.assert_global(&format!(
+            "(and (>= {sz} {min_sz}) (<= {sz} {}))",
+            uniq_keys.len()
+        ));
+    } else {
+        ctx.assert_global(&format!("(>= {sz} {min_sz})"));
+    }
     format!("(num-finite (to_real {sz}))")
 }
 
