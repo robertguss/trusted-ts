@@ -2,6 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+#[derive(Default)]
 pub struct Grant {
     pub parent: i32,
     pub folder: PathBuf,
@@ -73,19 +74,7 @@ impl Grant {
         let mut grant = Grant {
             parent,
             folder: absolute(folder)?,
-            read: Vec::new(),
-            write: Vec::new(),
-            env: Vec::new(),
-            net: false,
-            listen: false,
-            install: false,
-            connect_tcp: Vec::new(),
-            bind_tcp: Vec::new(),
-            memory: None,
-            tasks: None,
-            cpu_weight: None,
-            address_space: None,
-            descriptors: None,
+            ..Grant::default()
         };
         for flag in flags {
             let bytes = flag.as_bytes();

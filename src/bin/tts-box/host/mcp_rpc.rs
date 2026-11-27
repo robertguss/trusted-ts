@@ -1,20 +1,18 @@
 //! Caller line protocol, MCP JSON-RPC 2.0 server, WAL turn commit, and `poll` event loop (`contract/boxes.md` §6, §7).
 
 use std::fmt::Write as _;
-use std::io::{Write, stdout};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::process::exit;
+use std::os::fd::AsRawFd;
 use std::time::Instant;
 
-use super::super::http::HttpOutcome;
-use super::super::json::{Json, Kind, clipped, quoted};
+use super::super::json::{Json, clipped, quoted};
 use super::super::listen::{
     self, AdminRoute, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json, mcp_init_json,
-    mcp_tool_result_json, parse_mcp_envelope,
+    mcp_tool_result_json, parse_mcp_envelope, parse_mcp_tool_call,
 };
-use super::super::peer::{Lines, read};
-use super::super::router::{ActorId, ActorState, FrameId, Origin};
-use super::{EngineOp, Host, Mode};
+use super::super::net::http::HttpOutcome;
+use super::super::peer::{Lines, Writer, empty_poll_fd, poll_fd_opt, read};
+use super::super::router::{ActorId, FrameId, Origin};
+use super::core::{EngineOp, Host, Mode, write_stdout_line};
 
 const CALLER: usize = 0;
 const ENGINE: usize = 1;
@@ -25,22 +23,11 @@ const EACH: usize = 3;
 const REAP: i32 = 5;
 
 fn say(line: &str) {
-    let mut out = stdout().lock();
-    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
-        exit(1);
-    }
+    write_stdout_line(line);
 }
 
 fn mcp_error(rpc_id: &str, code: i32, message: &str) {
     say(&mcp_error_json(rpc_id, code, message));
-}
-
-fn watch(fd: Option<&OwnedFd>, events: i16) -> libc::pollfd {
-    libc::pollfd {
-        fd: fd.map_or(-1, AsRawFd::as_raw_fd),
-        events: if fd.is_some() { events } else { 0 },
-        revents: 0,
-    }
 }
 
 fn body(json: &Json) -> Option<String> {
@@ -61,49 +48,6 @@ fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
 }
 
 impl Host {
-    pub(super) fn emit_reply(&mut self, caller: u64, value_raw: &str) {
-        match &mut self.mode {
-            Mode::Line => say(&format!(r#"{{"id":{caller},"reply":{value_raw}}}"#)),
-            Mode::Serve => {}
-            Mode::Mcp { calls, .. } => {
-                if let Some(rpc_id) = calls.remove(&caller) {
-                    say(&mcp_tool_result_json(&rpc_id, value_raw, false));
-                }
-            }
-        }
-    }
-
-    pub(super) fn emit_error_detail(&mut self, caller: u64, error_fields: &str) {
-        match &mut self.mode {
-            Mode::Line => say(&format!(r#"{{"id":{caller},{error_fields}}}"#)),
-            Mode::Serve => {}
-            Mode::Mcp { calls, .. } => {
-                if let Some(rpc_id) = calls.remove(&caller) {
-                    say(&mcp_tool_result_json(
-                        &rpc_id,
-                        &format!("{{{error_fields}}}"),
-                        true,
-                    ));
-                }
-            }
-        }
-    }
-
-    fn fail(&mut self, caller: u64, code: &str) {
-        self.emit_error_detail(caller, &format!(r#""error":"{code}""#));
-    }
-
-    fn finish(&mut self, status: i32) -> ! {
-        self.listen.close_all();
-        listen::log::log_shutdown(self.log_format, status);
-        let boxes = self.boxes.iter_mut().filter_map(|held| held.child.as_mut());
-        for child in boxes.chain([&mut self.engine]) {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        exit(status);
-    }
-
     fn gone(&mut self) -> ! {
         for caller in self.router.caller_ids() {
             self.fail(caller, "engine_gone");
@@ -166,7 +110,7 @@ impl Host {
         if self.wal.is_none() {
             return;
         }
-        let actor_name = self.router.actors[actor_id].name.clone();
+        let actor_name = self.router.actor_name(actor_id).to_string();
         let (kind_name, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
         let seq = match self.wal.as_mut().unwrap().record_turn(
             wf_id,
@@ -193,105 +137,6 @@ impl Host {
                 .should_snapshot(&actor_name, self.manifest.snapshot_every);
         if should_snap {
             self.queue_snapshot(actor_name, kind_name, cap, seq);
-        }
-    }
-
-    fn queue_snapshot(&mut self, process: String, kind: String, cap: Option<u64>, seq: u64) {
-        let snap_line = format!(
-            r#"{{"id":{},"op":"snapshot","name":{}}}"#,
-            self.next,
-            quoted(&process)
-        );
-        self.chains.insert(
-            self.next,
-            EngineOp::Snapshot {
-                process,
-                kind,
-                cap,
-                seq,
-            },
-        );
-        self.next += 1;
-        self.input.push(&snap_line);
-    }
-
-    fn has_pending_snapshots(&self) -> bool {
-        self.chains
-            .values()
-            .any(|op| matches!(op, EngineOp::Snapshot { .. }))
-    }
-
-    fn has_pending_snapshot_for(&self, process: &str, target_seq: u64) -> bool {
-        self.chains.values().any(|op| {
-            matches!(
-                op,
-                EngineOp::Snapshot {
-                    process: p,
-                    seq,
-                    ..
-                } if p == process && *seq >= target_seq
-            )
-        })
-    }
-
-    pub(super) fn start_online_compact_if_due(&mut self) -> bool {
-        let Some(compact_every) = self.manifest.compact_every else {
-            return false;
-        };
-        if self.wal.is_none() || self.compact_armed || self.turns_since_compact < compact_every {
-            return self.compact_armed;
-        }
-        self.turns_since_compact = 0;
-        self.compact_armed = true;
-        let mut to_snap: Vec<(String, String, Option<u64>, u64)> = Vec::new();
-        for actor_id in 0..self.router.actors.len() {
-            let actor = &self.router.actors[actor_id];
-            if !actor.occupied
-                || !matches!(actor.state, ActorState::Live)
-                || self.router.actor_has_frames(actor_id)
-            {
-                continue;
-            }
-            let Some(seq) = self.wal.as_ref().and_then(|w| w.unensured_seq(&actor.name)) else {
-                continue;
-            };
-            if !self.has_pending_snapshot_for(&actor.name, seq) {
-                let (kind, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
-                to_snap.push((actor.name.clone(), kind, cap, seq));
-            }
-        }
-        for (proc_name, kind, cap, seq) in to_snap {
-            self.queue_snapshot(proc_name, kind, cap, seq);
-        }
-        if !self.has_pending_snapshots() {
-            self.finish_online_compact();
-        }
-        self.compact_armed
-    }
-
-    fn finish_online_compact(&mut self) {
-        self.compact_armed = false;
-        if let Some(wal) = self.wal.as_mut() {
-            match wal.prune_online() {
-                Ok((c_turns, c_snaps, r_turns, r_snaps)) => {
-                    self.wal_compactions_total += 1;
-                    listen::log::log_wal_compact(
-                        self.log_format,
-                        c_turns,
-                        c_snaps,
-                        r_turns,
-                        r_snaps,
-                    );
-                }
-                Err(err) => {
-                    eprintln!("tts-box: {err}");
-                    self.finish(1);
-                }
-            }
-        }
-        let deferred = std::mem::take(&mut self.deferred_frames);
-        for (frame, val) in deferred {
-            self.finish_frame_reply(frame, &val);
         }
     }
 
@@ -370,11 +215,10 @@ impl Host {
             if err_text == Some("ended") {
                 let ended_reason = json.get("reason").and_then(Json::text).unwrap_or("error");
                 self.commit_wal_turn(frame_id, actor_id, &envelope, "ended", ended_reason);
-                self.router.actors[actor_id].state = ActorState::Ended;
+                self.router.mark_ended(actor_id);
                 self.timers.cancel_actor(actor_id);
             }
-            let reason = json.get("reason");
-            let reason = reason.map_or(String::new(), |reason| {
+            let reason = json.get("reason").map_or(String::new(), |reason| {
                 format!(r#","reason":{}"#, reason.raw)
             });
             let at = json
@@ -390,15 +234,20 @@ impl Host {
             let _ = self.start_online_compact_if_due();
             return;
         }
-        match json.get("reply").map_or(&[][..], Json::entries) {
-            [(key, value)] if key == "reply" => {
-                self.commit_wal_turn(frame_id, actor_id, &envelope, "reply", value.raw);
-                self.log_durability_conform(&envelope);
-                self.complete_frame(frame_id, value.raw);
-            }
-            [(key, value)] if key == "stop" => {
-                self.commit_wal_turn(frame_id, actor_id, &envelope, "stop", value.raw);
-                self.log_durability_conform(&envelope);
+        let [(key, value)] = json.get("reply").map_or(&[][..], Json::entries) else {
+            return self.fail_frame(frame_id, "bad_return");
+        };
+        if !matches!(
+            key.as_str(),
+            "reply" | "stop" | "ask" | "peer" | "http" | "timer"
+        ) {
+            return self.fail_frame(frame_id, "bad_return");
+        }
+        self.commit_wal_turn(frame_id, actor_id, &envelope, key, value.raw);
+        self.log_durability_conform(&envelope);
+        match key.as_str() {
+            "reply" => return self.complete_frame(frame_id, value.raw),
+            "stop" => {
                 let frame = self.router.take_frame(frame_id);
                 self.stop_actor(actor_id);
                 if let Some(frame) = frame {
@@ -406,40 +255,19 @@ impl Host {
                         || !self.start_online_compact_if_due()
                     {
                         self.finish_frame_reply(frame, value.raw);
-                        let _ = self.start_online_compact_if_due();
                     } else {
                         self.deferred_frames.push((frame, value.raw.to_string()));
+                        return;
                     }
-                } else {
-                    let _ = self.start_online_compact_if_due();
                 }
             }
-            [(key, value)] if key == "ask" => {
-                self.commit_wal_turn(frame_id, actor_id, &envelope, "ask", value.raw);
-                self.log_durability_conform(&envelope);
-                self.ask(frame_id, value);
-                let _ = self.start_online_compact_if_due();
-            }
-            [(key, value)] if key == "peer" => {
-                self.commit_wal_turn(frame_id, actor_id, &envelope, "peer", value.raw);
-                self.log_durability_conform(&envelope);
-                self.peer_call(frame_id, value);
-                let _ = self.start_online_compact_if_due();
-            }
-            [(key, value)] if key == "http" => {
-                self.commit_wal_turn(frame_id, actor_id, &envelope, "http", value.raw);
-                self.log_durability_conform(&envelope);
-                self.http_call(frame_id, value);
-                let _ = self.start_online_compact_if_due();
-            }
-            [(key, value)] if key == "timer" => {
-                self.commit_wal_turn(frame_id, actor_id, &envelope, "timer", value.raw);
-                self.log_durability_conform(&envelope);
-                self.timer_call(frame_id, value);
-                let _ = self.start_online_compact_if_due();
-            }
-            _ => self.fail_frame(frame_id, "bad_return"),
+            "ask" => self.ask(frame_id, value),
+            "peer" => self.peer_call(frame_id, value),
+            "http" => self.http_call(frame_id, value),
+            "timer" => self.timer_call(frame_id, value),
+            _ => unreachable!(),
         }
+        let _ = self.start_online_compact_if_due();
     }
 
     fn answered(&mut self, index: usize, line: Option<Vec<u8>>) {
@@ -469,22 +297,9 @@ impl Host {
         }
     }
 
-    pub(super) fn alloc_workflow(&mut self) -> u64 {
-        if let Some(wal) = self.wal.as_mut() {
-            wal.alloc_workflow()
-        } else {
-            let id = self.next;
-            self.next += 1;
-            id
-        }
-    }
-
     fn dispatch_listen(&mut self, req: InboundRequest) {
         let actor_id = req.to_process;
-        if matches!(
-            self.router.actors[actor_id].state,
-            ActorState::Stopped | ActorState::Ended
-        ) {
+        if self.router.is_ended_or_stopped(actor_id) {
             return self.listen.respond_status(req.conn_id, 502);
         }
         let wf_id = self.alloc_workflow();
@@ -508,7 +323,7 @@ impl Host {
                 .listen
                 .respond_mcp_json(call.conn_id, call.session_id.as_deref(), &body);
         };
-        if matches!(self.router.actors[actor_id].state, ActorState::Stopped) {
+        if self.router.is_stopped(actor_id) {
             let body = mcp_tool_result_json(
                 &call.rpc_id,
                 r#"{"error":"ended","reason":"stopped"}"#,
@@ -535,9 +350,9 @@ impl Host {
         let (live_actors, ended_actors) = self.router.actor_counts();
         let pending_workflows = self.router.pending_workflows();
         let (wal_turns, wal_snapshots) = self.wal.as_ref().map_or((0, 0), |w| w.counts());
+        let live_boxes = self.boxes.iter().filter(|b| b.alive).count();
         match route {
             AdminRoute::Healthz => {
-                let live_boxes = self.boxes.iter().filter(|b| b.alive).count();
                 let uptime = self.started_at.elapsed().as_secs();
                 let body = format!(
                     r#"{{"ok":true,"liveActors":{live_actors},"endedActors":{ended_actors},"boxes":{live_boxes},"pendingWorkflows":{pending_workflows},"walTurns":{wal_turns},"uptimeSeconds":{uptime}}}"#
@@ -546,7 +361,6 @@ impl Host {
                     .respond_admin(conn_id, 200, "application/json", body.as_bytes());
             }
             AdminRoute::Readyz => {
-                let live_boxes = self.boxes.iter().filter(|b| b.alive).count();
                 let expected_boxes = self.manifest.boxes.len();
                 let draining = self.listen.is_draining();
                 let ready = !draining && live_boxes == expected_boxes;
@@ -565,73 +379,69 @@ impl Host {
                     .filter(|b| b.as_ref().is_some_and(|cb| cb.is_open()))
                     .count() as u64;
                 let wal_bytes = self.wal.as_ref().map_or(0, |w| w.disk_bytes());
-                let (out_req, out_err, out_reuse, out_retry, out_cb) = (
-                    self.http_outbound_requests_total,
-                    self.http_outbound_errors_total,
-                    self.http_outbound_pool_reuses_total,
-                    self.http_outbound_retries_total,
-                    self.http_outbound_circuit_open_total,
-                );
                 let mut body = String::with_capacity(2048);
-                for (name, kind, val) in [
-                    ("tts_box_http_requests_total", "counter", reqs),
-                    ("tts_box_http_auth_failures_total", "counter", auth_err),
-                    ("tts_box_http_ip_denied_total", "counter", ip_den),
-                    ("tts_box_http_rate_limited_total", "counter", rate_lim),
-                ] {
-                    let _ = writeln!(body, "# TYPE {name} {kind}\n{name} {val}");
-                }
-                self.listen.http_duration().write_prometheus(&mut body);
-                for (name, kind, val) in [
-                    ("tts_box_http_outbound_requests_total", "counter", out_req),
-                    ("tts_box_http_outbound_errors_total", "counter", out_err),
-                    (
-                        "tts_box_http_outbound_pool_reuses_total",
-                        "counter",
-                        out_reuse,
-                    ),
-                    ("tts_box_http_outbound_retries_total", "counter", out_retry),
-                    (
-                        "tts_box_http_outbound_circuit_open_total",
-                        "counter",
-                        out_cb,
-                    ),
-                    ("tts_box_http_outbound_circuits_open", "gauge", cb_open),
-                    ("tts_box_mcp_calls_total", "counter", self.mcp_calls_total),
-                    (
-                        "tts_box_schedule_ticks_total",
-                        "counter",
-                        self.schedule_ticks_total,
-                    ),
-                    ("tts_box_actors_live", "gauge", live_actors as u64),
-                    ("tts_box_actors_ended", "gauge", ended_actors as u64),
-                    (
-                        "tts_box_box_restarts_total",
-                        "counter",
-                        self.box_restarts_total,
-                    ),
-                    (
-                        "tts_box_pending_workflows",
-                        "gauge",
-                        pending_workflows as u64,
-                    ),
-                    ("tts_box_wal_turns", "gauge", wal_turns),
-                    ("tts_box_wal_snapshots", "gauge", wal_snapshots),
-                    ("tts_box_wal_bytes", "gauge", wal_bytes),
-                    (
-                        "tts_box_wal_compactions_total",
-                        "counter",
-                        self.wal_compactions_total,
-                    ),
-                    ("tts_box_reloads_total", "counter", self.reloads_total),
-                    (
-                        "tts_box_reload_failures_total",
-                        "counter",
-                        self.reload_failures_total,
-                    ),
-                ] {
-                    let _ = writeln!(body, "# TYPE {name} {kind}\n{name} {val}");
-                }
+                let write_metrics = |out: &mut String, rows: &[(&str, bool, u64)]| {
+                    for &(suffix, is_counter, val) in rows {
+                        let kind = if is_counter { "counter" } else { "gauge" };
+                        let _ = writeln!(
+                            out,
+                            "# TYPE tts_box_{suffix} {kind}\ntts_box_{suffix} {val}"
+                        );
+                    }
+                };
+                write_metrics(
+                    &mut body,
+                    &[
+                        ("http_requests_total", true, reqs),
+                        ("http_auth_failures_total", true, auth_err),
+                        ("http_ip_denied_total", true, ip_den),
+                        ("http_rate_limited_total", true, rate_lim),
+                    ],
+                );
+                self.listen.write_duration_prometheus(&mut body);
+                write_metrics(
+                    &mut body,
+                    &[
+                        (
+                            "http_outbound_requests_total",
+                            true,
+                            self.http_outbound_requests_total,
+                        ),
+                        (
+                            "http_outbound_errors_total",
+                            true,
+                            self.http_outbound_errors_total,
+                        ),
+                        (
+                            "http_outbound_pool_reuses_total",
+                            true,
+                            self.http_outbound_pool_reuses_total,
+                        ),
+                        (
+                            "http_outbound_retries_total",
+                            true,
+                            self.http_outbound_retries_total,
+                        ),
+                        (
+                            "http_outbound_circuit_open_total",
+                            true,
+                            self.http_outbound_circuit_open_total,
+                        ),
+                        ("http_outbound_circuits_open", false, cb_open),
+                        ("mcp_calls_total", true, self.mcp_calls_total),
+                        ("schedule_ticks_total", true, self.schedule_ticks_total),
+                        ("actors_live", false, live_actors as u64),
+                        ("actors_ended", false, ended_actors as u64),
+                        ("box_restarts_total", true, self.box_restarts_total),
+                        ("pending_workflows", false, pending_workflows as u64),
+                        ("wal_turns", false, wal_turns),
+                        ("wal_snapshots", false, wal_snapshots),
+                        ("wal_bytes", false, wal_bytes),
+                        ("wal_compactions_total", true, self.wal_compactions_total),
+                        ("reloads_total", true, self.reloads_total),
+                        ("reload_failures_total", true, self.reload_failures_total),
+                    ],
+                );
                 self.listen.respond_admin(
                     conn_id,
                     200,
@@ -646,7 +456,7 @@ impl Host {
         let Some(actor_id) = self.router.lookup_static(to) else {
             return self.fail(caller, "unknown_name");
         };
-        if matches!(self.router.actors[actor_id].state, ActorState::Stopped) {
+        if self.router.is_stopped(actor_id) {
             return self.emit_error_detail(caller, r#""error":"ended","reason":"stopped""#);
         }
         let wf_id = self.alloc_workflow();
@@ -715,32 +525,23 @@ impl Host {
             }
             "tools/call" => {
                 self.mcp_calls_total += 1;
-                let Some(params) = json
-                    .get("params")
-                    .filter(|p| matches!(p.kind, Kind::Object(_)))
+                let Some((name, args_raw)) = parse_mcp_tool_call(&json) else {
+                    return mcp_error(rpc_id, -32602, "Invalid params");
+                };
+                let Mode::Mcp {
+                    calls, next_caller, ..
+                } = &mut self.mode
                 else {
-                    return mcp_error(rpc_id, -32602, "Invalid params");
+                    unreachable!();
                 };
-                let Some(name) = params.get("name").and_then(Json::text) else {
-                    return mcp_error(rpc_id, -32602, "Invalid params");
-                };
-                let caller = match &mut self.mode {
-                    Mode::Mcp { next_caller, .. } => {
-                        let id_num = *next_caller;
-                        *next_caller += 1;
-                        id_num
-                    }
-                    Mode::Line | Mode::Serve => unreachable!(),
-                };
+                let caller = *next_caller;
+                *next_caller += 1;
                 let req_id = format!("req-{caller}");
                 listen::log::log_mcp_call(self.log_format, name, &req_id, None);
                 if self.router.lookup_static(name).is_none() {
                     return mcp_error(rpc_id, -32602, "Unknown tool");
                 }
-                let args_raw = params.get("arguments").map_or("{}", |args| args.raw);
-                if let Mode::Mcp { calls, .. } = &mut self.mode {
-                    calls.insert(caller, rpc_id.to_string());
-                }
+                calls.insert(caller, rpc_id.to_string());
                 self.dispatch_caller(caller, name, args_raw);
             }
             _ => mcp_error(rpc_id, -32601, "Method not found"),
@@ -796,28 +597,28 @@ impl Host {
                 }
             }
             let room = self.input.pending() < 4 * self.manifest.line;
-            let caller_fd = caller.as_ref().filter(|_| room).map(|c| &c.fd);
+            let caller_pfd = caller
+                .as_ref()
+                .filter(|_| room)
+                .map_or_else(empty_poll_fd, |c| c.poll_fd(libc::POLLIN));
             let mut fds = vec![
-                watch(caller_fd, libc::POLLIN),
-                watch(Some(&self.output.fd), libc::POLLIN),
-                watch(
-                    (self.input.pending() > 0).then_some(&self.input.fd),
-                    libc::POLLOUT,
-                ),
-                watch(Some(&self.http_rx), libc::POLLIN),
+                caller_pfd,
+                self.output.poll_fd(libc::POLLIN),
+                self.input.poll_fd_if_pending(),
+                poll_fd_opt(Some(&self.http_rx), libc::POLLIN),
             ];
             for held in &self.boxes {
-                fds.push(watch(
-                    held.output.as_ref().map(|output| &output.fd),
-                    libc::POLLIN,
-                ));
-                fds.push(watch(held.error.as_ref(), libc::POLLIN));
-                let input = held
-                    .input
-                    .as_ref()
-                    .filter(|input| input.pending() > 0)
-                    .map(|input| &input.fd);
-                fds.push(watch(input, libc::POLLOUT));
+                fds.push(
+                    held.output
+                        .as_ref()
+                        .map_or_else(empty_poll_fd, |o| o.poll_fd(libc::POLLIN)),
+                );
+                fds.push(poll_fd_opt(held.error.as_ref(), libc::POLLIN));
+                fds.push(
+                    held.input
+                        .as_ref()
+                        .map_or_else(empty_poll_fd, Writer::poll_fd_if_pending),
+                );
             }
             let listen_base = fds.len();
             self.listen.push_pollfds(&mut fds);

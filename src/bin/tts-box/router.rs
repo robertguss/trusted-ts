@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::manifest::{Manifest, PeerGrant};
+use super::config::{Manifest, PeerGrant};
 
 pub const MAX_PEER_DEPTH: u8 = 16;
 
@@ -37,24 +37,32 @@ pub struct Frame {
 }
 
 #[derive(Clone, Copy)]
-pub enum ActorKind {
+enum ActorKind {
     Static(usize),
     Pool(usize),
 }
 
-pub enum ActorState {
+enum ActorState {
     Spawning { queued: Vec<(FrameId, String)> },
     Live,
     Stopped,
     Ended,
 }
 
-pub struct Actor {
-    pub name: String,
-    pub kind: ActorKind,
-    pub state: ActorState,
-    pub open_peers: usize,
-    pub occupied: bool,
+struct Actor {
+    name: String,
+    kind: ActorKind,
+    state: ActorState,
+    open_peers: usize,
+    occupied: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerReadiness {
+    Live,
+    Spawning,
+    Busy,
+    Ended,
 }
 
 pub enum TargetSpec {
@@ -63,7 +71,7 @@ pub enum TargetSpec {
 }
 
 pub struct Router {
-    pub actors: Vec<Actor>,
+    actors: Vec<Actor>,
     free_actors: Vec<ActorId>,
     by_name: HashMap<String, ActorId>,
     frames: HashMap<FrameId, Frame>,
@@ -104,6 +112,85 @@ impl Router {
 
     pub fn lookup_any(&self, name: &str) -> Option<ActorId> {
         self.by_name.get(name).copied()
+    }
+
+    pub(crate) fn actor_name(&self, actor: ActorId) -> &str {
+        &self.actors[actor].name
+    }
+
+    pub(crate) fn is_live(&self, actor: ActorId) -> bool {
+        matches!(self.actors[actor].state, ActorState::Live)
+    }
+
+    pub(crate) fn is_stopped(&self, actor: ActorId) -> bool {
+        matches!(self.actors[actor].state, ActorState::Stopped)
+    }
+
+    pub(crate) fn is_ended_or_stopped(&self, actor: ActorId) -> bool {
+        matches!(
+            self.actors[actor].state,
+            ActorState::Stopped | ActorState::Ended
+        )
+    }
+
+    pub(crate) fn is_pool(&self, actor: ActorId) -> bool {
+        matches!(self.actors[actor].kind, ActorKind::Pool(_))
+    }
+
+    pub(crate) fn is_occupied(&self, actor: ActorId) -> bool {
+        self.actors[actor].occupied
+    }
+
+    pub(crate) fn mark_live(&mut self, actor: ActorId) {
+        self.actors[actor].state = ActorState::Live;
+    }
+
+    pub(crate) fn mark_ended(&mut self, actor: ActorId) {
+        self.actors[actor].state = ActorState::Ended;
+    }
+
+    pub(crate) fn stop_or_reclaim(&mut self, actor: ActorId) {
+        match self.actors[actor].kind {
+            ActorKind::Static(_) => self.actors[actor].state = ActorState::Stopped,
+            ActorKind::Pool(_) => self.reclaim_pool_actor(actor),
+        }
+    }
+
+    pub(crate) fn peer_readiness(&self, target: ActorId, max_waiting: usize) -> PeerReadiness {
+        if self.actors[target].open_peers >= max_waiting {
+            return PeerReadiness::Busy;
+        }
+        match &self.actors[target].state {
+            ActorState::Live => PeerReadiness::Live,
+            ActorState::Spawning { .. } => PeerReadiness::Spawning,
+            ActorState::Stopped | ActorState::Ended => PeerReadiness::Ended,
+        }
+    }
+
+    pub(crate) fn enqueue_spawning(&mut self, actor: ActorId, frame: FrameId, envelope: String) {
+        if let ActorState::Spawning { queued } = &mut self.actors[actor].state {
+            queued.push((frame, envelope));
+        }
+    }
+
+    pub(crate) fn finish_spawning(&mut self, actor: ActorId) -> Vec<(FrameId, String)> {
+        match std::mem::replace(&mut self.actors[actor].state, ActorState::Live) {
+            ActorState::Spawning { queued } => queued,
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn live_idle_actors(&self) -> Vec<(ActorId, String)> {
+        self.actors
+            .iter()
+            .enumerate()
+            .filter(|&(id, actor)| {
+                actor.occupied
+                    && matches!(actor.state, ActorState::Live)
+                    && !self.actor_has_frames(id)
+            })
+            .map(|(id, actor)| (id, actor.name.clone()))
+            .collect()
     }
 
     pub fn actor_boxes<'m>(&self, manifest: &'m Manifest, actor: ActorId) -> &'m [usize] {
@@ -173,26 +260,22 @@ impl Router {
             if !valid_pool_key(key) {
                 return None;
             }
-            for grant in grants {
-                if let PeerGrant::Pool(pool_idx) = *grant
-                    && manifest.pools[pool_idx].name == pool_name
-                {
-                    return Some(TargetSpec::Pool {
-                        pool: pool_idx,
+            grants.iter().find_map(|g| match *g {
+                PeerGrant::Pool(pool) if manifest.pools[pool].name == pool_name => {
+                    Some(TargetSpec::Pool {
+                        pool,
                         full_name: to.to_string(),
-                    });
+                    })
                 }
-            }
-            None
+                _ => None,
+            })
         } else {
-            for grant in grants {
-                if let PeerGrant::Static(proc_idx) = *grant
-                    && manifest.processes[proc_idx].name == to
-                {
-                    return Some(TargetSpec::Static(proc_idx));
+            grants.iter().find_map(|g| match *g {
+                PeerGrant::Static(idx) if manifest.processes[idx].name == to => {
+                    Some(TargetSpec::Static(idx))
                 }
-            }
-            None
+                _ => None,
+            })
         }
     }
 
@@ -230,19 +313,7 @@ impl Router {
     }
 
     pub fn open_caller_frame(&mut self, caller: u64, actor: ActorId, workflow_id: u64) -> FrameId {
-        let id = self.next_frame;
-        self.next_frame += 1;
-        self.frames.insert(
-            id,
-            Frame {
-                origin: Origin::Caller(caller),
-                actor,
-                depth: 0,
-                workflow_id,
-                traceparent: None,
-            },
-        );
-        id
+        self.alloc_root_frame(Origin::Caller(caller), actor, workflow_id, None)
     }
 
     fn alloc_root_frame(

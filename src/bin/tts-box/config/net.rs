@@ -6,25 +6,81 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::http::{
-    HttpOrigin, RetrySpec, is_header_token, is_header_value, is_reserved_header, parse_origin_url,
+use super::super::json::{
+    Json, Kind, bool_opt, list, object, opt_whole_range, req_text, req_whole, text, texts, unique,
 };
-use super::http_cb::CircuitBreakerSpec;
-use super::http_pool::KeepAliveSpec;
-use super::json::{Json, Kind};
-use super::listen::HstsSpec;
-use super::listen::auth::parse_listen_auth;
-use super::listen::cidr::CidrNet;
-use super::listen::cors::parse_listen_cors;
-use super::listen::rate_limit::{RateLimitKey, RateLimitSpec};
-use super::listen::tls::{
+use super::super::listen::auth::parse_listen_auth;
+use super::super::listen::cidr::CidrNet;
+use super::super::listen::cors::parse_listen_cors;
+use super::super::listen::http_resp::{
+    HstsSpec, ListenParse, ListenRoute, ListenTarget, Listener, ListenerNetPolicy, RouteOverride,
+};
+use super::super::listen::rate_limit::{RateLimitKey, RateLimitSpec};
+use super::super::net::http::{HttpOrigin, RetrySpec};
+use super::super::net::http_cb::CircuitBreakerSpec;
+use super::super::net::http_pool::KeepAliveSpec;
+use super::super::net::http_util::{
+    is_header_token, is_header_value, is_reserved_header, parse_origin_url, validate_allowed_origin,
+};
+use super::super::net::tls_load::{
     LoadedOutboundTls, LoadedTls, OutboundTlsSpec, TlsSpec, load_client_config, load_server_config,
 };
-use super::manifest::{
-    ListenParse, ListenRoute, ListenTarget, Listener, ListenerNetPolicy, Process, RouteOverride,
-    ScheduleEntry, bool_opt, guard_settled, label_tags, list, object, opt_whole_range, text, texts,
-    unique, whole,
-};
+use super::super::sandbox::path::guard_settled;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleEntry {
+    pub(crate) name: String,
+    pub(crate) to: usize,
+    pub(crate) every: Duration,
+    pub(crate) start_immediately: bool,
+}
+
+pub(crate) fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>, String> {
+    let Some(json) = json else {
+        return Ok(Vec::new());
+    };
+    let mut tags = Vec::new();
+    for tag in texts(json, place)? {
+        if tag.is_empty() || !tag.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Err(format!("{place} must hold non-empty ASCII label tags"));
+        }
+        if tags.contains(&tag) {
+            return Err(format!("{place} lists label {tag} twice"));
+        }
+        tags.push(tag);
+    }
+    Ok(tags)
+}
+
+fn find_process(process_names: &[String], to_name: &str, ctx: &str) -> Result<usize, String> {
+    process_names
+        .iter()
+        .position(|p| p == to_name)
+        .ok_or_else(|| format!("{ctx} names no process {to_name}"))
+}
+
+fn is_clean_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
+        && !path.chars().any(char::is_whitespace)
+}
+
+fn refuse_keys(
+    found: &Json,
+    keys: &[&str],
+    name: &str,
+    mode: &str,
+    msg: &str,
+) -> Result<(), String> {
+    if keys.iter().any(|k| found.get(k).is_some()) {
+        return Err(format!(
+            "listen {name}: {msg} are refused in \"{mode}\" mode"
+        ));
+    }
+    Ok(())
+}
 
 pub(super) const LISTEN_OPT_KEYS: [&str; 14] = [
     "mode",
@@ -281,12 +337,9 @@ pub(crate) fn parse_http_origins(
                 "allowLabels",
             ],
         )?;
-        let name = text(
-            item.get("name").ok_or("missing name")?,
-            "an http entry's name",
-        )?;
+        let name = req_text(item, "name", "an http entry's name")?;
         let allow_private = bool_opt(item.get("allowPrivate"), "allowPrivate", false)?;
-        let origin_raw = text(item.get("origin").ok_or("missing origin")?, "origin")?;
+        let origin_raw = req_text(item, "origin", "origin")?;
         let (https, host, port, host_header) = parse_origin_url(&origin_raw, allow_private)
             .map_err(|reason| format!("http {name}: {reason}"))?;
 
@@ -331,10 +384,7 @@ pub(crate) fn parse_http_origins(
                     ));
                 }
                 let spec = object(spec, "a secret header", &["env"], &["prefix"])?;
-                let env_name = text(
-                    spec.get("env").ok_or("missing env")?,
-                    "a secret header's env",
-                )?;
+                let env_name = req_text(spec, "env", "a secret header's env")?;
                 if env_name.is_empty() {
                     return Err(format!("http {name}: secret header env must not be empty"));
                 }
@@ -408,16 +458,12 @@ pub(crate) fn parse_listen_rate_limit(
         &["requestsPerSecond", "burst"],
         &["key", "maxKeys"],
     )?;
-    let requests_per_second = whole(
-        rl_obj
-            .get("requestsPerSecond")
-            .ok_or("missing rateLimit.requestsPerSecond")?,
+    let requests_per_second = req_whole(
+        rl_obj,
+        "requestsPerSecond",
         &format!("listen {name} rateLimit.requestsPerSecond"),
     )?;
-    let burst = whole(
-        rl_obj.get("burst").ok_or("missing rateLimit.burst")?,
-        &format!("listen {name} rateLimit.burst"),
-    )?;
+    let burst = req_whole(rl_obj, "burst", &format!("listen {name} rateLimit.burst"))?;
     let is_ip = match rl_obj.get("key") {
         None => false,
         Some(v) => match v.text() {
@@ -452,12 +498,7 @@ pub(crate) fn parse_listen_rate_limit(
 }
 
 pub(crate) fn is_valid_route_prefix(prefix: &str) -> bool {
-    prefix.starts_with('/')
-        && (prefix == "/" || !prefix.ends_with('/'))
-        && !prefix
-            .bytes()
-            .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
-        && !prefix.chars().any(char::is_whitespace)
+    is_clean_path(prefix) && (prefix == "/" || !prefix.ends_with('/'))
 }
 
 fn parse_route_override<T>(
@@ -479,7 +520,7 @@ fn parse_route_override<T>(
 pub(crate) fn parse_listen_routes(
     val: Option<&Json>,
     default_parse: ListenParse,
-    processes: &[Process],
+    process_names: &[String],
     name: &str,
 ) -> Result<Vec<ListenRoute>, String> {
     let Some(val) = val else {
@@ -500,24 +541,19 @@ pub(crate) fn parse_listen_routes(
             &["prefix", "to"],
             &["parse", "auth", "rateLimit"],
         )?;
-        let prefix = text(
-            item.get("prefix").ok_or("missing route prefix")?,
-            &format!("listen {name} route.prefix"),
-        )?;
+        let prefix = req_text(item, "prefix", &format!("listen {name} route.prefix"))?;
         if !is_valid_route_prefix(&prefix) {
             return Err(format!("listen {name}: invalid route prefix {prefix:?}"));
         }
         if !seen_prefixes.insert(prefix.clone()) {
             return Err(format!("listen {name}: duplicate route prefix {prefix:?}"));
         }
-        let to_name = text(
-            item.get("to").ok_or("missing route to")?,
-            &format!("listen {name} route.to"),
+        let to_name = req_text(item, "to", &format!("listen {name} route.to"))?;
+        let to = find_process(
+            process_names,
+            &to_name,
+            &format!("listen {name} route {prefix:?}"),
         )?;
-        let to = processes
-            .iter()
-            .position(|p| p.name == to_name)
-            .ok_or_else(|| format!("listen {name} route {prefix:?} names no process {to_name}"))?;
         let parse = match item.get("parse") {
             None => default_parse,
             Some(p) => parse_listen_mode(Some(p), name)?,
@@ -642,10 +678,7 @@ pub(crate) fn parse_listen_hsts(
 pub(super) fn parse_listen_name_and_cidrs(
     found: &Json,
 ) -> Result<(String, ListenerNetPolicy), String> {
-    let name = text(
-        found.get("name").ok_or("missing listen name")?,
-        "a listen entry's name",
-    )?;
+    let name = req_text(found, "name", "a listen entry's name")?;
     if name.is_empty() {
         return Err("a listen entry's name must not be empty".to_string());
     }
@@ -657,7 +690,7 @@ pub(super) fn parse_listen_name_and_cidrs(
 pub(crate) fn parse_listen_entries(
     listen_json: Option<&Json>,
     base: &Path,
-    processes: &[Process],
+    process_names: &[String],
     max_line: usize,
     guarded: &mut Vec<PathBuf>,
 ) -> Result<Vec<Listener>, String> {
@@ -668,10 +701,7 @@ pub(crate) fn parse_listen_entries(
     for found in list(listen_json, "listen")? {
         let found = object(found, "a listen entry", &["name", "bind"], &LISTEN_OPT_KEYS)?;
         let (name, (allow_cidrs, trusted_proxies)) = parse_listen_name_and_cidrs(found)?;
-        let bind_raw = text(
-            found.get("bind").ok_or("missing listen bind")?,
-            "a listen entry's bind",
-        )?;
+        let bind_raw = req_text(found, "bind", "a listen entry's bind")?;
         let bind: SocketAddr = bind_raw
             .parse()
             .map_err(|_| format!("listen {name}: invalid bind address {bind_raw:?}"))?;
@@ -690,62 +720,49 @@ pub(crate) fn parse_listen_entries(
         };
         let target = match mode {
             ListenMode::Http => {
-                if found.get("path").is_some() || found.get("allowedOrigins").is_some() {
-                    return Err(format!(
-                        "listen {name}: path and allowedOrigins are refused in \"http\" mode"
-                    ));
-                }
+                refuse_keys(
+                    found,
+                    &["path", "allowedOrigins"],
+                    &name,
+                    "http",
+                    "path and allowedOrigins",
+                )?;
                 let default_parse = parse_listen_mode(found.get("parse"), &name)?;
                 let fallback = match found.get("to") {
                     None => None,
                     Some(to_val) => {
                         let to_name = text(to_val, "a listen entry's to")?;
-                        let to = processes
-                            .iter()
-                            .position(|p| p.name == to_name)
-                            .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
+                        let to = find_process(process_names, &to_name, &format!("listen {name}"))?;
                         Some((to, default_parse))
                     }
                 };
                 let routes =
-                    parse_listen_routes(found.get("routes"), default_parse, processes, &name)?;
+                    parse_listen_routes(found.get("routes"), default_parse, process_names, &name)?;
                 if fallback.is_none() && routes.is_empty() {
                     return Err(format!("listen {name} has no to or routes"));
                 }
                 ListenTarget::Http { fallback, routes }
             }
             ListenMode::Mcp => {
-                if found.get("to").is_some()
-                    || found.get("routes").is_some()
-                    || found.get("parse").is_some()
-                    || found.get("cors").is_some()
-                {
-                    return Err(format!(
-                        "listen {name}: to, routes, parse and cors are refused in \"mcp\" mode"
-                    ));
-                }
+                refuse_keys(
+                    found,
+                    &["to", "routes", "parse", "cors"],
+                    &name,
+                    "mcp",
+                    "to, routes, parse and cors",
+                )?;
                 let path = match found.get("path") {
                     None => "/mcp".to_string(),
                     Some(v) => text(v, &format!("listen {name} path"))?,
                 };
-                if !path.starts_with('/')
-                    || path
-                        .bytes()
-                        .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
-                    || path.chars().any(char::is_whitespace)
-                {
+                if !is_clean_path(&path) {
                     return Err(format!("listen {name}: invalid mcp path {path:?}"));
                 }
                 let mut allowed_origins = Vec::new();
                 if let Some(origins_val) = found.get("allowedOrigins") {
-                    for orig in texts(origins_val, &format!("listen {name} allowedOrigins"))? {
-                        if orig.contains('*') {
-                            return Err(format!(
-                                "listen {name} allowedOrigins: wildcard origin {orig:?} is not allowed"
-                            ));
-                        }
-                        parse_origin_url(&orig, true)
-                            .map_err(|reason| format!("listen {name} allowedOrigins: {reason}"))?;
+                    let place = format!("listen {name} allowedOrigins");
+                    for orig in texts(origins_val, &place)? {
+                        validate_allowed_origin(&orig, &place)?;
                         allowed_origins.push(orig);
                     }
                 }
@@ -755,19 +772,22 @@ pub(crate) fn parse_listen_entries(
                 }
             }
             ListenMode::Admin => {
-                if found.get("to").is_some()
-                    || found.get("routes").is_some()
-                    || found.get("parse").is_some()
-                    || found.get("path").is_some()
-                    || found.get("allowedOrigins").is_some()
-                    || found.get("cors").is_some()
-                    || found.get("rateLimit").is_some()
-                    || found.get("maxBodyBytes").is_some()
-                {
-                    return Err(format!(
-                        "listen {name}: to, routes, parse, path, allowedOrigins, cors, rateLimit and maxBodyBytes are refused in \"admin\" mode"
-                    ));
-                }
+                refuse_keys(
+                    found,
+                    &[
+                        "to",
+                        "routes",
+                        "parse",
+                        "path",
+                        "allowedOrigins",
+                        "cors",
+                        "rateLimit",
+                        "maxBodyBytes",
+                    ],
+                    &name,
+                    "admin",
+                    "to, routes, parse, path, allowedOrigins, cors, rateLimit and maxBodyBytes",
+                )?;
                 ListenTarget::Admin
             }
         };
@@ -809,7 +829,7 @@ pub(crate) fn parse_listen_entries(
 
 pub(crate) fn parse_schedule_entries(
     val: Option<&Json>,
-    processes: &[Process],
+    process_names: &[String],
 ) -> Result<Vec<ScheduleEntry>, String> {
     let Some(val) = val else {
         return Ok(Vec::new());
@@ -826,17 +846,14 @@ pub(crate) fn parse_schedule_entries(
             &["name", "to", "everyMs"],
             &["startImmediately"],
         )?;
-        let name = text(item.get("name").ok_or("missing schedule name")?, "name")?;
+        let name = req_text(item, "name", "name")?;
         if name.is_empty() || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
             return Err(format!(
                 "schedule {name:?}: name must be non-empty and hold no control characters"
             ));
         }
-        let to_name = text(item.get("to").ok_or("missing schedule to")?, "to")?;
-        let to = processes
-            .iter()
-            .position(|p| p.name == to_name)
-            .ok_or_else(|| format!("schedule {name} names no process {to_name}"))?;
+        let to_name = req_text(item, "to", "to")?;
+        let to = find_process(process_names, &to_name, &format!("schedule {name}"))?;
         let every_ms = opt_whole_range(item.get("everyMs"), 50..=86_400_000, || {
             format!("schedule {name}: everyMs must be a whole number from 50 to 86400000")
         })?

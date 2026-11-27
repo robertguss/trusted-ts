@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::path::beside;
+use super::sandbox::path::beside;
 
 #[derive(Clone, Copy)]
 pub struct RestartPolicy {

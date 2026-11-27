@@ -1,15 +1,18 @@
 //! Host-brokered HTTP client with edge secret injection and post-DNS IP blocking (`contract/boxes.md` §6.5).
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 
-use super::http_cb::CircuitBreakerSpec;
+use super::http_cb::{CircuitBreakerSpec, CircuitOutcome};
 use super::http_pool::{HttpPool, KeepAliveSpec, PooledStream};
-use super::listen::tls::LoadedOutboundTls;
+use super::http_util::{
+    connection_allows_keep_alive, is_header_token, is_header_value, load_default_roots,
+};
+use super::tls_load::LoadedOutboundTls;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RetrySpec {
@@ -76,7 +79,7 @@ pub struct HttpSpec {
 
 pub type HeaderPairs = Vec<(String, String)>;
 
-pub enum HttpResult {
+pub(crate) enum HttpResult {
     Ok {
         status: u16,
         headers: HeaderPairs,
@@ -85,110 +88,21 @@ pub enum HttpResult {
     Err(&'static str),
 }
 
+impl HttpResult {
+    pub(crate) fn circuit_outcome(&self) -> CircuitOutcome {
+        match self {
+            Self::Err("network_error" | "timeout") => CircuitOutcome::Failure,
+            Self::Ok { status, .. } if (500..=599).contains(status) => CircuitOutcome::Failure,
+            Self::Ok { .. } => CircuitOutcome::Success,
+            Self::Err(_) => CircuitOutcome::Neutral,
+        }
+    }
+}
+
 pub(crate) struct HttpOutcome {
     pub(crate) result: HttpResult,
     pub(crate) pool_reuses: u64,
     pub(crate) retries: u64,
-}
-
-const RESERVED_HEADERS: [&str; 4] = ["host", "content-length", "transfer-encoding", "connection"];
-
-pub fn is_header_token(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-pub fn is_header_value(value: &str) -> bool {
-    !value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f)
-}
-
-pub fn is_reserved_header(name: &str) -> bool {
-    RESERVED_HEADERS
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
-}
-
-pub fn parse_origin_url(
-    origin: &str,
-    allow_private: bool,
-) -> Result<(bool, String, u16, String), String> {
-    let (https, rest) = if let Some(rest) = origin.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = origin.strip_prefix("http://") {
-        if !allow_private {
-            return Err("http:// origin requires allowPrivate: true".to_string());
-        }
-        (false, rest)
-    } else {
-        return Err("origin must start with https:// (or http:// with allowPrivate)".to_string());
-    };
-    if rest.is_empty()
-        || rest
-            .bytes()
-            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\' | b'/'))
-    {
-        return Err(format!("invalid origin URL {origin}"));
-    }
-    let default_port = if https { 443 } else { 80 };
-    let (bare_host, bracketed_host, port) = if let Some(v6_rest) = rest.strip_prefix('[') {
-        let Some((v6_str, after)) = v6_rest.split_once(']') else {
-            return Err(format!("invalid IPv6 host in origin {origin}"));
-        };
-        if v6_str.parse::<Ipv6Addr>().is_err() {
-            return Err(format!("invalid IPv6 address in origin {origin}"));
-        }
-        let port = if after.is_empty() {
-            default_port
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            parse_port(port_str).ok_or_else(|| format!("invalid port in origin {origin}"))?
-        } else {
-            return Err(format!("invalid authority in origin {origin}"));
-        };
-        (v6_str.to_string(), format!("[{v6_str}]"), port)
-    } else if let Some((h, port_str)) = rest.rsplit_once(':') {
-        let port =
-            parse_port(port_str).ok_or_else(|| format!("invalid port in origin {origin}"))?;
-        if h.is_empty() || h.contains(':') || h.contains('[') || h.contains(']') {
-            return Err(format!("invalid host in origin {origin}"));
-        }
-        (h.to_string(), h.to_string(), port)
-    } else {
-        if rest.contains('[') || rest.contains(']') {
-            return Err(format!("invalid host in origin {origin}"));
-        }
-        (rest.to_string(), rest.to_string(), default_port)
-    };
-    if bare_host.contains('*') || ServerName::try_from(bare_host.clone()).is_err() {
-        return Err(format!("invalid host name in origin {origin}"));
-    }
-    let host_header = if port == default_port {
-        bracketed_host
-    } else {
-        format!("{bracketed_host}:{port}")
-    };
-    Ok((https, bare_host, port, host_header))
-}
-
-fn parse_port(text: &str) -> Option<u16> {
-    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| text.parse::<u16>().ok())
-        .flatten()
-        .filter(|p| *p > 0)
-}
-
-pub fn valid_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.starts_with("//") {
-        return false;
-    }
-    if path.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'#')
-        || path.chars().any(char::is_whitespace)
-    {
-        return false;
-    }
-    let route = path.split('?').next().unwrap_or(path);
-    !route[1..].split('/').any(|seg| seg == "." || seg == "..")
 }
 
 fn blocked_v4(ip: Ipv4Addr, allow_private: bool) -> bool {
@@ -255,21 +169,7 @@ pub fn check_resolved_ips(addrs: &[SocketAddr], allow_private: bool) -> Option<&
     Some(addrs)
 }
 
-pub(crate) fn load_default_roots() -> Result<rustls::RootCertStore, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let loaded = rustls_native_certs::load_native_certs();
-    for cert in loaded.certs {
-        let _ = roots.add(cert);
-    }
-    if roots.is_empty()
-        && let Some(err) = loaded.errors.first()
-    {
-        return Err(format!("TLS root certificates: {err}"));
-    }
-    Ok(roots)
-}
-
-pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = load_default_roots()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -345,11 +245,29 @@ enum ExchangeErr {
     AfterStart(&'static str),
 }
 
+impl ExchangeErr {
+    fn code(self) -> &'static str {
+        match self {
+            Self::PreStatus(c) | Self::AfterStart(c) => c,
+        }
+    }
+}
+
 struct ExchangeOk {
     status: u16,
     headers: HeaderPairs,
     body: String,
     can_pool: bool,
+}
+
+impl ExchangeOk {
+    fn into_result(self) -> HttpResult {
+        HttpResult::Ok {
+            status: self.status,
+            headers: self.headers,
+            body: self.body,
+        }
+    }
 }
 
 fn response_allows_reuse(
@@ -358,23 +276,7 @@ fn response_allows_reuse(
     explicit_framing: bool,
     leftover_empty: bool,
 ) -> bool {
-    if !explicit_framing || !leftover_empty {
-        return false;
-    }
-    let mut saw_keep_alive = false;
-    for (k, v) in headers {
-        if k == "connection" {
-            for tok in v.split(',').map(|t| t.trim_matches([' ', '\t'])) {
-                if tok.eq_ignore_ascii_case("close") {
-                    return false;
-                }
-                if tok.eq_ignore_ascii_case("keep-alive") {
-                    saw_keep_alive = true;
-                }
-            }
-        }
-    }
-    version == "HTTP/1.1" || (version == "HTTP/1.0" && saw_keep_alive)
+    explicit_framing && leftover_empty && connection_allows_keep_alive(version, headers, true)
 }
 
 fn is_idempotent_method(method: &str) -> bool {
@@ -493,6 +395,46 @@ impl Reader<'_> {
     }
 }
 
+fn parse_response_head(
+    header_bytes: &[u8],
+) -> Result<(u16, &str, HeaderPairs, Option<usize>, bool), &'static str> {
+    let header_text = std::str::from_utf8(header_bytes).map_err(|_| "network_error")?;
+    let mut lines = header_text.split("\r\n");
+    let mut parts = lines.next().ok_or("network_error")?.split_whitespace();
+    let version = parts.next().ok_or("network_error")?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err("network_error");
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|code| code.parse().ok())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or("network_error")?;
+
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let (raw_name, raw_value) = line.split_once(':').ok_or("network_error")?;
+        let name = raw_name.to_ascii_lowercase();
+        let value = raw_value.trim_matches([' ', '\t']).to_string();
+        if !is_header_token(&name) || !is_header_value(&value) {
+            return Err("network_error");
+        }
+        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if name == "content-length" {
+            let parsed_len: usize = value.parse().map_err(|_| "network_error")?;
+            if content_length.is_some_and(|prev| prev != parsed_len) {
+                return Err("network_error");
+            }
+            content_length = Some(parsed_len);
+        }
+        headers.push((name, value));
+    }
+    Ok((status, version, headers, content_length, chunked))
+}
+
 fn exchange(
     stream: &mut (impl Read + Write),
     spec: &HttpSpec,
@@ -510,74 +452,22 @@ fn exchange(
     };
     let header_end = reader.fill_until_initial(b"\r\n\r\n", 65536)?;
     let header_block: Vec<u8> = reader.buf.drain(..header_end + 4).collect();
-    let header_text = std::str::from_utf8(&header_block[..header_end])
-        .map_err(|_| ExchangeErr::AfterStart("network_error"))?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or(ExchangeErr::AfterStart("network_error"))?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts
-        .next()
-        .ok_or(ExchangeErr::AfterStart("network_error"))?;
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(ExchangeErr::AfterStart("network_error"));
-    }
-    let status: u16 = parts
-        .next()
-        .and_then(|code| code.parse().ok())
-        .filter(|code| (100..=599).contains(code))
-        .ok_or(ExchangeErr::AfterStart("network_error"))?;
-
-    let mut headers = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        let Some((raw_name, raw_value)) = line.split_once(':') else {
-            return Err(ExchangeErr::AfterStart("network_error"));
-        };
-        let name = raw_name.to_ascii_lowercase();
-        if !is_header_token(&name) {
-            return Err(ExchangeErr::AfterStart("network_error"));
-        }
-        let value = raw_value.trim_matches([' ', '\t']).to_string();
-        if !is_header_value(&value) {
-            return Err(ExchangeErr::AfterStart("network_error"));
-        }
-        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
-        } else if name == "content-length" {
-            let parsed_len: usize = value
-                .parse()
-                .map_err(|_| ExchangeErr::AfterStart("network_error"))?;
-            if let Some(prev) = content_length
-                && prev != parsed_len
-            {
-                return Err(ExchangeErr::AfterStart("network_error"));
-            }
-            content_length = Some(parsed_len);
-        }
-        headers.push((name, value));
-    }
+    let (status, version, headers, content_length, chunked) =
+        parse_response_head(&header_block[..header_end]).map_err(ExchangeErr::AfterStart)?;
 
     let bodyless =
         spec.method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304;
     let explicit_framing = bodyless || chunked || content_length.is_some();
     let body_bytes = if bodyless {
-        Vec::new()
+        Ok(Vec::new())
     } else if chunked {
-        reader
-            .read_chunked(spec.max_body)
-            .map_err(ExchangeErr::AfterStart)?
+        reader.read_chunked(spec.max_body)
     } else if let Some(len) = content_length {
-        reader
-            .read_exact_capped(len, spec.max_body)
-            .map_err(ExchangeErr::AfterStart)?
+        reader.read_exact_capped(len, spec.max_body)
     } else {
-        reader
-            .read_to_eof_capped(spec.max_body)
-            .map_err(ExchangeErr::AfterStart)?
-    };
+        reader.read_to_eof_capped(spec.max_body)
+    }
+    .map_err(ExchangeErr::AfterStart)?;
     let can_pool =
         response_allows_reuse(version, &headers, explicit_framing, reader.buf.is_empty());
     let body = String::from_utf8(body_bytes).map_err(|_| ExchangeErr::AfterStart("too_large"))?;
@@ -669,23 +559,14 @@ fn execute_attempt(
                 if ok.can_pool {
                     pool.put(spec.origin_idx, start_gen, ka, pooled, Instant::now());
                 }
-                return (
-                    HttpResult::Ok {
-                        status: ok.status,
-                        headers: ok.headers,
-                        body: ok.body,
-                    },
-                    true,
-                );
+                return (ok.into_result(), true);
             }
             Err(ExchangeErr::PreStatus(_))
                 if is_idempotent_method(&spec.method) && Instant::now() < spec.deadline =>
             {
                 drop(pooled);
             }
-            Err(ExchangeErr::PreStatus(code) | ExchangeErr::AfterStart(code)) => {
-                return (HttpResult::Err(code), false);
-            }
+            Err(e) => return (HttpResult::Err(e.code()), false),
         }
     }
 
@@ -700,18 +581,9 @@ fn execute_attempt(
             {
                 pool.put(spec.origin_idx, spec.tls_gen, ka, fresh, Instant::now());
             }
-            (
-                HttpResult::Ok {
-                    status: ok.status,
-                    headers: ok.headers,
-                    body: ok.body,
-                },
-                false,
-            )
+            (ok.into_result(), false)
         }
-        Err(ExchangeErr::PreStatus(code) | ExchangeErr::AfterStart(code)) => {
-            (HttpResult::Err(code), false)
-        }
+        Err(e) => (HttpResult::Err(e.code()), false),
     }
 }
 
@@ -782,7 +654,8 @@ pub(crate) fn execute(
 mod tests {
     use std::net::{IpAddr, SocketAddr};
 
-    use super::{check_resolved_ips, is_blocked_ip, valid_path};
+    use super::super::http_util::valid_path;
+    use super::{check_resolved_ips, is_blocked_ip};
 
     #[test]
     fn post_dns_policy_blocks_imds_always_and_private_by_default() {

@@ -1,36 +1,16 @@
-#[cfg(target_os = "linux")]
-mod add;
-mod audit;
-mod doctor;
-#[cfg(target_os = "linux")]
-mod filter;
-#[cfg(target_os = "linux")]
-mod grant;
-#[cfg(target_os = "linux")]
-mod group;
+mod cli;
+mod config;
 mod host;
-mod http;
-mod http_cb;
-mod http_pool;
-mod init;
-#[cfg(target_os = "linux")]
-mod install;
 mod json;
 mod listen;
-#[cfg(target_os = "linux")]
-mod lock;
-mod lockfile;
-mod manifest;
-mod manifest_net;
-mod mcp;
-mod path;
+mod net;
 mod peer;
+mod pkg;
 mod replay;
 mod router;
+mod sandbox;
 mod supervise;
-mod timer;
 mod wal;
-mod wal_verify;
 
 #[cfg(target_os = "linux")]
 use std::convert::Infallible;
@@ -43,11 +23,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::exit;
 
-#[cfg(target_os = "linux")]
-use grant::Grant;
 use listen::log::LogFormat;
 #[cfg(target_os = "linux")]
-use lockfile::Failed;
+use pkg::lockfile::Failed;
+#[cfg(target_os = "linux")]
+use sandbox::grant::Grant;
+#[cfg(target_os = "linux")]
+use sandbox::lock;
 
 const HELP: &str = "\
 usage: tts-box <command> [flags] [args]
@@ -152,20 +134,20 @@ fn main() {
             Err(message) => err_exit(message),
         },
         Some("replay") => replay::run_cli(&arguments[1..], USAGE).map_or_else(err_exit, |()| 0),
-        Some("wal") => replay::run_wal_cli(&arguments[1..], USAGE).unwrap_or_else(err_exit),
+        Some("wal") => cli::run_wal_cli(&arguments[1..], USAGE).unwrap_or_else(err_exit),
         #[cfg(target_os = "linux")]
-        Some("add") => add::add(&arguments[1..], USAGE).map_or_else(exit_failed, |stamp| {
+        Some("add") => pkg::add::add(&arguments[1..], USAGE).map_or_else(exit_failed, |stamp| {
             println!("{stamp}");
             0
         }),
         #[cfg(target_os = "linux")]
         Some("install") if arguments.len() == 3 => {
-            install::install(Path::new(&arguments[1]), Path::new(&arguments[2]))
+            pkg::install::install(Path::new(&arguments[1]), Path::new(&arguments[2]))
                 .map_or_else(exit_failed, |()| 0)
         }
-        Some("audit") => audit::cli(&arguments[1..], USAGE),
-        Some("doctor") => doctor::cli(&arguments[1..]),
-        Some("init") => init::run_cli(&arguments[1..]).map_or_else(err_exit, |summary| {
+        Some("audit") => pkg::audit::cli(&arguments[1..], USAGE),
+        Some("doctor") => cli::doctor::cli(&arguments[1..]),
+        Some("init") => cli::init::run_cli(&arguments[1..]).map_or_else(err_exit, |summary| {
             println!("{summary}");
             0
         }),
@@ -187,7 +169,7 @@ fn main() {
         }
         #[cfg(not(target_os = "linux"))]
         Some(cmd @ ("run" | "add" | "install" | "status")) => {
-            err_exit(lockfile::linux_only_refusal(cmd))
+            err_exit(pkg::lockfile::linux_only_refusal(cmd))
         }
         _ => {
             eprintln!("{USAGE}");

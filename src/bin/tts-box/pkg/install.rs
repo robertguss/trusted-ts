@@ -4,11 +4,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, id};
 
-use super::json::Json;
+use super::super::json::Json;
+use super::super::sandbox::path::{beside, flag};
 use super::lockfile::{Failed, check, io, node, optional_adapter, parsed, refused, shipped};
-use super::path::{beside, flag};
 
-const ENTRY: &str = include_str!("entry.mjs");
+const ENTRY: &str = include_str!("../entry.mjs");
 const RESOLVER: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
 const OLDEST: (u32, u32) = (11, 10);
 

@@ -10,8 +10,8 @@ use tts::compiler::compile_file;
 use tts_kernel::message::{Literal, MessageType, Object, Type};
 use tts_kernel::names::Names;
 
-use super::json::quoted;
-use super::manifest::Manifest;
+use super::super::config::Manifest;
+use super::super::json::quoted;
 
 fn admits_caller(mt: &MessageType, ty_id: u32, caller_utf16: &[u16]) -> bool {
     match &mt.types[ty_id as usize] {
@@ -147,6 +147,30 @@ fn render_literal(lit: &Literal) -> String {
     }
 }
 
+fn render_union(
+    mt: &MessageType,
+    names: &Names,
+    defs: &BTreeMap<u32, String>,
+    many: &[u32],
+    tail: &str,
+    is_root: bool,
+) -> String {
+    let parts: Vec<String> = many
+        .iter()
+        .map(|&id| render_type(mt, names, defs, id, None, None, false))
+        .collect();
+    let obj_prefix = if is_root
+        && many
+            .iter()
+            .all(|&id| resolves_to_object(mt, id, &mut HashSet::new()))
+    {
+        r#""type":"object","#
+    } else {
+        ""
+    };
+    format!(r#"{{{obj_prefix}"anyOf":[{}]{tail}}}"#, parts.join(","))
+}
+
 fn render_type(
     mt: &MessageType,
     names: &Names,
@@ -223,22 +247,7 @@ fn render_type(
             match kept.as_slice() {
                 [] => format!(r#"{{"not":{{}}{tail}}}"#),
                 [only] => render_type(mt, names, defs, *only, None, extra_tail, is_root),
-                many => {
-                    let parts: Vec<String> = many
-                        .iter()
-                        .map(|&id| render_type(mt, names, defs, id, None, None, false))
-                        .collect();
-                    let obj_prefix = if is_root
-                        && many
-                            .iter()
-                            .all(|&id| resolves_to_object(mt, id, &mut HashSet::new()))
-                    {
-                        r#""type":"object","#
-                    } else {
-                        ""
-                    };
-                    format!(r#"{{{obj_prefix}"anyOf":[{}]{tail}}}"#, parts.join(","))
-                }
+                many => render_union(mt, names, defs, many, &tail, is_root),
             }
         }
     }
@@ -443,22 +452,10 @@ fn schema_for_program(
             true,
         ),
         many => {
-            let parts: Vec<String> = many
-                .iter()
-                .map(|&id| render_type(mt, names, &defs, id, None, None, false))
-                .collect();
-            let obj_prefix = if many
-                .iter()
-                .all(|&id| resolves_to_object(mt, id, &mut HashSet::new()))
-            {
-                r#""type":"object","#
-            } else {
-                ""
-            };
-            match &defs_tail {
-                Some(tail) => format!(r#"{{{obj_prefix}"anyOf":[{}],{tail}}}"#, parts.join(",")),
-                None => format!(r#"{{{obj_prefix}"anyOf":[{}]}}"#, parts.join(",")),
-            }
+            let tail = defs_tail
+                .as_deref()
+                .map_or(String::new(), |t| format!(",{t}"));
+            render_union(mt, names, &defs, many, &tail, true)
         }
     };
     Ok(schema)

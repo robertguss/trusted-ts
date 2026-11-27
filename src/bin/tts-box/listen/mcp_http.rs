@@ -61,6 +61,15 @@ pub(crate) fn parse_mcp_envelope<'a>(
     }
 }
 
+pub(crate) fn parse_mcp_tool_call<'a>(json: &'a Json<'a>) -> Option<(&'a str, &'a str)> {
+    let params = json
+        .get("params")
+        .filter(|p| matches!(p.kind, Kind::Object(_)))?;
+    let name = params.get("name")?.text()?;
+    let args_raw = params.get("arguments").map_or("{}", |a| a.raw);
+    Some((name, args_raw))
+}
+
 pub(crate) fn mcp_tool_result_json(rpc_id: &str, text_payload: &str, is_error: bool) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"content":[{{"type":"text","text":{}}}],"isError":{is_error}}}}}"#,
@@ -341,132 +350,22 @@ impl McpEndpoint {
                 active_sid.as_deref(),
                 format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"tools":{tools_json}}}}}"#),
             ),
-            "tools/call" => {
-                let Some(params) = json
-                    .get("params")
-                    .filter(|p| matches!(p.kind, Kind::Object(_)))
-                else {
-                    return json_ok(
-                        active_sid.as_deref(),
-                        mcp_error_json(id_raw, -32602, "Invalid params"),
-                    );
-                };
-                let Some(name) = params.get("name").and_then(Json::text) else {
-                    return json_ok(
-                        active_sid.as_deref(),
-                        mcp_error_json(id_raw, -32602, "Invalid params"),
-                    );
-                };
-                let arguments_raw = params.get("arguments").map_or("{}", |a| a.raw).to_string();
-                McpDispatch::ToolCall {
+            "tools/call" => match parse_mcp_tool_call(&json) {
+                Some((name, args_raw)) => McpDispatch::ToolCall {
                     rpc_id: id_raw.to_string(),
                     session_id: active_sid,
                     tool_name: name.to_string(),
-                    arguments_raw,
-                }
-            }
+                    arguments_raw: args_raw.to_string(),
+                },
+                None => json_ok(
+                    active_sid.as_deref(),
+                    mcp_error_json(id_raw, -32602, "Invalid params"),
+                ),
+            },
             _ => json_ok(
                 active_sid.as_deref(),
                 mcp_error_json(id_raw, -32601, "Method not found"),
             ),
-        }
-    }
-}
-
-impl super::ListenHub {
-    pub(crate) fn respond_mcp_json(
-        &mut self,
-        conn_id: u64,
-        session_id: Option<&str>,
-        json_body: &str,
-    ) {
-        let Some(w) = self.take_waiting(conn_id) else {
-            return;
-        };
-        let ka = w.keep_alive && !self.draining;
-        let mut hdrs = vec![("Content-Type", "application/json")];
-        if let Some(sid) = session_id {
-            hdrs.push(("Mcp-Session-Id", sid));
-        }
-        self.respond_built(
-            conn_id,
-            200,
-            &hdrs,
-            json_body.as_bytes(),
-            ka,
-            w.leftover,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "MCP listener dispatch threads connection, request ID, parsed request, and keep-alive state without extra heap wrapper"
-    )]
-    pub(super) fn dispatch_mcp_request(
-        &mut self,
-        conn_id: u64,
-        idx: usize,
-        req: &super::http_wire::ParsedRequest,
-        req_id: &str,
-        allow_ka: bool,
-        leftover: Vec<u8>,
-        now: std::time::Instant,
-    ) -> Option<super::InboundEvent> {
-        let super::ListenerKind::Mcp(endpoint) = &mut self.listeners[idx].kind else {
-            return None;
-        };
-        let outcome = endpoint.handle_request(
-            &req.method,
-            &req.path,
-            &req.headers,
-            &req.body,
-            &self.tools_json,
-            self.json_depth,
-        );
-        match outcome {
-            McpDispatch::Respond {
-                status,
-                extra,
-                body,
-            } => {
-                let ka = allow_ka && !super::http_resp::status_forces_close(status);
-                let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                self.respond_built(
-                    conn_id,
-                    status,
-                    &refs,
-                    &body,
-                    ka,
-                    leftover,
-                    now + std::time::Duration::from_secs(2),
-                );
-                None
-            }
-            McpDispatch::ToolCall {
-                rpc_id,
-                session_id,
-                tool_name,
-                arguments_raw,
-            } => {
-                let conn = self.conns.get_mut(&conn_id).unwrap();
-                let traceparent = conn.traceparent.clone();
-                conn.phase = super::ConnPhase::WaitingActor {
-                    is_head: false,
-                    parse_json: false,
-                    keep_alive: allow_ka,
-                    leftover,
-                };
-                Some(super::InboundEvent::McpCall(super::InboundMcpCall {
-                    conn_id,
-                    request_id: req_id.to_string(),
-                    rpc_id,
-                    session_id,
-                    tool_name,
-                    arguments_raw,
-                    traceparent,
-                }))
-            }
         }
     }
 }

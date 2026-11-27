@@ -24,8 +24,27 @@ pub fn read(fd: &OwnedFd, chunk: &mut [u8]) -> Option<usize> {
     }
 }
 
+pub fn empty_poll_fd() -> libc::pollfd {
+    libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }
+}
+
+pub fn poll_fd_opt(fd: Option<&OwnedFd>, events: i16) -> libc::pollfd {
+    match fd {
+        Some(fd) => libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events,
+            revents: 0,
+        },
+        None => empty_poll_fd(),
+    }
+}
+
 pub struct Lines {
-    pub fd: OwnedFd,
+    fd: OwnedFd,
     chunk: Vec<u8>,
     data: Vec<u8>,
     skipping: bool,
@@ -41,6 +60,14 @@ impl Lines {
             skipping: false,
             limit,
         }
+    }
+
+    pub fn unblock(&self) {
+        unblock(&self.fd);
+    }
+
+    pub fn poll_fd(&self, events: i16) -> libc::pollfd {
+        poll_fd_opt(Some(&self.fd), events)
     }
 
     pub fn pull(&mut self) -> (Vec<Option<Vec<u8>>>, bool) {
@@ -75,7 +102,7 @@ impl Lines {
 }
 
 pub struct Writer {
-    pub fd: OwnedFd,
+    fd: OwnedFd,
     queue: Vec<u8>,
     sent: usize,
 }
@@ -86,6 +113,18 @@ impl Writer {
             fd,
             queue: Vec::new(),
             sent: 0,
+        }
+    }
+
+    pub fn unblock(&self) {
+        unblock(&self.fd);
+    }
+
+    pub fn poll_fd_if_pending(&self) -> libc::pollfd {
+        if self.pending() > 0 {
+            poll_fd_opt(Some(&self.fd), libc::POLLOUT)
+        } else {
+            empty_poll_fd()
         }
     }
 
