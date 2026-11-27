@@ -1,19 +1,15 @@
 //! Push-button `tts prove` formal verifier, crossing taint checker, and certificate CLI (`contract.md` §1, §10.2).
 
-mod builtins_sym;
-mod builtins_sym_ext;
-mod builtins_sym_s12;
-mod builtins_sym_s15;
-mod builtins_sym_s20;
+mod builtins;
 mod cache;
 pub mod cert;
 mod domain;
-mod interp_sym;
-mod loop_inv;
+mod exec;
 pub mod sarif;
 pub mod smt;
 pub mod symexec;
 pub mod taint;
+mod types;
 mod unwind_sym;
 pub mod z3_session;
 
@@ -25,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use tts_kernel::region::{self, RESERVE};
 
+pub use self::cache::ProveOptions;
 use self::cache::{
     JsonActorEntry, emit_human_report, format_prove_json, prove_manifest_actors, prove_one_actor,
 };
@@ -39,28 +36,23 @@ use tts_engine::compiler::typecheck_files;
 use tts_engine::sim::manifest_spec::load_manifest_spec;
 use tts_engine::sim::{SimOptions, run_simulation};
 
-#[derive(Clone, Debug)]
-pub struct ProveOptions {
-    pub unwind: usize,
-    pub timeout_ms: u64,
-    pub jobs: usize,
-    pub cert_path: Option<PathBuf>,
-    pub sarif_path: Option<PathBuf>,
-    pub cache_dir: Option<PathBuf>,
-    pub json: bool,
+fn parse_usize_flag(
+    s: &str,
+    val: &str,
+    range: std::ops::RangeInclusive<usize>,
+    desc: &str,
+) -> Result<usize, String> {
+    val.parse::<usize>()
+        .ok()
+        .filter(|k| range.contains(k))
+        .ok_or_else(|| format!("{s}: {desc}"))
 }
 
-impl Default for ProveOptions {
-    fn default() -> Self {
-        ProveOptions {
-            unwind: 16,
-            timeout_ms: 10_000,
-            jobs: 1,
-            cert_path: None,
-            sarif_path: None,
-            cache_dir: None,
-            json: false,
-        }
+fn parse_path_flag(val: &str, usage: &str) -> Result<PathBuf, String> {
+    if val.is_empty() {
+        Err(format!("{usage} requires a non-empty path"))
+    } else {
+        Ok(PathBuf::from(val))
     }
 }
 
@@ -73,11 +65,7 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
             .to_str()
             .ok_or_else(|| "invalid non-UTF-8 argument to tts prove".to_string())?;
         if let Some(u) = s.strip_prefix("--unwind=") {
-            opts.unwind = u
-                .parse::<usize>()
-                .ok()
-                .filter(|&k| (1..=256).contains(&k))
-                .ok_or_else(|| format!("{s}: --unwind must be from 1 to 256"))?;
+            opts.unwind = parse_usize_flag(s, u, 1..=256, "--unwind must be from 1 to 256")?;
         } else if let Some(t) = s.strip_prefix("--timeout=") {
             opts.timeout_ms = t
                 .parse::<u64>()
@@ -85,26 +73,13 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
                 .filter(|&ms| ms >= 100)
                 .ok_or_else(|| format!("{s}: --timeout must be >= 100 ms"))?;
         } else if let Some(j) = s.strip_prefix("--jobs=") {
-            opts.jobs = j
-                .parse::<usize>()
-                .ok()
-                .filter(|&n| (1..=64).contains(&n))
-                .ok_or_else(|| format!("{s}: --jobs must be an integer from 1 to 64"))?;
+            opts.jobs = parse_usize_flag(s, j, 1..=64, "--jobs must be an integer from 1 to 64")?;
         } else if let Some(c) = s.strip_prefix("--cert=") {
-            if c.is_empty() {
-                return Err("--cert=<file.md> requires a non-empty path".to_string());
-            }
-            opts.cert_path = Some(PathBuf::from(c));
+            opts.cert_path = Some(parse_path_flag(c, "--cert=<file.md>")?);
         } else if let Some(sr) = s.strip_prefix("--sarif=") {
-            if sr.is_empty() {
-                return Err("--sarif=<file.sarif> requires a non-empty path".to_string());
-            }
-            opts.sarif_path = Some(PathBuf::from(sr));
+            opts.sarif_path = Some(parse_path_flag(sr, "--sarif=<file.sarif>")?);
         } else if let Some(c) = s.strip_prefix("--cache=") {
-            if c.is_empty() {
-                return Err("--cache=<dir> requires a non-empty path".to_string());
-            }
-            opts.cache_dir = Some(PathBuf::from(c));
+            opts.cache_dir = Some(parse_path_flag(c, "--cache=<dir>")?);
         } else if s == "--json" {
             opts.json = true;
         } else if s.starts_with("--") {

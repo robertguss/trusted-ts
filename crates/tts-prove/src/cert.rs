@@ -35,13 +35,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
+        for (wi, c) in w[..16].iter_mut().zip(chunk.chunks_exact(4)) {
+            *wi = u32::from_be_bytes(c.try_into().unwrap());
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

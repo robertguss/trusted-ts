@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tts_engine::compiler::bundle::display_path_from;
@@ -11,14 +11,38 @@ use tts_engine::compiler::compile_file_with_meta;
 use tts_engine::sim::manifest_spec::{ActorSpec, JsonVal, ManifestSpec, parse_json};
 use tts_kernel::names::Names;
 
-use super::ProveOptions;
 use super::cert::sha256_hex;
-use super::loop_inv::LoopCertEntry;
 use super::symexec::{
     ActorProofReport, ObligationReport, ObligationStatus, verify_actor_program_with_session,
 };
 use super::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
+use super::types::LoopCertEntry;
 use super::z3_session::Z3Session;
+
+#[derive(Clone, Debug)]
+pub struct ProveOptions {
+    pub unwind: usize,
+    pub timeout_ms: u64,
+    pub jobs: usize,
+    pub cert_path: Option<PathBuf>,
+    pub sarif_path: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub json: bool,
+}
+
+impl Default for ProveOptions {
+    fn default() -> Self {
+        ProveOptions {
+            unwind: 16,
+            timeout_ms: 10_000,
+            jobs: 1,
+            cert_path: None,
+            sarif_path: None,
+            cache_dir: None,
+            json: false,
+        }
+    }
+}
 
 pub(crate) const CACHE_SCHEMA_VERSION: u32 = 8;
 const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v8";
@@ -49,14 +73,14 @@ pub(crate) fn emit_human_report(
                 );
                 if let Some(cex) = &ob.counterexample {
                     eprintln!("  location:   {}", cex.location);
-                    if let Some(st) = &cex.state_json {
-                        eprintln!("  state:      {st}");
-                    }
-                    if let Some(m) = &cex.msg_json {
-                        eprintln!("  msg:        {m}");
-                    }
-                    if let Some(conf) = &cex.vm_confirmation {
-                        eprintln!("  vm confirm: {conf}");
+                    for (label, val) in [
+                        ("state:", &cex.state_json),
+                        ("msg:", &cex.msg_json),
+                        ("vm confirm:", &cex.vm_confirmation),
+                    ] {
+                        if let Some(v) = val {
+                            eprintln!("  {label:<11} {v}");
+                        }
                     }
                 }
             }
@@ -130,6 +154,17 @@ fn json_actor_status(taint_ok: bool, report: &ActorProofReport) -> &'static str 
     "VERIFIED"
 }
 
+fn push_json_array<T>(out: &mut String, items: &[T], mut f: impl FnMut(&mut String, &T)) {
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        f(out, item);
+    }
+    out.push(']');
+}
+
 pub(crate) fn format_prove_json(
     z3_version: &str,
     unwind: usize,
@@ -144,28 +179,22 @@ pub(crate) fn format_prove_json(
     push_json_str(&mut out, z3_version);
     let _ = write!(
         out,
-        ",\"unwind\":{unwind},\"cached\":{cached_total},\"actors\":["
+        ",\"unwind\":{unwind},\"cached\":{cached_total},\"actors\":"
     );
-    for (idx, entry) in entries.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
+    push_json_array(&mut out, entries, |out, entry| {
         let status = json_actor_status(entry.taint_ok, entry.report);
-        out_kv_str(&mut out, "{", "name", entry.name);
-        out_kv_str(&mut out, ",", "file", &entry.file);
-        out_kv_str(&mut out, ",", "status", status);
-        let _ = write!(out, ",\"cached\":{},\"obligations\":[", entry.cached);
-        for (oidx, ob) in entry.report.obligations.iter().enumerate() {
-            if oidx > 0 {
-                out.push(',');
-            }
-            out_kv_str(&mut out, "{", "name", ob.name);
-            out_kv_str(&mut out, ",", "status", json_obligation_status(ob.status));
+        out_kv_str(out, "{", "name", entry.name);
+        out_kv_str(out, ",", "file", &entry.file);
+        out_kv_str(out, ",", "status", status);
+        let _ = write!(out, ",\"cached\":{},\"obligations\":", entry.cached);
+        push_json_array(out, &entry.report.obligations, |out, ob| {
+            out_kv_str(out, "{", "name", ob.name);
+            out_kv_str(out, ",", "status", json_obligation_status(ob.status));
             out.push('}');
-        }
-        out.push_str("]}");
-    }
-    out.push_str("]}");
+        });
+        out.push('}');
+    });
+    out.push('}');
     out
 }
 
@@ -249,24 +278,21 @@ pub(crate) fn compute_actor_cache_key(
     sha256_hex(material.as_bytes())
 }
 
-fn static_obligation_name(name: &str) -> Option<&'static str> {
-    match name {
-        "init_invariant" => Some("init_invariant"),
-        "loop_invariant" => Some("loop_invariant"),
-        "handle_no_panic" => Some("handle_no_panic"),
-        "inductive_invariant" => Some("inductive_invariant"),
-        _ => None,
-    }
+fn intern_static(val: &str, allowed: &[&'static str]) -> Option<&'static str> {
+    allowed.iter().copied().find(|&s| s == val)
 }
 
-fn static_loop_kind(kind: &str) -> Option<&'static str> {
-    match kind {
-        "explicit (@invariant)" => Some("explicit (@invariant)"),
-        "automatic (bounded counter)" => Some("automatic (bounded counter)"),
-        "automatic (merge sort)" => Some("automatic (merge sort)"),
-        _ => None,
-    }
-}
+const OBLIGATION_NAMES: [&str; 4] = [
+    "init_invariant",
+    "loop_invariant",
+    "handle_no_panic",
+    "inductive_invariant",
+];
+const LOOP_KINDS: [&str; 3] = [
+    "explicit (@invariant)",
+    "automatic (bounded counter)",
+    "automatic (merge sort)",
+];
 
 pub(crate) fn load_cached_report(
     cache_dir: &Path,
@@ -276,45 +302,44 @@ pub(crate) fn load_cached_report(
     let path = cache_dir.join(format!("{key}.json"));
     let raw = fs::read_to_string(path).ok()?;
     let root = parse_json(&raw).ok()?;
-    if root.get("format").and_then(JsonVal::as_str) != Some(CACHE_FORMAT_TAG) {
-        return None;
+    fn str_field<'a>(v: &'a JsonVal, k: &str) -> Option<&'a str> {
+        v.get(k).and_then(JsonVal::as_str)
     }
-    if root.get("key").and_then(JsonVal::as_str) != Some(key) {
-        return None;
-    }
-    if root.get("actor").and_then(JsonVal::as_str) != Some(actor_name) {
+    if str_field(&root, "format") != Some(CACHE_FORMAT_TAG)
+        || str_field(&root, "key") != Some(key)
+        || str_field(&root, "actor") != Some(actor_name)
+    {
         return None;
     }
     let obs_arr = root.get("obligations").and_then(JsonVal::as_arr)?;
     if obs_arr.is_empty() {
         return None;
     }
-    let mut obligations = Vec::with_capacity(obs_arr.len());
-    for item in obs_arr {
-        let name = static_obligation_name(item.get("name").and_then(JsonVal::as_str)?)?;
-        let paths_checked = item.get("pathsChecked").and_then(JsonVal::as_u64)? as usize;
-        let detail = item.get("detail").and_then(JsonVal::as_str)?.to_string();
-        obligations.push(ObligationReport {
-            name,
-            paths_checked,
-            status: ObligationStatus::Proved,
-            detail,
-            counterexample: None,
-        });
-    }
-    let loops_arr = root.get("loopInvariants").and_then(JsonVal::as_arr)?;
-    let mut loop_invariants = Vec::with_capacity(loops_arr.len());
-    for item in loops_arr {
-        let location = item.get("location").and_then(JsonVal::as_str)?.to_string();
-        let kind = static_loop_kind(item.get("kind").and_then(JsonVal::as_str)?)?;
-        let formula = item.get("formula").and_then(JsonVal::as_str)?.to_string();
-        loop_invariants.push(LoopCertEntry {
-            location,
-            kind,
-            formula,
-            status: ObligationStatus::Proved,
-        });
-    }
+    let obligations = obs_arr
+        .iter()
+        .map(|item| {
+            Some(ObligationReport {
+                name: intern_static(str_field(item, "name")?, &OBLIGATION_NAMES)?,
+                paths_checked: item.get("pathsChecked").and_then(JsonVal::as_u64)? as usize,
+                status: ObligationStatus::Proved,
+                detail: str_field(item, "detail")?.to_string(),
+                counterexample: None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let loop_invariants = root
+        .get("loopInvariants")
+        .and_then(JsonVal::as_arr)?
+        .iter()
+        .map(|item| {
+            Some(LoopCertEntry {
+                location: str_field(item, "location")?.to_string(),
+                kind: intern_static(str_field(item, "kind")?, &LOOP_KINDS)?,
+                formula: str_field(item, "formula")?.to_string(),
+                status: ObligationStatus::Proved,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
     Some(ActorProofReport {
         actor: actor_name.to_string(),
         obligations,
@@ -338,27 +363,21 @@ pub(crate) fn store_verified_report(cache_dir: &Path, key: &str, report: &ActorP
     out_kv_str(&mut json, "{", "format", CACHE_FORMAT_TAG);
     out_kv_str(&mut json, ",", "key", key);
     out_kv_str(&mut json, ",", "actor", &report.actor);
-    json.push_str(",\"obligations\":[");
-    for (i, ob) in report.obligations.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        out_kv_str(&mut json, "{", "name", ob.name);
+    json.push_str(",\"obligations\":");
+    push_json_array(&mut json, &report.obligations, |json, ob| {
+        out_kv_str(json, "{", "name", ob.name);
         let _ = write!(json, ",\"pathsChecked\":{}", ob.paths_checked);
-        out_kv_str(&mut json, ",", "detail", &ob.detail);
+        out_kv_str(json, ",", "detail", &ob.detail);
         json.push('}');
-    }
-    json.push_str("],\"loopInvariants\":[");
-    for (i, li) in report.loop_invariants.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        out_kv_str(&mut json, "{", "location", &li.location);
-        out_kv_str(&mut json, ",", "kind", li.kind);
-        out_kv_str(&mut json, ",", "formula", &li.formula);
+    });
+    json.push_str(",\"loopInvariants\":");
+    push_json_array(&mut json, &report.loop_invariants, |json, li| {
+        out_kv_str(json, "{", "location", &li.location);
+        out_kv_str(json, ",", "kind", li.kind);
+        out_kv_str(json, ",", "formula", &li.formula);
         json.push('}');
-    }
-    json.push_str("]}\n");
+    });
+    json.push_str("}\n");
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -449,103 +468,103 @@ pub(crate) struct ManifestProveOut {
     pub proof_reports: Vec<ActorProofReport>,
 }
 
+fn prove_manifest_actor(
+    actor: &ActorSpec,
+    spec: &ManifestSpec,
+    z3_version: &str,
+    opts: &ProveOptions,
+    session: &mut Z3Session,
+) -> Result<ActorOutcome, String> {
+    let mut digests = BTreeMap::new();
+    let (ta, pr, hit) = prove_one_actor(
+        &actor.name,
+        &actor.kind,
+        &actor.program,
+        Some((actor, spec)),
+        z3_version,
+        opts,
+        session,
+        &mut digests,
+    )?;
+    Ok((ta, pr, hit, digests))
+}
+
 pub(crate) fn prove_manifest_actors(
     spec: &ManifestSpec,
     z3_bin: &Path,
     z3_version: &str,
     opts: &ProveOptions,
 ) -> Result<ManifestProveOut, String> {
-    let mut module_digests = BTreeMap::new();
-    let mut actor_files = Vec::with_capacity(spec.actors.len());
-    let mut taint_audits = Vec::with_capacity(spec.actors.len());
-    let mut proof_reports = Vec::with_capacity(spec.actors.len());
-    let anchor = spec.path.parent();
     let actor_count = spec.actors.len();
     let workers = opts.jobs.clamp(1, 64).min(actor_count);
-    if workers <= 1 {
+    let outcomes: Vec<ActorOutcome> = if workers <= 1 {
         let mut session = Z3Session::new(z3_bin.to_path_buf());
-        for actor in &spec.actors {
-            let (ta, pr, hit) = prove_one_actor(
-                &actor.name,
-                &actor.kind,
-                &actor.program,
-                Some((actor, spec)),
-                z3_version,
-                opts,
-                &mut session,
-                &mut module_digests,
-            )?;
-            actor_files.push((display_path_from(&actor.program, anchor), hit));
-            taint_audits.push(ta);
-            proof_reports.push(pr);
-        }
-        return Ok(ManifestProveOut {
-            module_digests,
-            actor_files,
-            taint_audits,
-            proof_reports,
-        });
-    }
-
-    let next_idx = AtomicUsize::new(0);
-    let mut ordered: Vec<Option<Result<ActorOutcome, String>>> =
-        (0..actor_count).map(|_| None).collect();
-    let batch_batches: Result<Vec<Vec<WorkerItem>>, String> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let z3_path = z3_bin.to_path_buf();
-            let next_ref = &next_idx;
-            handles.push(scope.spawn(move || {
-                let mut worker_sess = Z3Session::new(z3_path);
-                let mut local_out = Vec::new();
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= actor_count {
-                        break;
-                    }
-                    let actor = &spec.actors[idx];
-                    let mut digests = BTreeMap::new();
-                    let res = prove_one_actor(
-                        &actor.name,
-                        &actor.kind,
-                        &actor.program,
-                        Some((actor, spec)),
-                        z3_version,
-                        opts,
-                        &mut worker_sess,
-                        &mut digests,
-                    )
-                    .map(|(ta, pr, hit)| (ta, pr, hit, digests));
-                    local_out.push((idx, res));
-                }
-                local_out
-            }));
-        }
-        let mut joined = Vec::with_capacity(handles.len());
-        for h in handles {
-            joined.push(
-                h.join()
-                    .map_err(|_| "tts prove worker thread panicked".to_string())?,
-            );
-        }
-        Ok(joined)
-    });
-    for worker_vec in batch_batches? {
-        for (idx, res) in worker_vec {
+        spec.actors
+            .iter()
+            .map(|a| prove_manifest_actor(a, spec, z3_version, opts, &mut session))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let batches: Vec<Vec<WorkerItem>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let z3_path = z3_bin.to_path_buf();
+                    let next_ref = &next_idx;
+                    scope.spawn(move || {
+                        let mut sess = Z3Session::new(z3_path);
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= actor_count {
+                                break;
+                            }
+                            local.push((
+                                idx,
+                                prove_manifest_actor(
+                                    &spec.actors[idx],
+                                    spec,
+                                    z3_version,
+                                    opts,
+                                    &mut sess,
+                                ),
+                            ));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| "tts prove worker thread panicked".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let mut ordered: Vec<Option<Result<ActorOutcome, String>>> =
+            (0..actor_count).map(|_| None).collect();
+        for (idx, res) in batches.into_iter().flatten() {
             ordered[idx] = Some(res);
         }
+        ordered
+            .into_iter()
+            .map(|slot| slot.ok_or_else(|| "missing worker result".to_string())?)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let anchor = spec.path.parent();
+    let mut out = ManifestProveOut {
+        module_digests: BTreeMap::new(),
+        actor_files: Vec::with_capacity(actor_count),
+        taint_audits: Vec::with_capacity(actor_count),
+        proof_reports: Vec::with_capacity(actor_count),
+    };
+    for (actor, (ta, pr, hit, digests)) in spec.actors.iter().zip(outcomes) {
+        out.module_digests.extend(digests);
+        out.actor_files
+            .push((display_path_from(&actor.program, anchor), hit));
+        out.taint_audits.push(ta);
+        out.proof_reports.push(pr);
     }
-    for (idx, slot) in ordered.into_iter().enumerate() {
-        let (ta, pr, hit, digests) = slot.ok_or_else(|| "missing worker result".to_string())??;
-        module_digests.extend(digests);
-        actor_files.push((display_path_from(&spec.actors[idx].program, anchor), hit));
-        taint_audits.push(ta);
-        proof_reports.push(pr);
-    }
-    Ok(ManifestProveOut {
-        module_digests,
-        actor_files,
-        taint_audits,
-        proof_reports,
-    })
+    Ok(out)
 }
