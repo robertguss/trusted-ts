@@ -460,6 +460,7 @@ impl super::ListenHub {
                 let traceparent = conn.traceparent.clone();
                 conn.phase = super::ConnPhase::WaitingActor {
                     is_head: false,
+                    parse_json: false,
                     keep_alive: allow_ka,
                     leftover,
                 };

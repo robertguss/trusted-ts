@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use super::json::quoted;
-use super::manifest::{ListenParse, ListenTarget, Manifest};
+use super::manifest::{ListenParse, ListenRoute, ListenTarget, Manifest};
 use auth::InboundAuth;
 use cidr::CidrNet;
 use cors::CorsSpec;
@@ -28,7 +28,7 @@ use mcp_http::McpEndpoint;
 use rate_limit::RateLimiter;
 use tls::TlsSpec;
 
-pub(crate) use http_resp::{HstsSpec, is_body_bad_message};
+pub(crate) use http_resp::{HstsSpec, HttpDurationHistogram, is_body_bad_message};
 pub(crate) use mcp_http::{
     mcp_error_json, mcp_init_json, mcp_tool_result_json, parse_mcp_envelope,
 };
@@ -115,8 +115,8 @@ pub(crate) enum InboundEvent {
 
 enum ListenerKind {
     Http {
-        to_process: usize,
-        parse: ListenParse,
+        fallback: Option<(usize, ListenParse)>,
+        routes: Vec<ListenRoute>,
     },
     Mcp(McpEndpoint),
     Admin,
@@ -127,6 +127,7 @@ struct BoundListener {
     kind: ListenerKind,
     auth: Option<InboundAuth>,
     allow_cidrs: Option<Vec<CidrNet>>,
+    trusted_proxies: Option<Vec<CidrNet>>,
     cors: Option<CorsSpec>,
     hsts: Option<String>,
     rate_limiter: Option<RateLimiter>,
@@ -143,6 +144,7 @@ enum ConnPhase {
     },
     WaitingActor {
         is_head: bool,
+        parse_json: bool,
         keep_alive: bool,
         leftover: Vec<u8>,
     },
@@ -159,6 +161,7 @@ enum ConnPhase {
 struct Conn {
     listener_idx: usize,
     peer_ip: IpAddr,
+    effective_ip: IpAddr,
     fd: OwnedFd,
     tls: Option<rustls::ServerConnection>,
     request_id: String,
@@ -166,6 +169,7 @@ struct Conn {
     deadline: Instant,
     counted: bool,
     logged: bool,
+    observed: bool,
     ready_buffered: bool,
     requests_handled: usize,
     method: Option<String>,
@@ -190,6 +194,7 @@ pub(crate) struct ListenHub {
     pub(super) http_auth_failures_total: u64,
     pub(super) http_ip_denied_total: u64,
     pub(super) http_rate_limited_total: u64,
+    pub(super) http_duration: HttpDurationHistogram,
 }
 
 impl ListenHub {
@@ -216,9 +221,9 @@ impl ListenHub {
                 quoted(&local.to_string())
             ));
             let kind = match &spec.target {
-                ListenTarget::Http { to, parse } => ListenerKind::Http {
-                    to_process: *to,
-                    parse: *parse,
+                ListenTarget::Http { fallback, routes } => ListenerKind::Http {
+                    fallback: *fallback,
+                    routes: routes.clone(),
                 },
                 ListenTarget::Mcp {
                     path,
@@ -241,6 +246,7 @@ impl ListenHub {
                 kind,
                 auth: spec.auth.clone(),
                 allow_cidrs: spec.allow_cidrs.clone(),
+                trusted_proxies: spec.trusted_proxies.clone(),
                 cors: spec.cors.clone(),
                 hsts,
                 rate_limiter,
@@ -270,19 +276,7 @@ impl ListenHub {
             http_auth_failures_total: 0,
             http_ip_denied_total: 0,
             http_rate_limited_total: 0,
+            http_duration: HttpDurationHistogram::default(),
         })
-    }
-
-    pub(crate) fn request_counters(&self) -> (u64, u64, u64, u64) {
-        (
-            self.http_requests_total,
-            self.http_auth_failures_total,
-            self.http_ip_denied_total,
-            self.http_rate_limited_total,
-        )
-    }
-
-    pub(crate) fn is_draining(&self) -> bool {
-        self.draining
     }
 }

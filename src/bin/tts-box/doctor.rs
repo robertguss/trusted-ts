@@ -260,11 +260,31 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
         match res {
             Err(err) => checks.push(DoctorCheck::req("manifest", false, err)),
             Ok(m) => {
+                let route_count: usize = m
+                    .listen
+                    .iter()
+                    .map(|l| match &l.target {
+                        manifest::ListenTarget::Http { routes, .. } => routes.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let proxy_listeners = m
+                    .listen
+                    .iter()
+                    .filter(|l| l.trusted_proxies.is_some())
+                    .count();
+                let mut extra = String::new();
+                if route_count > 0 {
+                    extra.push_str(&format!(", {route_count} route(s)"));
+                }
+                if proxy_listeners > 0 {
+                    extra.push_str(&format!(", {proxy_listeners} trustedProxies"));
+                }
                 checks.push(DoctorCheck::req(
                     "manifest",
                     true,
                     format!(
-                        "{} ({} process(es), {} pool(s), {} listen, {} box(es))",
+                        "{} ({} process(es), {} pool(s), {} listen, {} box(es){extra})",
                         mpath.display(),
                         m.processes.len(),
                         m.pools.len(),
