@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use super::json::quoted;
-use super::manifest::{ListenParse, ListenRoute, ListenTarget, Manifest};
+use super::manifest::{ListenParse, ListenTarget, Manifest};
 use auth::InboundAuth;
 use cidr::CidrNet;
 use cors::CorsSpec;
+use http_wire::BoundRoute;
 use log::{LogFormat, Logger};
 use mcp_http::McpEndpoint;
 use rate_limit::RateLimiter;
@@ -116,7 +117,7 @@ pub(crate) enum InboundEvent {
 enum ListenerKind {
     Http {
         fallback: Option<(usize, ListenParse)>,
-        routes: Vec<ListenRoute>,
+        routes: Vec<BoundRoute>,
     },
     Mcp(McpEndpoint),
     Admin,
@@ -223,7 +224,10 @@ impl ListenHub {
             let kind = match &spec.target {
                 ListenTarget::Http { fallback, routes } => ListenerKind::Http {
                     fallback: *fallback,
-                    routes: routes.clone(),
+                    routes: routes
+                        .iter()
+                        .map(|r| BoundRoute::from_spec(r, now))
+                        .collect(),
                 },
                 ListenTarget::Mcp {
                     path,

@@ -215,6 +215,17 @@ pub(super) fn build_http_response(
     out
 }
 
+pub(super) fn cors_headers<'a>(
+    base: &[(&'a str, &'a str)],
+    cors_origin: Option<&'a str>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut out = base.to_vec();
+    if let Some(orig) = cors_origin {
+        out.extend([("Access-Control-Allow-Origin", orig), ("Vary", "Origin")]);
+    }
+    out
+}
+
 pub(super) fn plain_response_cors(
     status: u16,
     request_id: &str,
@@ -222,14 +233,11 @@ pub(super) fn plain_response_cors(
     cors_origin: Option<&str>,
     hsts: Option<&str>,
 ) -> Vec<u8> {
-    let extra: &[(&str, &str)] = match cors_origin {
-        Some(orig) => &[("Access-Control-Allow-Origin", orig), ("Vary", "Origin")],
-        None => &[],
-    };
+    let extra = cors_headers(&[], cors_origin);
     build_http_response(
         status,
         request_id,
-        extra,
+        &extra,
         &[],
         keep_alive && !status_forces_close(status),
         false,
@@ -246,14 +254,13 @@ pub(super) fn rate_limited_response(
     hsts: Option<&str>,
 ) -> Vec<u8> {
     let retry = retry_after_secs.max(1).to_string();
-    let mut extra = vec![
-        ("Content-Type", "application/json"),
-        ("Retry-After", retry.as_str()),
-    ];
-    if let Some(orig) = cors_origin {
-        extra.push(("Access-Control-Allow-Origin", orig));
-        extra.push(("Vary", "Origin"));
-    }
+    let extra = cors_headers(
+        &[
+            ("Content-Type", "application/json"),
+            ("Retry-After", retry.as_str()),
+        ],
+        cors_origin,
+    );
     build_http_response(
         429,
         request_id,
@@ -509,21 +516,44 @@ impl ListenHub {
         None
     }
 
+    pub(super) fn log_conn_denial(&mut self, conn_id: u64, rate_limited: bool) {
+        let Some(c) = self.conns.get_mut(&conn_id) else {
+            return;
+        };
+        c.logged = true;
+        let dur_ms = u64::try_from(c.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (name, m, p, tp) = (
+            self.listeners[c.listener_idx].name.as_str(),
+            c.method.as_deref().unwrap_or("-"),
+            c.path.as_deref().unwrap_or("-"),
+            c.traceparent.as_deref(),
+        );
+        if rate_limited {
+            self.logger
+                .log_rate_limited(name, m, p, dur_ms, &c.request_id, tp);
+        } else {
+            self.logger
+                .log_ip_denied(name, m, p, dur_ms, &c.request_id, tp);
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "internal wire-response helper")]
     pub(super) fn respond_built(
         &mut self,
         conn_id: u64,
         status: u16,
-        req_id: &str,
         extra: &[(&str, &str)],
         body: &[u8],
         ka: bool,
-        is_head: bool,
-        hsts: Option<&str>,
         leftover: Vec<u8>,
         deadline: Instant,
     ) {
-        let wire = build_http_response(status, req_id, extra, body, ka, is_head, hsts);
+        let Some(c) = self.conns.get(&conn_id) else {
+            return;
+        };
+        let is_head = c.method.as_deref() == Some("HEAD");
+        let hsts = self.listeners[c.listener_idx].hsts.as_deref();
+        let wire = build_http_response(status, &c.request_id, extra, body, ka, is_head, hsts);
         self.start_response(conn_id, status, wire, ka, leftover, deadline);
     }
 

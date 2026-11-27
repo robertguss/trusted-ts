@@ -21,9 +21,26 @@ use super::listen::tls::{
     LoadedOutboundTls, LoadedTls, OutboundTlsSpec, TlsSpec, load_client_config, load_server_config,
 };
 use super::manifest::{
-    ListenParse, ListenRoute, ListenTarget, Listener, Process, bool_opt, guard_settled, label_tags,
-    list, object, opt_whole_range, text, texts, unique, whole,
+    ListenParse, ListenRoute, ListenTarget, Listener, ListenerNetPolicy, Process, RouteOverride,
+    bool_opt, guard_settled, label_tags, list, object, opt_whole_range, text, texts, unique, whole,
 };
+
+pub(super) const LISTEN_OPT_KEYS: [&str; 14] = [
+    "mode",
+    "to",
+    "routes",
+    "parse",
+    "path",
+    "allowedOrigins",
+    "auth",
+    "tls",
+    "hsts",
+    "allowCidrs",
+    "trustedProxies",
+    "cors",
+    "rateLimit",
+    "maxBodyBytes",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListenMode {
@@ -442,6 +459,22 @@ pub(crate) fn is_valid_route_prefix(prefix: &str) -> bool {
         && !prefix.chars().any(char::is_whitespace)
 }
 
+fn parse_route_override<T>(
+    val: Option<&Json>,
+    parse_fn: impl FnOnce(Option<&Json>, &str) -> Result<Option<T>, String>,
+    name: &str,
+) -> Result<RouteOverride<T>, String> {
+    match val {
+        None => Ok(RouteOverride::Inherit),
+        Some(Json {
+            kind: Kind::Null, ..
+        }) => Ok(RouteOverride::Disabled),
+        Some(v) => parse_fn(Some(v), name)?
+            .map(RouteOverride::Override)
+            .ok_or_else(|| format!("listen {name}: invalid route override")),
+    }
+}
+
 pub(crate) fn parse_listen_routes(
     val: Option<&Json>,
     default_parse: ListenParse,
@@ -464,7 +497,7 @@ pub(crate) fn parse_listen_routes(
             item,
             &format!("listen {name} route"),
             &["prefix", "to"],
-            &["parse"],
+            &["parse", "auth", "rateLimit"],
         )?;
         let prefix = text(
             item.get("prefix").ok_or("missing route prefix")?,
@@ -488,7 +521,16 @@ pub(crate) fn parse_listen_routes(
             None => default_parse,
             Some(p) => parse_listen_mode(Some(p), name)?,
         };
-        routes.push(ListenRoute { prefix, to, parse });
+        let auth = parse_route_override(item.get("auth"), parse_listen_auth, name)?;
+        let rate_limit =
+            parse_route_override(item.get("rateLimit"), parse_listen_rate_limit, name)?;
+        routes.push(ListenRoute {
+            prefix,
+            to,
+            parse,
+            auth,
+            rate_limit,
+        });
     }
     routes.sort_by_key(|b| std::cmp::Reverse(b.prefix.len()));
     Ok(routes)
@@ -596,6 +638,21 @@ pub(crate) fn parse_listen_hsts(
     }
 }
 
+pub(super) fn parse_listen_name_and_cidrs(
+    found: &Json,
+) -> Result<(String, ListenerNetPolicy), String> {
+    let name = text(
+        found.get("name").ok_or("missing listen name")?,
+        "a listen entry's name",
+    )?;
+    if name.is_empty() {
+        return Err("a listen entry's name must not be empty".to_string());
+    }
+    let allow = parse_listen_cidr_list(found.get("allowCidrs"), "allowCidrs", &name)?;
+    let proxies = parse_listen_cidr_list(found.get("trustedProxies"), "trustedProxies", &name)?;
+    Ok((name, (allow, proxies)))
+}
+
 pub(crate) fn parse_listen_entries(
     listen_json: Option<&Json>,
     base: &Path,
@@ -608,34 +665,8 @@ pub(crate) fn parse_listen_entries(
         return Ok(listen);
     };
     for found in list(listen_json, "listen")? {
-        let found = object(
-            found,
-            "a listen entry",
-            &["name", "bind"],
-            &[
-                "mode",
-                "to",
-                "routes",
-                "parse",
-                "path",
-                "allowedOrigins",
-                "auth",
-                "tls",
-                "hsts",
-                "allowCidrs",
-                "trustedProxies",
-                "cors",
-                "rateLimit",
-                "maxBodyBytes",
-            ],
-        )?;
-        let name = text(
-            found.get("name").ok_or("missing listen name")?,
-            "a listen entry's name",
-        )?;
-        if name.is_empty() {
-            return Err("a listen entry's name must not be empty".to_string());
-        }
+        let found = object(found, "a listen entry", &["name", "bind"], &LISTEN_OPT_KEYS)?;
+        let (name, (allow_cidrs, trusted_proxies)) = parse_listen_name_and_cidrs(found)?;
         let bind_raw = text(
             found.get("bind").ok_or("missing listen bind")?,
             "a listen entry's bind",
@@ -745,9 +776,6 @@ pub(crate) fn parse_listen_entries(
             })?
             .map(|n| n as usize);
         let auth = parse_listen_auth(found.get("auth"), &name)?;
-        let allow_cidrs = parse_listen_cidr_list(found.get("allowCidrs"), "allowCidrs", &name)?;
-        let trusted_proxies =
-            parse_listen_cidr_list(found.get("trustedProxies"), "trustedProxies", &name)?;
         let cors = parse_listen_cors(found.get("cors"), &name)?;
         let rate_limit = parse_listen_rate_limit(found.get("rateLimit"), &name)?;
         let tls = parse_listen_tls(found.get("tls"), base, &name)?;

@@ -387,6 +387,10 @@ pub(crate) fn has_buffered_plaintext(tls: &mut rustls::ServerConnection) -> bool
 }
 
 impl super::ListenHub {
+    pub(crate) fn listener_names(&self) -> Vec<&str> {
+        self.listeners.iter().map(|b| b.name.as_str()).collect()
+    }
+
     pub(crate) fn stage_tls_reload(
         &self,
     ) -> Result<Vec<(usize, Arc<rustls::ServerConfig>)>, String> {
@@ -402,6 +406,16 @@ impl super::ListenHub {
     pub(crate) fn commit_tls_reload(&mut self, staged: Vec<(usize, Arc<rustls::ServerConfig>)>) {
         for (idx, cfg) in staged {
             self.listeners[idx].tls = Some(cfg);
+        }
+    }
+
+    pub(crate) fn commit_net_policies(
+        &mut self,
+        staged: Vec<super::super::manifest::ListenerNetPolicy>,
+    ) {
+        for (bound, (allow_cidrs, trusted_proxies)) in self.listeners.iter_mut().zip(staged) {
+            bound.allow_cidrs = allow_cidrs;
+            bound.trusted_proxies = trusted_proxies;
         }
     }
 

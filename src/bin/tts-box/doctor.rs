@@ -332,7 +332,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                 let auth_vars: usize = m
                     .listen
                     .iter()
-                    .filter_map(|l| l.auth.as_ref())
+                    .flat_map(manifest::Listener::auth_entries)
                     .map(|a| 1 + usize::from(a.prev_env_name().is_some()))
                     .sum();
                 let http_vars: usize = m.http.iter().map(|h| h.secret_envs.len()).sum();

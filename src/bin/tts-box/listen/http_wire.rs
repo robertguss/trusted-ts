@@ -6,15 +6,46 @@ use std::time::{Duration, Instant};
 
 use super::super::http::{is_header_token, is_header_value};
 use super::super::json::{Json, quoted};
-use super::super::manifest::ListenParse;
+use super::super::manifest::{ListenParse, ListenRoute, RouteOverride};
 use super::super::peer::{read, unblock};
+use super::auth::InboundAuth;
 use super::cidr::{CidrNet, cidr_list_allows, normalize_ip, resolve_client_ip};
-use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
+use super::cors::{CorsSpec, PreflightOutcome};
 use super::http_resp::{
-    build_http_response, compact_validated_json, extract_request_id, extract_traceparent,
-    format_listen_envelope, plain_response_cors, rate_limited_response, try_write_bytes,
+    build_http_response, compact_validated_json, cors_headers, extract_request_id,
+    extract_traceparent, format_listen_envelope, plain_response_cors, rate_limited_response,
+    try_write_bytes,
 };
-use super::{AdminRoute, Conn, ConnPhase, InboundEvent, InboundRequest, ListenHub, ListenerKind};
+use super::rate_limit::RateLimiter;
+use super::{
+    AdminRoute, BoundListener, Conn, ConnPhase, InboundEvent, InboundRequest, ListenHub,
+    ListenerKind,
+};
+
+pub(super) struct BoundRoute {
+    pub(super) prefix: String,
+    pub(super) to: usize,
+    pub(super) parse: ListenParse,
+    pub(super) auth: RouteOverride<InboundAuth>,
+    pub(super) rate_limiter: RouteOverride<RateLimiter>,
+}
+
+impl BoundRoute {
+    pub(super) fn from_spec(r: &ListenRoute, now: Instant) -> Self {
+        let rate_limiter = match r.rate_limit {
+            RouteOverride::Inherit => RouteOverride::Inherit,
+            RouteOverride::Disabled => RouteOverride::Disabled,
+            RouteOverride::Override(rl) => RouteOverride::Override(RateLimiter::new(rl, now)),
+        };
+        Self {
+            prefix: r.prefix.clone(),
+            to: r.to,
+            parse: r.parse,
+            auth: r.auth.clone(),
+            rate_limiter,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ParsedRequest {
@@ -675,28 +706,13 @@ impl ListenHub {
                 let is_head = req.method == "HEAD";
                 if req.ip_denied {
                     self.http_ip_denied_total += 1;
-                    if let Some(c) = self.conns.get_mut(&conn_id) {
-                        c.logged = true;
-                        let dur_ms = u64::try_from(c.req_started_at.elapsed().as_millis())
-                            .unwrap_or(u64::MAX);
-                        self.logger.log_ip_denied(
-                            &self.listeners[idx].name,
-                            &req.method,
-                            &req.path,
-                            dur_ms,
-                            &req_id,
-                            c.traceparent.as_deref(),
-                        );
-                    }
+                    self.log_conn_denial(conn_id, false);
                     self.respond_built(
                         conn_id,
                         403,
-                        &req_id,
                         &[("Content-Type", "application/json")],
                         br#"{"error":"ip_denied"}"#,
                         false,
-                        is_head,
-                        hsts.as_deref(),
                         Vec::new(),
                         short_dl,
                     );
@@ -757,52 +773,84 @@ impl ListenHub {
                     }
                 }
                 let cors_origin = self.conns.get(&conn_id).and_then(|c| c.cors_origin.clone());
-                if let Some(auth) = &self.listeners[idx].auth {
-                    if !auth.verify_request(&req.headers, req.body.as_bytes()) {
-                        self.http_auth_failures_total += 1;
-                        let mut extra: Vec<(String, String)> = auth
-                            .www_authenticate()
-                            .into_iter()
-                            .map(|(k, v)| (k.to_string(), v.to_string()))
-                            .collect();
-                        append_cors_headers(&mut extra, cors_origin.as_deref());
-                        let refs: Vec<(&str, &str)> = extra
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), v.as_str()))
-                            .collect();
-                        self.respond_built(
-                            conn_id,
-                            401,
-                            &req_id,
-                            &refs,
-                            &[],
-                            false,
-                            is_head,
-                            hsts.as_deref(),
-                            Vec::new(),
-                            short_dl,
-                        );
-                        return None;
-                    }
-                    auth.strip_auth_headers(&mut req.headers);
+                let path_only = req.path.split('?').next().unwrap_or(&req.path);
+                let route_idx = match &self.listeners[idx].kind {
+                    ListenerKind::Http { routes, .. } => routes
+                        .iter()
+                        .position(|r| route_prefix_matches(&r.prefix, path_only)),
+                    ListenerKind::Mcp(_) | ListenerKind::Admin => None,
+                };
+                let auth_err = {
+                    let BoundListener { kind, auth, .. } = &self.listeners[idx];
+                    let eff_auth = match (kind, route_idx) {
+                        (ListenerKind::Http { routes, .. }, Some(i)) => {
+                            routes[i].auth.resolve(auth.as_ref())
+                        }
+                        _ => auth.as_ref(),
+                    };
+                    eff_auth.and_then(|a| {
+                        if a.verify_request(&req.headers, req.body.as_bytes()) {
+                            a.strip_auth_headers(&mut req.headers);
+                            None
+                        } else {
+                            Some(a.www_authenticate())
+                        }
+                    })
+                };
+                if let Some(www_auth) = auth_err {
+                    self.http_auth_failures_total += 1;
+                    let base: &[(&str, &str)] = match &www_auth {
+                        Some(pair) => std::slice::from_ref(pair),
+                        None => &[],
+                    };
+                    let extra = cors_headers(base, cors_origin.as_deref());
+                    self.respond_built(conn_id, 401, &extra, &[], false, Vec::new(), short_dl);
+                    return None;
                 }
-                if let Some(limiter) = self.listeners[idx].rate_limiter.as_mut()
-                    && let Err(retry_after) = limiter.check_and_take(req.effective_ip, now)
-                {
-                    self.http_rate_limited_total += 1;
-                    if let Some(c) = self.conns.get_mut(&conn_id) {
-                        c.logged = true;
-                        let dur_ms = u64::try_from(c.req_started_at.elapsed().as_millis())
-                            .unwrap_or(u64::MAX);
-                        self.logger.log_rate_limited(
-                            &self.listeners[idx].name,
-                            &req.method,
-                            &req.path,
-                            dur_ms,
-                            &req_id,
-                            c.traceparent.as_deref(),
-                        );
+                let http_target = match &self.listeners[idx].kind {
+                    ListenerKind::Http { fallback, routes } => {
+                        let Some(target) = route_idx
+                            .map(|i| (routes[i].to, routes[i].parse))
+                            .or(*fallback)
+                        else {
+                            let extra = cors_headers(
+                                &[("Content-Type", "application/json")],
+                                cors_origin.as_deref(),
+                            );
+                            self.respond_built(
+                                conn_id,
+                                404,
+                                &extra,
+                                br#"{"error":"not_found"}"#,
+                                allow_ka,
+                                leftover,
+                                short_dl,
+                            );
+                            return None;
+                        };
+                        Some(target)
                     }
+                    ListenerKind::Mcp(_) | ListenerKind::Admin => None,
+                };
+                let rl_err = {
+                    let BoundListener {
+                        kind, rate_limiter, ..
+                    } = &mut self.listeners[idx];
+                    let eff_rl = match (kind, route_idx) {
+                        (ListenerKind::Http { routes, .. }, Some(i)) => {
+                            match &mut routes[i].rate_limiter {
+                                RouteOverride::Override(rl) => Some(rl),
+                                RouteOverride::Disabled => None,
+                                RouteOverride::Inherit => rate_limiter.as_mut(),
+                            }
+                        }
+                        _ => rate_limiter.as_mut(),
+                    };
+                    eff_rl.and_then(|rl| rl.check_and_take(req.effective_ip, now).err())
+                };
+                if let Some(retry_after) = rl_err {
+                    self.http_rate_limited_total += 1;
+                    self.log_conn_denial(conn_id, true);
                     let wire = rate_limited_response(
                         &req_id,
                         retry_after,
@@ -814,89 +862,63 @@ impl ListenHub {
                     self.start_response(conn_id, 429, wire, allow_ka, leftover, short_dl);
                     return None;
                 }
-                match &self.listeners[idx].kind {
-                    ListenerKind::Http { fallback, routes } => {
-                        let path_only = req.path.split('?').next().unwrap_or(&req.path);
-                        let selected = routes
-                            .iter()
-                            .find(|r| route_prefix_matches(&r.prefix, path_only))
-                            .map(|r| (r.to, r.parse))
-                            .or(*fallback);
-                        let Some((to, parse_mode)) = selected else {
-                            let mut extra = vec![("Content-Type", "application/json")];
-                            if let Some(ref orig) = cors_origin {
-                                extra.push(("Access-Control-Allow-Origin", orig.as_str()));
-                                extra.push(("Vary", "Origin"));
-                            }
-                            self.respond_built(
+                if let Some((to, parse_mode)) = http_target {
+                    let body_res = match parse_mode {
+                        ListenParse::Text => Ok(quoted(&req.body)),
+                        ListenParse::Json if req.body.is_empty() => Ok("null".to_string()),
+                        ListenParse::Json => Json::parse(&req.body, self.json_depth)
+                            .map(|p| compact_validated_json(p.raw))
+                            .ok_or(400u16),
+                    };
+                    return match body_res {
+                        Err(st) => {
+                            self.start_response(
                                 conn_id,
-                                404,
-                                &req_id,
-                                &extra,
-                                br#"{"error":"not_found"}"#,
-                                allow_ka,
-                                is_head,
-                                hsts.as_deref(),
-                                leftover,
+                                st,
+                                plain_response_cors(
+                                    st,
+                                    &req_id,
+                                    false,
+                                    cors_origin.as_deref(),
+                                    hsts.as_deref(),
+                                ),
+                                false,
+                                Vec::new(),
                                 short_dl,
                             );
-                            return None;
-                        };
-                        let body_res = match parse_mode {
-                            ListenParse::Text => Ok(quoted(&req.body)),
-                            ListenParse::Json if req.body.is_empty() => Ok("null".to_string()),
-                            ListenParse::Json => Json::parse(&req.body, self.json_depth)
-                                .map(|p| compact_validated_json(p.raw))
-                                .ok_or(400u16),
-                        };
-                        match body_res {
-                            Err(st) => {
-                                self.start_response(
-                                    conn_id,
-                                    st,
-                                    plain_response_cors(
-                                        st,
-                                        &req_id,
-                                        false,
-                                        cors_origin.as_deref(),
-                                        hsts.as_deref(),
-                                    ),
-                                    false,
-                                    Vec::new(),
-                                    short_dl,
-                                );
-                                None
-                            }
-                            Ok(body_json) => {
-                                let envelope = format_listen_envelope(
-                                    &self.listeners[idx].name,
-                                    &req.method,
-                                    &req.path,
-                                    &req.headers,
-                                    &body_json,
-                                );
-                                if let Some(c) = self.conns.get_mut(&conn_id) {
-                                    c.phase = ConnPhase::WaitingActor {
-                                        is_head,
-                                        parse_json: parse_mode == ListenParse::Json,
-                                        keep_alive: allow_ka,
-                                        leftover,
-                                    };
-                                }
-                                Some(InboundEvent::Http(InboundRequest {
-                                    conn_id,
-                                    to_process: to,
-                                    envelope,
-                                    traceparent,
-                                }))
-                            }
+                            None
                         }
-                    }
+                        Ok(body_json) => {
+                            let envelope = format_listen_envelope(
+                                &self.listeners[idx].name,
+                                &req.method,
+                                &req.path,
+                                &req.headers,
+                                &body_json,
+                            );
+                            if let Some(c) = self.conns.get_mut(&conn_id) {
+                                c.phase = ConnPhase::WaitingActor {
+                                    is_head,
+                                    parse_json: parse_mode == ListenParse::Json,
+                                    keep_alive: allow_ka,
+                                    leftover,
+                                };
+                            }
+                            Some(InboundEvent::Http(InboundRequest {
+                                conn_id,
+                                to_process: to,
+                                envelope,
+                                traceparent,
+                            }))
+                        }
+                    };
+                }
+                match &self.listeners[idx].kind {
+                    ListenerKind::Http { .. } => unreachable!(),
                     ListenerKind::Mcp(_) => self
                         .dispatch_mcp_request(conn_id, idx, &req, &req_id, allow_ka, leftover, now),
                     ListenerKind::Admin => {
-                        let route_path = req.path.split('?').next().unwrap_or(&req.path);
-                        let route = match route_path {
+                        let route = match path_only {
                             "/healthz" => AdminRoute::Healthz,
                             "/readyz" => AdminRoute::Readyz,
                             "/metrics" => AdminRoute::Metrics,
@@ -904,12 +926,9 @@ impl ListenHub {
                                 self.respond_built(
                                     conn_id,
                                     404,
-                                    &req_id,
                                     &[],
                                     &[],
                                     allow_ka,
-                                    is_head,
-                                    hsts.as_deref(),
                                     leftover,
                                     short_dl,
                                 );
@@ -920,12 +939,9 @@ impl ListenHub {
                             self.respond_built(
                                 conn_id,
                                 405,
-                                &req_id,
                                 &[("Allow", "GET")],
                                 &[],
                                 allow_ka,
-                                is_head,
-                                hsts.as_deref(),
                                 leftover,
                                 short_dl,
                             );
