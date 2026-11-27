@@ -44,7 +44,7 @@ for (const file of files) {
 }
 
 function hasMap(value, seen = new Set()) {
-  if (value instanceof Map) return true;
+  if (value instanceof Map || value instanceof Set) return true;
   if (value === null || typeof value !== "object") return false;
   if (seen.has(value)) return false;
   seen.add(value);
