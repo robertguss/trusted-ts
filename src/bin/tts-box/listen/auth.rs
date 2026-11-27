@@ -19,8 +19,8 @@ const K: [u32; 64] = [
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -135,7 +135,7 @@ pub(crate) fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         out[i] = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
     }
     Some(out)
@@ -430,7 +430,7 @@ mod tests {
     fn to_base64_32(bytes: &[u8; 32]) -> String {
         const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::with_capacity(44);
-        for chunk in bytes[..30].chunks_exact(3) {
+        for chunk in bytes[..30].as_chunks::<3>().0 {
             out.push(LUT[(chunk[0] >> 2) as usize] as char);
             out.push(LUT[(((chunk[0] & 0x03) << 4) | (chunk[1] >> 4)) as usize] as char);
             out.push(LUT[(((chunk[1] & 0x0f) << 2) | (chunk[2] >> 6)) as usize] as char);

@@ -5,7 +5,6 @@ use std::slice;
 #[allow(unused_imports)]
 use vstd::prelude::*;
 
-use super::map::{MAP, MAP_WORDS};
 use super::region::Region;
 #[cfg(verus_keep_ghost)]
 use super::value::lemma_u32_word_is_never_ref;
@@ -24,6 +23,8 @@ pub const ARR: u64 = 2;
 pub const BUF: u64 = 3;
 pub const OBJ: u64 = 4;
 pub const FWD: u64 = 5;
+pub const MAP: u64 = 6;
+pub const MAP_WORDS: usize = 3;
 const CHUNK: usize = 3;
 const FIRST_BUF: usize = 4;
 

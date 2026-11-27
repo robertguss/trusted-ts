@@ -57,7 +57,7 @@ impl Image {
         let words = object_words(entries.len());
         let (at, to) = self.grow(words, words);
         write_object(to, entries.len());
-        for (slot, (key, value)) in to[2..].chunks_exact_mut(2).zip(entries) {
+        for (slot, (key, value)) in to[2..].as_chunks_mut::<2>().0.iter_mut().zip(entries) {
             slot[0] = key;
             slot[1] = value.bits();
         }
