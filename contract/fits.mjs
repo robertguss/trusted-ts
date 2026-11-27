@@ -155,6 +155,12 @@ function parseModule(list, requireHandle) {
       need(">");
       return { kind: "map", keyType, valueType };
     }
+    if (token.text === "Set" && peek() === "<") {
+      need("<");
+      const elemType = type();
+      need(">");
+      return { kind: "set", elemType };
+    }
     if (token.text === "Promise" && peek() === "<") {
       need("<");
       const inner = type();
@@ -498,6 +504,7 @@ export function programSignature(source, filePath) {
     }
     const [only] = list;
     if (only.kind === "map") throw new Error("Map is not allowed in a message type");
+    if (only.kind === "set") throw new Error("Set is not allowed in a message type");
     if (only.kind === "promise") throw new Error("Promise is not allowed in a message type");
     if (only.kind === "fn") throw new Error("function types are not allowed in a message type");
     if (only.kind === "brand") throw new Error("a __label brand must intersect a base type");

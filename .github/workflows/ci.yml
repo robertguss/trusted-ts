@@ -194,3 +194,5 @@ jobs:
       - run: cargo test --test slice19_fuzz_and_soak
       - run: cargo test --test slice19_coverage_hardening
       - run: cargo test --test slice19_reference_apps
+      - run: cargo test --test slice20_engine_v18
+      - run: cargo test --test slice20_box_v20
