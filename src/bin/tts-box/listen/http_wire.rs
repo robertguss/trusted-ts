@@ -1,5 +1,6 @@
 //! HTTP/1.1 request framing (`Content-Length` + `chunked`), `keep-alive` negotiation, and listener poll driving (`contract/boxes.md` §6.7, §7.2, §7.3).
 
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use super::super::http::{is_header_token, is_header_value};
 use super::super::json::{Json, quoted};
 use super::super::manifest::ListenParse;
 use super::super::peer::{read, unblock};
-use super::cidr::{cidr_list_allows, normalize_ip};
+use super::cidr::{CidrNet, cidr_list_allows, normalize_ip, resolve_client_ip};
 use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
 use super::http_resp::{
     build_http_response, compact_validated_json, extract_request_id, extract_traceparent,
@@ -23,6 +24,8 @@ pub(super) struct ParsedRequest {
     pub(super) body: String,
     pub(super) consumed: usize,
     pub(super) keep_alive: bool,
+    pub(super) effective_ip: IpAddr,
+    pub(super) ip_denied: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,28 +53,33 @@ fn client_wants_keep_alive(version: &str, headers: &[(String, String)]) -> bool 
     version == "HTTP/1.1" || saw_keep_alive
 }
 
+enum ChunkErr {
+    BadRequest,
+    TooLarge,
+}
+
 fn decode_chunked_body(
     buf: &[u8],
     headers_end: usize,
     max_line: usize,
     max_body_bytes: Option<usize>,
-) -> Result<Option<(String, usize)>, ParseOutcome> {
+) -> Result<Option<(String, usize)>, ChunkErr> {
     let mut cursor = headers_end;
     let mut decoded: Vec<u8> = Vec::new();
     loop {
         let rest = &buf[cursor..];
         let Some(rel_crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
             return if buf.len() > max_line {
-                Err(ParseOutcome::TooLarge)
+                Err(ChunkErr::TooLarge)
             } else {
                 Ok(None)
             };
         };
         if cursor + rel_crlf + 2 > max_line {
-            return Err(ParseOutcome::TooLarge);
+            return Err(ChunkErr::TooLarge);
         }
         let Ok(line_str) = std::str::from_utf8(&rest[..rel_crlf]) else {
-            return Err(ParseOutcome::BadRequest);
+            return Err(ChunkErr::BadRequest);
         };
         let (size_part, ext_part) = match line_str.split_once(';') {
             Some((s, e)) => (s, Some(e)),
@@ -80,14 +88,14 @@ fn decode_chunked_body(
         if let Some(ext) = ext_part
             && !is_header_value(ext)
         {
-            return Err(ParseOutcome::BadRequest);
+            return Err(ChunkErr::BadRequest);
         }
         let size_hex = size_part.trim_end_matches([' ', '\t']);
         if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ParseOutcome::BadRequest);
+            return Err(ChunkErr::BadRequest);
         }
         let Ok(size) = usize::from_str_radix(size_hex, 16) else {
-            return Err(ParseOutcome::BadRequest);
+            return Err(ChunkErr::BadRequest);
         };
         cursor += rel_crlf + 2;
 
@@ -96,27 +104,27 @@ fn decode_chunked_body(
                 let tail = &buf[cursor..];
                 let Some(line_end) = tail.windows(2).position(|w| w == b"\r\n") else {
                     return if buf.len() > max_line {
-                        Err(ParseOutcome::TooLarge)
+                        Err(ChunkErr::TooLarge)
                     } else {
                         Ok(None)
                     };
                 };
                 if cursor + line_end + 2 > max_line {
-                    return Err(ParseOutcome::TooLarge);
+                    return Err(ChunkErr::TooLarge);
                 }
                 if line_end == 0 {
                     cursor += 2;
                     break;
                 }
                 let Ok(tline) = std::str::from_utf8(&tail[..line_end]) else {
-                    return Err(ParseOutcome::BadRequest);
+                    return Err(ChunkErr::BadRequest);
                 };
                 let Some((tname, tval)) = tline.split_once(':') else {
-                    return Err(ParseOutcome::BadRequest);
+                    return Err(ChunkErr::BadRequest);
                 };
                 let tval = tval.trim_matches([' ', '\t']);
                 if !is_header_token(tname) || !is_header_value(tval) {
-                    return Err(ParseOutcome::BadRequest);
+                    return Err(ChunkErr::BadRequest);
                 }
                 cursor += line_end + 2;
             }
@@ -124,30 +132,30 @@ fn decode_chunked_body(
         }
 
         let Some(body_len) = decoded.len().checked_add(size) else {
-            return Err(ParseOutcome::TooLarge);
+            return Err(ChunkErr::TooLarge);
         };
         if let Some(max_body) = max_body_bytes
             && body_len > max_body
         {
-            return Err(ParseOutcome::TooLarge);
+            return Err(ChunkErr::TooLarge);
         }
         let Some(next_decoded) = headers_end.checked_add(body_len) else {
-            return Err(ParseOutcome::TooLarge);
+            return Err(ChunkErr::TooLarge);
         };
         if next_decoded > max_line {
-            return Err(ParseOutcome::TooLarge);
+            return Err(ChunkErr::TooLarge);
         }
         let Some(chunk_wire_end) = cursor.checked_add(size).and_then(|n| n.checked_add(2)) else {
-            return Err(ParseOutcome::TooLarge);
+            return Err(ChunkErr::TooLarge);
         };
         if chunk_wire_end > max_line {
-            return Err(ParseOutcome::TooLarge);
+            return Err(ChunkErr::TooLarge);
         }
         if buf.len() < chunk_wire_end {
             return Ok(None);
         }
         if &buf[cursor + size..chunk_wire_end] != b"\r\n" {
-            return Err(ParseOutcome::BadRequest);
+            return Err(ChunkErr::BadRequest);
         }
         decoded.extend_from_slice(&buf[cursor..cursor + size]);
         cursor = chunk_wire_end;
@@ -155,14 +163,16 @@ fn decode_chunked_body(
 
     String::from_utf8(decoded)
         .map(|s| Some((s, cursor)))
-        .map_err(|_| ParseOutcome::BadRequest)
+        .map_err(|_| ChunkErr::BadRequest)
 }
 
 fn parse_http_request_for_peer(
     buf: &[u8],
     max_line: usize,
     max_body_bytes: Option<usize>,
-    skip_body: bool,
+    socket_peer: IpAddr,
+    trusted_proxies: Option<&[CidrNet]>,
+    allow_cidrs: Option<&[CidrNet]>,
 ) -> ParseOutcome {
     let Some(hdr_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if buf.len() > max_line {
@@ -230,7 +240,9 @@ fn parse_http_request_for_peer(
         headers.push((lower, val.to_string()));
     }
 
-    if skip_body {
+    let effective_ip = resolve_client_ip(socket_peer, &headers, trusted_proxies);
+    let ip_denied = allow_cidrs.is_some_and(|cidrs| !cidr_list_allows(cidrs, effective_ip));
+    if ip_denied {
         return ParseOutcome::Ready(ParsedRequest {
             method: method.to_string(),
             path: path.to_string(),
@@ -238,6 +250,8 @@ fn parse_http_request_for_peer(
             body: String::new(),
             consumed: headers_end,
             keep_alive: false,
+            effective_ip,
+            ip_denied: true,
         });
     }
 
@@ -251,9 +265,12 @@ fn parse_http_request_for_peer(
                 body,
                 consumed,
                 keep_alive,
+                effective_ip,
+                ip_denied: false,
             }),
             Ok(None) => ParseOutcome::NeedMore,
-            Err(err) => err,
+            Err(ChunkErr::BadRequest) => ParseOutcome::BadRequest,
+            Err(ChunkErr::TooLarge) => ParseOutcome::TooLarge,
         };
     }
 
@@ -280,7 +297,19 @@ fn parse_http_request_for_peer(
         body: body.to_string(),
         consumed: total_needed,
         keep_alive,
+        effective_ip,
+        ip_denied: false,
     })
+}
+
+pub(super) fn route_prefix_matches(prefix: &str, path_only: &str) -> bool {
+    if prefix == "/" {
+        path_only.starts_with('/')
+    } else {
+        path_only == prefix
+            || (path_only.starts_with(prefix)
+                && path_only.as_bytes().get(prefix.len()) == Some(&b'/'))
+    }
 }
 
 pub(super) fn peek_request_line(buf: &[u8]) -> Option<(String, String)> {
@@ -304,9 +333,9 @@ impl ListenHub {
     pub(crate) fn is_json_conn(&self, conn_id: u64) -> bool {
         self.conns.get(&conn_id).is_some_and(|c| {
             matches!(
-                self.listeners[c.listener_idx].kind,
-                ListenerKind::Http {
-                    parse: ListenParse::Json,
+                c.phase,
+                ConnPhase::WaitingActor {
+                    parse_json: true,
                     ..
                 }
             )
@@ -406,6 +435,7 @@ impl ListenHub {
                         Conn {
                             listener_idx: idx,
                             peer_ip,
+                            effective_ip: peer_ip,
                             fd,
                             tls,
                             request_id,
@@ -413,6 +443,7 @@ impl ListenHub {
                             deadline: now + Duration::from_millis(200),
                             counted: false,
                             logged: true,
+                            observed: true,
                             ready_buffered: false,
                             requests_handled: 0,
                             method: None,
@@ -433,6 +464,7 @@ impl ListenHub {
                     Conn {
                         listener_idx: idx,
                         peer_ip,
+                        effective_ip: peer_ip,
                         fd,
                         tls,
                         request_id,
@@ -440,6 +472,7 @@ impl ListenHub {
                         deadline: now + self.deadline,
                         counted: true,
                         logged: false,
+                        observed: false,
                         ready_buffered: false,
                         requests_handled: 0,
                         method: None,
@@ -594,29 +627,32 @@ impl ListenHub {
                 }
                 let max_body = self.listeners[idx].max_body_bytes;
                 let peer_ip = conn.peer_ip;
-                let ip_denied = self.listeners[idx]
-                    .allow_cidrs
-                    .as_ref()
-                    .is_some_and(|cidrs| !cidr_list_allows(cidrs, peer_ip));
-                let mut req =
-                    match parse_http_request_for_peer(buf, self.max_line, max_body, ip_denied) {
-                        ParseOutcome::NeedMore => {
-                            if saw_eof {
-                                self.close_conn(conn_id);
-                            }
-                            return None;
+                let mut req = match parse_http_request_for_peer(
+                    buf,
+                    self.max_line,
+                    max_body,
+                    peer_ip,
+                    self.listeners[idx].trusted_proxies.as_deref(),
+                    self.listeners[idx].allow_cidrs.as_deref(),
+                ) {
+                    ParseOutcome::NeedMore => {
+                        if saw_eof {
+                            self.close_conn(conn_id);
                         }
-                        ParseOutcome::BadRequest => {
-                            self.fail_parse(conn_id, 400, now);
-                            return None;
-                        }
-                        ParseOutcome::TooLarge => {
-                            self.fail_parse(conn_id, 413, now);
-                            return None;
-                        }
-                        ParseOutcome::Ready(r) => r,
-                    };
+                        return None;
+                    }
+                    ParseOutcome::BadRequest => {
+                        self.fail_parse(conn_id, 400, now);
+                        return None;
+                    }
+                    ParseOutcome::TooLarge => {
+                        self.fail_parse(conn_id, 413, now);
+                        return None;
+                    }
+                    ParseOutcome::Ready(r) => r,
+                };
                 let leftover = buf[req.consumed..].to_vec();
+                conn.effective_ip = req.effective_ip;
                 if let Some(client_req_id) = extract_request_id(&req.headers) {
                     conn.request_id = client_req_id.to_string();
                 }
@@ -637,7 +673,7 @@ impl ListenHub {
                 let hsts = self.listeners[idx].hsts.clone();
                 let short_dl = now + Duration::from_secs(1);
                 let is_head = req.method == "HEAD";
-                if ip_denied {
+                if req.ip_denied {
                     self.http_ip_denied_total += 1;
                     if let Some(c) = self.conns.get_mut(&conn_id) {
                         c.logged = true;
@@ -751,7 +787,7 @@ impl ListenHub {
                     auth.strip_auth_headers(&mut req.headers);
                 }
                 if let Some(limiter) = self.listeners[idx].rate_limiter.as_mut()
-                    && let Err(retry_after) = limiter.check_and_take(peer_ip, now)
+                    && let Err(retry_after) = limiter.check_and_take(req.effective_ip, now)
                 {
                     self.http_rate_limited_total += 1;
                     if let Some(c) = self.conns.get_mut(&conn_id) {
@@ -779,8 +815,33 @@ impl ListenHub {
                     return None;
                 }
                 match &self.listeners[idx].kind {
-                    ListenerKind::Http { to_process, parse } => {
-                        let (to, parse_mode) = (*to_process, *parse);
+                    ListenerKind::Http { fallback, routes } => {
+                        let path_only = req.path.split('?').next().unwrap_or(&req.path);
+                        let selected = routes
+                            .iter()
+                            .find(|r| route_prefix_matches(&r.prefix, path_only))
+                            .map(|r| (r.to, r.parse))
+                            .or(*fallback);
+                        let Some((to, parse_mode)) = selected else {
+                            let mut extra = vec![("Content-Type", "application/json")];
+                            if let Some(ref orig) = cors_origin {
+                                extra.push(("Access-Control-Allow-Origin", orig.as_str()));
+                                extra.push(("Vary", "Origin"));
+                            }
+                            self.respond_built(
+                                conn_id,
+                                404,
+                                &req_id,
+                                &extra,
+                                br#"{"error":"not_found"}"#,
+                                allow_ka,
+                                is_head,
+                                hsts.as_deref(),
+                                leftover,
+                                short_dl,
+                            );
+                            return None;
+                        };
                         let body_res = match parse_mode {
                             ListenParse::Text => Ok(quoted(&req.body)),
                             ListenParse::Json if req.body.is_empty() => Ok("null".to_string()),
@@ -817,6 +878,7 @@ impl ListenHub {
                                 if let Some(c) = self.conns.get_mut(&conn_id) {
                                     c.phase = ConnPhase::WaitingActor {
                                         is_head,
+                                        parse_json: parse_mode == ListenParse::Json,
                                         keep_alive: allow_ka,
                                         leftover,
                                     };
@@ -872,6 +934,7 @@ impl ListenHub {
                         if let Some(c) = self.conns.get_mut(&conn_id) {
                             c.phase = ConnPhase::WaitingActor {
                                 is_head: false,
+                                parse_json: false,
                                 keep_alive: allow_ka,
                                 leftover,
                             };
@@ -886,8 +949,11 @@ impl ListenHub {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::super::cidr::CidrNet;
     use super::super::http_resp::{compact_validated_json, is_body_bad_message};
-    use super::{ParseOutcome, ParsedRequest, parse_http_request_for_peer};
+    use super::{ParseOutcome, ParsedRequest, parse_http_request_for_peer, route_prefix_matches};
     use crate::json::Json;
 
     fn parse_http_request(
@@ -895,7 +961,14 @@ mod tests {
         max_line: usize,
         max_body_bytes: Option<usize>,
     ) -> ParseOutcome {
-        parse_http_request_for_peer(buf, max_line, max_body_bytes, false)
+        parse_http_request_for_peer(
+            buf,
+            max_line,
+            max_body_bytes,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            None,
+            None,
+        )
     }
 
     #[test]
@@ -915,6 +988,8 @@ mod tests {
                 body: "hello\nworld!".to_string(),
                 consumed: first_len,
                 keep_alive: true,
+                effective_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ip_denied: false,
             })
         );
         assert_eq!(
@@ -939,6 +1014,8 @@ mod tests {
                 body: String::new(),
                 consumed: b"GET /next HTTP/1.0\r\n\r\n".len(),
                 keep_alive: false,
+                effective_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ip_denied: false,
             })
         );
 
@@ -996,5 +1073,32 @@ mod tests {
         );
         let body_err = Json::parse(r#"{"error":"bad_message","at":["body","title"]}"#, 16).unwrap();
         assert!(is_body_bad_message(&body_err));
+
+        assert!(route_prefix_matches("/", "/"));
+        assert!(route_prefix_matches("/", "/anything"));
+        assert!(route_prefix_matches("/api", "/api"));
+        assert!(route_prefix_matches("/api", "/api/"));
+        assert!(route_prefix_matches("/api", "/api/v1"));
+        assert!(!route_prefix_matches("/api", "/apiv2"));
+        assert!(!route_prefix_matches("/api/v2", "/api"));
+
+        let proxies = [CidrNet::parse("127.0.0.1/32").unwrap()];
+        let allow = [CidrNet::parse("203.0.113.0/24").unwrap()];
+        let denied_big = b"POST /api HTTP/1.1\r\nX-Forwarded-For: 198.51.100.5\r\nContent-Length: 999\r\n\r\noversized-body";
+        match parse_http_request_for_peer(
+            denied_big,
+            4096,
+            Some(4),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(&proxies),
+            Some(&allow),
+        ) {
+            ParseOutcome::Ready(r) => {
+                assert!(r.ip_denied);
+                assert_eq!(r.effective_ip, "198.51.100.5".parse::<IpAddr>().unwrap());
+                assert!(r.body.is_empty());
+            }
+            other => panic!("expected header-stage ip_denied Ready, got {other:?}"),
+        }
     }
 }

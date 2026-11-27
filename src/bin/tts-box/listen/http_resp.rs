@@ -1,15 +1,66 @@
 //! HTTP/1.1 response serialization, `X-Request-Id` correlation, and socket drain helpers (`contract/boxes.md` §6.7, §7.2, §7.3).
 
+use std::fmt::Write as _;
 use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use super::super::http::{is_header_token, is_header_value};
 use super::super::json::{Json, Kind, quoted};
 use super::super::peer::read;
+use super::cidr::{CidrNet, cidr_list_allows, resolve_client_ip};
 use super::cors::append_cors_headers;
 use super::http_wire::peek_request_line;
 use super::{ConnPhase, ListenHub};
+
+const HISTOGRAM_BOUNDS: [f64; 10] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+const HISTOGRAM_LABELS: [&str; 11] = [
+    "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf",
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HttpDurationHistogram {
+    buckets: [u64; 11],
+    sum_secs: f64,
+    count: u64,
+}
+
+impl HttpDurationHistogram {
+    pub(crate) fn observe(&mut self, secs: f64) {
+        let d = if secs.is_finite() && secs >= 0.0 {
+            secs
+        } else {
+            0.0
+        };
+        for (bound, slot) in HISTOGRAM_BOUNDS.iter().zip(self.buckets.iter_mut()) {
+            if d <= *bound {
+                *slot += 1;
+            }
+        }
+        self.buckets[10] += 1;
+        self.sum_secs += d;
+        self.count += 1;
+    }
+
+    pub(crate) fn write_prometheus(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# TYPE tts_box_http_request_duration_seconds histogram"
+        );
+        for (le, val) in HISTOGRAM_LABELS.iter().zip(self.buckets.iter()) {
+            let _ = writeln!(
+                out,
+                r#"tts_box_http_request_duration_seconds_bucket{{le="{le}"}} {val}"#
+            );
+        }
+        let _ = writeln!(
+            out,
+            "tts_box_http_request_duration_seconds_sum {}\ntts_box_http_request_duration_seconds_count {}",
+            self.sum_secs, self.count
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HstsSpec {
@@ -388,14 +439,62 @@ pub(super) struct WaitingConn {
     pub(super) hsts: Option<String>,
 }
 
+fn peek_effective_ip(peer_ip: IpAddr, buf: &[u8], trusted_proxies: Option<&[CidrNet]>) -> IpAddr {
+    let Some(proxies) = trusted_proxies else {
+        return peer_ip;
+    };
+    let end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let Ok(head) = std::str::from_utf8(&buf[..end]) else {
+        return peer_ip;
+    };
+    let hdrs: Vec<(String, String)> = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| {
+            (
+                k.trim().to_string(),
+                v.trim_matches([' ', '\t']).to_string(),
+            )
+        })
+        .collect();
+    resolve_client_ip(peer_ip, &hdrs, Some(proxies))
+}
+
 impl ListenHub {
+    pub(crate) fn request_counters(&self) -> (u64, u64, u64, u64) {
+        (
+            self.http_requests_total,
+            self.http_auth_failures_total,
+            self.http_ip_denied_total,
+            self.http_rate_limited_total,
+        )
+    }
+
+    pub(crate) fn http_duration(&self) -> &HttpDurationHistogram {
+        &self.http_duration
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining
+    }
+
     pub(super) fn cors_origin_for(&self, conn_id: u64) -> Option<String> {
         let conn = self.conns.get(&conn_id)?;
         let listener = &self.listeners[conn.listener_idx];
+        let eff_ip = match &conn.phase {
+            ConnPhase::Reading { buf } => {
+                peek_effective_ip(conn.peer_ip, buf, listener.trusted_proxies.as_deref())
+            }
+            _ => conn.effective_ip,
+        };
         if listener
             .allow_cidrs
             .as_ref()
-            .is_some_and(|cidrs| !super::cidr::cidr_list_allows(cidrs, conn.peer_ip))
+            .is_some_and(|cidrs| !cidr_list_allows(cidrs, eff_ip))
         {
             return None;
         }
@@ -543,6 +642,7 @@ impl ListenHub {
                 is_head,
                 keep_alive,
                 leftover,
+                ..
             } => Some(WaitingConn {
                 request_id: conn.request_id.clone(),
                 is_head: *is_head,
@@ -564,21 +664,26 @@ impl ListenHub {
         leftover: Vec<u8>,
         write_deadline: Instant,
     ) {
-        if let Some(conn) = self.conns.get_mut(&conn_id)
-            && !conn.logged
-        {
-            conn.logged = true;
-            let dur_ms =
-                u64::try_from(conn.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            self.logger.log_http_request(
-                &self.listeners[conn.listener_idx].name,
-                conn.method.as_deref().unwrap_or("-"),
-                conn.path.as_deref().unwrap_or("-"),
-                status,
-                dur_ms,
-                &conn.request_id,
-                conn.traceparent.as_deref(),
-            );
+        if let Some(conn) = self.conns.get_mut(&conn_id) {
+            if !conn.observed {
+                conn.observed = true;
+                self.http_duration
+                    .observe(conn.req_started_at.elapsed().as_secs_f64());
+            }
+            if !conn.logged {
+                conn.logged = true;
+                let dur_ms =
+                    u64::try_from(conn.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.logger.log_http_request(
+                    &self.listeners[conn.listener_idx].name,
+                    conn.method.as_deref().unwrap_or("-"),
+                    conn.path.as_deref().unwrap_or("-"),
+                    status,
+                    dur_ms,
+                    &conn.request_id,
+                    conn.traceparent.as_deref(),
+                );
+            }
         }
         let Some(conn) = self.conns.get_mut(&conn_id) else {
             return;
@@ -616,10 +721,12 @@ impl ListenHub {
             let next_req_id = self.logger.fresh_request_id();
             if let Some(conn) = self.conns.get_mut(&conn_id) {
                 let now = Instant::now();
+                conn.effective_ip = conn.peer_ip;
                 conn.request_id = next_req_id;
                 conn.req_started_at = now;
                 conn.deadline = now + self.deadline;
                 conn.logged = false;
+                conn.observed = false;
                 conn.method = None;
                 conn.path = None;
                 conn.cors_origin = None;
@@ -671,7 +778,8 @@ impl ListenHub {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_request_id, extract_traceparent, is_valid_request_id, is_valid_traceparent,
+        HttpDurationHistogram, extract_request_id, extract_traceparent, is_valid_request_id,
+        is_valid_traceparent,
     };
 
     #[test]
@@ -720,5 +828,19 @@ mod tests {
             ]),
             None
         );
+
+        let mut hist = HttpDurationHistogram::default();
+        hist.observe(0.002);
+        hist.observe(0.08);
+        hist.observe(7.5);
+        hist.observe(f64::NAN);
+        let mut prom = String::new();
+        hist.write_prometheus(&mut prom);
+        assert!(prom.contains("# TYPE tts_box_http_request_duration_seconds histogram\n"));
+        assert!(prom.contains("tts_box_http_request_duration_seconds_bucket{le=\"0.005\"} 2\n"));
+        assert!(prom.contains("tts_box_http_request_duration_seconds_bucket{le=\"0.1\"} 3\n"));
+        assert!(prom.contains("tts_box_http_request_duration_seconds_bucket{le=\"5\"} 3\n"));
+        assert!(prom.contains("tts_box_http_request_duration_seconds_bucket{le=\"+Inf\"} 4\n"));
+        assert!(prom.contains("tts_box_http_request_duration_seconds_count 4\n"));
     }
 }

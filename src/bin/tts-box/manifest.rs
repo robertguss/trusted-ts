@@ -89,10 +89,17 @@ pub struct Pool {
     pub reply_labels: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListenRoute {
+    pub(crate) prefix: String,
+    pub(crate) to: usize,
+    pub(crate) parse: ListenParse,
+}
+
 pub(crate) enum ListenTarget {
     Http {
-        to: usize,
-        parse: ListenParse,
+        fallback: Option<(usize, ListenParse)>,
+        routes: Vec<ListenRoute>,
     },
     Mcp {
         path: String,
@@ -109,6 +116,7 @@ pub struct Listener {
     pub(crate) tls: Option<LoadedTls>,
     pub(crate) hsts: Option<HstsSpec>,
     pub(crate) allow_cidrs: Option<Vec<CidrNet>>,
+    pub(crate) trusted_proxies: Option<Vec<CidrNet>>,
     pub(crate) cors: Option<CorsSpec>,
     pub(crate) rate_limit: Option<RateLimitSpec>,
     pub(crate) max_body_bytes: Option<usize>,
@@ -835,12 +843,14 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::super::listen::rate_limit::{RateLimitKey, RateLimitSpec};
     use super::super::manifest_net::{
-        parse_http_circuit_breaker, parse_listen_allow_cidrs, parse_listen_mode,
-        parse_listen_rate_limit,
+        is_valid_route_prefix, parse_http_circuit_breaker, parse_listen_allow_cidrs,
+        parse_listen_cidr_list, parse_listen_mode, parse_listen_rate_limit, parse_listen_routes,
     };
-    use super::{ListenParse, parse_process_description};
+    use super::{ListenParse, Process, parse_process_description};
     use crate::json::{DEPTH, Json};
 
     #[test]
@@ -942,5 +952,45 @@ mod tests {
             .unwrap();
         assert_eq!(cb.failure_threshold, 3);
         assert_eq!(cb.half_open_max_calls, 1);
+
+        assert!(is_valid_route_prefix("/"));
+        assert!(is_valid_route_prefix("/api/v2"));
+        for bad_pfx in ["", "api", "/api/", "//", "/api?q=1", "/api#f", "/a b"] {
+            assert!(!is_valid_route_prefix(bad_pfx), "{bad_pfx:?}");
+        }
+        let mk_proc = |name: &str| Process {
+            name: name.to_string(),
+            program: PathBuf::from(format!("{name}.ts")),
+            description: None,
+            boxes: Vec::new(),
+            http: Vec::new(),
+            peers: Vec::new(),
+            timer: false,
+            allow_labels: Vec::new(),
+            reply_labels: Vec::new(),
+        };
+        let procs = vec![mk_proc("wh"), mk_proc("api"), mk_proc("v2")];
+        let routes_json = Json::parse(
+            r#"[{"prefix":"/","to":"wh"},{"prefix":"/api","to":"api","parse":"json"},{"prefix":"/api/v2","to":"v2"}]"#,
+            DEPTH,
+        )
+        .unwrap();
+        let routes =
+            parse_listen_routes(Some(&routes_json), ListenParse::Text, &procs, "edge").unwrap();
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].prefix, "/api/v2");
+        assert_eq!(routes[0].parse, ListenParse::Text);
+        assert_eq!(routes[1].prefix, "/api");
+        assert_eq!(routes[1].parse, ListenParse::Json);
+        assert_eq!(routes[2].prefix, "/");
+
+        let tp_ok = Json::parse(r#"["10.0.0.0/8","::1/128"]"#, DEPTH).unwrap();
+        assert_eq!(
+            parse_listen_cidr_list(Some(&tp_ok), "trustedProxies", "edge")
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

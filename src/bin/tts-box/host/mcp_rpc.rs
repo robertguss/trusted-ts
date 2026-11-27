@@ -572,12 +572,17 @@ impl Host {
                     self.http_outbound_retries_total,
                     self.http_outbound_circuit_open_total,
                 );
-                let mut body = String::with_capacity(1536);
+                let mut body = String::with_capacity(2048);
                 for (name, kind, val) in [
                     ("tts_box_http_requests_total", "counter", reqs),
                     ("tts_box_http_auth_failures_total", "counter", auth_err),
                     ("tts_box_http_ip_denied_total", "counter", ip_den),
                     ("tts_box_http_rate_limited_total", "counter", rate_lim),
+                ] {
+                    let _ = writeln!(body, "# TYPE {name} {kind}\n{name} {val}");
+                }
+                self.listen.http_duration().write_prometheus(&mut body);
+                for (name, kind, val) in [
                     ("tts_box_http_outbound_requests_total", "counter", out_req),
                     ("tts_box_http_outbound_errors_total", "counter", out_err),
                     (

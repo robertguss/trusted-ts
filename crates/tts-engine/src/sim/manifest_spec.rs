@@ -534,12 +534,45 @@ fn is_valid_cidr_spec(raw: &str) -> bool {
         || (ip_str.parse::<std::net::Ipv6Addr>().is_ok() && prefix <= 128)
 }
 
-fn validate_allow_cidrs_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
-    let cidrs = string_list(Some(val), &format!("listen {listener} allowCidrs"))?;
+fn validate_cidr_list_spec(val: &JsonVal, field: &str, listener: &str) -> Result<(), String> {
+    let cidrs = string_list(Some(val), &format!("listen {listener} {field}"))?;
     if cidrs.is_empty() || cidrs.len() > 64 || !cidrs.iter().all(|c| is_valid_cidr_spec(c)) {
-        return Err(format!("listen {listener}: invalid allowCidrs"));
+        return Err(format!("listen {listener}: invalid {field}"));
     }
     Ok(())
+}
+
+fn parse_field_ok(obj: &JsonVal) -> bool {
+    obj.get("parse")
+        .is_none_or(|p| matches!(p.as_str(), Some("text" | "json")))
+}
+
+fn validate_routes_spec(
+    val: &JsonVal,
+    procs: &HashSet<String>,
+    listener: &str,
+) -> Result<String, String> {
+    let arr = val
+        .as_arr()
+        .filter(|a| (1..=64).contains(&a.len()))
+        .ok_or_else(|| format!("listen {listener}: invalid routes"))?;
+    let mut seen = HashSet::with_capacity(arr.len());
+    for r in arr {
+        check_obj_keys(r, &["prefix", "to", "parse"], "listen route")?;
+        let (pfx, to) = (req_str(r, "prefix", "prefix")?, req_str(r, "to", "to")?);
+        let bad_ch = |b: u8| b <= b' ' || b == 0x7f || b == b'?' || b == b'#';
+        if !pfx.starts_with('/')
+            || (pfx != "/" && pfx.ends_with('/'))
+            || pfx.bytes().any(bad_ch)
+            || pfx.chars().any(char::is_whitespace)
+            || !seen.insert(pfx)
+            || !procs.contains(&to)
+            || !parse_field_ok(r)
+        {
+            return Err(format!("listen {listener}: invalid route entry"));
+        }
+    }
+    req_str(&arr[0], "to", "to")
 }
 
 fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<(), String> {
@@ -848,13 +881,29 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             let mode = l.get("mode").and_then(JsonVal::as_str).unwrap_or("http");
             let has_any = |keys: &[&str]| keys.iter().any(|k| l.get(k).is_some());
             let to = match mode {
-                "http" if !has_any(&["path", "allowedOrigins"]) => {
-                    req_str(l, "to", "listen missing to")?
+                "http" if !has_any(&["path", "allowedOrigins"]) && parse_field_ok(l) => {
+                    let top_to = l
+                        .get("to")
+                        .map(|v| {
+                            v.as_str()
+                                .filter(|s| seen_proc_names.contains(*s))
+                                .map(str::to_string)
+                                .ok_or_else(|| format!("listen {name}: invalid to"))
+                        })
+                        .transpose()?;
+                    let route_to = l
+                        .get("routes")
+                        .map(|rv| validate_routes_spec(rv, &seen_proc_names, &name))
+                        .transpose()?;
+                    top_to
+                        .or(route_to)
+                        .ok_or_else(|| format!("listen {name} missing to or routes"))?
                 }
-                "mcp" if !has_any(&["to", "parse", "cors"]) => String::new(),
+                "mcp" if !has_any(&["to", "routes", "parse", "cors"]) => String::new(),
                 "admin"
                     if !has_any(&[
                         "to",
+                        "routes",
                         "parse",
                         "path",
                         "allowedOrigins",
@@ -873,8 +922,10 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             if let Some(auth_val) = l.get("auth") {
                 validate_auth_spec(auth_val, &name)?;
             }
-            if let Some(cidrs_val) = l.get("allowCidrs") {
-                validate_allow_cidrs_spec(cidrs_val, &name)?;
+            for fld in ["allowCidrs", "trustedProxies"] {
+                if let Some(v) = l.get(fld) {
+                    validate_cidr_list_spec(v, fld, &name)?;
+                }
             }
             if let Some(cors_val) = l.get("cors") {
                 validate_cors_spec(cors_val, &name)?;
@@ -943,9 +994,11 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{
-        is_exact_origin_spec, parse_json, validate_allow_cidrs_spec, validate_circuit_breaker_spec,
-        validate_cors_spec, validate_hsts_spec, validate_retry_spec,
+        is_exact_origin_spec, parse_json, validate_cidr_list_spec, validate_circuit_breaker_spec,
+        validate_cors_spec, validate_hsts_spec, validate_retry_spec, validate_routes_spec,
     };
 
     #[test]
@@ -1050,8 +1103,12 @@ mod tests {
         }
 
         assert!(
-            validate_allow_cidrs_spec(&parse_json(r#"["127.0.0.1/32","::1/128"]"#).unwrap(), "api")
-                .is_ok()
+            validate_cidr_list_spec(
+                &parse_json(r#"["127.0.0.1/32","::1/128"]"#).unwrap(),
+                "allowCidrs",
+                "api",
+            )
+            .is_ok()
         );
         for bad_cidrs in [
             r#"[]"#,
@@ -1061,7 +1118,40 @@ mod tests {
             r#"["::1/129"]"#,
         ] {
             let v = parse_json(bad_cidrs).unwrap();
-            assert!(validate_allow_cidrs_spec(&v, "api").is_err(), "{bad_cidrs}");
+            assert!(
+                validate_cidr_list_spec(&v, "trustedProxies", "api").is_err(),
+                "{bad_cidrs}"
+            );
+        }
+
+        let procs: HashSet<String> = ["wh".to_string(), "api".to_string()].into_iter().collect();
+        assert_eq!(
+            validate_routes_spec(
+                &parse_json(
+                    r#"[{"prefix":"/","to":"wh"},{"prefix":"/api","to":"api","parse":"json"}]"#
+                )
+                .unwrap(),
+                &procs,
+                "edge",
+            )
+            .unwrap(),
+            "wh"
+        );
+        for bad_routes in [
+            r#"[]"#,
+            r#"[{"prefix":"api","to":"api"}]"#,
+            r#"[{"prefix":"/api/","to":"api"}]"#,
+            r#"[{"prefix":"/api?x=1","to":"api"}]"#,
+            r#"[{"prefix":"/api","to":"api"},{"prefix":"/api","to":"wh"}]"#,
+            r#"[{"prefix":"/api","to":"missing"}]"#,
+            r#"[{"prefix":"/api","to":"api","parse":"xml"}]"#,
+            r#"[{"prefix":"/api","to":"api","extra":1}]"#,
+        ] {
+            let v = parse_json(bad_routes).unwrap();
+            assert!(
+                validate_routes_spec(&v, &procs, "edge").is_err(),
+                "{bad_routes}"
+            );
         }
     }
 }

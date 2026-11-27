@@ -21,8 +21,8 @@ use super::listen::tls::{
     LoadedOutboundTls, LoadedTls, OutboundTlsSpec, TlsSpec, load_client_config, load_server_config,
 };
 use super::manifest::{
-    ListenParse, ListenTarget, Listener, Process, bool_opt, guard_settled, label_tags, list,
-    object, opt_whole_range, text, texts, unique, whole,
+    ListenParse, ListenRoute, ListenTarget, Listener, Process, bool_opt, guard_settled, label_tags,
+    list, object, opt_whole_range, text, texts, unique, whole,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -433,24 +433,94 @@ pub(crate) fn parse_listen_rate_limit(
     }))
 }
 
-pub(crate) fn parse_listen_allow_cidrs(
+pub(crate) fn is_valid_route_prefix(prefix: &str) -> bool {
+    prefix.starts_with('/')
+        && (prefix == "/" || !prefix.ends_with('/'))
+        && !prefix
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
+        && !prefix.chars().any(char::is_whitespace)
+}
+
+pub(crate) fn parse_listen_routes(
     val: Option<&Json>,
+    default_parse: ListenParse,
+    processes: &[Process],
+    name: &str,
+) -> Result<Vec<ListenRoute>, String> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    let items = list(val, &format!("listen {name} routes"))?;
+    if items.is_empty() || items.len() > 64 {
+        return Err(format!(
+            "listen {name}: routes must hold 1 to 64 route entries"
+        ));
+    }
+    let mut seen_prefixes = HashSet::with_capacity(items.len());
+    let mut routes = Vec::with_capacity(items.len());
+    for item in items {
+        let item = object(
+            item,
+            &format!("listen {name} route"),
+            &["prefix", "to"],
+            &["parse"],
+        )?;
+        let prefix = text(
+            item.get("prefix").ok_or("missing route prefix")?,
+            &format!("listen {name} route.prefix"),
+        )?;
+        if !is_valid_route_prefix(&prefix) {
+            return Err(format!("listen {name}: invalid route prefix {prefix:?}"));
+        }
+        if !seen_prefixes.insert(prefix.clone()) {
+            return Err(format!("listen {name}: duplicate route prefix {prefix:?}"));
+        }
+        let to_name = text(
+            item.get("to").ok_or("missing route to")?,
+            &format!("listen {name} route.to"),
+        )?;
+        let to = processes
+            .iter()
+            .position(|p| p.name == to_name)
+            .ok_or_else(|| format!("listen {name} route {prefix:?} names no process {to_name}"))?;
+        let parse = match item.get("parse") {
+            None => default_parse,
+            Some(p) => parse_listen_mode(Some(p), name)?,
+        };
+        routes.push(ListenRoute { prefix, to, parse });
+    }
+    routes.sort_by_key(|b| std::cmp::Reverse(b.prefix.len()));
+    Ok(routes)
+}
+
+pub(crate) fn parse_listen_cidr_list(
+    val: Option<&Json>,
+    field: &str,
     name: &str,
 ) -> Result<Option<Vec<CidrNet>>, String> {
     let Some(val) = val else {
         return Ok(None);
     };
-    let raw_list = texts(val, &format!("listen {name} allowCidrs"))?;
+    let raw_list = texts(val, &format!("listen {name} {field}"))?;
     if raw_list.is_empty() || raw_list.len() > 64 {
         return Err(format!(
-            "listen {name}: allowCidrs must hold 1 to 64 CIDR entries"
+            "listen {name}: {field} must hold 1 to 64 CIDR entries"
         ));
     }
     raw_list
         .iter()
-        .map(|raw| CidrNet::parse(raw).map_err(|reason| format!("listen {name}: {reason}")))
+        .map(|raw| CidrNet::parse(raw).map_err(|reason| format!("listen {name} {field}: {reason}")))
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_listen_allow_cidrs(
+    val: Option<&Json>,
+    name: &str,
+) -> Result<Option<Vec<CidrNet>>, String> {
+    parse_listen_cidr_list(val, "allowCidrs", name)
 }
 
 fn parse_listen_tls(
@@ -545,6 +615,7 @@ pub(crate) fn parse_listen_entries(
             &[
                 "mode",
                 "to",
+                "routes",
                 "parse",
                 "path",
                 "allowedOrigins",
@@ -552,6 +623,7 @@ pub(crate) fn parse_listen_entries(
                 "tls",
                 "hsts",
                 "allowCidrs",
+                "trustedProxies",
                 "cors",
                 "rateLimit",
                 "maxBodyBytes",
@@ -591,24 +663,33 @@ pub(crate) fn parse_listen_entries(
                         "listen {name}: path and allowedOrigins are refused in \"http\" mode"
                     ));
                 }
-                let to_val = found
-                    .get("to")
-                    .ok_or_else(|| format!("listen {name} has no to"))?;
-                let to_name = text(to_val, "a listen entry's to")?;
-                let to = processes
-                    .iter()
-                    .position(|p| p.name == to_name)
-                    .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
-                let parse = parse_listen_mode(found.get("parse"), &name)?;
-                ListenTarget::Http { to, parse }
+                let default_parse = parse_listen_mode(found.get("parse"), &name)?;
+                let fallback = match found.get("to") {
+                    None => None,
+                    Some(to_val) => {
+                        let to_name = text(to_val, "a listen entry's to")?;
+                        let to = processes
+                            .iter()
+                            .position(|p| p.name == to_name)
+                            .ok_or_else(|| format!("listen {name} names no process {to_name}"))?;
+                        Some((to, default_parse))
+                    }
+                };
+                let routes =
+                    parse_listen_routes(found.get("routes"), default_parse, processes, &name)?;
+                if fallback.is_none() && routes.is_empty() {
+                    return Err(format!("listen {name} has no to or routes"));
+                }
+                ListenTarget::Http { fallback, routes }
             }
             ListenMode::Mcp => {
                 if found.get("to").is_some()
+                    || found.get("routes").is_some()
                     || found.get("parse").is_some()
                     || found.get("cors").is_some()
                 {
                     return Err(format!(
-                        "listen {name}: to, parse and cors are refused in \"mcp\" mode"
+                        "listen {name}: to, routes, parse and cors are refused in \"mcp\" mode"
                     ));
                 }
                 let path = match found.get("path") {
@@ -643,6 +724,7 @@ pub(crate) fn parse_listen_entries(
             }
             ListenMode::Admin => {
                 if found.get("to").is_some()
+                    || found.get("routes").is_some()
                     || found.get("parse").is_some()
                     || found.get("path").is_some()
                     || found.get("allowedOrigins").is_some()
@@ -651,7 +733,7 @@ pub(crate) fn parse_listen_entries(
                     || found.get("maxBodyBytes").is_some()
                 {
                     return Err(format!(
-                        "listen {name}: to, parse, path, allowedOrigins, cors, rateLimit and maxBodyBytes are refused in \"admin\" mode"
+                        "listen {name}: to, routes, parse, path, allowedOrigins, cors, rateLimit and maxBodyBytes are refused in \"admin\" mode"
                     ));
                 }
                 ListenTarget::Admin
@@ -663,7 +745,9 @@ pub(crate) fn parse_listen_entries(
             })?
             .map(|n| n as usize);
         let auth = parse_listen_auth(found.get("auth"), &name)?;
-        let allow_cidrs = parse_listen_allow_cidrs(found.get("allowCidrs"), &name)?;
+        let allow_cidrs = parse_listen_cidr_list(found.get("allowCidrs"), "allowCidrs", &name)?;
+        let trusted_proxies =
+            parse_listen_cidr_list(found.get("trustedProxies"), "trustedProxies", &name)?;
         let cors = parse_listen_cors(found.get("cors"), &name)?;
         let rate_limit = parse_listen_rate_limit(found.get("rateLimit"), &name)?;
         let tls = parse_listen_tls(found.get("tls"), base, &name)?;
@@ -684,6 +768,7 @@ pub(crate) fn parse_listen_entries(
             tls,
             hsts,
             allow_cidrs,
+            trusted_proxies,
             cors,
             rate_limit,
             max_body_bytes,

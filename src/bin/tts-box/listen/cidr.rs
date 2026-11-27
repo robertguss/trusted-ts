@@ -78,11 +78,41 @@ pub(crate) fn cidr_list_allows(cidrs: &[CidrNet], peer: IpAddr) -> bool {
     cidrs.iter().any(|cidr| cidr.contains(normalized))
 }
 
+pub(crate) fn resolve_client_ip(
+    socket_peer: IpAddr,
+    headers: &[(String, String)],
+    trusted_proxies: Option<&[CidrNet]>,
+) -> IpAddr {
+    let norm_peer = normalize_ip(socket_peer);
+    let Some(proxies) = trusted_proxies else {
+        return norm_peer;
+    };
+    if !cidr_list_allows(proxies, norm_peer) {
+        return norm_peer;
+    }
+    for (k, v) in headers.iter().rev() {
+        if !k.eq_ignore_ascii_case("x-forwarded-for") {
+            continue;
+        }
+        for hop in v.rsplit(',') {
+            let trimmed = hop.trim_matches(|c: char| c.is_ascii_whitespace());
+            let Ok(ip) = trimmed.parse::<IpAddr>() else {
+                return norm_peer;
+            };
+            let norm_hop = normalize_ip(ip);
+            if !cidr_list_allows(proxies, norm_hop) {
+                return norm_hop;
+            }
+        }
+    }
+    norm_peer
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
 
-    use super::{CidrNet, cidr_list_allows, normalize_ip};
+    use super::{CidrNet, cidr_list_allows, normalize_ip, resolve_client_ip};
 
     #[test]
     fn parses_cidrs_normalizes_ipv4_mapped_ipv6_and_handles_prefix_bounds() {
@@ -131,5 +161,72 @@ mod tests {
         ] {
             assert!(CidrNet::parse(bad).is_err(), "expected {bad:?} to fail");
         }
+    }
+
+    #[test]
+    fn resolves_client_ip_right_to_left_with_anti_spoofing_and_fail_closed_hops() {
+        let proxies = [
+            CidrNet::parse("127.0.0.1/32").unwrap(),
+            CidrNet::parse("10.0.0.0/8").unwrap(),
+            CidrNet::parse("2001:db8:ffff::/48").unwrap(),
+        ];
+        let lo_mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let lo4: IpAddr = "127.0.0.1".parse().unwrap();
+        let untrusted_peer: IpAddr = "198.51.100.42".parse().unwrap();
+        let client_ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        let hdrs = vec![(
+            "X-Forwarded-For".to_string(),
+            "1.2.3.4, 203.0.113.10, 10.1.2.3".to_string(),
+        )];
+        assert_eq!(resolve_client_ip(lo_mapped, &hdrs, None), lo4);
+        assert_eq!(
+            resolve_client_ip(untrusted_peer, &hdrs, Some(&proxies)),
+            untrusted_peer
+        );
+        assert_eq!(
+            resolve_client_ip(lo_mapped, &hdrs, Some(&proxies)),
+            client_ip
+        );
+
+        // Multi-header wire order + far-left garbage ignored once first untrusted hop is reached.
+        let multi = vec![
+            (
+                "x-forwarded-for".to_string(),
+                "spoofed-not-an-ip, ::ffff:203.0.113.10".to_string(),
+            ),
+            ("x-other".to_string(), "ignored".to_string()),
+            (
+                "X-FORWARDED-FOR".to_string(),
+                "10.0.0.1, 10.0.0.2".to_string(),
+            ),
+        ];
+        assert_eq!(resolve_client_ip(lo4, &multi, Some(&proxies)), client_ip);
+
+        // Malformed or empty hop encountered during right-to-left walk fails closed to socket peer.
+        for bad_xff in [
+            "",
+            "203.0.113.10, ",
+            "203.0.113.10, bogus",
+            "203.0.113.10, 10.0.0.1, [::1]",
+        ] {
+            let h = vec![("x-forwarded-for".to_string(), bad_xff.to_string())];
+            assert_eq!(
+                resolve_client_ip(lo_mapped, &h, Some(&proxies)),
+                lo4,
+                "expected fail-closed for {bad_xff:?}"
+            );
+        }
+
+        // All hops trusted or no XFF header -> normalized socket peer.
+        let all_trusted = vec![(
+            "x-forwarded-for".to_string(),
+            "10.9.8.7, 2001:db8:ffff::1".to_string(),
+        )];
+        assert_eq!(
+            resolve_client_ip(lo_mapped, &all_trusted, Some(&proxies)),
+            lo4
+        );
+        assert_eq!(resolve_client_ip(lo_mapped, &[], Some(&proxies)), lo4);
     }
 }
