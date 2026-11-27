@@ -56,6 +56,7 @@ struct TargetActor {
     cap: Option<u64>,
     program_idx: usize,
     has_capabilities: bool,
+    schedules: Vec<String>,
 }
 
 struct CompiledSuite {
@@ -138,12 +139,22 @@ fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, Strin
             } else {
                 actor.name.clone()
             };
+            let schedules = if actor.is_pool {
+                Vec::new()
+            } else {
+                spec.schedule
+                    .iter()
+                    .filter(|(_, to)| to == &actor.name)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            };
             actors.push(TargetActor {
                 instance_name,
                 kind_name: actor.kind.clone(),
                 cap: actor.cap,
                 program_idx,
                 has_capabilities: true,
+                schedules,
             });
         }
         Ok(CompiledSuite {
@@ -170,6 +181,7 @@ fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, Strin
                 cap: None,
                 program_idx: 0,
                 has_capabilities: async_h,
+                schedules: Vec::new(),
             }],
         })
     }
@@ -311,6 +323,11 @@ pub fn run_simulation(
         }
 
         // 2. Drive `options.steps` adversarial turns across actors!
+        let mut sched_ticks: Vec<Vec<u64>> = suite
+            .actors
+            .iter()
+            .map(|a| vec![1; a.schedules.len()])
+            .collect();
         for step_idx in 1..=options.steps {
             let actor_idx = (step_idx - 1 + (seed as usize)) % suite.actors.len();
             let actor = &suite.actors[actor_idx];
@@ -318,14 +335,26 @@ pub fn run_simulation(
             let msg_json = if rng.chance(15, 100) {
                 gen_misfit_json(&prog.message, &mut rng)
             } else {
-                gen_entry_json(
+                let has_sched = !actor.schedules.is_empty();
+                let entry_opt = gen_entry_json(
                     &prog.message,
                     &suite.names,
                     prog.async_handle,
+                    actor.has_capabilities && (has_sched || suite.actors.len() > 1),
                     &mut rng,
                     step_idx - 1,
-                )
-                .unwrap_or_else(|| gen_misfit_json(&prog.message, &mut rng))
+                );
+                if has_sched && (entry_opt.is_none() || rng.chance(1, 2)) {
+                    let s_idx = (step_idx - 1) % actor.schedules.len();
+                    let tick = sched_ticks[actor_idx][s_idx];
+                    sched_ticks[actor_idx][s_idx] += 1;
+                    format!(
+                        r#"{{"from":"schedule","name":{},"tick":{tick}}}"#,
+                        quote_str(&actor.schedules[s_idx])
+                    )
+                } else {
+                    entry_opt.unwrap_or_else(|| gen_misfit_json(&prog.message, &mut rng))
+                }
             };
 
             let send_line = format!(

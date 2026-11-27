@@ -19,6 +19,7 @@ use super::listen::tls::LoadedTls;
 use super::lockfile::{check_boxes_supported, programs};
 use super::manifest_net::{
     LISTEN_OPT_KEYS, parse_http_origins, parse_listen_entries, parse_listen_name_and_cidrs,
+    parse_schedule_entries,
 };
 use super::path::{beside, flag, links, real, settled};
 use super::supervise::RestartPolicy;
@@ -175,12 +176,21 @@ pub enum Bound {
     Space(u64),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleEntry {
+    pub(crate) name: String,
+    pub(crate) to: usize,
+    pub(crate) every: Duration,
+    pub(crate) start_immediately: bool,
+}
+
 pub struct Manifest {
     pub tts: PathBuf,
     pub flags: Vec<String>,
     pub processes: Vec<Process>,
     pub pools: Vec<Pool>,
     pub listen: Vec<Listener>,
+    pub(crate) schedule: Vec<ScheduleEntry>,
     pub boxes: Vec<Boxed>,
     pub http: Vec<HttpOrigin>,
     pub deadline: Duration,
@@ -558,7 +568,9 @@ fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<St
     Ok(Some(desc))
 }
 
-const MANIFEST_OPT_KEYS: [&str; 6] = ["boxes", "flags", "pools", "listen", "http", "limits"];
+const MANIFEST_OPT_KEYS: [&str; 7] = [
+    "boxes", "flags", "pools", "listen", "schedule", "http", "limits",
+];
 
 pub(crate) type ListenerNetPolicy = (Option<Vec<CidrNet>>, Option<Vec<CidrNet>>);
 
@@ -843,6 +855,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         config.line,
         &mut guarded,
     )?;
+    let schedule = parse_schedule_entries(json.get("schedule"), &processes)?;
 
     let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
     let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
@@ -892,6 +905,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         processes,
         pools,
         listen,
+        schedule,
         boxes,
         http,
         deadline: Duration::from_millis(deadline),
@@ -911,6 +925,7 @@ mod tests {
     use super::super::manifest_net::{
         is_valid_route_prefix, parse_http_circuit_breaker, parse_listen_allow_cidrs,
         parse_listen_cidr_list, parse_listen_mode, parse_listen_rate_limit, parse_listen_routes,
+        parse_schedule_entries,
     };
     use super::{
         ListenParse, Process, RouteOverride, parse_process_description,
@@ -1067,7 +1082,7 @@ mod tests {
             std::env::temp_dir().join(format!("tts-s21-reload-unit-{}.json", std::process::id()));
         std::fs::write(
             &tmp,
-            r#"{"processes":[],"listen":[{"name":"a","bind":"127.0.0.1:0","allowCidrs":["127.0.0.1/32"],"trustedProxies":["10.0.0.0/8"]},{"name":"b","bind":"127.0.0.1:0"}]}"#,
+            r#"{"processes":[],"schedule":[],"listen":[{"name":"a","bind":"127.0.0.1:0","allowCidrs":["127.0.0.1/32"],"trustedProxies":["10.0.0.0/8"]},{"name":"b","bind":"127.0.0.1:0"}]}"#,
         )
         .unwrap();
         let pol = reload_listen_network_policies(&tmp, &["b", "a"]).unwrap();
@@ -1089,5 +1104,50 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&tmp);
+
+        assert!(parse_schedule_entries(None, &procs).unwrap().is_empty());
+        let empty_sched = Json::parse("[]", DEPTH).unwrap();
+        assert!(
+            parse_schedule_entries(Some(&empty_sched), &procs)
+                .unwrap()
+                .is_empty()
+        );
+        let ok_sched = Json::parse(
+            r#"[{"name":"hb","to":"wh","everyMs":50,"startImmediately":true},{"name":"daily-café","to":"wh","everyMs":86400000}]"#,
+            DEPTH,
+        )
+        .unwrap();
+        let parsed_sched = parse_schedule_entries(Some(&ok_sched), &procs).unwrap();
+        assert_eq!(parsed_sched.len(), 2);
+        assert!(parsed_sched[0].start_immediately);
+        assert!(!parsed_sched[1].start_immediately);
+
+        let too_many_raw = format!(
+            "[{}]",
+            (0..65)
+                .map(|i| format!(r#"{{"name":"s{i}","to":"wh","everyMs":100}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        for bad_sched in [
+            r#"{}"#,
+            r#"[{"name":"","to":"wh","everyMs":50}]"#,
+            r#"[{"name":"a\nb","to":"wh","everyMs":50}]"#,
+            r#"[{"name":"a\u007fb","to":"wh","everyMs":50}]"#,
+            r#"[{"name":"dup","to":"wh","everyMs":50},{"name":"dup","to":"api","everyMs":50}]"#,
+            r#"[{"name":"s","to":"missing","everyMs":50}]"#,
+            r#"[{"name":"s","to":"wh","everyMs":49}]"#,
+            r#"[{"name":"s","to":"wh","everyMs":86400001}]"#,
+            r#"[{"name":"s","to":"wh","everyMs":50.5}]"#,
+            r#"[{"name":"s","to":"wh","everyMs":50,"startImmediately":"yes"}]"#,
+            r#"[{"name":"s","to":"wh","everyMs":50,"extra":1}]"#,
+            too_many_raw.as_str(),
+        ] {
+            let j = Json::parse(bad_sched, DEPTH).unwrap();
+            assert!(
+                parse_schedule_entries(Some(&j), &procs).is_err(),
+                "{bad_sched}"
+            );
+        }
     }
 }

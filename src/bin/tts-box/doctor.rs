@@ -280,6 +280,9 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                 if proxy_listeners > 0 {
                     extra.push_str(&format!(", {proxy_listeners} trustedProxies"));
                 }
+                if !m.schedule.is_empty() {
+                    extra.push_str(&format!(", {} schedule(s)", m.schedule.len()));
+                }
                 checks.push(DoctorCheck::req(
                     "manifest",
                     true,

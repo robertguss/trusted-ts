@@ -41,6 +41,7 @@ pub struct OpenStep {
 #[derive(Clone, Debug)]
 pub struct PendingWorkflow {
     pub workflow_id: u64,
+    pub schedule: Option<(String, u64)>,
     pub stack: Vec<OpenStep>,
 }
 
@@ -56,6 +57,7 @@ pub struct WalStore {
     turns_since_snap: HashMap<String, u64>,
     last_seq: HashMap<String, u64>,
     last_snap_seq: HashMap<String, u64>,
+    schedule_ticks: HashMap<String, u64>,
     unprunable: HashSet<String>,
     next_workflow: u64,
 }
@@ -81,6 +83,11 @@ CREATE TABLE IF NOT EXISTS wal_snapshots (
     cap            INTEGER,
     state_json     TEXT NOT NULL,
     PRIMARY KEY (process, snap_seq)
+);
+
+CREATE TABLE IF NOT EXISTS wal_meta (
+    k              TEXT PRIMARY KEY,
+    v              TEXT NOT NULL
 );
 ";
 
@@ -113,6 +120,53 @@ fn table_counts(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
     Ok((turns, snaps))
 }
 
+fn parse_schedule_envelope(envelope_json: &str) -> Option<(String, u64)> {
+    if !envelope_json.starts_with(r#"{"from":"schedule","#) {
+        return None;
+    }
+    let parsed = super::json::Json::parse(envelope_json, super::json::DEPTH)?;
+    if parsed.get("from").and_then(super::json::Json::text) != Some("schedule") {
+        return None;
+    }
+    let name = parsed.get("name")?.text()?.to_string();
+    let tick = parsed.get("tick")?.whole().filter(|&t| t >= 1)?;
+    Some((name, tick))
+}
+
+fn load_schedule_ticks(conn: &Connection, path: &Path) -> Result<HashMap<String, u64>, String> {
+    let err = |e: rusqlite::Error| format!("{}: {e}", path.display());
+    let mut ticks: HashMap<String, u64> = HashMap::new();
+    let mut bump = |name: String, tick: u64| {
+        ticks
+            .entry(name)
+            .and_modify(|cur| *cur = (*cur).max(tick))
+            .or_insert(tick);
+    };
+    let mut st = conn
+        .prepare("SELECT k, v FROM wal_meta WHERE k LIKE 'schedule:%'")
+        .map_err(err)?;
+    for row in st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(err)?
+    {
+        let (k, v) = row.map_err(err)?;
+        if let (Some(name), Ok(t)) = (k.strip_prefix("schedule:"), v.parse::<u64>())
+            && t >= 1
+        {
+            bump(name.to_string(), t);
+        }
+    }
+    let sql =
+        "SELECT envelope_json FROM wal_turns WHERE envelope_json LIKE '{\"from\":\"schedule\",%'";
+    let mut st = conn.prepare(sql).map_err(err)?;
+    for row in st.query_map([], |r| r.get::<_, String>(0)).map_err(err)? {
+        if let Some((name, t)) = parse_schedule_envelope(&row.map_err(err)?) {
+            bump(name, t);
+        }
+    }
+    Ok(ticks)
+}
+
 impl WalStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -129,6 +183,7 @@ impl WalStore {
             .query_row("SELECT MAX(workflow_id) FROM wal_turns", [], |r| r.get(0))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let next_workflow = max_wf.map_or(1, |m| (m.max(0) as u64) + 1);
+        let schedule_ticks = load_schedule_ticks(&conn, path)?;
 
         Ok(WalStore {
             path: path.to_path_buf(),
@@ -136,9 +191,14 @@ impl WalStore {
             turns_since_snap: HashMap::new(),
             last_seq: HashMap::new(),
             last_snap_seq: HashMap::new(),
+            schedule_ticks,
             unprunable: HashSet::new(),
             next_workflow,
         })
+    }
+
+    pub(crate) fn next_schedule_tick(&self, name: &str) -> u64 {
+        self.schedule_ticks.get(name).copied().unwrap_or(0) + 1
     }
 
     pub fn alloc_workflow(&mut self) -> u64 {
@@ -170,23 +230,39 @@ impl WalStore {
         effect_kind: &str,
         effect_json: &str,
     ) -> Result<u64, String> {
-        let cap_i64 = cap.map(|c| c as i64);
-        self.conn
-            .execute(
-                "INSERT INTO wal_turns (workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    workflow_id as i64,
-                    process,
-                    kind,
-                    cap_i64,
-                    envelope_json,
-                    effect_kind,
-                    effect_json
-                ],
+        let err = |e: rusqlite::Error| format!("wal write failed: {e}");
+        let ins = "INSERT INTO wal_turns (workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+        let args = params![
+            workflow_id as i64,
+            process,
+            kind,
+            cap.map(|c| c as i64),
+            envelope_json,
+            effect_kind,
+            effect_json
+        ];
+        let seq = if let Some((sched_name, tick)) = parse_schedule_envelope(envelope_json) {
+            let next_max = self
+                .schedule_ticks
+                .get(&sched_name)
+                .copied()
+                .unwrap_or(0)
+                .max(tick);
+            let tx = self.conn.transaction().map_err(err)?;
+            tx.execute(ins, args).map_err(err)?;
+            let seq = tx.last_insert_rowid() as u64;
+            tx.execute(
+                "INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)",
+                params![format!("schedule:{sched_name}"), next_max.to_string()],
             )
-            .map_err(|e| format!("wal write failed: {e}"))?;
-        let seq = self.conn.last_insert_rowid() as u64;
+            .map_err(err)?;
+            tx.commit().map_err(err)?;
+            self.schedule_ticks.insert(sched_name, next_max);
+            seq
+        } else {
+            self.conn.execute(ins, args).map_err(err)?;
+            self.conn.last_insert_rowid() as u64
+        };
         self.last_seq.insert(process.to_string(), seq);
         *self
             .turns_since_snap
@@ -247,15 +323,7 @@ impl WalStore {
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(SnapshotRow {
-                        process: r.get(0)?,
-                        snap_seq: r.get::<_, i64>(1)? as u64,
-                        kind: r.get(2)?,
-                        cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
-                        state_json: r.get(4)?,
-                    })
-                })
+                .query_map([], map_snapshot_row)
                 .map_err(|e| e.to_string())?;
             for row in rows {
                 let snap = row.map_err(|e| e.to_string())?;
@@ -409,6 +477,9 @@ pub(crate) fn compute_pending_workflows(all_turns: &[TurnRow]) -> Vec<PendingWor
     }
     let mut pending_workflows = Vec::new();
     for (workflow_id, turns) in by_workflow {
+        let schedule = turns
+            .first()
+            .and_then(|t| parse_schedule_envelope(&t.envelope_json));
         let mut stack: Vec<OpenStep> = Vec::new();
         for turn in turns {
             match turn.effect_kind.as_str() {
@@ -439,7 +510,11 @@ pub(crate) fn compute_pending_workflows(all_turns: &[TurnRow]) -> Vec<PendingWor
             }
         }
         if !stack.is_empty() {
-            pending_workflows.push(PendingWorkflow { workflow_id, stack });
+            pending_workflows.push(PendingWorkflow {
+                workflow_id,
+                schedule,
+                stack,
+            });
         }
     }
     pending_workflows
@@ -693,4 +768,92 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
         quoted(db_raw),
         quoted(dest_raw),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, params};
+
+    use super::{WalStore, wal_backup};
+
+    #[test]
+    fn persists_schedule_high_water_ticks_across_pruning_backup_and_legacy_turns() {
+        let dir = std::env::temp_dir().join(format!("tts-wal-sched-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sched.db");
+        let bak = dir.join("backup.db");
+
+        {
+            let mut store = WalStore::open(&db).unwrap();
+            assert_eq!(store.next_schedule_tick("hb"), 1);
+            let s1 = store
+                .record_turn(
+                    1,
+                    "worker",
+                    "worker",
+                    None,
+                    r#"{"from":"schedule","name":"hb","tick":1}"#,
+                    "reply",
+                    "1",
+                )
+                .unwrap();
+            let s2 = store
+                .record_turn(
+                    2,
+                    "worker",
+                    "worker",
+                    None,
+                    r#"{"from":"schedule","name":"hb","tick":4}"#,
+                    "reply",
+                    "4",
+                )
+                .unwrap();
+            assert_eq!((s1, s2), (1, 2));
+            assert_eq!(store.next_schedule_tick("hb"), 5);
+            store
+                .save_snapshot("worker", s2, "worker", None, r#"{"count":2,"lastTick":4}"#)
+                .unwrap();
+            let (c_turns, _, r_turns, _) = store.prune_online().unwrap();
+            assert_eq!((c_turns, r_turns), (2, 0));
+        }
+
+        // Even with 0 rows left in `wal_turns`, reopening reads `wal_meta` -> next_tick == 5!
+        {
+            let store = WalStore::open(&db).unwrap();
+            assert_eq!(store.next_schedule_tick("hb"), 5);
+            assert_eq!(store.next_schedule_tick("other"), 1);
+        }
+
+        // `wal_backup` (`VACUUM INTO`) preserves `wal_meta` too!
+        let _ = wal_backup(db.to_str().unwrap(), bak.to_str().unwrap()).unwrap();
+        {
+            let bak_store = WalStore::open(&bak).unwrap();
+            assert_eq!(bak_store.next_schedule_tick("hb"), 5);
+        }
+
+        // Legacy fallback: if `wal_meta` entry is absent, `WalStore::open` derives max tick from `wal_turns`.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("DELETE FROM wal_meta", []).unwrap();
+            conn.execute(
+                "INSERT INTO wal_turns (workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json)
+                 VALUES (9, 'worker', 'worker', NULL, ?1, 'timer', '{\"afterMs\":50,\"tag\":\"t\"}')",
+                params![r#"{"from":"schedule","name":"legacy","tick":9}"#],
+            )
+            .unwrap();
+        }
+        {
+            let mut store = WalStore::open(&db).unwrap();
+            assert_eq!(store.next_schedule_tick("legacy"), 10);
+            let plan = store.load_recovery_plan().unwrap();
+            assert_eq!(plan.pending_workflows.len(), 1);
+            assert_eq!(
+                plan.pending_workflows[0].schedule,
+                Some(("legacy".to_string(), 9))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

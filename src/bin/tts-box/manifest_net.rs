@@ -22,7 +22,8 @@ use super::listen::tls::{
 };
 use super::manifest::{
     ListenParse, ListenRoute, ListenTarget, Listener, ListenerNetPolicy, Process, RouteOverride,
-    bool_opt, guard_settled, label_tags, list, object, opt_whole_range, text, texts, unique, whole,
+    ScheduleEntry, bool_opt, guard_settled, label_tags, list, object, opt_whole_range, text, texts,
+    unique, whole,
 };
 
 pub(super) const LISTEN_OPT_KEYS: [&str; 14] = [
@@ -804,4 +805,50 @@ pub(crate) fn parse_listen_entries(
     }
     unique(listen.iter().map(|l| &l.name), "listen entries")?;
     Ok(listen)
+}
+
+pub(crate) fn parse_schedule_entries(
+    val: Option<&Json>,
+    processes: &[Process],
+) -> Result<Vec<ScheduleEntry>, String> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    let items = list(val, "schedule")?;
+    if items.len() > 64 {
+        return Err("schedule must hold at most 64 entries".to_string());
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let item = object(
+            item,
+            "a schedule entry",
+            &["name", "to", "everyMs"],
+            &["startImmediately"],
+        )?;
+        let name = text(item.get("name").ok_or("missing schedule name")?, "name")?;
+        if name.is_empty() || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+            return Err(format!(
+                "schedule {name:?}: name must be non-empty and hold no control characters"
+            ));
+        }
+        let to_name = text(item.get("to").ok_or("missing schedule to")?, "to")?;
+        let to = processes
+            .iter()
+            .position(|p| p.name == to_name)
+            .ok_or_else(|| format!("schedule {name} names no process {to_name}"))?;
+        let every_ms = opt_whole_range(item.get("everyMs"), 50..=86_400_000, || {
+            format!("schedule {name}: everyMs must be a whole number from 50 to 86400000")
+        })?
+        .expect("everyMs required key checked");
+        let start_immediately = bool_opt(item.get("startImmediately"), "startImmediately", false)?;
+        entries.push(ScheduleEntry {
+            name,
+            to,
+            every: Duration::from_millis(every_ms),
+            start_immediately,
+        });
+    }
+    unique(entries.iter().map(|e| &e.name), "schedule entries")?;
+    Ok(entries)
 }

@@ -7,6 +7,12 @@ use super::router::{ActorId, FrameId};
 
 pub const MAX_TIMER_MS: u64 = 86_400_000;
 
+pub(crate) struct ScheduleState {
+    pub(crate) next_tick: u64,
+    pub(crate) next_due: Instant,
+    pub(crate) in_flight: bool,
+}
+
 pub struct PendingTimer {
     pub frame: FrameId,
     pub actor: ActorId,

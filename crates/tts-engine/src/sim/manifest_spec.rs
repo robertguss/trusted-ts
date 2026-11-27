@@ -289,6 +289,7 @@ pub struct ManifestSpec {
     pub boxes: BTreeMap<String, BoxGrantSpec>,
     pub http: BTreeMap<String, HttpGrantSpec>,
     pub listen: Vec<ListenGrantSpec>,
+    pub schedule: Vec<(String, String)>,
 }
 
 fn string_list(val: Option<&JsonVal>, place: &str) -> Result<Vec<String>, String> {
@@ -614,6 +615,41 @@ fn validate_routes_spec(
         }
     }
     req_str(&arr[0], "to", "to")
+}
+
+fn validate_schedule_spec(
+    val: &JsonVal,
+    procs: &HashSet<String>,
+) -> Result<Vec<(String, String)>, String> {
+    let arr = val
+        .as_arr()
+        .filter(|a| a.len() <= 64)
+        .ok_or_else(|| "schedule must hold 0 to 64 entries".to_string())?;
+    let mut seen = HashSet::with_capacity(arr.len());
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        check_obj_keys(
+            item,
+            &["name", "to", "everyMs", "startImmediately"],
+            "schedule entry",
+        )?;
+        let name = req_str(item, "name", "schedule missing name")?;
+        let to = req_str(item, "to", "schedule missing to")?;
+        let imm_bad = item
+            .get("startImmediately")
+            .is_some_and(|v| v.as_bool().is_none());
+        if name.is_empty()
+            || name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+            || !seen.insert(name.clone())
+            || !procs.contains(&to)
+            || !u64_in(item.get("everyMs"), 50..=86_400_000)
+            || imm_bad
+        {
+            return Err(format!("schedule {name:?}: invalid schedule entry"));
+        }
+        out.push((name, to));
+    }
+    Ok(out)
 }
 
 fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<(), String> {
@@ -999,6 +1035,11 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         }
     }
 
+    let schedule = match root.get("schedule") {
+        None => Vec::new(),
+        Some(sv) => validate_schedule_spec(sv, &seen_proc_names)?,
+    };
+
     Ok(ManifestSpec {
         path: path.to_path_buf(),
         raw_bytes,
@@ -1008,6 +1049,7 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         boxes,
         http,
         listen,
+        schedule,
     })
 }
 
@@ -1018,6 +1060,7 @@ mod tests {
     use super::{
         is_exact_origin_spec, parse_json, validate_cidr_list_spec, validate_circuit_breaker_spec,
         validate_cors_spec, validate_hsts_spec, validate_retry_spec, validate_routes_spec,
+        validate_schedule_spec,
     };
 
     #[test]
@@ -1176,6 +1219,38 @@ mod tests {
                 validate_routes_spec(&v, &procs, "edge").is_err(),
                 "{bad_routes}"
             );
+        }
+
+        assert!(
+            validate_schedule_spec(&parse_json("[]").unwrap(), &procs)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            validate_schedule_spec(
+                &parse_json(
+                    r#"[{"name":"hb","to":"wh","everyMs":50,"startImmediately":true},{"name":"job","to":"api","everyMs":86400000}]"#
+                )
+                .unwrap(),
+                &procs,
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        for bad_sched in [
+            r#"{}"#,
+            r#"[{"name":"","to":"wh","everyMs":50}]"#,
+            r#"[{"name":"a\u007fb","to":"wh","everyMs":50}]"#,
+            r#"[{"name":"hb","to":"wh","everyMs":50},{"name":"hb","to":"api","everyMs":50}]"#,
+            r#"[{"name":"hb","to":"missing","everyMs":50}]"#,
+            r#"[{"name":"hb","to":"wh","everyMs":49}]"#,
+            r#"[{"name":"hb","to":"wh","everyMs":86400001}]"#,
+            r#"[{"name":"hb","to":"wh","everyMs":50,"startImmediately":1}]"#,
+            r#"[{"name":"hb","to":"wh","everyMs":50,"unknown":true}]"#,
+        ] {
+            let v = parse_json(bad_sched).unwrap();
+            assert!(validate_schedule_spec(&v, &procs).is_err(), "{bad_sched}");
         }
     }
 }

@@ -24,7 +24,7 @@ use super::manifest::Manifest;
 use super::peer::{Lines, Writer};
 use super::router::{ActorId, Frame, FrameId, Router};
 use super::supervise::{self, Supervisor};
-use super::timer::TimerWheel;
+use super::timer::{ScheduleState, TimerWheel};
 use super::wal::WalStore;
 
 pub(super) enum EngineOp {
@@ -155,6 +155,7 @@ pub(super) struct Host {
     pub(super) router: Router,
     pub(super) listen: ListenHub,
     pub(super) timers: TimerWheel,
+    pub(super) schedules: Vec<ScheduleState>,
     pub(super) wal: Option<WalStore>,
     pub(super) engine: Child,
     pub(super) input: Writer,
@@ -184,6 +185,7 @@ pub(super) struct Host {
     pub(super) compact_armed: bool,
     pub(super) deferred_frames: Vec<(Frame, String)>,
     pub(super) mcp_calls_total: u64,
+    pub(super) schedule_ticks_total: u64,
     pub(super) box_restarts_total: u64,
     pub(super) reloads_total: u64,
     pub(super) reload_failures_total: u64,

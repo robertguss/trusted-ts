@@ -469,7 +469,7 @@ impl Host {
         }
     }
 
-    fn alloc_workflow(&mut self) -> u64 {
+    pub(super) fn alloc_workflow(&mut self) -> u64 {
         if let Some(wal) = self.wal.as_mut() {
             wal.alloc_workflow()
         } else {
@@ -598,6 +598,11 @@ impl Host {
                     ),
                     ("tts_box_http_outbound_circuits_open", "gauge", cb_open),
                     ("tts_box_mcp_calls_total", "counter", self.mcp_calls_total),
+                    (
+                        "tts_box_schedule_ticks_total",
+                        "counter",
+                        self.schedule_ticks_total,
+                    ),
                     ("tts_box_actors_live", "gauge", live_actors as u64),
                     ("tts_box_actors_ended", "gauge", ended_actors as u64),
                     (
@@ -756,7 +761,9 @@ impl Host {
             listen::log::log_drain(self.log_format);
             now + self.manifest.deadline
         });
-        if (self.listen.active_traffic_conns() == 0 && self.router.open_frames() == 0)
+        if (self.listen.active_traffic_conns() == 0
+            && self.router.open_frames() == 0
+            && !self.compact_armed)
             || now >= deadline
         {
             self.finish(0);
@@ -773,6 +780,9 @@ impl Host {
                 self.finish(0);
             }
             self.check_reload();
+            if drain_until.is_none() {
+                self.fire_schedules(Instant::now());
+            }
             if !self.input.flush() {
                 self.gone();
             }
@@ -823,11 +833,16 @@ impl Host {
                 .filter_map(|held| held.supervisor.next_due());
             let http_deadlines = self.http_open.values().map(|pending| pending.deadline);
             let timer_deadline = self.timers.next_due();
+            let schedule_deadline = drain_until
+                .is_none()
+                .then(|| self.next_schedule_due())
+                .flatten();
             let listen_deadline = self.listen.next_deadline();
             let wait = box_deadlines
                 .chain(restart_deadlines)
                 .chain(http_deadlines)
                 .chain(timer_deadline)
+                .chain(schedule_deadline)
                 .chain(listen_deadline)
                 .chain(drain_until)
                 .min()
