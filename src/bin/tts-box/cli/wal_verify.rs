@@ -8,11 +8,11 @@ use std::process::Child;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-use super::json::{Json, Kind, quoted};
-use super::manifest::{self, Manifest};
-use super::peer::{Lines, Writer};
-use super::replay::{start_pure_engine, sync_call};
-use super::wal::{SnapshotRow, TurnRow};
+use super::super::config::{self, Manifest};
+use super::super::json::{Json, Kind, quoted};
+use super::super::peer::{Lines, Writer};
+use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync_call};
+use super::super::wal::{SnapshotRow, TurnRow};
 
 fn parse_verify_args(args: &[OsString]) -> Result<(bool, PathBuf, PathBuf), String> {
     let mut json_mode = false;
@@ -139,14 +139,21 @@ impl<'a> VerifyEngine<'a> {
         })
     }
 
-    fn call(&mut self, line: &str) -> Result<String, String> {
+    fn call_op(&mut self, body: &str) -> Result<String, String> {
+        let id = self.req_id;
+        self.req_id += 1;
+        let line = format!(r#"{{"id":{id},{body}}}"#);
         sync_call(
             &mut self.engine,
             &mut self.input,
             &mut self.output,
-            line,
+            &line,
             self.manifest.depth,
         )
+    }
+
+    fn is_alive(&self, proc_name: &str) -> bool {
+        self.alive.get(proc_name) == Some(&true)
     }
 
     fn spawn_actor(
@@ -156,22 +163,12 @@ impl<'a> VerifyEngine<'a> {
         cap: Option<u64>,
         state_json: Option<&str>,
     ) -> Result<(), String> {
-        if self.alive.get(proc_name) == Some(&true) {
+        if self.is_alive(proc_name) {
             self.stop_actor(proc_name)?;
         }
-        let id = self.req_id;
-        self.req_id += 1;
-        let cap_f = cap.map_or_else(String::new, |c| format!(r#","cap":{c}"#));
-        let state_f = state_json.map_or_else(String::new, |s| format!(r#","state":{s}"#));
-        let line = format!(
-            r#"{{"id":{id},"op":"spawn","kind":{},"name":{}{cap_f}{state_f}}}"#,
-            quoted(kind),
-            quoted(proc_name),
-        );
-        let resp = self.call(&line)?;
-        let ok = Json::parse(&resp, self.manifest.depth)
-            .and_then(|j| matches!(j.get("ok")?.kind, Kind::Bool(true)).then_some(()));
-        if ok.is_none() {
+        let body = format_spawn_body(kind, proc_name, cap, state_json);
+        let resp = self.call_op(&body)?;
+        if !engine_ok(&resp, self.manifest.depth) {
             self.alive.insert(proc_name.to_string(), false);
             return Err(format!("spawn {proc_name:?} failed: {resp}"));
         }
@@ -180,52 +177,30 @@ impl<'a> VerifyEngine<'a> {
     }
 
     fn stop_actor(&mut self, proc_name: &str) -> Result<(), String> {
-        let id = self.req_id;
-        self.req_id += 1;
-        let line = format!(r#"{{"id":{id},"op":"stop","name":{}}}"#, quoted(proc_name));
-        let _ = self.call(&line)?;
+        let _ = self.call_op(&format!(r#""op":"stop","name":{}"#, quoted(proc_name)))?;
         self.alive.insert(proc_name.to_string(), false);
         Ok(())
     }
 
     fn check_snapshot(&mut self, snap: &SnapshotRow) -> Result<(), String> {
-        if self.alive.get(&snap.process) != Some(&true) {
-            return Err(format!(
-                "snapshot for {:?} at seq {}: process is not live at that sequence",
-                snap.process, snap.snap_seq
-            ));
+        let ctx = format!("snapshot for {:?} at seq {}", snap.process, snap.snap_seq);
+        if !self.is_alive(&snap.process) {
+            return Err(format!("{ctx}: process is not live at that sequence"));
         }
-        let Some(stored_json) = Json::parse(&snap.state_json, self.manifest.depth) else {
-            return Err(format!(
-                "snapshot for {:?} at seq {}: invalid stored JSON state",
-                snap.process, snap.snap_seq
-            ));
-        };
-        let id = self.req_id;
-        self.req_id += 1;
-        let line = format!(
-            r#"{{"id":{id},"op":"snapshot","name":{}}}"#,
+        let stored_json = Json::parse(&snap.state_json, self.manifest.depth)
+            .ok_or_else(|| format!("{ctx}: invalid stored JSON state"))?;
+        let resp = self.call_op(&format!(
+            r#""op":"snapshot","name":{}"#,
             quoted(&snap.process)
-        );
-        let resp = self.call(&line)?;
-        let Some(parsed) = Json::parse(&resp, self.manifest.depth) else {
-            return Err(format!(
-                "snapshot for {:?} at seq {}: malformed engine reply",
-                snap.process, snap.snap_seq
-            ));
-        };
+        ))?;
+        let parsed = Json::parse(&resp, self.manifest.depth)
+            .ok_or_else(|| format!("{ctx}: malformed engine reply"))?;
         if let Some(err) = parsed.get("error").and_then(Json::text) {
-            return Err(format!(
-                "snapshot for {:?} at seq {}: engine returned error {err}",
-                snap.process, snap.snap_seq
-            ));
+            return Err(format!("{ctx}: engine returned error {err}"));
         }
-        let Some(live_state) = parsed.get("state") else {
-            return Err(format!(
-                "snapshot for {:?} at seq {}: missing state in engine reply",
-                snap.process, snap.snap_seq
-            ));
-        };
+        let live_state = parsed
+            .get("state")
+            .ok_or_else(|| format!("{ctx}: missing state in engine reply"))?;
         if !json_eq(live_state, &stored_json) {
             return Err(format!(
                 "snapshot mismatch for {:?} at seq {}: replayed {} != stored {}",
@@ -233,6 +208,203 @@ impl<'a> VerifyEngine<'a> {
             ));
         }
         Ok(())
+    }
+
+    fn record_snap_check(
+        &mut self,
+        snap: &SnapshotRow,
+        prefix: Result<(), String>,
+        verified: &mut u64,
+        visited: &mut BTreeSet<(String, u64)>,
+        errors: &mut Vec<String>,
+    ) {
+        match prefix.and_then(|()| self.check_snapshot(snap)) {
+            Ok(()) => *verified += 1,
+            Err(e) => errors.push(e),
+        }
+        visited.insert((snap.process.clone(), snap.snap_seq));
+    }
+
+    fn drain_pending_snaps(
+        &mut self,
+        pending_snaps: &mut BTreeMap<(u64, String), &SnapshotRow>,
+        max_seq: u64,
+        inclusive: bool,
+        verified_snapshots: &mut u64,
+        visited: &mut BTreeSet<(String, u64)>,
+        errors: &mut Vec<String>,
+    ) {
+        let keys: Vec<(u64, String)> = pending_snaps
+            .keys()
+            .take_while(|(s_seq, _)| {
+                if inclusive {
+                    *s_seq <= max_seq
+                } else {
+                    *s_seq < max_seq
+                }
+            })
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(snap) = pending_snaps.remove(&key) {
+                self.record_snap_check(snap, Ok(()), verified_snapshots, visited, errors);
+            }
+        }
+    }
+
+    fn verify_replay(
+        &mut self,
+        turns: &[TurnRow],
+        first_turn_seq: &HashMap<String, u64>,
+        snaps_by_proc: &BTreeMap<String, Vec<&SnapshotRow>>,
+        errors: &mut Vec<String>,
+    ) -> u64 {
+        let mut verified_snapshots: u64 = 0;
+        let mut visited: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut pending_snaps: BTreeMap<(u64, String), &SnapshotRow> = BTreeMap::new();
+
+        // 1. Spawn all static processes from `start`.
+        for proc_def in &self.manifest.processes {
+            let file = proc_def
+                .program
+                .file_name()
+                .expect("program file name")
+                .to_string_lossy();
+            let kind = file.strip_suffix(".ts").unwrap_or(&file);
+            if let Err(e) = self.spawn_actor(&proc_def.name, kind, None, None) {
+                errors.push(e);
+            }
+        }
+
+        // 2. Verify `seq == 0` snapshots and compacted baseline snapshots (`snap_seq < first_turn_seq`).
+        for (proc_name, proc_snaps) in snaps_by_proc {
+            let first_seq = first_turn_seq.get(proc_name).copied();
+            for snap in proc_snaps {
+                if snap.snap_seq == 0 {
+                    let prefix = if self.is_alive(proc_name) {
+                        Ok(())
+                    } else {
+                        self.spawn_actor(proc_name, &snap.kind, snap.cap, None)
+                    };
+                    self.record_snap_check(
+                        snap,
+                        prefix,
+                        &mut verified_snapshots,
+                        &mut visited,
+                        errors,
+                    );
+                } else if first_seq.is_none_or(|ft| snap.snap_seq < ft) {
+                    let prefix =
+                        self.spawn_actor(proc_name, &snap.kind, snap.cap, Some(&snap.state_json));
+                    self.record_snap_check(
+                        snap,
+                        prefix,
+                        &mut verified_snapshots,
+                        &mut visited,
+                        errors,
+                    );
+                } else {
+                    pending_snaps.insert((snap.snap_seq, proc_name.clone()), snap);
+                }
+            }
+        }
+
+        let max_turn_seq = turns.last().map_or(0, |t| t.seq);
+
+        // 3. Replay all turns in strictly increasing `seq` order and verify snapshots at each `snap_seq`.
+        for turn in turns {
+            self.drain_pending_snaps(
+                &mut pending_snaps,
+                turn.seq,
+                false,
+                &mut verified_snapshots,
+                &mut visited,
+                errors,
+            );
+            let ctx = format!("turn seq {} on {:?}", turn.seq, turn.process);
+            if !self.is_alive(&turn.process)
+                && let Err(e) = self.spawn_actor(&turn.process, &turn.kind, turn.cap, None)
+            {
+                errors.push(format!("turn seq {}: {e}", turn.seq));
+                continue;
+            }
+
+            let resp = match self.call_op(&format!(
+                r#""op":"send","to":{},"msg":{}"#,
+                quoted(&turn.process),
+                turn.envelope_json
+            )) {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("{ctx}: {e}"));
+                    break;
+                }
+            };
+            let Some(parsed) = Json::parse(&resp, self.manifest.depth) else {
+                errors.push(format!("{ctx}: malformed engine reply"));
+                break;
+            };
+
+            if let Some(err_val) = parsed.get("error") {
+                let code = err_val.text().unwrap_or("unknown");
+                if code == "ended" {
+                    let reason = parsed.get("reason").and_then(Json::text).unwrap_or("error");
+                    let _ = self.stop_actor(&turn.process);
+                    if turn.effect_kind != "ended" || turn.effect_json != reason {
+                        errors.push(format!("{ctx}: unexpected actor ended ({reason})"));
+                    }
+                } else {
+                    errors.push(format!("{ctx}: unexpected replay error {code} ({resp})"));
+                }
+            } else if let [(eff_key, eff_val)] = parsed.get("reply").map_or(&[][..], Json::entries)
+            {
+                if eff_key != &turn.effect_kind {
+                    errors.push(format!(
+                        "{ctx}: replayed effect {eff_key:?} != recorded {:?}",
+                        turn.effect_kind
+                    ));
+                } else if let Some(expected_eff) =
+                    Json::parse(&turn.effect_json, self.manifest.depth)
+                    && !json_eq(eff_val, &expected_eff)
+                {
+                    errors.push(format!(
+                        "{ctx}: replayed effect payload {} != recorded {}",
+                        eff_val.raw, turn.effect_json
+                    ));
+                }
+                if eff_key == "stop" {
+                    let _ = self.stop_actor(&turn.process);
+                }
+            } else {
+                errors.push(format!("{ctx}: unexpected engine response {resp}"));
+            }
+
+            self.drain_pending_snaps(
+                &mut pending_snaps,
+                turn.seq,
+                true,
+                &mut verified_snapshots,
+                &mut visited,
+                errors,
+            );
+        }
+
+        // 4. Verify any remaining snapshots (refusing `snap_seq > max_turn_seq` when uncompacted).
+        for ((s_seq, _), snap) in pending_snaps {
+            if visited.contains(&(snap.process.clone(), s_seq)) {
+                continue;
+            }
+            if s_seq > max_turn_seq {
+                errors.push(format!(
+                    "snapshot for {:?} at seq {s_seq} exceeds latest WAL turn seq {max_turn_seq}",
+                    snap.process
+                ));
+                continue;
+            }
+            self.record_snap_check(snap, Ok(()), &mut verified_snapshots, &mut visited, errors);
+        }
+
+        verified_snapshots
     }
 
     fn close(mut self) {
@@ -403,37 +575,6 @@ fn check_actor_spec(
     }
 }
 
-fn drain_pending_snaps(
-    pending_snaps: &mut BTreeMap<(u64, String), &SnapshotRow>,
-    max_seq: u64,
-    inclusive: bool,
-    runner: &mut VerifyEngine<'_>,
-    verified_snapshots: &mut u64,
-    visited: &mut BTreeSet<(String, u64)>,
-    errors: &mut Vec<String>,
-) {
-    let keys: Vec<(u64, String)> = pending_snaps
-        .keys()
-        .take_while(|(s_seq, _)| {
-            if inclusive {
-                *s_seq <= max_seq
-            } else {
-                *s_seq < max_seq
-            }
-        })
-        .cloned()
-        .collect();
-    for key in keys {
-        if let Some(snap) = pending_snaps.remove(&key) {
-            match runner.check_snapshot(snap) {
-                Ok(()) => *verified_snapshots += 1,
-                Err(e) => errors.push(e),
-            }
-            visited.insert((snap.process.clone(), snap.snap_seq));
-        }
-    }
-}
-
 fn replay_and_verify(
     manifest: &Manifest,
     turns: &[TurnRow],
@@ -483,7 +624,6 @@ fn replay_and_verify(
     }
 
     let mut snaps_by_proc: BTreeMap<String, Vec<&SnapshotRow>> = BTreeMap::new();
-    let mut pending_snaps: BTreeMap<(u64, String), &SnapshotRow> = BTreeMap::new();
     for s in snapshots {
         if Json::parse(&s.state_json, manifest.depth).is_none() {
             errors.push(format!(
@@ -514,175 +654,14 @@ fn replay_and_verify(
             return 0;
         }
     };
-
-    let mut verified_snapshots: u64 = 0;
-    let mut visited: BTreeSet<(String, u64)> = BTreeSet::new();
-
-    // 1. Spawn all static processes from `start`.
-    for proc_def in &manifest.processes {
-        let file = proc_def
-            .program
-            .file_name()
-            .expect("program file name")
-            .to_string_lossy();
-        let kind = file.strip_suffix(".ts").unwrap_or(&file);
-        if let Err(e) = runner.spawn_actor(&proc_def.name, kind, None, None) {
-            errors.push(e);
-        }
-    }
-
-    // 2. Verify `seq == 0` snapshots and compacted baseline snapshots (`snap_seq < first_turn_seq`).
-    for (proc_name, proc_snaps) in &snaps_by_proc {
-        let first_seq = first_turn_seq.get(proc_name).copied();
-        for snap in proc_snaps {
-            if snap.snap_seq == 0 {
-                let spawn_res = if runner.alive.get(proc_name) == Some(&true) {
-                    Ok(())
-                } else {
-                    runner.spawn_actor(proc_name, &snap.kind, snap.cap, None)
-                };
-                match spawn_res.and_then(|()| runner.check_snapshot(snap)) {
-                    Ok(()) => verified_snapshots += 1,
-                    Err(e) => errors.push(e),
-                }
-                visited.insert((proc_name.clone(), 0));
-            } else if first_seq.is_none_or(|ft| snap.snap_seq < ft) {
-                // Turns `<= snap_seq` were pruned by `wal compact`: verify stored state loads
-                // cleanly via `spawn` with `"state"` (enforcing type + `invariant`) and round-trips.
-                match runner
-                    .spawn_actor(proc_name, &snap.kind, snap.cap, Some(&snap.state_json))
-                    .and_then(|()| runner.check_snapshot(snap))
-                {
-                    Ok(()) => verified_snapshots += 1,
-                    Err(e) => errors.push(e),
-                }
-                visited.insert((proc_name.clone(), snap.snap_seq));
-            } else {
-                pending_snaps.insert((snap.snap_seq, proc_name.clone()), snap);
-            }
-        }
-    }
-
-    let max_turn_seq = turns.last().map_or(0, |t| t.seq);
-
-    // 3. Replay all turns in strictly increasing `seq` order and verify snapshots at each `snap_seq`.
-    for turn in turns {
-        drain_pending_snaps(
-            &mut pending_snaps,
-            turn.seq,
-            false,
-            &mut runner,
-            &mut verified_snapshots,
-            &mut visited,
-            errors,
-        );
-
-        if runner.alive.get(&turn.process) != Some(&true)
-            && let Err(e) = runner.spawn_actor(&turn.process, &turn.kind, turn.cap, None)
-        {
-            errors.push(format!("turn seq {}: {e}", turn.seq));
-            continue;
-        }
-
-        let id = runner.req_id;
-        runner.req_id += 1;
-        let send_line = format!(
-            r#"{{"id":{id},"op":"send","to":{},"msg":{}}}"#,
-            quoted(&turn.process),
-            turn.envelope_json
-        );
-        let resp = match runner.call(&send_line) {
-            Ok(r) => r,
-            Err(e) => {
-                errors.push(format!("turn seq {} on {:?}: {e}", turn.seq, turn.process));
-                break;
-            }
-        };
-        let Some(parsed) = Json::parse(&resp, manifest.depth) else {
-            errors.push(format!(
-                "turn seq {} on {:?}: malformed engine reply",
-                turn.seq, turn.process
-            ));
-            break;
-        };
-
-        if let Some(err_val) = parsed.get("error") {
-            let code = err_val.text().unwrap_or("unknown");
-            if code == "ended" {
-                let reason = parsed.get("reason").and_then(Json::text).unwrap_or("error");
-                let _ = runner.stop_actor(&turn.process);
-                if turn.effect_kind != "ended" || turn.effect_json != reason {
-                    errors.push(format!(
-                        "turn seq {} on {:?}: unexpected actor ended ({reason})",
-                        turn.seq, turn.process
-                    ));
-                }
-            } else {
-                errors.push(format!(
-                    "turn seq {} on {:?}: unexpected replay error {code} ({resp})",
-                    turn.seq, turn.process
-                ));
-            }
-        } else if let [(eff_key, eff_val)] = parsed.get("reply").map_or(&[][..], Json::entries) {
-            if eff_key != &turn.effect_kind {
-                errors.push(format!(
-                    "turn seq {} on {:?}: replayed effect {eff_key:?} != recorded {:?}",
-                    turn.seq, turn.process, turn.effect_kind
-                ));
-            } else if let Some(expected_eff) = Json::parse(&turn.effect_json, manifest.depth)
-                && !json_eq(eff_val, &expected_eff)
-            {
-                errors.push(format!(
-                    "turn seq {} on {:?}: replayed effect payload {} != recorded {}",
-                    turn.seq, turn.process, eff_val.raw, turn.effect_json
-                ));
-            }
-            if eff_key == "stop" {
-                let _ = runner.stop_actor(&turn.process);
-            }
-        } else {
-            errors.push(format!(
-                "turn seq {} on {:?}: unexpected engine response {resp}",
-                turn.seq, turn.process
-            ));
-        }
-
-        drain_pending_snaps(
-            &mut pending_snaps,
-            turn.seq,
-            true,
-            &mut runner,
-            &mut verified_snapshots,
-            &mut visited,
-            errors,
-        );
-    }
-
-    // 4. Verify any remaining snapshots (refusing `snap_seq > max_turn_seq` when uncompacted).
-    for ((s_seq, _), snap) in pending_snaps {
-        if visited.contains(&(snap.process.clone(), s_seq)) {
-            continue;
-        }
-        if s_seq > max_turn_seq {
-            errors.push(format!(
-                "snapshot for {:?} at seq {s_seq} exceeds latest WAL turn seq {max_turn_seq}",
-                snap.process
-            ));
-            continue;
-        }
-        match runner.check_snapshot(snap) {
-            Ok(()) => verified_snapshots += 1,
-            Err(e) => errors.push(e),
-        }
-    }
-
+    let verified_snapshots = runner.verify_replay(turns, &first_turn_seq, &snaps_by_proc, errors);
     runner.close();
     verified_snapshots
 }
 
 pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
     let (json_mode, manifest_path, db_path) = parse_verify_args(args)?;
-    let manifest = manifest::read_with_db(&manifest_path, Some(&db_path))?;
+    let manifest = config::read_with_db(&manifest_path, Some(&db_path))?;
     if !db_path.is_file() {
         return Err(format!(
             "{}: database file does not exist",
@@ -764,8 +743,8 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
+    use super::super::super::json::{DEPTH, Json};
     use super::{json_eq, parse_verify_args};
-    use crate::json::{DEPTH, Json};
 
     #[test]
     fn parses_wal_verify_cli_flags_in_any_order_and_compares_canonical_json() {

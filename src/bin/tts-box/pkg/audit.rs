@@ -6,8 +6,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::http::{self, HttpResult, HttpSpec};
-use super::json::{DEPTH, Json, Kind, quoted};
+use super::super::json::{DEPTH, Json, Kind, quoted};
+use super::super::net::http::{self, HttpResult, HttpSpec};
+use super::super::net::http_pool::HttpPool;
+use super::super::net::http_util::{parse_origin_url, valid_path};
 use super::lockfile::{Failed, check, optional_adapter, parsed, read_regular};
 
 const DEFAULT_OSV_URL: &str = "https://api.osv.dev/v1/querybatch";
@@ -38,11 +40,11 @@ fn parse_osv_url(url: &str) -> Result<(bool, String, u16, String, String, bool),
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() || !http::valid_path(path) {
+    if authority.is_empty() || !valid_path(path) {
         return Err(format!("invalid OSV URL {url}"));
     }
     let origin = format!("{scheme}://{authority}");
-    let (https, host, port, host_header) = http::parse_origin_url(&origin, true)?;
+    let (https, host, port, host_header) = parse_origin_url(&origin, true)?;
     let loopback = is_loopback_host(&host);
     if !https && !loopback {
         return Err(format!(
@@ -356,7 +358,7 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                 deadline: Instant::now() + Duration::from_secs(15),
                 max_body: 16 * 1024 * 1024,
             };
-            let pool = super::http_pool::HttpPool::new();
+            let pool = HttpPool::new();
             match http::execute(spec, tls.as_ref(), &pool).result {
                 HttpResult::Ok {
                     status: 200, body, ..
@@ -378,7 +380,7 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
     }
 }
 
-pub(super) fn cli(arguments: &[OsString], usage: &str) -> i32 {
+pub(crate) fn cli(arguments: &[OsString], usage: &str) -> i32 {
     match run_audit(arguments, usage) {
         Err(reason) => {
             eprintln!("tts-box: {reason}");

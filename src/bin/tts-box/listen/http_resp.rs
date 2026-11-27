@@ -1,18 +1,153 @@
-//! HTTP/1.1 response serialization, `X-Request-Id` correlation, and socket drain helpers (`contract/boxes.md` §6.7, §7.2, §7.3).
+//! HTTP/1.1 listener spec types, response serialization, `X-Request-Id` correlation, and histogram helpers (`contract/boxes.md` §5, §6.7, §7.2, §7.3).
 
 use std::fmt::Write as _;
 use std::io::ErrorKind;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use super::super::http::{is_header_token, is_header_value};
 use super::super::json::{Json, Kind, quoted};
-use super::super::peer::read;
-use super::cidr::{CidrNet, cidr_list_allows, resolve_client_ip};
-use super::cors::append_cors_headers;
-use super::http_wire::peek_request_line;
-use super::{ConnPhase, ListenHub};
+use super::super::net::http_util::{is_header_token, is_header_value, single_header_ci};
+use super::super::net::tls_load::LoadedTls;
+use super::auth::InboundAuth;
+use super::cidr::{CidrNet, resolve_client_ip};
+use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
+use super::rate_limit::{RateLimitSpec, RateLimiter};
+
+pub(crate) struct ListenHubConfig<'a> {
+    pub(crate) listeners: &'a [Listener],
+    pub(crate) max_waiting: usize,
+    pub(crate) max_line: usize,
+    pub(crate) json_depth: usize,
+    pub(crate) deadline: Duration,
+}
+
+pub(crate) struct InboundRequest {
+    pub(crate) conn_id: u64,
+    pub(crate) to_process: usize,
+    pub(crate) envelope: String,
+    pub(crate) traceparent: Option<String>,
+}
+
+pub(crate) struct InboundMcpCall {
+    pub(crate) conn_id: u64,
+    pub(crate) request_id: String,
+    pub(crate) rpc_id: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) tool_name: String,
+    pub(crate) arguments_raw: String,
+    pub(crate) traceparent: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AdminRoute {
+    Healthz,
+    Readyz,
+    Metrics,
+}
+
+pub(crate) enum InboundEvent {
+    Http(InboundRequest),
+    McpCall(InboundMcpCall),
+    Admin { conn_id: u64, route: AdminRoute },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ListenParse {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteOverride<T> {
+    Inherit,
+    Disabled,
+    Override(T),
+}
+
+impl<T> RouteOverride<T> {
+    pub(crate) fn resolve<'a>(&'a self, inherited: Option<&'a T>) -> Option<&'a T> {
+        match self {
+            Self::Override(v) => Some(v),
+            Self::Disabled => None,
+            Self::Inherit => inherited,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListenRoute {
+    pub(crate) prefix: String,
+    pub(crate) to: usize,
+    pub(crate) parse: ListenParse,
+    pub(crate) auth: RouteOverride<InboundAuth>,
+    pub(crate) rate_limit: RouteOverride<RateLimitSpec>,
+}
+
+pub(crate) enum ListenTarget {
+    Http {
+        fallback: Option<(usize, ListenParse)>,
+        routes: Vec<ListenRoute>,
+    },
+    Mcp {
+        path: String,
+        allowed_origins: Vec<String>,
+    },
+    Admin,
+}
+
+pub struct Listener {
+    pub name: String,
+    pub bind: SocketAddr,
+    pub(crate) target: ListenTarget,
+    pub(crate) auth: Option<InboundAuth>,
+    pub(crate) tls: Option<LoadedTls>,
+    pub(crate) hsts: Option<HstsSpec>,
+    pub(crate) allow_cidrs: Option<Vec<CidrNet>>,
+    pub(crate) trusted_proxies: Option<Vec<CidrNet>>,
+    pub(crate) cors: Option<CorsSpec>,
+    pub(crate) rate_limit: Option<RateLimitSpec>,
+    pub(crate) max_body_bytes: Option<usize>,
+}
+
+impl Listener {
+    pub(crate) fn auth_entries(&self) -> impl Iterator<Item = &InboundAuth> {
+        let routes = match &self.target {
+            ListenTarget::Http { routes, .. } => routes.as_slice(),
+            ListenTarget::Mcp { .. } | ListenTarget::Admin => &[],
+        };
+        self.auth
+            .iter()
+            .chain(routes.iter().filter_map(|r| r.auth.resolve(None)))
+    }
+}
+
+pub(crate) type ListenerNetPolicy = (Option<Vec<CidrNet>>, Option<Vec<CidrNet>>);
+
+pub(super) struct BoundRoute {
+    pub(super) prefix: String,
+    pub(super) to: usize,
+    pub(super) parse: ListenParse,
+    pub(super) auth: RouteOverride<InboundAuth>,
+    pub(super) rate_limiter: RouteOverride<RateLimiter>,
+}
+
+impl BoundRoute {
+    pub(super) fn from_spec(r: &ListenRoute, now: Instant) -> Self {
+        let rate_limiter = match r.rate_limit {
+            RouteOverride::Inherit => RouteOverride::Inherit,
+            RouteOverride::Disabled => RouteOverride::Disabled,
+            RouteOverride::Override(rl) => RouteOverride::Override(RateLimiter::new(rl, now)),
+        };
+        Self {
+            prefix: r.prefix.clone(),
+            to: r.to,
+            parse: r.parse,
+            auth: r.auth.clone(),
+            rate_limiter,
+        }
+    }
+}
 
 const HISTOGRAM_BOUNDS: [f64; 10] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
 const HISTOGRAM_LABELS: [&str; 11] = [
@@ -114,19 +249,6 @@ pub(super) fn is_valid_request_id(val: &str) -> bool {
             .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-pub(super) fn single_header_ci<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    let mut found: Option<&str> = None;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case(name) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(v.as_str());
-        }
-    }
-    found
-}
-
 pub(super) fn extract_request_id(headers: &[(String, String)]) -> Option<&str> {
     single_header_ci(headers, "x-request-id").filter(|val| is_valid_request_id(val))
 }
@@ -149,7 +271,22 @@ pub(super) fn extract_traceparent(headers: &[(String, String)]) -> Option<&str> 
     single_header_ci(headers, "traceparent").filter(|val| is_valid_traceparent(val))
 }
 
-fn peek_raw_request_id(buf: &[u8]) -> Option<String> {
+pub(super) fn peek_request_line(buf: &[u8]) -> Option<(String, String)> {
+    let end = buf.windows(2).position(|w| w == b"\r\n")?;
+    let line = std::str::from_utf8(&buf[..end]).ok()?;
+    let mut parts = line.split(' ');
+    let (m, p) = (parts.next()?, parts.next()?);
+    if m.is_empty()
+        || p.is_empty()
+        || m.bytes().any(|b| b <= b' ' || b >= 0x7f)
+        || p.bytes().any(|b| b <= b' ' || b >= 0x7f)
+    {
+        return None;
+    }
+    Some((m.to_string(), p.to_string()))
+}
+
+pub(super) fn peek_raw_request_id(buf: &[u8]) -> Option<String> {
     let hdr_pos = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&buf[..hdr_pos]).ok()?;
     let mut found: Option<&str> = None;
@@ -167,6 +304,35 @@ fn peek_raw_request_id(buf: &[u8]) -> Option<String> {
     found
         .filter(|val| is_valid_request_id(val))
         .map(str::to_string)
+}
+
+pub(super) fn peek_effective_ip(
+    peer_ip: IpAddr,
+    buf: &[u8],
+    trusted_proxies: Option<&[CidrNet]>,
+) -> IpAddr {
+    let Some(proxies) = trusted_proxies else {
+        return peer_ip;
+    };
+    let end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let Ok(head) = std::str::from_utf8(&buf[..end]) else {
+        return peer_ip;
+    };
+    let hdrs: Vec<(String, String)> = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| {
+            (
+                k.trim().to_string(),
+                v.trim_matches([' ', '\t']).to_string(),
+            )
+        })
+        .collect();
+    resolve_client_ip(peer_ip, &hdrs, Some(proxies))
 }
 
 pub(super) fn build_http_response(
@@ -278,6 +444,55 @@ fn is_forbidden_response_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("connection")
 }
 
+type ParsedActorReply = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedActorReply> {
+    let json = Json::parse(value_raw, depth)?;
+    if !matches!(json.kind, Kind::Object(_))
+        || json
+            .entries()
+            .iter()
+            .any(|(k, _)| !["status", "headers", "body", "json"].contains(&k.as_str()))
+    {
+        return None;
+    }
+    let status = json
+        .get("status")
+        .and_then(Json::whole)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&s| (100..=599).contains(&s))?;
+
+    let mut headers = Vec::new();
+    if let Some(hdrs) = json.get("headers") {
+        for tuple in hdrs.items()? {
+            let [k, v] = tuple.items()? else { return None };
+            let (k_str, v_str) = (k.text()?, v.text()?);
+            if !is_header_token(k_str)
+                || !is_header_value(v_str)
+                || is_forbidden_response_header(k_str)
+            {
+                return None;
+            }
+            headers.push((k_str.to_string(), v_str.to_string()));
+        }
+    }
+
+    let (body_bytes, add_json_ct) = match (json.get("body"), json.get("json")) {
+        (Some(_), Some(_)) => return None,
+        (Some(b), None) => (b.text()?.as_bytes().to_vec(), false),
+        (None, Some(j)) => (j.raw.as_bytes().to_vec(), true),
+        (None, None) => (Vec::new(), false),
+    };
+    if add_json_ct
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("content-type".to_string(), "application/json".to_string()));
+    }
+    Some((status, headers, body_bytes))
+}
+
 pub(super) fn encode_actor_reply(
     value_raw: &str,
     request_id: &str,
@@ -287,86 +502,27 @@ pub(super) fn encode_actor_reply(
     cors_origin: Option<&str>,
     hsts: Option<&str>,
 ) -> (u16, bool, Vec<u8>) {
-    let fail = || {
-        (
+    let Some((status, mut headers, body_bytes)) = parse_actor_reply(value_raw, depth) else {
+        return (
             502,
             false,
             plain_response_cors(502, request_id, false, cors_origin, hsts),
-        )
+        );
     };
-    let Some(json) = Json::parse(value_raw, depth) else {
-        return fail();
-    };
-    if !matches!(json.kind, Kind::Object(_)) {
-        return fail();
-    }
-    let allowed = ["status", "headers", "body", "json"];
-    if json
-        .entries()
-        .iter()
-        .any(|(k, _)| !allowed.contains(&k.as_str()))
-    {
-        return fail();
-    }
-    let Some(status) = json
-        .get("status")
-        .and_then(Json::whole)
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|&s| (100..=599).contains(&s))
-    else {
-        return fail();
-    };
-
-    let mut headers: Vec<(String, String)> = Vec::new();
-    if let Some(hdrs) = json.get("headers") {
-        let Some(items) = hdrs.items() else {
-            return fail();
-        };
-        for tuple in items {
-            let Some([k, v]) = tuple.items() else {
-                return fail();
-            };
-            let (Some(k_str), Some(v_str)) = (k.text(), v.text()) else {
-                return fail();
-            };
-            if !is_header_token(k_str)
-                || !is_header_value(v_str)
-                || is_forbidden_response_header(k_str)
-            {
-                return fail();
-            }
-            headers.push((k_str.to_string(), v_str.to_string()));
-        }
-    }
-
-    let (body_bytes, add_json_ct): (&[u8], bool) = match (json.get("body"), json.get("json")) {
-        (Some(_), Some(_)) => return fail(),
-        (Some(b), None) => {
-            let Some(text) = b.text() else {
-                return fail();
-            };
-            (text.as_bytes(), false)
-        }
-        (None, Some(j)) => (j.raw.as_bytes(), true),
-        (None, None) => (&[], false),
-    };
-
-    if add_json_ct
-        && !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-    {
-        headers.push(("content-type".to_string(), "application/json".to_string()));
-    }
     append_cors_headers(&mut headers, cors_origin);
-
     let keep_alive = allow_keep_alive && !status_forces_close(status);
     let hdr_refs: Vec<(&str, &str)> = headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let wire = build_http_response(
-        status, request_id, &hdr_refs, body_bytes, keep_alive, is_head, hsts,
+        status,
+        request_id,
+        &hdr_refs,
+        &body_bytes,
+        keep_alive,
+        is_head,
+        hsts,
     );
     (status, keep_alive, wire)
 }
@@ -417,6 +573,56 @@ pub(super) fn try_write_bytes(fd: &OwnedFd, buf: &[u8]) -> Result<usize, ()> {
     }
 }
 
+pub(super) fn build_preflight_response(
+    cors: &CorsSpec,
+    headers: &[(String, String)],
+    req_id: &str,
+    allow_ka: bool,
+    hsts: Option<&str>,
+) -> (u16, bool, Vec<u8>) {
+    match cors.evaluate_preflight(headers) {
+        PreflightOutcome::Allow {
+            origin,
+            methods,
+            headers,
+            max_age,
+        } => {
+            let mut extra = vec![
+                ("Access-Control-Allow-Origin", origin),
+                ("Access-Control-Allow-Methods", methods),
+            ];
+            if let Some(h) = headers {
+                extra.push(("Access-Control-Allow-Headers", h));
+            }
+            if let Some(age) = max_age {
+                extra.push(("Access-Control-Max-Age", age));
+            }
+            extra.push(("Vary", "Origin"));
+            let w = build_http_response(204, req_id, &extra, &[], allow_ka, false, hsts);
+            (204, allow_ka, w)
+        }
+        PreflightOutcome::Forbidden => (
+            403,
+            false,
+            build_http_response(403, req_id, &[("Vary", "Origin")], &[], false, false, hsts),
+        ),
+    }
+}
+
+pub(super) fn encode_http_body(
+    parse_mode: ListenParse,
+    body: &str,
+    json_depth: usize,
+) -> Result<String, u16> {
+    match parse_mode {
+        ListenParse::Text => Ok(quoted(body)),
+        ListenParse::Json if body.is_empty() => Ok("null".to_string()),
+        ListenParse::Json => Json::parse(body, json_depth)
+            .map(|p| compact_validated_json(p.raw))
+            .ok_or(400u16),
+    }
+}
+
 pub(super) fn format_listen_envelope(
     listener_name: &str,
     method: &str,
@@ -435,374 +641,6 @@ pub(super) fn format_listen_envelope(
         quoted(path),
         hdrs_json.join(","),
     )
-}
-
-pub(super) struct WaitingConn {
-    pub(super) request_id: String,
-    pub(super) is_head: bool,
-    pub(super) keep_alive: bool,
-    pub(super) leftover: Vec<u8>,
-    pub(super) cors_origin: Option<String>,
-    pub(super) hsts: Option<String>,
-}
-
-fn peek_effective_ip(peer_ip: IpAddr, buf: &[u8], trusted_proxies: Option<&[CidrNet]>) -> IpAddr {
-    let Some(proxies) = trusted_proxies else {
-        return peer_ip;
-    };
-    let end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(buf.len());
-    let Ok(head) = std::str::from_utf8(&buf[..end]) else {
-        return peer_ip;
-    };
-    let hdrs: Vec<(String, String)> = head
-        .split("\r\n")
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| {
-            (
-                k.trim().to_string(),
-                v.trim_matches([' ', '\t']).to_string(),
-            )
-        })
-        .collect();
-    resolve_client_ip(peer_ip, &hdrs, Some(proxies))
-}
-
-impl ListenHub {
-    pub(crate) fn request_counters(&self) -> (u64, u64, u64, u64) {
-        (
-            self.http_requests_total,
-            self.http_auth_failures_total,
-            self.http_ip_denied_total,
-            self.http_rate_limited_total,
-        )
-    }
-
-    pub(crate) fn http_duration(&self) -> &HttpDurationHistogram {
-        &self.http_duration
-    }
-
-    pub(crate) fn is_draining(&self) -> bool {
-        self.draining
-    }
-
-    pub(super) fn cors_origin_for(&self, conn_id: u64) -> Option<String> {
-        let conn = self.conns.get(&conn_id)?;
-        let listener = &self.listeners[conn.listener_idx];
-        let eff_ip = match &conn.phase {
-            ConnPhase::Reading { buf } => {
-                peek_effective_ip(conn.peer_ip, buf, listener.trusted_proxies.as_deref())
-            }
-            _ => conn.effective_ip,
-        };
-        if listener
-            .allow_cidrs
-            .as_ref()
-            .is_some_and(|cidrs| !cidr_list_allows(cidrs, eff_ip))
-        {
-            return None;
-        }
-        if let Some(ref orig) = conn.cors_origin {
-            return Some(orig.clone());
-        }
-        if let ConnPhase::Reading { buf } = &conn.phase
-            && let Some(ref cors) = listener.cors
-        {
-            return cors.peek_raw_origin(buf);
-        }
-        None
-    }
-
-    pub(super) fn log_conn_denial(&mut self, conn_id: u64, rate_limited: bool) {
-        let Some(c) = self.conns.get_mut(&conn_id) else {
-            return;
-        };
-        c.logged = true;
-        let dur_ms = u64::try_from(c.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (name, m, p, tp) = (
-            self.listeners[c.listener_idx].name.as_str(),
-            c.method.as_deref().unwrap_or("-"),
-            c.path.as_deref().unwrap_or("-"),
-            c.traceparent.as_deref(),
-        );
-        if rate_limited {
-            self.logger
-                .log_rate_limited(name, m, p, dur_ms, &c.request_id, tp);
-        } else {
-            self.logger
-                .log_ip_denied(name, m, p, dur_ms, &c.request_id, tp);
-        }
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "internal wire-response helper")]
-    pub(super) fn respond_built(
-        &mut self,
-        conn_id: u64,
-        status: u16,
-        extra: &[(&str, &str)],
-        body: &[u8],
-        ka: bool,
-        leftover: Vec<u8>,
-        deadline: Instant,
-    ) {
-        let Some(c) = self.conns.get(&conn_id) else {
-            return;
-        };
-        let is_head = c.method.as_deref() == Some("HEAD");
-        let hsts = self.listeners[c.listener_idx].hsts.as_deref();
-        let wire = build_http_response(status, &c.request_id, extra, body, ka, is_head, hsts);
-        self.start_response(conn_id, status, wire, ka, leftover, deadline);
-    }
-
-    pub(crate) fn respond_actor(&mut self, conn_id: u64, value_raw: &str, depth: usize) {
-        let Some(w) = self.take_waiting(conn_id) else {
-            return;
-        };
-        let (status, ka, bytes) = encode_actor_reply(
-            value_raw,
-            &w.request_id,
-            depth,
-            w.is_head,
-            w.keep_alive && !self.draining,
-            w.cors_origin.as_deref(),
-            w.hsts.as_deref(),
-        );
-        self.start_response(
-            conn_id,
-            status,
-            bytes,
-            ka,
-            w.leftover,
-            Instant::now() + Duration::from_secs(2),
-        );
-    }
-
-    pub(crate) fn respond_status(&mut self, conn_id: u64, status: u16) {
-        if let Some(w) = self.take_waiting(conn_id) {
-            self.start_response(
-                conn_id,
-                status,
-                plain_response_cors(
-                    status,
-                    &w.request_id,
-                    false,
-                    w.cors_origin.as_deref(),
-                    w.hsts.as_deref(),
-                ),
-                false,
-                Vec::new(),
-                Instant::now() + Duration::from_secs(2),
-            );
-        }
-    }
-
-    pub(crate) fn respond_admin(
-        &mut self,
-        conn_id: u64,
-        status: u16,
-        content_type: &str,
-        body: &[u8],
-    ) {
-        let Some(w) = self.take_waiting(conn_id) else {
-            return;
-        };
-        let ka = w.keep_alive && !self.draining && !status_forces_close(status);
-        let bytes = build_http_response(
-            status,
-            &w.request_id,
-            &[("Content-Type", content_type)],
-            body,
-            ka,
-            false,
-            w.hsts.as_deref(),
-        );
-        self.start_response(
-            conn_id,
-            status,
-            bytes,
-            ka,
-            w.leftover,
-            Instant::now() + Duration::from_secs(2),
-        );
-    }
-
-    pub(super) fn fail_parse(&mut self, conn_id: u64, status: u16, now: Instant) {
-        let cors_orig = self.cors_origin_for(conn_id);
-        let (req_id, hsts) = if let Some(conn) = self.conns.get_mut(&conn_id) {
-            if let ConnPhase::Reading { buf } = &conn.phase {
-                if let Some((m, p)) = peek_request_line(buf) {
-                    conn.method = Some(m);
-                    conn.path = Some(p);
-                }
-                if let Some(id) = peek_raw_request_id(buf) {
-                    conn.request_id = id;
-                }
-            }
-            (
-                conn.request_id.clone(),
-                self.listeners[conn.listener_idx].hsts.clone(),
-            )
-        } else {
-            return;
-        };
-        self.start_response(
-            conn_id,
-            status,
-            plain_response_cors(
-                status,
-                &req_id,
-                false,
-                cors_orig.as_deref(),
-                hsts.as_deref(),
-            ),
-            false,
-            Vec::new(),
-            now + Duration::from_secs(1),
-        );
-    }
-
-    pub(super) fn take_waiting(&mut self, conn_id: u64) -> Option<WaitingConn> {
-        let conn = self.conns.get_mut(&conn_id)?;
-        let hsts = self.listeners[conn.listener_idx].hsts.clone();
-        match &mut conn.phase {
-            ConnPhase::WaitingActor {
-                is_head,
-                keep_alive,
-                leftover,
-                ..
-            } => Some(WaitingConn {
-                request_id: conn.request_id.clone(),
-                is_head: *is_head,
-                keep_alive: *keep_alive,
-                leftover: std::mem::take(leftover),
-                cors_origin: conn.cors_origin.clone(),
-                hsts,
-            }),
-            _ => None,
-        }
-    }
-
-    pub(super) fn start_response(
-        &mut self,
-        conn_id: u64,
-        status: u16,
-        bytes: Vec<u8>,
-        keep_alive: bool,
-        leftover: Vec<u8>,
-        write_deadline: Instant,
-    ) {
-        if let Some(conn) = self.conns.get_mut(&conn_id) {
-            if !conn.observed {
-                conn.observed = true;
-                self.http_duration
-                    .observe(conn.req_started_at.elapsed().as_secs_f64());
-            }
-            if !conn.logged {
-                conn.logged = true;
-                let dur_ms =
-                    u64::try_from(conn.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                self.logger.log_http_request(
-                    &self.listeners[conn.listener_idx].name,
-                    conn.method.as_deref().unwrap_or("-"),
-                    conn.path.as_deref().unwrap_or("-"),
-                    status,
-                    dur_ms,
-                    &conn.request_id,
-                    conn.traceparent.as_deref(),
-                );
-            }
-        }
-        let Some(conn) = self.conns.get_mut(&conn_id) else {
-            return;
-        };
-        if conn.tls.is_some() {
-            conn.deadline = write_deadline;
-            conn.phase = ConnPhase::Writing {
-                buf: bytes,
-                pos: 0,
-                keep_alive,
-                close_notified: false,
-                leftover,
-            };
-            let _ = self.advance_conn(conn_id, Instant::now());
-            return;
-        }
-        match try_write_bytes(&conn.fd, &bytes) {
-            Ok(written) if written < bytes.len() => {
-                conn.deadline = write_deadline;
-                conn.phase = ConnPhase::Writing {
-                    buf: bytes,
-                    pos: written,
-                    keep_alive,
-                    close_notified: false,
-                    leftover,
-                };
-            }
-            Ok(_) => self.finish_response(conn_id, keep_alive, leftover),
-            Err(()) => self.close_conn(conn_id),
-        }
-    }
-
-    pub(super) fn finish_response(&mut self, conn_id: u64, keep_alive: bool, leftover: Vec<u8>) {
-        if keep_alive && !self.draining {
-            let next_req_id = self.logger.fresh_request_id();
-            if let Some(conn) = self.conns.get_mut(&conn_id) {
-                let now = Instant::now();
-                conn.effective_ip = conn.peer_ip;
-                conn.request_id = next_req_id;
-                conn.req_started_at = now;
-                conn.deadline = now + self.deadline;
-                conn.logged = false;
-                conn.observed = false;
-                conn.method = None;
-                conn.path = None;
-                conn.cors_origin = None;
-                conn.traceparent = None;
-                let tls_buf = conn
-                    .tls
-                    .as_mut()
-                    .is_some_and(super::tls::has_buffered_plaintext);
-                conn.ready_buffered = !leftover.is_empty() || tls_buf;
-                conn.phase = ConnPhase::Reading { buf: leftover };
-                return;
-            }
-        }
-        self.begin_drain(conn_id);
-    }
-
-    pub(super) fn begin_drain(&mut self, conn_id: u64) {
-        let Some(conn) = self.conns.get_mut(&conn_id) else {
-            return;
-        };
-        if conn.counted {
-            conn.counted = false;
-            self.listeners[conn.listener_idx].open =
-                self.listeners[conn.listener_idx].open.saturating_sub(1);
-        }
-        // SAFETY: `conn.fd` is a live `OwnedFd` socket descriptor owned by `self.conns`.
-        unsafe { libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR) };
-        let mut scratch = [0u8; 4096];
-        while let Some(n) = read(&conn.fd, &mut scratch) {
-            if n == 0 {
-                conn.deadline = Instant::now() + Duration::from_millis(100);
-                conn.phase = ConnPhase::Draining;
-                return;
-            }
-        }
-        self.close_conn(conn_id);
-    }
-
-    pub(super) fn close_conn(&mut self, conn_id: u64) {
-        if let Some(conn) = self.conns.remove(&conn_id)
-            && conn.counted
-        {
-            self.listeners[conn.listener_idx].open =
-                self.listeners[conn.listener_idx].open.saturating_sub(1);
-        }
-    }
 }
 
 #[cfg(test)]

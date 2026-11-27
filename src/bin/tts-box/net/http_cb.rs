@@ -2,7 +2,12 @@
 
 use std::time::{Duration, Instant};
 
-use super::http::HttpResult;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CircuitOutcome {
+    Success,
+    Failure,
+    Neutral,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CircuitBreakerSpec {
@@ -70,14 +75,13 @@ impl CircuitBreaker {
 
     pub(crate) fn on_result(
         &mut self,
-        result: &HttpResult,
+        outcome: CircuitOutcome,
         now: Instant,
     ) -> Option<CircuitTransition> {
-        match result {
-            HttpResult::Err("network_error" | "timeout") => self.on_failure(now),
-            HttpResult::Ok { status, .. } if (500..=599).contains(status) => self.on_failure(now),
-            HttpResult::Ok { .. } => self.on_success(),
-            HttpResult::Err(_) => self.on_neutral(),
+        match outcome {
+            CircuitOutcome::Failure => self.on_failure(now),
+            CircuitOutcome::Success => self.on_success(),
+            CircuitOutcome::Neutral => self.on_neutral(),
         }
     }
 
@@ -137,16 +141,7 @@ impl CircuitBreaker {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{CircuitBreaker, CircuitBreakerSpec, CircuitTransition};
-    use crate::http::HttpResult;
-
-    fn ok_status(status: u16) -> HttpResult {
-        HttpResult::Ok {
-            status,
-            headers: Vec::new(),
-            body: String::new(),
-        }
-    }
+    use super::{CircuitBreaker, CircuitBreakerSpec, CircuitOutcome, CircuitTransition};
 
     #[test]
     fn circuit_breaker_transitions_closed_open_half_open_and_handles_max_probes() {
@@ -160,16 +155,16 @@ mod tests {
 
         // 1st failure followed by 404 resets consecutive failure count to 0.
         assert!(cb.allow(t0));
-        assert_eq!(cb.on_result(&ok_status(503), t0), None);
+        assert_eq!(cb.on_result(CircuitOutcome::Failure, t0), None);
         assert!(cb.allow(t0));
-        assert_eq!(cb.on_result(&ok_status(404), t0), None);
+        assert_eq!(cb.on_result(CircuitOutcome::Success, t0), None);
 
         // Now 2 consecutive failures (`network_error` + `500`) trip Closed -> Open.
         assert!(cb.allow(t0));
-        assert_eq!(cb.on_result(&HttpResult::Err("network_error"), t0), None);
+        assert_eq!(cb.on_result(CircuitOutcome::Failure, t0), None);
         assert!(cb.allow(t0));
         assert_eq!(
-            cb.on_result(&ok_status(500), t0),
+            cb.on_result(CircuitOutcome::Failure, t0),
             Some(CircuitTransition::Opened)
         );
         assert!(cb.is_open());
@@ -186,13 +181,13 @@ mod tests {
         assert!(!cb.allow(t1));
 
         // Non-outage local error releases HalfOpen slot without opening or closing.
-        assert_eq!(cb.on_result(&HttpResult::Err("blocked_address"), t1), None);
+        assert_eq!(cb.on_result(CircuitOutcome::Neutral, t1), None);
         assert!(cb.allow(t1));
 
         // Probe failure (`timeout`) immediately re-opens for a fresh reset_timeout!
         let t2 = t1 + Duration::from_millis(10);
         assert_eq!(
-            cb.on_result(&HttpResult::Err("timeout"), t2),
+            cb.on_result(CircuitOutcome::Failure, t2),
             Some(CircuitTransition::Opened)
         );
         assert!(cb.is_open());
@@ -202,7 +197,7 @@ mod tests {
         let t3 = t2 + Duration::from_millis(250);
         assert!(cb.allow(t3));
         assert_eq!(
-            cb.on_result(&ok_status(200), t3),
+            cb.on_result(CircuitOutcome::Success, t3),
             Some(CircuitTransition::Closed)
         );
         assert!(!cb.is_open());

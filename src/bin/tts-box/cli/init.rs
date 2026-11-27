@@ -422,7 +422,7 @@ fn render_readme(dir_display: &str, template: Template) -> String {
     )
 }
 
-pub(super) fn run_cli(args: &[OsString]) -> Result<String, String> {
+pub(crate) fn run_cli(args: &[OsString]) -> Result<String, String> {
     let (dir, template) = parse_args(args)?;
     if fs::symlink_metadata(&dir).is_ok() {
         return Err(format!("{}: path already exists", dir.display()));

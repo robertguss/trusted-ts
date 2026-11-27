@@ -5,12 +5,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::json::quoted;
 #[cfg(target_os = "linux")]
-use super::manifest::Bound;
+use super::super::config::Bound;
+use super::super::config::{self, Manifest};
+use super::super::json::quoted;
+use super::super::listen::http_resp::{ListenTarget, Listener};
+use super::super::pkg::lockfile;
 #[cfg(target_os = "linux")]
-use super::{group, lock};
-use super::{lockfile, manifest, mcp};
+use super::super::sandbox::{group, lock};
+use super::mcp;
 use tts::compiler::{compile_file, find_tsc};
 use tts::prove::smt::find_z3;
 use tts_kernel::names::Names;
@@ -208,7 +211,7 @@ fn check_sandbox(has_boxes: bool, _needs_cgroup: bool) -> DoctorCheck {
     }
 }
 
-fn compile_manifest_actors(m: &manifest::Manifest) -> Result<usize, String> {
+fn compile_manifest_actors(m: &Manifest) -> Result<usize, String> {
     let programs = m.unique_programs();
     let mut names = Names::default();
     for prog in &programs {
@@ -231,7 +234,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
 
     let manifest_res = manifest_path
         .as_deref()
-        .map(|p| manifest::read_with_db(p, None));
+        .map(|p| config::read_with_db(p, None));
     let has_boxes = manifest_res
         .as_ref()
         .is_some_and(|r| r.as_ref().is_ok_and(|m| !m.boxes.is_empty()));
@@ -264,7 +267,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                     .listen
                     .iter()
                     .map(|l| match &l.target {
-                        manifest::ListenTarget::Http { routes, .. } => routes.len(),
+                        ListenTarget::Http { routes, .. } => routes.len(),
                         _ => 0,
                     })
                     .sum();
@@ -306,25 +309,37 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                 let listen_tls = m.listen.iter().filter(|l| l.tls.is_some()).count();
                 let http_tls = m.http.iter().filter(|h| h.tls.is_some()).count();
                 if listen_tls > 0 || http_tls > 0 {
-                    let listen_mtls = m
-                        .listen
-                        .iter()
-                        .filter(|l| l.tls.as_ref().is_some_and(|t| t.spec.client_ca.is_some()))
-                        .count();
-                    let http_mtls = m
-                        .http
-                        .iter()
-                        .filter(|h| h.tls.as_ref().is_some_and(|t| t.spec.identity.is_some()))
-                        .count();
-                    let detail = match (listen_tls > 0, http_tls > 0) {
-                        (true, false) if listen_mtls > 0 => {
-                            format!("validated {listen_tls} TLS listener(s) ({listen_mtls} mTLS)")
+                    let mtls_suffix = |n: usize| {
+                        if n > 0 {
+                            format!(" ({n} mTLS)")
+                        } else {
+                            String::new()
                         }
-                        (true, false) => format!("validated {listen_tls} TLS listener(s)"),
-                        (false, true) if http_mtls > 0 => format!(
-                            "validated {http_tls} outbound TLS origin(s) ({http_mtls} mTLS)"
-                        ),
-                        (false, true) => format!("validated {http_tls} outbound TLS origin(s)"),
+                    };
+                    let detail = match (listen_tls > 0, http_tls > 0) {
+                        (true, false) => {
+                            let n = m
+                                .listen
+                                .iter()
+                                .filter(|l| {
+                                    l.tls.as_ref().is_some_and(|t| t.spec.client_ca.is_some())
+                                })
+                                .count();
+                            format!("validated {listen_tls} TLS listener(s){}", mtls_suffix(n))
+                        }
+                        (false, true) => {
+                            let n = m
+                                .http
+                                .iter()
+                                .filter(|h| {
+                                    h.tls.as_ref().is_some_and(|t| t.spec.identity.is_some())
+                                })
+                                .count();
+                            format!(
+                                "validated {http_tls} outbound TLS origin(s){}",
+                                mtls_suffix(n)
+                            )
+                        }
                         (true, true) => format!(
                             "validated {listen_tls} TLS listener(s) and {http_tls} outbound TLS origin(s)"
                         ),
@@ -335,7 +350,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
                 let auth_vars: usize = m
                     .listen
                     .iter()
-                    .flat_map(manifest::Listener::auth_entries)
+                    .flat_map(Listener::auth_entries)
                     .map(|a| 1 + usize::from(a.prev_env_name().is_some()))
                     .sum();
                 let http_vars: usize = m.http.iter().map(|h| h.secret_envs.len()).sum();

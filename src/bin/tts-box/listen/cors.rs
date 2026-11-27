@@ -1,9 +1,7 @@
 //! Host-edge CORS configuration, preflight evaluation, and response header helpers (`contract/boxes.md` §5, §6.7).
 
-use super::super::http::{is_header_token, parse_origin_url};
-use super::super::json::Json;
-use super::super::manifest::{list, object, opt_whole_range, text, texts};
-use super::http_resp::single_header_ci;
+use super::super::json::{Json, list, object, opt_whole_range, text, texts};
+use super::super::net::http_util::{is_header_token, single_header_ci, validate_allowed_origin};
 
 const ALLOWED_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 const DEFAULT_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
@@ -51,13 +49,7 @@ pub(crate) fn parse_listen_cors(
         return Err(format!("{place}.allowedOrigins must not be empty"));
     }
     for orig in &origins_raw {
-        if orig.contains('*') {
-            return Err(format!(
-                "{place}.allowedOrigins: wildcard origin {orig:?} is not allowed"
-            ));
-        }
-        parse_origin_url(orig, true)
-            .map_err(|reason| format!("{place}.allowedOrigins: {reason}"))?;
+        validate_allowed_origin(orig, &format!("{place}.allowedOrigins"))?;
     }
 
     let allowed_methods = match obj.get("allowedMethods") {
@@ -225,8 +217,8 @@ pub(crate) fn append_cors_headers(headers: &mut Vec<(String, String)>, origin: O
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::json::{DEPTH, Json};
     use super::{CorsSpec, PreflightOutcome, append_cors_headers, parse_listen_cors};
-    use crate::json::{DEPTH, Json};
 
     #[test]
     fn parses_cors_spec_defaults_and_rejects_invalid_configs() {

@@ -6,11 +6,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::super::sandbox::path::beside;
 use super::install::{clear, npm, place, run_npm, stamp};
 use super::lockfile::{
     Failed, check, io, node, optional_adapter, parsed, read_regular, refused, regular_tarball_name,
 };
-use super::path::beside;
 
 const DEFAULT_COOLDOWN_DAYS: u64 = 7;
 
@@ -86,7 +86,8 @@ fn check_spec(spec: &str, source: Option<&Path>) -> Result<Option<String>, Faile
 }
 
 fn format_utc(epoch_secs: u64) -> String {
-    super::listen::log::format_utc_iso8601(epoch_secs.saturating_mul(1000)).replace(".000Z", "Z")
+    super::super::listen::log::format_utc_iso8601(epoch_secs.saturating_mul(1000))
+        .replace(".000Z", "Z")
 }
 
 fn digits(slice: &str) -> Option<u32> {

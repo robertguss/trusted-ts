@@ -59,6 +59,11 @@ pub fn beside(folder: &Path, ending: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+pub fn guard_settled(path: &Path, guarded: &mut Vec<PathBuf>) {
+    links(path, guarded);
+    guarded.push(settled(path));
+}
+
 pub fn flag(name: &str, path: &Path) -> OsString {
     let mut flag = OsString::from(name);
     flag.push(path);

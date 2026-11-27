@@ -1,29 +1,31 @@
+//! Manifest loading, path-guard validation, and process/pool/box/listener/schedule configuration (`contract/boxes.md` §5).
+
+pub(crate) mod net;
+
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-use super::group;
-use super::http::HttpOrigin;
-use super::json::{DEPTH, Json, Kind};
-use super::listen::HstsSpec;
-use super::listen::auth::InboundAuth;
-use super::listen::cidr::CidrNet;
-use super::listen::cors::CorsSpec;
-use super::listen::rate_limit::RateLimitSpec;
-use super::listen::tls::LoadedTls;
-use super::lockfile::{check_boxes_supported, programs};
-use super::manifest_net::{
-    LISTEN_OPT_KEYS, parse_http_origins, parse_listen_entries, parse_listen_name_and_cidrs,
-    parse_schedule_entries,
+use net::{
+    LISTEN_OPT_KEYS, ScheduleEntry, label_tags, parse_http_origins, parse_listen_entries,
+    parse_listen_name_and_cidrs, parse_schedule_entries,
 };
-use super::path::{beside, flag, links, real, settled};
-use super::supervise::RestartPolicy;
 use tts::runtime::Config;
+
+use super::json::{
+    DEPTH, Json, bool_opt, count, list, object, opt_whole_range, req_text, text, texts, unique,
+    whole,
+};
+use super::listen::http_resp::{ListenTarget, Listener, ListenerNetPolicy};
+use super::net::http::HttpOrigin;
+use super::pkg::lockfile::{check_boxes_supported, programs};
+#[cfg(target_os = "linux")]
+use super::sandbox::group;
+use super::sandbox::path::{beside, flag, guard_settled, real, settled};
+use super::supervise::RestartPolicy;
 
 const FORBIDDEN_COMPONENTS: [&str; 5] = [".git", ".github", ".ssh", ".npmrc", "CLAUDE.md"];
 const HOME_GUARDED: [&str; 13] = [
@@ -58,12 +60,6 @@ pub enum PeerGrant {
     Pool(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ListenParse {
-    Text,
-    Json,
-}
-
 pub struct Process {
     pub name: String,
     pub program: PathBuf,
@@ -92,70 +88,6 @@ pub struct Pool {
     pub reply_labels: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RouteOverride<T> {
-    Inherit,
-    Disabled,
-    Override(T),
-}
-
-impl<T> RouteOverride<T> {
-    pub(crate) fn resolve<'a>(&'a self, inherited: Option<&'a T>) -> Option<&'a T> {
-        match self {
-            Self::Override(v) => Some(v),
-            Self::Disabled => None,
-            Self::Inherit => inherited,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ListenRoute {
-    pub(crate) prefix: String,
-    pub(crate) to: usize,
-    pub(crate) parse: ListenParse,
-    pub(crate) auth: RouteOverride<InboundAuth>,
-    pub(crate) rate_limit: RouteOverride<RateLimitSpec>,
-}
-
-pub(crate) enum ListenTarget {
-    Http {
-        fallback: Option<(usize, ListenParse)>,
-        routes: Vec<ListenRoute>,
-    },
-    Mcp {
-        path: String,
-        allowed_origins: Vec<String>,
-    },
-    Admin,
-}
-
-pub struct Listener {
-    pub name: String,
-    pub bind: SocketAddr,
-    pub(crate) target: ListenTarget,
-    pub(crate) auth: Option<InboundAuth>,
-    pub(crate) tls: Option<LoadedTls>,
-    pub(crate) hsts: Option<HstsSpec>,
-    pub(crate) allow_cidrs: Option<Vec<CidrNet>>,
-    pub(crate) trusted_proxies: Option<Vec<CidrNet>>,
-    pub(crate) cors: Option<CorsSpec>,
-    pub(crate) rate_limit: Option<RateLimitSpec>,
-    pub(crate) max_body_bytes: Option<usize>,
-}
-
-impl Listener {
-    pub(crate) fn auth_entries(&self) -> impl Iterator<Item = &InboundAuth> {
-        let routes = match &self.target {
-            ListenTarget::Http { routes, .. } => routes.as_slice(),
-            ListenTarget::Mcp { .. } | ListenTarget::Admin => &[],
-        };
-        self.auth
-            .iter()
-            .chain(routes.iter().filter_map(|r| r.auth.resolve(None)))
-    }
-}
-
 pub struct Boxed {
     pub name: String,
     pub folder: PathBuf,
@@ -174,14 +106,6 @@ pub enum Bound {
         cpu_weight: u64,
     },
     Space(u64),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScheduleEntry {
-    pub(crate) name: String,
-    pub(crate) to: usize,
-    pub(crate) every: Duration,
-    pub(crate) start_immediately: bool,
 }
 
 pub struct Manifest {
@@ -224,99 +148,6 @@ impl Manifest {
         }
         programs
     }
-}
-
-pub(super) fn guard_settled(path: &Path, guarded: &mut Vec<PathBuf>) {
-    links(path, guarded);
-    guarded.push(settled(path));
-}
-
-pub(super) fn opt_whole_range(
-    json: Option<&Json>,
-    range: std::ops::RangeInclusive<u64>,
-    err: impl FnOnce() -> String,
-) -> Result<Option<u64>, String> {
-    match json {
-        None => Ok(None),
-        Some(v) => v
-            .whole()
-            .filter(|n| range.contains(n))
-            .map(Some)
-            .ok_or_else(err),
-    }
-}
-
-pub(super) fn object<'j, 'a>(
-    json: &'j Json<'a>,
-    place: &str,
-    required: &[&str],
-    optional: &[&str],
-) -> Result<&'j Json<'a>, String> {
-    if !matches!(json.kind, Kind::Object(_)) {
-        return Err(format!("{place} must be an object"));
-    }
-    if let Some(missing) = required.iter().find(|key| json.get(key).is_none()) {
-        return Err(format!("{place} has no {missing}"));
-    }
-    let named = |key: &str| required.contains(&key) || optional.contains(&key);
-    match json.entries().iter().find(|(key, _)| !named(key)) {
-        Some((key, _)) => Err(format!("{place} has the unknown key {key}")),
-        None => Ok(json),
-    }
-}
-
-pub(super) fn text(json: &Json, place: &str) -> Result<String, String> {
-    let text = json.text().map(str::to_string);
-    text.ok_or_else(|| format!("{place} must be a string"))
-}
-
-pub(super) fn list<'j, 'a>(json: &'j Json<'a>, place: &str) -> Result<&'j [Json<'a>], String> {
-    json.items()
-        .ok_or_else(|| format!("{place} must be an array"))
-}
-
-pub(super) fn texts(json: &Json, place: &str) -> Result<Vec<String>, String> {
-    let items = list(json, place)?.iter();
-    items.map(|item| text(item, place)).collect()
-}
-
-pub(super) fn whole(json: &Json, place: &str) -> Result<u64, String> {
-    let count = json.whole().filter(|count| *count > 0);
-    count.ok_or_else(|| format!("{place} must be a whole number above 0"))
-}
-
-fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> {
-    json.map_or(Ok(default), |json| whole(json, place))
-}
-
-pub(super) fn unique<'n>(
-    names: impl Iterator<Item = &'n String>,
-    kind: &str,
-) -> Result<(), String> {
-    let mut seen = HashSet::new();
-    for name in names {
-        if !seen.insert(name) {
-            return Err(format!("two {kind} are named {name}"));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>, String> {
-    let Some(json) = json else {
-        return Ok(Vec::new());
-    };
-    let mut tags = Vec::new();
-    for tag in texts(json, place)? {
-        if tag.is_empty() || !tag.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
-            return Err(format!("{place} must hold non-empty ASCII label tags"));
-        }
-        if tags.contains(&tag) {
-            return Err(format!("{place} lists label {tag} twice"));
-        }
-        tags.push(tag);
-    }
-    Ok(tags)
 }
 
 fn tcp_ports(json: Option<&Json>, place: &str) -> Result<Vec<u16>, String> {
@@ -373,8 +204,7 @@ fn home_and_workspace(manifest_file: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let mut kept = Vec::new();
     for path in candidates {
-        links(&path, &mut kept);
-        kept.push(settled(&path));
+        guard_settled(&path, &mut kept);
     }
     Ok(kept)
 }
@@ -408,15 +238,8 @@ fn granted(
     for variable in texts(grant.get("env").unwrap(), "env")? {
         flags.push(OsString::from(format!("--env={variable}")));
     }
-    let net = match grant.get("net").unwrap().kind {
-        Kind::Bool(net) => net,
-        _ => return Err("net must be true or false".to_string()),
-    };
-    let listen = match grant.get("listen").map(|listen| &listen.kind) {
-        None => false,
-        Some(Kind::Bool(listen)) => *listen,
-        Some(_) => return Err("listen must be true or false".to_string()),
-    };
+    let net = bool_opt(grant.get("net"), "net", false)?;
+    let listen = bool_opt(grant.get("listen"), "listen", false)?;
     let connect_tcp = tcp_ports(grant.get("connectTcp"), "connectTcp")?;
     let bind_tcp = tcp_ports(grant.get("bindTcp"), "bindTcp")?;
     if net && (!connect_tcp.is_empty() || !bind_tcp.is_empty()) {
@@ -547,14 +370,6 @@ fn parse_common_actor(
     Ok((granted_http, raw_peers, timer, allow_labels, reply_labels))
 }
 
-pub(super) fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, String> {
-    match json.map(|v| &v.kind) {
-        None => Ok(default),
-        Some(Kind::Bool(flag)) => Ok(*flag),
-        Some(_) => Err(format!("{place} must be true or false")),
-    }
-}
-
 fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<String>, String> {
     let Some(val) = val else {
         return Ok(None);
@@ -571,8 +386,6 @@ fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<St
 const MANIFEST_OPT_KEYS: [&str; 7] = [
     "boxes", "flags", "pools", "listen", "schedule", "http", "limits",
 ];
-
-pub(crate) type ListenerNetPolicy = (Option<Vec<CidrNet>>, Option<Vec<CidrNet>>);
 
 pub(crate) fn reload_listen_network_policies(
     path: &Path,
@@ -648,16 +461,9 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     if snapshot_every > 1_000_000 {
         return Err("limits.snapshotEvery must be at most 1000000".to_string());
     }
-    let compact_every = match of("compactEvery") {
-        None => None,
-        Some(v) => {
-            let n = whole(v, "limits.compactEvery")?;
-            if !(10..=1_000_000).contains(&n) {
-                return Err("limits.compactEvery must be from 10 to 1000000".to_string());
-            }
-            Some(n)
-        }
-    };
+    let compact_every = opt_whole_range(of("compactEvery"), 10..=1_000_000, || {
+        "limits.compactEvery must be from 10 to 1000000".to_string()
+    })?;
     let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
     let bound = match of("addressSpace") {
         Some(space) => {
@@ -696,8 +502,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             } else {
                 beside(&joined, suffix)
             };
-            links(&candidate, &mut guarded);
-            guarded.push(settled(&candidate));
+            guard_settled(&candidate, &mut guarded);
         }
     }
     let listed = match json.get("boxes") {
@@ -718,10 +523,10 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     for found in listed {
         let keys = ["name", "folder", "lockfile", "grant"];
         let found = object(found, "a box", &keys, &["restart", "allowLabels"])?;
-        let name = text(found.get("name").unwrap(), "a box's name")?;
-        let folder = real(&base.join(text(found.get("folder").unwrap(), "folder")?))?;
+        let name = req_text(found, "name", "a box's name")?;
+        let folder = real(&base.join(req_text(found, "folder", "folder")?))?;
         let stamp = beside(&folder, ".stamp");
-        let approved = text(found.get("lockfile").unwrap(), "lockfile")?;
+        let approved = req_text(found, "lockfile", "lockfile")?;
         let stamped =
             fs::read_to_string(&stamp).map_err(|error| format!("{}: {error}", stamp.display()))?;
         if stamped.strip_suffix('\n') != Some(approved.as_str()) {
@@ -763,9 +568,9 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 "replyLabels",
             ],
         )?;
-        let name = text(found.get("name").unwrap(), "a process's name")?;
+        let name = req_text(found, "name", "a process's name")?;
         valid_actor_name(&name, "process")?;
-        let program = real(&base.join(text(found.get("program").unwrap(), "program")?))?;
+        let program = real(&base.join(req_text(found, "program", "program")?))?;
         let description = parse_process_description(found.get("description"), &name)?;
         let mut held = Vec::new();
         if let Some(boxes_list) = found.get("boxes") {
@@ -814,12 +619,12 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                     "replyLabels",
                 ],
             )?;
-            let name = text(found.get("name").unwrap(), "a pool's name")?;
+            let name = req_text(found, "name", "a pool's name")?;
             valid_actor_name(&name, "pool")?;
             if processes.iter().any(|p| p.name == name) {
                 return Err(format!("pool {name} shares a name with a process"));
             }
-            let program = real(&base.join(text(found.get("program").unwrap(), "program")?))?;
+            let program = real(&base.join(req_text(found, "program", "program")?))?;
             let file_name = program.file_name().unwrap().to_string_lossy();
             let kind = file_name
                 .strip_suffix(".ts")
@@ -848,17 +653,17 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     }
     unique(pools.iter().map(|pool| &pool.name), "pools")?;
 
+    let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
+    let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
     let listen = parse_listen_entries(
         json.get("listen"),
         base,
-        &processes,
+        &process_names,
         config.line,
         &mut guarded,
     )?;
-    let schedule = parse_schedule_entries(json.get("schedule"), &processes)?;
+    let schedule = parse_schedule_entries(json.get("schedule"), &process_names)?;
 
-    let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
-    let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
     for (proc_def, raw) in processes.iter_mut().zip(process_peer_raw.iter()) {
         proc_def.peers = parse_peer_grants(
             raw,
@@ -919,19 +724,15 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
+    use super::super::json::{DEPTH, Json};
+    use super::super::listen::http_resp::{ListenParse, RouteOverride};
     use super::super::listen::rate_limit::{RateLimitKey, RateLimitSpec};
-    use super::super::manifest_net::{
+    use super::net::{
         is_valid_route_prefix, parse_http_circuit_breaker, parse_listen_allow_cidrs,
         parse_listen_cidr_list, parse_listen_mode, parse_listen_rate_limit, parse_listen_routes,
         parse_schedule_entries,
     };
-    use super::{
-        ListenParse, Process, RouteOverride, parse_process_description,
-        reload_listen_network_policies,
-    };
-    use crate::json::{DEPTH, Json};
+    use super::{parse_process_description, reload_listen_network_policies};
 
     #[test]
     fn validates_process_description_listen_parse_and_rate_limit() {
@@ -1038,18 +839,10 @@ mod tests {
         for bad_pfx in ["", "api", "/api/", "//", "/api?q=1", "/api#f", "/a b"] {
             assert!(!is_valid_route_prefix(bad_pfx), "{bad_pfx:?}");
         }
-        let mk_proc = |name: &str| Process {
-            name: name.to_string(),
-            program: PathBuf::from(format!("{name}.ts")),
-            description: None,
-            boxes: Vec::new(),
-            http: Vec::new(),
-            peers: Vec::new(),
-            timer: false,
-            allow_labels: Vec::new(),
-            reply_labels: Vec::new(),
-        };
-        let procs = vec![mk_proc("wh"), mk_proc("api"), mk_proc("v2")];
+        let procs: Vec<String> = ["wh", "api", "v2"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let routes_json = Json::parse(
             r#"[{"prefix":"/","to":"wh","auth":null,"rateLimit":null},{"prefix":"/api","to":"api","parse":"json","rateLimit":{"requestsPerSecond":3,"burst":6}},{"prefix":"/api/v2","to":"v2"}]"#,
             DEPTH,

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::json::quoted;
-use super::path::{beside, settled};
+use super::sandbox::path::{beside, settled};
 
 #[derive(Clone, Debug)]
 pub struct SnapshotRow {
@@ -114,10 +114,118 @@ fn map_turn_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRow> {
     })
 }
 
-fn table_counts(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+pub(crate) fn path_err(path: &Path) -> impl Fn(rusqlite::Error) -> String + '_ {
+    move |e| format!("{}: {e}", path.display())
+}
+
+pub(crate) fn wal_disk_bytes(path: &Path) -> u64 {
+    ["", "-wal", "-shm"]
+        .into_iter()
+        .map(|s| {
+            let p = if s.is_empty() {
+                path.to_path_buf()
+            } else {
+                beside(path, s)
+            };
+            fs::metadata(p).map_or(0, |m| m.len())
+        })
+        .sum()
+}
+
+pub(crate) fn load_snapshots_by_proc(
+    conn: &Connection,
+    path: &Path,
+) -> Result<BTreeMap<String, Vec<SnapshotRow>>, String> {
+    let err = path_err(path);
+    let mut snaps_by_proc: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT process, snap_seq, kind, cap, state_json
+             FROM wal_snapshots
+             ORDER BY process ASC, snap_seq ASC",
+        )
+        .map_err(&err)?;
+    for row in stmt.query_map([], map_snapshot_row).map_err(&err)? {
+        let s = row.map_err(&err)?;
+        snaps_by_proc.entry(s.process.clone()).or_default().push(s);
+    }
+    Ok(snaps_by_proc)
+}
+
+pub(crate) struct PendingTurnIndex<'a> {
+    pub(crate) pending_wf_ids: HashSet<u64>,
+    pub(crate) pending_actors: HashSet<String>,
+    pub(crate) min_pending_seq: HashMap<String, u64>,
+    pub(crate) turns_by_proc: BTreeMap<String, Vec<&'a TurnRow>>,
+}
+
+pub(crate) fn index_pending_turns(all_turns: &[TurnRow]) -> PendingTurnIndex<'_> {
+    let pending_wfs = compute_pending_workflows(all_turns);
+    let pending_wf_ids: HashSet<u64> = pending_wfs.iter().map(|w| w.workflow_id).collect();
+    let pending_actors: HashSet<String> = pending_wfs
+        .iter()
+        .flat_map(|w| w.stack.iter().map(|s| s.process.clone()))
+        .collect();
+    let mut min_pending_seq: HashMap<String, u64> = HashMap::new();
+    let mut turns_by_proc: BTreeMap<String, Vec<&TurnRow>> = BTreeMap::new();
+    for t in all_turns {
+        if pending_wf_ids.contains(&t.workflow_id) {
+            min_pending_seq
+                .entry(t.process.clone())
+                .and_modify(|cur| *cur = (*cur).min(t.seq))
+                .or_insert(t.seq);
+        }
+        turns_by_proc.entry(t.process.clone()).or_default().push(t);
+    }
+    PendingTurnIndex {
+        pending_wf_ids,
+        pending_actors,
+        min_pending_seq,
+        turns_by_proc,
+    }
+}
+
+pub(crate) fn snapshot_watermark(
+    snaps: &[SnapshotRow],
+    min_pending_seq: Option<u64>,
+) -> Option<u64> {
+    match min_pending_seq {
+        Some(min_wf) => snaps
+            .iter()
+            .rev()
+            .find(|s| s.snap_seq < min_wf)
+            .map(|s| s.snap_seq),
+        None => snaps.last().map(|s| s.snap_seq),
+    }
+}
+
+pub(crate) fn table_counts(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
     let turns: i64 = conn.query_row("SELECT COUNT(*) FROM wal_turns", [], |r| r.get(0))?;
     let snaps: i64 = conn.query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))?;
     Ok((turns, snaps))
+}
+
+pub(crate) fn prune_turns_under_watermark(
+    conn: &Connection,
+    path: &Path,
+    proc_turns: &[&TurnRow],
+    watermark_seq: u64,
+    pending_wf_ids: &HashSet<u64>,
+) -> Result<u64, String> {
+    let err = path_err(path);
+    let mut compacted = 0u64;
+    for t in proc_turns {
+        if t.seq <= watermark_seq && !pending_wf_ids.contains(&t.workflow_id) {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM wal_turns WHERE seq = ?1",
+                    params![t.seq as i64],
+                )
+                .map_err(&err)?;
+            compacted += deleted as u64;
+        }
+    }
+    Ok(compacted)
 }
 
 fn parse_schedule_envelope(envelope_json: &str) -> Option<(String, u64)> {
@@ -169,19 +277,19 @@ fn load_schedule_ticks(conn: &Connection, path: &Path) -> Result<HashMap<String,
 
 impl WalStore {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let conn = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let err = path_err(path);
+        let conn = Connection::open(path).map_err(&err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(&err)?;
         conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(&err)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        conn.execute_batch(SCHEMA)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(&err)?;
+        conn.execute_batch(SCHEMA).map_err(&err)?;
 
         let max_wf: Option<i64> = conn
             .query_row("SELECT MAX(workflow_id) FROM wal_turns", [], |r| r.get(0))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(&err)?;
         let next_workflow = max_wf.map_or(1, |m| (m.max(0) as u64) + 1);
         let schedule_ticks = load_schedule_ticks(&conn, path)?;
 
@@ -208,10 +316,7 @@ impl WalStore {
     }
 
     pub(crate) fn disk_bytes(&self) -> u64 {
-        let main_bytes = fs::metadata(&self.path).map_or(0, |m| m.len());
-        let wal_bytes = fs::metadata(beside(&self.path, "-wal")).map_or(0, |m| m.len());
-        let shm_bytes = fs::metadata(beside(&self.path, "-shm")).map_or(0, |m| m.len());
-        main_bytes + wal_bytes + shm_bytes
+        wal_disk_bytes(&self.path)
     }
 
     pub(crate) fn counts(&self) -> (u64, u64) {
@@ -364,43 +469,13 @@ impl WalStore {
     }
 
     pub(crate) fn prune_online(&mut self) -> Result<(u64, u64, u64, u64), String> {
+        let path = self.path.clone();
+        let err = path_err(&path);
         let (compacted_turns, compacted_snapshots, retained_turns, retained_snapshots) = {
-            let tx = self
-                .conn
-                .transaction()
-                .map_err(|e| format!("{}: {e}", self.path.display()))?;
-            let mut snaps_by_proc: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT process, snap_seq, kind, cap, state_json
-                         FROM wal_snapshots
-                         ORDER BY process ASC, snap_seq ASC",
-                    )
-                    .map_err(|e| format!("{}: {e}", self.path.display()))?;
-                let rows = stmt
-                    .query_map([], map_snapshot_row)
-                    .map_err(|e| format!("{}: {e}", self.path.display()))?;
-                for row in rows {
-                    let s = row.map_err(|e| format!("{}: {e}", self.path.display()))?;
-                    snaps_by_proc.entry(s.process.clone()).or_default().push(s);
-                }
-            }
-
+            let tx = self.conn.transaction().map_err(&err)?;
+            let snaps_by_proc = load_snapshots_by_proc(&tx, &path)?;
             let all_turns = query_all_turns(&tx, None)?;
-            let pending_wfs = compute_pending_workflows(&all_turns);
-            let pending_wf_ids: HashSet<u64> = pending_wfs.iter().map(|w| w.workflow_id).collect();
-            let mut min_pending_seq: HashMap<String, u64> = HashMap::new();
-            let mut turns_by_proc: BTreeMap<String, Vec<&TurnRow>> = BTreeMap::new();
-            for t in &all_turns {
-                if pending_wf_ids.contains(&t.workflow_id) {
-                    min_pending_seq
-                        .entry(t.process.clone())
-                        .and_modify(|cur| *cur = (*cur).min(t.seq))
-                        .or_insert(t.seq);
-                }
-                turns_by_proc.entry(t.process.clone()).or_default().push(t);
-            }
+            let idx = index_pending_turns(&all_turns);
 
             let mut compacted_snapshots: u64 = 0;
             let mut compacted_turns: u64 = 0;
@@ -408,14 +483,8 @@ impl WalStore {
                 if self.unprunable.contains(proc_name) || snaps.is_empty() {
                     continue;
                 }
-                let watermark = match min_pending_seq.get(proc_name) {
-                    Some(&min_wf) => snaps
-                        .iter()
-                        .rev()
-                        .find(|s| s.snap_seq < min_wf)
-                        .map(|s| s.snap_seq),
-                    None => snaps.last().map(|s| s.snap_seq),
-                };
+                let watermark =
+                    snapshot_watermark(snaps, idx.min_pending_seq.get(proc_name).copied());
                 if snaps.len() > 1 {
                     for s in &snaps[..snaps.len() - 1] {
                         if Some(s.snap_seq) == watermark {
@@ -426,31 +495,25 @@ impl WalStore {
                                 "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq = ?2",
                                 params![proc_name, s.snap_seq as i64],
                             )
-                            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+                            .map_err(&err)?;
                         compacted_snapshots += deleted as u64;
                     }
                 }
                 if let Some(watermark_seq) = watermark
-                    && let Some(proc_turns) = turns_by_proc.get(proc_name)
+                    && let Some(proc_turns) = idx.turns_by_proc.get(proc_name)
                 {
-                    for t in proc_turns {
-                        if t.seq <= watermark_seq && !pending_wf_ids.contains(&t.workflow_id) {
-                            let deleted = tx
-                                .execute(
-                                    "DELETE FROM wal_turns WHERE seq = ?1",
-                                    params![t.seq as i64],
-                                )
-                                .map_err(|e| format!("{}: {e}", self.path.display()))?;
-                            compacted_turns += deleted as u64;
-                        }
-                    }
+                    compacted_turns += prune_turns_under_watermark(
+                        &tx,
+                        &path,
+                        proc_turns,
+                        watermark_seq,
+                        &idx.pending_wf_ids,
+                    )?;
                 }
             }
 
-            let (retained_turns, retained_snapshots) =
-                table_counts(&tx).map_err(|e| format!("{}: {e}", self.path.display()))?;
-            tx.commit()
-                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            let (retained_turns, retained_snapshots) = table_counts(&tx).map_err(&err)?;
+            tx.commit().map_err(&err)?;
             (
                 compacted_turns,
                 compacted_snapshots,
@@ -460,7 +523,7 @@ impl WalStore {
         };
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            .map_err(&err)?;
         Ok((
             compacted_turns,
             compacted_snapshots,
@@ -548,19 +611,20 @@ pub(crate) fn query_all_turns(
 pub type ProcessPlan = (Option<SnapshotRow>, Vec<TurnRow>);
 
 pub(crate) fn validate_wal_schema(conn: &Connection, path: &Path) -> Result<(), String> {
+    let err = path_err(path);
     let count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('wal_turns', 'wal_snapshots')",
             [],
             |r| r.get(0),
         )
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(&err)?;
     if count != 2 {
         return Err(format!("{}: not a tts-box WAL database", path.display()));
     }
     let check: String = conn
         .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(&err)?;
     if check != "ok" {
         return Err(format!(
             "{}: corrupt WAL database ({check})",
@@ -681,12 +745,8 @@ pub(crate) fn wal_status(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let all_turns = query_all_turns(&ro.conn, None)?;
     let pending = compute_pending_workflows(&all_turns).len();
-    let main_bytes = fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
-    let wal_bytes = fs::metadata(beside(path, "-wal")).map_or(0, |m| m.len());
-    let shm_bytes = fs::metadata(beside(path, "-shm")).map_or(0, |m| m.len());
-    let bytes = main_bytes + wal_bytes + shm_bytes;
+    let _ = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = wal_disk_bytes(path);
     Ok(format!(
         r#"{{"turns":{turns},"snapshots":{snapshots},"pendingWorkflows":{pending},"latestSeq":{latest_seq},"bytes":{bytes}}}"#
     ))
@@ -695,6 +755,7 @@ pub(crate) fn wal_status(path: &Path) -> Result<String, String> {
 pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String> {
     let db_path = Path::new(db_raw);
     let dest_path = Path::new(dest_raw);
+    let dest_err = |msg: &str| format!("{}: {msg}", dest_path.display());
     if !db_path.is_file() {
         return Err(format!(
             "{}: database file does not exist",
@@ -702,39 +763,25 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
         ));
     }
     if fs::symlink_metadata(dest_path).is_ok() {
-        return Err(format!(
-            "{}: destination already exists",
-            dest_path.display()
-        ));
+        return Err(dest_err("destination already exists"));
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let abs_db = cwd.join(db_path);
     let abs_dest = cwd.join(dest_path);
     if settled(&abs_db) == settled(&abs_dest) {
-        return Err(format!(
-            "{}: destination resolves to source database",
-            dest_path.display()
-        ));
+        return Err(dest_err("destination resolves to source database"));
     }
-    let Some(parent) = abs_dest.parent() else {
-        return Err(format!(
-            "{}: destination has no parent folder",
-            dest_path.display()
-        ));
-    };
+    let parent = abs_dest
+        .parent()
+        .ok_or_else(|| dest_err("destination has no parent folder"))?;
     if !parent.is_dir() {
-        return Err(format!(
-            "{}: parent folder does not exist",
-            dest_path.display()
-        ));
+        return Err(dest_err("parent folder does not exist"));
     }
-    let dest_sql = abs_dest.to_str().ok_or_else(|| {
-        format!(
-            "{}: destination path is not valid UTF-8",
-            dest_path.display()
-        )
-    })?;
+    let dest_sql = abs_dest
+        .to_str()
+        .ok_or_else(|| dest_err("destination path is not valid UTF-8"))?;
 
+    let db_err = path_err(db_path);
     let src_conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -745,10 +792,10 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
     })
-    .map_err(|e| format!("{}: {e}", db_path.display()))?;
+    .map_err(&db_err)?;
     src_conn
         .busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| format!("{}: {e}", db_path.display()))?;
+        .map_err(&db_err)?;
     validate_wal_schema(&src_conn, db_path)?;
 
     if let Err(e) = src_conn.execute("VACUUM INTO ?1", params![dest_sql]) {
@@ -758,8 +805,7 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
     drop(src_conn);
 
     let verify = ReadOnlyWal::open(dest_path)?;
-    let (turns, snapshots) =
-        table_counts(&verify.conn).map_err(|e| format!("{}: {e}", dest_path.display()))?;
+    let (turns, snapshots) = table_counts(&verify.conn).map_err(path_err(dest_path))?;
     let bytes = fs::metadata(dest_path)
         .map_err(|e| format!("{}: {e}", dest_path.display()))?
         .len();

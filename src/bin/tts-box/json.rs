@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::ops::RangeInclusive;
+
 use tts::runtime::json::{Bad, Reader};
 use tts_kernel::MAX_ID;
 
@@ -150,4 +153,95 @@ impl<'a> Json<'a> {
             _ => None,
         }
     }
+}
+
+pub(crate) fn object<'j, 'a>(
+    json: &'j Json<'a>,
+    place: &str,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<&'j Json<'a>, String> {
+    if !matches!(json.kind, Kind::Object(_)) {
+        return Err(format!("{place} must be an object"));
+    }
+    if let Some(missing) = required.iter().find(|key| json.get(key).is_none()) {
+        return Err(format!("{place} has no {missing}"));
+    }
+    let named = |key: &str| required.contains(&key) || optional.contains(&key);
+    match json.entries().iter().find(|(key, _)| !named(key)) {
+        Some((key, _)) => Err(format!("{place} has the unknown key {key}")),
+        None => Ok(json),
+    }
+}
+
+pub(crate) fn text(json: &Json, place: &str) -> Result<String, String> {
+    json.text()
+        .map(str::to_string)
+        .ok_or_else(|| format!("{place} must be a string"))
+}
+
+pub(crate) fn req_text(obj: &Json, key: &str, place: &str) -> Result<String, String> {
+    text(obj.get(key).ok_or_else(|| format!("missing {key}"))?, place)
+}
+
+pub(crate) fn list<'j, 'a>(json: &'j Json<'a>, place: &str) -> Result<&'j [Json<'a>], String> {
+    json.items()
+        .ok_or_else(|| format!("{place} must be an array"))
+}
+
+pub(crate) fn texts(json: &Json, place: &str) -> Result<Vec<String>, String> {
+    list(json, place)?
+        .iter()
+        .map(|item| text(item, place))
+        .collect()
+}
+
+pub(crate) fn whole(json: &Json, place: &str) -> Result<u64, String> {
+    json.whole()
+        .filter(|&count| count > 0)
+        .ok_or_else(|| format!("{place} must be a whole number above 0"))
+}
+
+pub(crate) fn req_whole(obj: &Json, key: &str, place: &str) -> Result<u64, String> {
+    whole(obj.get(key).ok_or_else(|| format!("missing {key}"))?, place)
+}
+
+pub(crate) fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> {
+    json.map_or(Ok(default), |json| whole(json, place))
+}
+
+pub(crate) fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, String> {
+    match json.map(|v| &v.kind) {
+        None => Ok(default),
+        Some(Kind::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(format!("{place} must be true or false")),
+    }
+}
+
+pub(crate) fn opt_whole_range(
+    json: Option<&Json>,
+    range: RangeInclusive<u64>,
+    err: impl FnOnce() -> String,
+) -> Result<Option<u64>, String> {
+    match json {
+        None => Ok(None),
+        Some(v) => v
+            .whole()
+            .filter(|n| range.contains(n))
+            .map(Some)
+            .ok_or_else(err),
+    }
+}
+
+pub(crate) fn unique<'n>(
+    names: impl Iterator<Item = &'n String>,
+    kind: &str,
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(format!("two {kind} are named {name}"));
+        }
+    }
+    Ok(())
 }

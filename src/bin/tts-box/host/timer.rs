@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use super::router::{ActorId, FrameId};
+use super::super::router::{ActorId, FrameId};
 
 pub const MAX_TIMER_MS: u64 = 86_400_000;
 

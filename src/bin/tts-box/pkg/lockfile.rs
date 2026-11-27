@@ -6,8 +6,8 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use super::json::{DEPTH, Json, Kind};
-use super::path::{links, real, settled};
+use super::super::json::{DEPTH, Json, Kind};
+use super::super::sandbox::path::{links, real, settled};
 
 const UNWANTED: [&str; 4] = [
     "devDependencies",
