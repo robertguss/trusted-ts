@@ -196,3 +196,5 @@ jobs:
       - run: cargo test --test slice19_reference_apps
       - run: cargo test --test slice20_engine_v18
       - run: cargo test --test slice20_box_v20
+      - run: cargo test --test slice21_route_policy_and_reload
+      - run: cargo test --test slice21_schedule
