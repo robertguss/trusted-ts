@@ -1,184 +1,18 @@
+//! Strict TypeScript subset allow-list for syntax, types, signatures, and properties.
+
 use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Debug, Write};
 
 use oxc_ast::ast::{
     BindingPattern, Expression, FormalParameter, Function, NumericLiteral, ObjectPropertyKind,
     PropertyKey, PropertyKind, TSInterfaceDeclaration, TSLiteral, TSSignature, TSTupleElement,
-    TSType, TSTypeAnnotation, TSTypeLiteral, TSTypeName, VariableDeclarationKind,
+    TSType, TSTypeAnnotation, TSTypeName, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
-pub struct Refused {
-    pub at: u32,
-    pub what: String,
-}
-
-pub type Allowed<T> = Result<T, Refused>;
-
-pub fn refuse<T>(span: Span, what: impl Into<String>) -> Allowed<T> {
-    Err(Refused {
-        at: span.start,
-        what: what.into(),
-    })
-}
-
-struct Head(String);
-
-impl Write for Head {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for letter in text.chars() {
-            if !letter.is_alphanumeric() {
-                return Err(fmt::Error);
-            }
-            self.0.push(letter);
-        }
-        Ok(())
-    }
-}
-
-pub fn kind(node: &impl Debug) -> String {
-    let mut head = Head(String::new());
-    let _ = write!(head, "{node:?}");
-    head.0
-}
-
-pub fn refuse_kind<T>(node: &(impl Debug + GetSpan)) -> Allowed<T> {
-    refuse(node.span(), format!("{} is not allowed", kind(node)))
-}
-
-pub fn refuse_operator<T>(span: Span, operator: &str) -> Allowed<T> {
-    refuse(span, format!("the operator {operator} is not allowed"))
-}
-
-pub const MAX_NESTING: usize = 256;
-const MAX_STEPS: usize = 512;
-
-pub fn too_deep<T>(at: usize) -> Allowed<T> {
-    refuse(Span::empty(at as u32), "the program is nested too deeply")
-}
-
-fn next_char(bytes: &[u8], mut i: usize) -> usize {
-    i += 1;
-    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
-        i += 1;
-    }
-    i
-}
-
-pub fn nesting(source: &str) -> Allowed<()> {
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    let mut brackets = 0usize;
-    let mut steps = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => i += 1,
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i = next_char(bytes, i);
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        i += 2;
-                        break;
-                    }
-                    i = next_char(bytes, i);
-                }
-            }
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                        if i < bytes.len() {
-                            i = next_char(bytes, i);
-                        }
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i = next_char(bytes, i);
-                }
-            }
-            b'`' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                        if i < bytes.len() {
-                            i = next_char(bytes, i);
-                        }
-                        continue;
-                    }
-                    if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                        brackets += 1;
-                        steps += 1;
-                        if brackets > MAX_NESTING || steps > MAX_STEPS {
-                            return too_deep(i + 1);
-                        }
-                        i += 2;
-                        break;
-                    }
-                    if bytes[i] == b'`' {
-                        i += 1;
-                        break;
-                    }
-                    i = next_char(bytes, i);
-                }
-            }
-            b'(' | b'[' | b'{' => {
-                brackets += 1;
-                steps = if bytes[i] == b'{' { 0 } else { steps + 1 };
-                if brackets > MAX_NESTING || steps > MAX_STEPS {
-                    return too_deep(i);
-                }
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                brackets = brackets.saturating_sub(1);
-                if bytes[i] == b'}' {
-                    steps = 0;
-                }
-                i += 1;
-            }
-            b';' | b',' => {
-                steps = 0;
-                i += 1;
-            }
-            b if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 => {
-                steps += 1;
-                if steps > MAX_STEPS {
-                    return too_deep(i);
-                }
-                i = next_char(bytes, i);
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'$'
-                        || bytes[i] >= 0x80)
-                {
-                    i = next_char(bytes, i);
-                }
-            }
-            _ => {
-                steps += 1;
-                if steps > MAX_STEPS {
-                    return too_deep(i);
-                }
-                i += 1;
-            }
-        }
-    }
-    Ok(())
-}
+use super::super::diag::{
+    AliasEntry, Allowed, MAX_NESTING, label_brand, refuse, refuse_kind, too_deep, unwrap_parens,
+};
 
 const REFUSED_PROPERTIES: &[&str] = &[
     "__defineGetter__",
@@ -277,7 +111,7 @@ const REFUSED_PROPERTIES: &[&str] = &[
     "with",
 ];
 
-pub fn property(span: Span, name: &str) -> Allowed<()> {
+pub(crate) fn property(span: Span, name: &str) -> Allowed<()> {
     if REFUSED_PROPERTIES.contains(&name) {
         return refuse(span, format!("the property name {name} is not allowed"));
     }
@@ -285,7 +119,7 @@ pub fn property(span: Span, name: &str) -> Allowed<()> {
 }
 
 #[derive(Clone, Debug)]
-pub enum PrimConst {
+pub(crate) enum PrimConst {
     Number(f64),
     String(Box<[u16]>),
     Bool(bool),
@@ -293,7 +127,7 @@ pub enum PrimConst {
     Undefined,
 }
 
-pub fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
+pub(crate) fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
     Ok(match expression {
         Expression::NumericLiteral(literal) => PrimConst::Number(number(literal)?),
         Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
@@ -322,7 +156,7 @@ pub fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
     })
 }
 
-pub fn number(literal: &NumericLiteral) -> Allowed<f64> {
+pub(crate) fn number(literal: &NumericLiteral) -> Allowed<f64> {
     let valid = literal.raw.is_some_and(|raw| {
         let bytes = raw.as_bytes();
         !(bytes.first() == Some(&b'0') && bytes.get(1).is_some_and(u8::is_ascii_digit))
@@ -333,14 +167,14 @@ pub fn number(literal: &NumericLiteral) -> Allowed<f64> {
     Ok(literal.value)
 }
 
-pub fn annotation(
+pub(crate) fn annotation(
     annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
     annotation_at(annotation, aliases, 0)
 }
 
-pub fn return_annotation(
+pub(crate) fn return_annotation(
     annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
@@ -376,41 +210,7 @@ fn annotation_at(
     })
 }
 
-fn unwrap_parens<'a>(mut ty: &'a TSType<'a>) -> &'a TSType<'a> {
-    while let TSType::TSParenthesizedType(paren) = ty {
-        ty = &paren.type_annotation;
-    }
-    ty
-}
-
-pub fn label_brand<'a>(literal: &'a TSTypeLiteral<'a>) -> Allowed<Option<&'a str>> {
-    if let [TSSignature::TSPropertySignature(property)] = literal.members.as_slice()
-        && !property.computed
-        && property.readonly
-        && matches!(&property.key, PropertyKey::StaticIdentifier(id) if id.name == "__label")
-    {
-        let (true, Some(annotation)) = (property.optional, &property.type_annotation) else {
-            return refuse(
-                property.span,
-                "a __label brand must write readonly __label?: \"<tag>\"",
-            );
-        };
-        if let TSType::TSLiteralType(lit) = unwrap_parens(&annotation.type_annotation)
-            && let TSLiteral::StringLiteral(tag) = &lit.literal
-            && let Some(text) = tag.value.as_str()
-            && !text.is_empty()
-        {
-            return Ok(Some(text));
-        }
-        return refuse(
-            property.span,
-            "a __label brand must hold one non-empty string literal",
-        );
-    }
-    Ok(None)
-}
-
-pub fn alias_type(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
+pub(crate) fn alias_type(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
     if let TSType::TSTypeLiteral(literal) = unwrap_parens(ty)
         && label_brand(literal)?.is_some()
     {
@@ -419,11 +219,11 @@ pub fn alias_type(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
     type_of(ty, aliases)
 }
 
-pub fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
+pub(crate) fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
     type_at(ty, aliases, 0)
 }
 
-pub fn check_no_disallowed_alias(
+pub(crate) fn check_no_disallowed_alias(
     ty: &TSType,
     disallowed: &HashSet<&str>,
     depth: usize,
@@ -478,11 +278,11 @@ pub fn check_no_disallowed_alias(
     }
 }
 
-pub(super) fn annotation_non_caps<'a>(
+pub(crate) fn annotation_non_caps<'a>(
     annotation: &Option<oxc_allocator::Box<'a, TSTypeAnnotation<'a>>>,
     aliases: &HashSet<&str>,
     mod_id: usize,
-    alias_maps: &[HashMap<&'a str, super::message::AliasEntry<'a>>],
+    alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     caps_aliases: &HashSet<(usize, &'a str)>,
 ) -> Allowed<()> {
     annotation.as_ref().map_or(Ok(()), |a| {
@@ -496,22 +296,22 @@ pub(super) fn annotation_non_caps<'a>(
     })
 }
 
-pub(super) fn disallowed_caps_aliases<'a>(
+pub(crate) fn disallowed_caps_aliases<'a>(
     mod_id: usize,
-    alias_maps: &[HashMap<&'a str, super::message::AliasEntry<'a>>],
+    alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     caps_aliases: &HashSet<(usize, &'a str)>,
 ) -> HashSet<&'a str> {
     alias_maps[mod_id]
         .iter()
         .filter_map(|(&local, entry)| match *entry {
-            super::message::AliasEntry::Defined { module, target }
+            AliasEntry::Defined { module, target }
                 if caps_aliases.contains(&(module, local))
                     || caps_aliases.iter().any(|&(cm, cn)| {
                         cm == module
                             && alias_maps[cm].get(cn).is_some_and(|ce| {
                                 matches!(
                                     *ce,
-                                    super::message::AliasEntry::Defined { target: ct, .. }
+                                    AliasEntry::Defined { target: ct, .. }
                                         if ct.ptr_eq(target)
                                 )
                             })
@@ -524,11 +324,11 @@ pub(super) fn disallowed_caps_aliases<'a>(
         .collect()
 }
 
-pub(super) fn type_non_caps<'a>(
+pub(crate) fn type_non_caps<'a>(
     ty: &'a TSType<'a>,
     aliases: &HashSet<&str>,
     mod_id: usize,
-    alias_maps: &[HashMap<&'a str, super::message::AliasEntry<'a>>],
+    alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     caps_aliases: &HashSet<(usize, &'a str)>,
 ) -> Allowed<()> {
     type_of(ty, aliases)?;
@@ -669,7 +469,7 @@ fn object_members(members: &[TSSignature], aliases: &HashSet<&str>, depth: usize
     })
 }
 
-pub fn interface_declaration(
+pub(crate) fn interface_declaration(
     iface: &TSInterfaceDeclaration,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
@@ -688,7 +488,7 @@ pub fn interface_declaration(
     object_members(&iface.body.body, aliases, 0)
 }
 
-pub fn signature<'a>(
+pub(crate) fn signature<'a>(
     function: &'a Function<'a>,
     aliases: &HashSet<&str>,
     functions: &HashMap<&str, (u32, u32)>,
@@ -741,7 +541,7 @@ pub fn signature<'a>(
     Ok(params)
 }
 
-pub fn param_binding_and_init<'a>(
+pub(crate) fn param_binding_and_init<'a>(
     parameter: &'a FormalParameter<'a>,
 ) -> Option<(&'a str, Span, Option<&'a Expression<'a>>)> {
     let modified = parameter.accessibility.is_some() || parameter.readonly || parameter.r#override;
@@ -766,7 +566,7 @@ pub fn param_binding_and_init<'a>(
     }
 }
 
-pub(super) fn plain_param<'a>(p: &'a FormalParameter<'a>) -> Allowed<(&'a str, Span)> {
+pub(crate) fn plain_param<'a>(p: &'a FormalParameter<'a>) -> Allowed<(&'a str, Span)> {
     match param_binding_and_init(p) {
         Some((name, span, None)) => Ok((name, span)),
         _ => refuse(
@@ -776,7 +576,7 @@ pub(super) fn plain_param<'a>(p: &'a FormalParameter<'a>) -> Allowed<(&'a str, S
     }
 }
 
-pub(super) fn decl_is_const(kind: VariableDeclarationKind, span: Span) -> Allowed<bool> {
+pub(crate) fn decl_is_const(kind: VariableDeclarationKind, span: Span) -> Allowed<bool> {
     match kind {
         VariableDeclarationKind::Const => Ok(true),
         VariableDeclarationKind::Let => Ok(false),
@@ -784,7 +584,7 @@ pub(super) fn decl_is_const(kind: VariableDeclarationKind, span: Span) -> Allowe
     }
 }
 
-pub fn local(name: &str, span: Span, functions: &HashMap<&str, (u32, u32)>) -> Allowed<()> {
+pub(crate) fn local(name: &str, span: Span, functions: &HashMap<&str, (u32, u32)>) -> Allowed<()> {
     if name == "undefined" || name == "start" || functions.contains_key(name) {
         return refuse(
             span,
@@ -794,20 +594,20 @@ pub fn local(name: &str, span: Span, functions: &HashMap<&str, (u32, u32)>) -> A
     Ok(())
 }
 
-pub fn key<'a>(
+pub(crate) fn key<'a>(
     property: &'a ObjectPropertyKind<'a>,
 ) -> Allowed<(&'a str, Span, &'a Expression<'a>)> {
     if let ObjectPropertyKind::ObjectProperty(plain) = property
-        && let PropertyKey::StaticIdentifier(name) = &plain.key
         && plain.kind == PropertyKind::Init
         && !plain.method
         && !plain.computed
+        && let PropertyKey::StaticIdentifier(name) = &plain.key
     {
         self::property(name.span, &name.name)?;
-        return Ok((name.name.as_str(), name.span, &plain.value));
+        return Ok((&name.name, name.span, &plain.value));
     }
     refuse(
         property.span(),
-        "an object key must be a plain name (spread, methods, accessors and computed keys are not allowed)",
+        "only plain properties are allowed in an object literal",
     )
 }

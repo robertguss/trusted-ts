@@ -8,10 +8,12 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::AssignmentOperator;
 use tts_kernel::bytecode::{self, Builtin, Op};
 
-use super::allow::{self, Allowed, refuse, refuse_kind};
-use super::cps_caps::{CapOp, CapsInfo};
-use super::emit::{Context, Emitter, declared_in};
-use super::start_const::find_in_stmt;
+use super::super::check::allow;
+use super::super::check::cps_caps::{CapOp, CapsInfo};
+use super::super::check::start_const::find_in_stmt;
+use super::super::diag::{Allowed, refuse, refuse_kind};
+use super::super::loop_meta::AwaitSiteMeta;
+use super::{Context, Emitter, declared_in};
 
 const SLOT_STATE: u32 = 0;
 const SLOT_MSG: u32 = 1;
@@ -30,100 +32,179 @@ pub(super) struct CpsState<'a, 'c> {
     pub(super) resume_pcs: Vec<u32>,
 }
 
-pub(super) fn emit_invariant_wrapper(
-    context: &mut Context<'_, '_>,
-    user_inv_idx: u32,
-    file_id: u32,
-) -> bytecode::Function {
-    context.file_id = file_id;
-    let mut em = Emitter::new(context, Span::default());
-    em.slots = 1;
-    em.most_slots = 1;
-    let k_frames = em.context.names.intern_str("__tts_frames");
-    let k_state = em.context.names.intern_str("__tts_state");
-    em.emit_is_wrapped_state(0, k_frames);
+impl<'a, 'c> Emitter<'a, 'c, '_> {
+    fn cps(&self) -> &CpsState<'a, 'c> {
+        self.cps.as_ref().expect("invariant: CPS state initialized")
+    }
 
-    let unwrapped = em.jump(Op::JumpIfNot);
-    let base_depth = em.depth;
-    em.emit(Op::Load(0));
-    em.emit(Op::Get(k_state));
-    em.emit(Op::Call(user_inv_idx));
-    em.emit(Op::Return);
+    fn cps_mut(&mut self) -> &mut CpsState<'a, 'c> {
+        self.cps.as_mut().expect("invariant: CPS state initialized")
+    }
 
-    em.depth = base_depth;
-    em.land(unwrapped);
-    em.emit(Op::Load(0));
-    em.emit(Op::Call(user_inv_idx));
-    em.emit(Op::Return);
-    em.into_function("__tts_invariant_wrap", 1, 1)
-}
+    fn intern(&mut self, name: &str) -> u32 {
+        self.context.names.intern_str(name)
+    }
 
-impl<'a> Emitter<'a, '_, '_> {
+    fn emit_ops(&mut self, ops: &[Op]) {
+        for &op in ops {
+            self.emit(op);
+        }
+    }
+
+    pub(crate) fn emit_invariant_wrapper(
+        context: &mut Context<'_, '_>,
+        user_inv_idx: u32,
+        file_id: u32,
+    ) -> bytecode::Function {
+        context.file_id = file_id;
+        let mut em = Emitter::new(context, Span::default());
+        em.slots = 1;
+        em.most_slots = 1;
+        let (k_frames, k_state) = (em.intern("__tts_frames"), em.intern("__tts_state"));
+        em.emit_is_wrapped_state(0, k_frames);
+
+        let unwrapped = em.jump(Op::JumpIfNot);
+        let base_depth = em.depth;
+        em.emit_ops(&[
+            Op::Load(0),
+            Op::Get(k_state),
+            Op::Call(user_inv_idx),
+            Op::Return,
+        ]);
+
+        em.depth = base_depth;
+        em.land(unwrapped);
+        em.emit_ops(&[Op::Load(0), Op::Call(user_inv_idx), Op::Return]);
+        em.into_function("__tts_invariant_wrap", 1, 1)
+    }
+
+    pub(crate) fn compile_async_handle(
+        context: &mut Context<'a, '_>,
+        function: &'a Function<'a>,
+        caps_info: &CapsInfo<'a>,
+    ) -> Allowed<bytecode::Function> {
+        let Some(body) = &function.body else {
+            return refuse(function.span, "a function needs a body");
+        };
+
+        let Some(caps_name) = caps_info.caps_name else {
+            for stmt in &body.statements {
+                if stmt_has_await(stmt) {
+                    return refuse(
+                        stmt.span(),
+                        "async handle without a caps parameter may not use await",
+                    );
+                }
+            }
+            let mut em = Emitter::new(context, function.span);
+            for name in &caps_info.param_names {
+                em.declare(name, false);
+            }
+            em.scopes[0].later = declared_in(&body.statements);
+            for stmt in &body.statements {
+                em.statement(stmt)?;
+            }
+            em.current_span = body.span;
+            em.emit_ops(&[Op::Undefined, Op::Return]);
+            return Ok(em.into_function("handle", 2, 2));
+        };
+
+        let mut em = Emitter::new(context, function.span);
+        em.caps_name = Some(caps_name);
+        em.cps = Some(CpsState {
+            caps_name,
+            caps_ops: &caps_info.caps_ops,
+            ask_err_keys: &caps_info.ask_err_keys,
+            resume_pcs: Vec::new(),
+        });
+
+        em.declare(caps_info.param_names[0], false);
+        em.declare(caps_info.param_names[1], false);
+        while em.slots < FIRST_USER_SLOT {
+            em.scratch_slot();
+        }
+
+        em.emit_unwrap_prologue();
+        let to_dispatch = em.emit_answer_check_and_resume();
+
+        em.scopes[0].later = declared_in(&body.statements);
+        for stmt in &body.statements {
+            em.statement(stmt)?;
+        }
+        em.current_span = body.span;
+        em.emit_runtime_error();
+
+        em.land(to_dispatch);
+        let pcs = em.cps().resume_pcs.clone();
+        for (idx, &rpc) in pcs.iter().enumerate() {
+            em.emit(Op::Load(SLOT_RESUME_K));
+            em.emit_number((idx + 1) as f64);
+            em.emit(Op::Ne);
+            let j = em.jump(Op::JumpIfNot);
+            em.land_to(j, rpc);
+        }
+        em.emit_runtime_error();
+        Ok(em.into_function("handle", 2, 2))
+    }
+
     fn emit_get_to_slot(&mut self, src_slot: u32, key: u32, dst_slot: u32) {
-        self.emit(Op::Load(src_slot));
-        self.emit(Op::Get(key));
-        self.emit(Op::Store(dst_slot));
+        self.emit_ops(&[Op::Load(src_slot), Op::Get(key), Op::Store(dst_slot)]);
     }
 
     fn emit_has_key_str(&mut self, key: &str, obj_slot: u32) {
         self.emit_text_str(key);
-        self.emit(Op::Load(obj_slot));
-        self.emit(Op::Builtin(Builtin::HasKey, 1));
+        self.emit_ops(&[Op::Load(obj_slot), Op::Builtin(Builtin::HasKey, 1)]);
     }
 
     fn emit_push_slot(&mut self, arr_slot: u32, item_slot: u32) {
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Receiver);
-        self.emit(Op::Load(item_slot));
-        self.emit(Op::Push);
-        self.emit(Op::Pop);
+        self.emit_ops(&[
+            Op::Load(arr_slot),
+            Op::Receiver,
+            Op::Load(item_slot),
+            Op::Push,
+            Op::Pop,
+        ]);
     }
 
     fn emit_single_prop_obj_to_slot(&mut self, key: u32, dst_slot: u32) {
         let shape = self.intern_shape(vec![key]);
-        self.emit(Op::Object(shape));
-        self.emit(Op::Store(dst_slot));
+        self.emit_ops(&[Op::Object(shape), Op::Store(dst_slot)]);
     }
 
     pub(super) fn emit_runtime_error(&mut self) {
-        self.emit(Op::Null);
-        self.emit(Op::Length);
-        self.emit(Op::Return);
+        self.emit_ops(&[Op::Null, Op::Length, Op::Return]);
     }
 
     fn emit_is_not_nullish(&mut self, slot: u32) {
-        self.emit(Op::Load(slot));
-        self.emit(Op::Null);
-        self.emit(Op::Ne);
+        self.emit_ops(&[Op::Load(slot), Op::Null, Op::Ne]);
         let not_null = self.jump(Op::And);
-        self.emit(Op::Load(slot));
-        self.emit(Op::Undefined);
-        self.emit(Op::Ne);
+        self.emit_ops(&[Op::Load(slot), Op::Undefined, Op::Ne]);
         self.land(not_null);
     }
 
     fn emit_is_wrapped_state(&mut self, slot: u32, k_frames: u32) {
         self.emit_is_not_nullish(slot);
         let not_nullish = self.jump(Op::And);
-        self.emit(Op::Load(slot));
-        self.emit(Op::Get(k_frames));
-        self.emit(Op::Undefined);
-        self.emit(Op::Ne);
+        self.emit_ops(&[Op::Load(slot), Op::Get(k_frames), Op::Undefined, Op::Ne]);
         self.land(not_nullish);
     }
 
     fn emit_wrap_state_obj(&mut self) {
-        let k_wstate = self.context.names.intern_str("__tts_state");
-        let k_wseq = self.context.names.intern_str("__tts_seq");
-        let k_wframes = self.context.names.intern_str("__tts_frames");
-        let wrap_sh = self.intern_shape(vec![k_wstate, k_wseq, k_wframes]);
+        let keys = vec![
+            self.intern("__tts_state"),
+            self.intern("__tts_seq"),
+            self.intern("__tts_frames"),
+        ];
+        let wrap_sh = self.intern_shape(keys);
         self.emit(Op::Object(wrap_sh));
     }
 
     fn emit_unwrap_prologue(&mut self) {
-        let k_frames = self.context.names.intern_str("__tts_frames");
-        let k_state = self.context.names.intern_str("__tts_state");
-        let k_seq = self.context.names.intern_str("__tts_seq");
+        let (k_frames, k_state, k_seq) = (
+            self.intern("__tts_frames"),
+            self.intern("__tts_state"),
+            self.intern("__tts_seq"),
+        );
         self.emit_is_wrapped_state(SLOT_STATE, k_frames);
 
         let is_plain = self.jump(Op::JumpIfNot);
@@ -134,13 +215,10 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.land(is_plain);
         self.emit_number(0.0);
-        self.emit(Op::Store(SLOT_SEQ));
-        self.emit(Op::Array(0));
-        self.emit(Op::Store(SLOT_FRAMES));
+        self.emit_ops(&[Op::Store(SLOT_SEQ), Op::Array(0), Op::Store(SLOT_FRAMES)]);
 
         self.land(done_unwrap);
-        self.emit(Op::Load(SLOT_STATE));
-        self.emit(Op::Store(SLOT_WORK_STATE));
+        self.emit_ops(&[Op::Load(SLOT_STATE), Op::Store(SLOT_WORK_STATE)]);
     }
 }
 
@@ -155,26 +233,20 @@ impl<'a> Emitter<'a, '_, '_> {
         let cur_frame_slot = self.scratch_slot();
         let out_slot = self.scratch_slot();
 
-        let k_from = self.context.names.intern_str("from");
-        let k_tag = self.context.names.intern_str("tag");
-        let k_locals = self.context.names.intern_str("locals");
-        let k_k = self.context.names.intern_str("k");
-        let k_ok = self.context.names.intern_str("ok");
-        let k_error = self.context.names.intern_str("error");
+        let (k_from, k_tag, k_locals, k_k, k_ok, k_error) = (
+            self.intern("from"),
+            self.intern("tag"),
+            self.intern("locals"),
+            self.intern("k"),
+            self.intern("ok"),
+            self.intern("error"),
+        );
 
         self.emit_is_not_nullish(SLOT_MSG);
         let not_obj = self.jump(Op::JumpIfNot);
-
         self.emit_get_to_slot(SLOT_MSG, k_from, from_slot);
 
-        let ops_vec: Vec<CapOp> = self
-            .cps
-            .as_ref()
-            .expect("invariant: CPS state initialized")
-            .caps_ops
-            .iter()
-            .copied()
-            .collect();
+        let ops_vec: Vec<CapOp> = self.cps().caps_ops.iter().copied().collect();
         let mut from_ors = Vec::new();
         for (i, op) in ops_vec.iter().enumerate() {
             self.emit(Op::Load(from_slot));
@@ -194,75 +266,75 @@ impl<'a> Emitter<'a, '_, '_> {
         let has_peer = self.jump(Op::JumpIfNot);
 
         self.emit_get_to_slot(SLOT_MSG, k_tag, tag_slot);
-        self.emit(Op::Load(tag_slot));
-        self.emit(Op::Undefined);
-        self.emit(Op::Ne);
+        self.emit_ops(&[Op::Load(tag_slot), Op::Undefined, Op::Ne]);
         let j_tundef = self.jump(Op::And);
-        self.emit(Op::Undefined);
-        self.emit(Op::Load(tag_slot));
-        self.emit(Op::Builtin(Builtin::JsonStringify, 1));
-        self.emit(Op::Receiver);
+        self.emit_ops(&[
+            Op::Undefined,
+            Op::Load(tag_slot),
+            Op::Builtin(Builtin::JsonStringify, 1),
+            Op::Receiver,
+        ]);
         self.emit_text_str("\"");
         self.emit(Op::Builtin(Builtin::StartsWith, 1));
         self.land(j_tundef);
         let not_str_tag = self.jump(Op::JumpIfNot);
 
         self.emit_number(0.0);
-        self.emit(Op::Store(idx_slot));
-        self.emit(Op::Array(0));
-        self.emit(Op::Store(next_frames_slot));
-        self.emit(Op::Undefined);
-        self.emit(Op::Store(matched_slot));
+        self.emit_ops(&[
+            Op::Store(idx_slot),
+            Op::Array(0),
+            Op::Store(next_frames_slot),
+            Op::Undefined,
+            Op::Store(matched_slot),
+        ]);
 
         let loop_head = self.code.len() as u32;
-        self.emit(Op::Load(idx_slot));
-        self.emit(Op::Load(SLOT_FRAMES));
-        self.emit(Op::Length);
-        self.emit(Op::Lt);
+        self.emit_ops(&[
+            Op::Load(idx_slot),
+            Op::Load(SLOT_FRAMES),
+            Op::Length,
+            Op::Lt,
+        ]);
         let loop_done = self.jump(Op::JumpIfNot);
 
-        self.emit(Op::Load(SLOT_FRAMES));
-        self.emit(Op::Load(idx_slot));
-        self.emit(Op::Index);
-        self.emit(Op::Store(cur_frame_slot));
-
-        self.emit(Op::Load(matched_slot));
-        self.emit(Op::Undefined);
-        self.emit(Op::Eq);
+        self.emit_ops(&[
+            Op::Load(SLOT_FRAMES),
+            Op::Load(idx_slot),
+            Op::Index,
+            Op::Store(cur_frame_slot),
+            Op::Load(matched_slot),
+            Op::Undefined,
+            Op::Eq,
+        ]);
         let jm = self.jump(Op::And);
-        self.emit(Op::Load(cur_frame_slot));
-        self.emit(Op::Get(k_tag));
-        self.emit(Op::Load(tag_slot));
-        self.emit(Op::Eq);
+        self.emit_ops(&[
+            Op::Load(cur_frame_slot),
+            Op::Get(k_tag),
+            Op::Load(tag_slot),
+            Op::Eq,
+        ]);
         self.land(jm);
         let no_match = self.jump(Op::JumpIfNot);
 
-        self.emit(Op::Load(cur_frame_slot));
-        self.emit(Op::Store(matched_slot));
+        self.emit_ops(&[Op::Load(cur_frame_slot), Op::Store(matched_slot)]);
         let skip_push = self.jump(Op::Jump);
 
         self.land(no_match);
         self.emit_push_slot(next_frames_slot, cur_frame_slot);
 
         self.land(skip_push);
-        self.emit(Op::Load(idx_slot));
-        self.emit_number(1.0);
-        self.emit(Op::Add);
-        self.emit(Op::Store(idx_slot));
+        self.emit_inc_slot(idx_slot);
         self.emit(Op::Jump(loop_head));
 
         self.land(loop_done);
-        self.emit(Op::Load(matched_slot));
-        self.emit(Op::Undefined);
-        self.emit(Op::Eq);
+        self.emit_ops(&[Op::Load(matched_slot), Op::Undefined, Op::Eq]);
         let ok_match = self.jump(Op::JumpIfNot);
         let d0 = self.depth;
         self.emit_runtime_error();
         self.depth = d0;
         self.land(ok_match);
 
-        self.emit(Op::Load(next_frames_slot));
-        self.emit(Op::Store(SLOT_FRAMES));
+        self.emit_ops(&[Op::Load(next_frames_slot), Op::Store(SLOT_FRAMES)]);
         self.emit_get_to_slot(matched_slot, k_locals, SLOT_LOCALS);
         self.emit_get_to_slot(matched_slot, k_k, SLOT_RESUME_K);
 
@@ -273,8 +345,7 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.emit_has_key_str("error", SLOT_MSG);
         let timer_ok = self.jump(Op::JumpIfNot);
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Get(k_error));
+        self.emit_ops(&[Op::Load(SLOT_MSG), Op::Get(k_error)]);
         self.emit_single_prop_obj_to_slot(k_error, SLOT_ANS);
         let timer_done = self.jump(Op::Jump);
 
@@ -287,36 +358,30 @@ impl<'a> Emitter<'a, '_, '_> {
         self.land(not_timer);
         self.emit_has_key_str("ok", SLOT_MSG);
         let is_err = self.jump(Op::JumpIfNot);
-        self.emit(Op::Load(SLOT_MSG));
-        self.emit(Op::Get(k_ok));
+        self.emit_ops(&[Op::Load(SLOT_MSG), Op::Get(k_ok)]);
         self.emit_single_prop_obj_to_slot(k_ok, SLOT_ANS);
         let ok_done = self.jump(Op::Jump);
 
         self.land(is_err);
         let empty_shape = self.intern_shape(Vec::new());
-        self.emit(Op::Object(empty_shape));
-        self.emit(Op::Store(out_slot));
-        let mut err_keys: Vec<&str> = self
-            .cps
-            .as_ref()
-            .expect("invariant: CPS state initialized")
-            .ask_err_keys
-            .to_vec();
+        self.emit_ops(&[Op::Object(empty_shape), Op::Store(out_slot)]);
+        let mut err_keys: Vec<&str> = self.cps().ask_err_keys.to_vec();
         if !err_keys.contains(&"error") {
             err_keys.insert(0, "error");
         }
         for ek in err_keys {
             self.emit_has_key_str(ek, SLOT_MSG);
             let skip_ek = self.jump(Op::JumpIfNot);
-            let k_id = self.context.names.intern_str(ek);
-            self.emit(Op::Load(out_slot));
-            self.emit(Op::Load(SLOT_MSG));
-            self.emit(Op::Get(k_id));
-            self.emit(Op::Set(k_id));
+            let k_id = self.intern(ek);
+            self.emit_ops(&[
+                Op::Load(out_slot),
+                Op::Load(SLOT_MSG),
+                Op::Get(k_id),
+                Op::Set(k_id),
+            ]);
             self.land(skip_ek);
         }
-        self.emit(Op::Load(out_slot));
-        self.emit(Op::Store(SLOT_ANS));
+        self.emit_ops(&[Op::Load(out_slot), Op::Store(SLOT_ANS)]);
 
         self.land(ok_done);
         self.land(after_strip);
@@ -324,10 +389,9 @@ impl<'a> Emitter<'a, '_, '_> {
         self.slots = saved;
         let to_dispatch = self.jump(Op::Jump);
 
-        self.land(not_obj);
-        self.land(not_from);
-        self.land(has_peer);
-        self.land(not_str_tag);
+        for j in [not_obj, not_from, has_peer, not_str_tag] {
+            self.land(j);
+        }
         to_dispatch
     }
 
@@ -335,7 +399,7 @@ impl<'a> Emitter<'a, '_, '_> {
         &self,
         aw: &'a AwaitExpression<'a>,
     ) -> Allowed<(CapOp, Vec<&'a Expression<'a>>)> {
-        let cps = self.cps.as_ref().expect("invariant: CPS state initialized");
+        let cps = self.cps();
         let Expression::CallExpression(call) = &aw.argument else {
             return refuse(
                 aw.span,
@@ -388,14 +452,14 @@ impl<'a> Emitter<'a, '_, '_> {
                 ),
             );
         }
-        let mut args = Vec::with_capacity(call.arguments.len());
-        for arg in &call.arguments {
-            let Some(expr) = arg.as_expression() else {
-                return refuse_kind(arg);
-            };
-            args.push(expr);
-        }
-        Ok((cap_op, args))
+        call.arguments
+            .iter()
+            .map(|a| {
+                a.as_expression()
+                    .ok_or_else(|| refuse_kind::<()>(a).unwrap_err())
+            })
+            .collect::<Allowed<Vec<_>>>()
+            .map(|args| (cap_op, args))
     }
 
     fn emit_tagged_cap_effect(
@@ -406,20 +470,16 @@ impl<'a> Emitter<'a, '_, '_> {
         fields: &[&str],
         outer: &str,
     ) {
-        let mut keys = Vec::with_capacity(fields.len() + 1);
-        for &f in fields {
-            keys.push(self.context.names.intern_str(f));
-        }
+        let mut keys: Vec<u32> = fields.iter().map(|f| self.intern(f)).collect();
         keys.push(k_tag);
-        let k_outer = self.context.names.intern_str(outer);
+        let k_outer = self.intern(outer);
         for &s in arg_slots {
             self.emit(Op::Load(s));
         }
         self.emit(Op::Load(tag_slot));
         let inner_sh = self.intern_shape(keys);
-        self.emit(Op::Object(inner_sh));
         let outer_sh = self.intern_shape(vec![k_outer]);
-        self.emit(Op::Object(outer_sh));
+        self.emit_ops(&[Op::Object(inner_sh), Op::Object(outer_sh)]);
     }
 
     pub(super) fn emit_await_suspend(&mut self, aw: &'a AwaitExpression<'a>) -> Allowed<()> {
@@ -434,49 +494,45 @@ impl<'a> Emitter<'a, '_, '_> {
             arg_slots.push(s);
         }
 
-        let tag_slot = self.scratch_slot();
-        let eff_slot = self.scratch_slot();
+        let (tag_slot, eff_slot) = (self.scratch_slot(), self.scratch_slot());
 
         self.emit(Op::Load(SLOT_SEQ));
         self.emit_number(1.0);
-        self.emit(Op::Add);
-        self.emit(Op::Store(SLOT_SEQ));
+        self.emit_ops(&[Op::Add, Op::Store(SLOT_SEQ)]);
         self.emit_text_str("__k");
-        self.emit(Op::Load(SLOT_SEQ));
-        self.emit(Op::Add);
-        self.emit(Op::Store(tag_slot));
+        self.emit_ops(&[Op::Load(SLOT_SEQ), Op::Add, Op::Store(tag_slot)]);
 
-        let k_tag = self.context.names.intern_str("tag");
+        let k_tag = self.intern("tag");
         match cap_op {
-            CapOp::Ask => {
-                self.emit_tagged_cap_effect(
-                    &arg_slots,
-                    tag_slot,
-                    k_tag,
-                    &["box", "fn", "args"],
-                    "ask",
-                );
-            }
+            CapOp::Ask => self.emit_tagged_cap_effect(
+                &arg_slots,
+                tag_slot,
+                k_tag,
+                &["box", "fn", "args"],
+                "ask",
+            ),
             CapOp::Peer => {
-                self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, &["to", "msg"], "peer");
+                self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, &["to", "msg"], "peer")
             }
             CapOp::Http => {
-                let k_http = self.context.names.intern_str("http");
+                let k_http = self.intern("http");
                 let req_obj_slot = self.scratch_slot();
                 let empty_sh = self.intern_shape(Vec::new());
-                self.emit(Op::Object(empty_sh));
-                self.emit(Op::Load(arg_slots[0]));
-                self.emit(Op::Builtin(Builtin::ObjAssign, 1));
-                self.emit(Op::Store(req_obj_slot));
-                self.emit(Op::Load(req_obj_slot));
-                self.emit(Op::Load(tag_slot));
-                self.emit(Op::Set(k_tag));
-                self.emit(Op::Load(req_obj_slot));
                 let outer_sh = self.intern_shape(vec![k_http]);
-                self.emit(Op::Object(outer_sh));
+                self.emit_ops(&[
+                    Op::Object(empty_sh),
+                    Op::Load(arg_slots[0]),
+                    Op::Builtin(Builtin::ObjAssign, 1),
+                    Op::Store(req_obj_slot),
+                    Op::Load(req_obj_slot),
+                    Op::Load(tag_slot),
+                    Op::Set(k_tag),
+                    Op::Load(req_obj_slot),
+                    Op::Object(outer_sh),
+                ]);
             }
             CapOp::Timer => {
-                self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, &["afterMs"], "timer");
+                self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, &["afterMs"], "timer")
             }
         }
         self.emit(Op::Store(eff_slot));
@@ -486,55 +542,42 @@ impl<'a> Emitter<'a, '_, '_> {
         for &s in &captured {
             self.emit(Op::Load(s));
         }
-        self.emit(Op::Array(captured.len() as u32));
         let locals_arr_slot = self.scratch_slot();
-        self.emit(Op::Store(locals_arr_slot));
+        self.emit_ops(&[Op::Array(captured.len() as u32), Op::Store(locals_arr_slot)]);
 
-        let k_id = (self
-            .cps
-            .as_ref()
-            .expect("invariant: CPS state initialized")
-            .resume_pcs
-            .len()
-            + 1) as u32;
-        let k_k = self.context.names.intern_str("k");
-        let k_locals = self.context.names.intern_str("locals");
+        let k_id = (self.cps().resume_pcs.len() + 1) as u32;
+        let (k_k, k_locals) = (self.intern("k"), self.intern("locals"));
         self.emit(Op::Load(tag_slot));
         self.emit_number(f64::from(k_id));
         self.emit(Op::Load(locals_arr_slot));
         let frame_sh = self.intern_shape(vec![k_tag, k_k, k_locals]);
-        self.emit(Op::Object(frame_sh));
         let frame_obj_slot = self.scratch_slot();
-        self.emit(Op::Store(frame_obj_slot));
+        self.emit_ops(&[Op::Object(frame_sh), Op::Store(frame_obj_slot)]);
 
         self.emit_push_slot(SLOT_FRAMES, frame_obj_slot);
 
-        self.emit(Op::Load(SLOT_WORK_STATE));
-        self.emit(Op::Load(SLOT_SEQ));
-        self.emit(Op::Load(SLOT_FRAMES));
+        self.emit_ops(&[
+            Op::Load(SLOT_WORK_STATE),
+            Op::Load(SLOT_SEQ),
+            Op::Load(SLOT_FRAMES),
+        ]);
         self.emit_wrap_state_obj();
-        self.emit(Op::Load(eff_slot));
-        self.emit(Op::Array(2));
+        self.emit_ops(&[Op::Load(eff_slot), Op::Array(2)]);
         let suspend_pc = self.code.len() as u32;
         self.emit(Op::Return);
 
         self.slots = live_slots;
         let resume_pc = self.code.len() as u32;
-        self.cps
-            .as_mut()
-            .expect("invariant: CPS state initialized")
-            .resume_pcs
-            .push(resume_pc);
+        self.cps_mut().resume_pcs.push(resume_pc);
 
         for (idx, &s) in captured.iter().enumerate() {
             self.emit(Op::Load(SLOT_LOCALS));
             self.emit_number(idx as f64);
-            self.emit(Op::Index);
-            self.emit(Op::Store(s));
+            self.emit_ops(&[Op::Index, Op::Store(s)]);
         }
         let after_restore_pc = self.code.len() as u32;
         if let Some(sites) = self.context.await_sites.as_mut() {
-            sites.push(super::loop_meta::AwaitSiteMeta {
+            sites.push(AwaitSiteMeta {
                 fn_id: self.context.cur_fn_id,
                 suspend_pc,
                 after_restore_pc,
@@ -559,37 +602,32 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn emit_terminal_return_slot(&mut self, ret_slot: u32) {
-        self.emit(Op::Load(ret_slot));
-        self.emit(Op::Receiver);
+        self.emit_ops(&[Op::Load(ret_slot), Op::Receiver]);
         self.emit_number(0.0);
         self.emit_number(0.0);
-        self.emit(Op::Builtin(Builtin::Slice, 2));
-        self.emit(Op::Receiver);
-        self.emit(Op::Builtin(Builtin::Pop, 0));
-        self.emit(Op::Pop);
-
-        self.emit(Op::Load(SLOT_FRAMES));
-        self.emit(Op::Length);
+        self.emit_ops(&[
+            Op::Builtin(Builtin::Slice, 2),
+            Op::Receiver,
+            Op::Builtin(Builtin::Pop, 0),
+            Op::Pop,
+            Op::Load(SLOT_FRAMES),
+            Op::Length,
+        ]);
         self.emit_number(0.0);
         self.emit(Op::Eq);
         let still_open = self.jump(Op::JumpIfNot);
         let d0 = self.depth;
-        self.emit(Op::Load(ret_slot));
-        self.emit(Op::Return);
+        self.emit_ops(&[Op::Load(ret_slot), Op::Return]);
 
         self.depth = d0;
         self.land(still_open);
         self.emit(Op::Load(ret_slot));
         self.emit_number(0.0);
-        self.emit(Op::Index);
-        self.emit(Op::Load(SLOT_SEQ));
-        self.emit(Op::Load(SLOT_FRAMES));
+        self.emit_ops(&[Op::Index, Op::Load(SLOT_SEQ), Op::Load(SLOT_FRAMES)]);
         self.emit_wrap_state_obj();
         self.emit(Op::Load(ret_slot));
         self.emit_number(1.0);
-        self.emit(Op::Index);
-        self.emit(Op::Array(2));
-        self.emit(Op::Return);
+        self.emit_ops(&[Op::Index, Op::Array(2), Op::Return]);
     }
 
     pub(super) fn cps_declaration(
@@ -630,8 +668,7 @@ impl<'a> Emitter<'a, '_, '_> {
             unreachable!()
         };
         self.emit_await_suspend(aw)?;
-        self.emit(Op::Load(SLOT_ANS));
-        self.emit(Op::Store(slot));
+        self.emit_ops(&[Op::Load(SLOT_ANS), Op::Store(slot)]);
         Ok(())
     }
 }
@@ -659,81 +696,6 @@ pub(super) fn check_switch_await_fallthrough(sw: &SwitchStatement<'_>) -> Allowe
         }
     }
     Ok(())
-}
-
-pub(super) fn compile_async_handle<'a>(
-    context: &mut Context<'a, '_>,
-    function: &'a Function<'a>,
-    caps_info: &CapsInfo<'a>,
-) -> Allowed<bytecode::Function> {
-    let Some(body) = &function.body else {
-        return refuse(function.span, "a function needs a body");
-    };
-
-    let Some(caps_name) = caps_info.caps_name else {
-        for stmt in &body.statements {
-            if stmt_has_await(stmt) {
-                return refuse(
-                    stmt.span(),
-                    "async handle without a caps parameter may not use await",
-                );
-            }
-        }
-        let mut em = Emitter::new(context, function.span);
-        for name in &caps_info.param_names {
-            em.declare(name, false);
-        }
-        em.scopes[0].later = declared_in(&body.statements);
-        for stmt in &body.statements {
-            em.statement(stmt)?;
-        }
-        em.current_span = body.span;
-        em.emit(Op::Undefined);
-        em.emit(Op::Return);
-        return Ok(em.into_function("handle", 2, 2));
-    };
-
-    let mut em = Emitter::new(context, function.span);
-    em.caps_name = Some(caps_name);
-    em.cps = Some(CpsState {
-        caps_name,
-        caps_ops: &caps_info.caps_ops,
-        ask_err_keys: &caps_info.ask_err_keys,
-        resume_pcs: Vec::new(),
-    });
-
-    em.declare(caps_info.param_names[0], false);
-    em.declare(caps_info.param_names[1], false);
-    while em.slots < FIRST_USER_SLOT {
-        em.scratch_slot();
-    }
-
-    em.emit_unwrap_prologue();
-    let to_dispatch = em.emit_answer_check_and_resume();
-
-    em.scopes[0].later = declared_in(&body.statements);
-    for stmt in &body.statements {
-        em.statement(stmt)?;
-    }
-    em.current_span = body.span;
-    em.emit_runtime_error();
-
-    em.land(to_dispatch);
-    let pcs = em
-        .cps
-        .as_ref()
-        .expect("invariant: CPS state initialized")
-        .resume_pcs
-        .clone();
-    for (idx, &rpc) in pcs.iter().enumerate() {
-        em.emit(Op::Load(SLOT_RESUME_K));
-        em.emit_number((idx + 1) as f64);
-        em.emit(Op::Ne);
-        let j = em.jump(Op::JumpIfNot);
-        em.land_to(j, rpc);
-    }
-    em.emit_runtime_error();
-    Ok(em.into_function("handle", 2, 2))
 }
 
 fn stmt_has_await(stmt: &Statement<'_>) -> bool {

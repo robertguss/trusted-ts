@@ -1,0 +1,862 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use oxc_ast::ast::{
+    FormalParameter, Function, PropertyKey, TSInterfaceDeclaration, TSLiteral,
+    TSMethodSignatureKind, TSSignature, TSTupleElement, TSType, TSTypeName,
+};
+use oxc_span::{GetSpan, Span};
+
+use super::super::diag::{
+    AliasEntry, AliasTarget, Allowed, MAX_NESTING, ResolvedNode, SynthEnvelope, SynthField,
+    label_brand, refuse, too_deep,
+};
+use super::allow;
+use super::message;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum CapOp {
+    Ask,
+    Peer,
+    Http,
+    Timer,
+}
+
+impl CapOp {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "ask" => Some(Self::Ask),
+            "peer" => Some(Self::Peer),
+            "http" => Some(Self::Http),
+            "timer" => Some(Self::Timer),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn envelope_from(self) -> &'static str {
+        match self {
+            Self::Ask => "box",
+            Self::Peer => "peer",
+            Self::Http => "http",
+            Self::Timer => "timer",
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Peer => "peer",
+            Self::Http => "http",
+            Self::Timer => "timer",
+        }
+    }
+
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            Self::Ask => 3,
+            Self::Peer => 2,
+            Self::Http | Self::Timer => 1,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CapsInfo<'a> {
+    pub param_names: Vec<&'a str>,
+    pub caps_name: Option<&'a str>,
+    pub caps_ops: BTreeSet<CapOp>,
+    pub ask_err_keys: Vec<&'a str>,
+    pub envelopes: Vec<SynthEnvelope<'a>>,
+}
+
+type FlatNode<'a> = (usize, ResolvedNode<'a>);
+type FlatProp<'a> = (usize, &'a str, bool, &'a TSType<'a>);
+type AliasTable<'a> = [HashMap<&'a str, AliasEntry<'a>>];
+
+struct CapMarker<'a, 'b> {
+    aliases: &'b AliasTable<'a>,
+    seen: HashSet<(usize, &'a str)>,
+}
+
+impl<'a> CapMarker<'a, '_> {
+    fn mark_sigs(&mut self, mod_id: usize, sigs: &'a [TSSignature<'a>], depth: usize) {
+        for sig in sigs {
+            let ty = match sig {
+                TSSignature::TSPropertySignature(ps) => {
+                    ps.type_annotation.as_ref().map(|a| &a.type_annotation)
+                }
+                TSSignature::TSMethodSignature(ms) => {
+                    ms.return_type.as_ref().map(|a| &a.type_annotation)
+                }
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                self.mark_ty(mod_id, ty, depth + 1);
+            }
+        }
+    }
+
+    fn mark_ref(&mut self, mod_id: usize, name: &'a str, depth: usize) {
+        if let Some(AliasEntry::Defined {
+            module: nm,
+            target: nt,
+        }) = self.aliases[mod_id].get(name)
+            && self.target_has_cap(*nm, *nt, 0)
+            && self.seen.insert((*nm, name))
+            && depth <= 64
+        {
+            match *nt {
+                AliasTarget::Type(t) => self.mark_ty(*nm, t, depth + 1),
+                AliasTarget::Interface(iface) => {
+                    for h in &iface.extends {
+                        if h.type_arguments.is_none()
+                            && let TSTypeName::IdentifierReference(pid) = &h.type_name
+                        {
+                            self.mark_ref(*nm, pid.name.as_str(), depth + 1);
+                        }
+                    }
+                    self.mark_sigs(*nm, &iface.body.body, depth);
+                }
+            }
+        }
+    }
+
+    fn mark_ty(&mut self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match ty {
+            TSType::TSParenthesizedType(p) => self.mark_ty(mod_id, &p.type_annotation, depth + 1),
+            TSType::TSUnionType(u) => u
+                .types
+                .iter()
+                .for_each(|m| self.mark_ty(mod_id, m, depth + 1)),
+            TSType::TSTypeReference(r) if r.type_arguments.is_none() => {
+                if let TSTypeName::IdentifierReference(id) = &r.type_name {
+                    self.mark_ref(mod_id, id.name.as_str(), depth + 1);
+                }
+            }
+            TSType::TSTypeLiteral(lit) => self.mark_sigs(mod_id, &lit.members, depth),
+            TSType::TSFunctionType(f) => {
+                self.mark_ty(mod_id, &f.return_type.type_annotation, depth + 1)
+            }
+            _ => {}
+        }
+    }
+
+    fn target_has_cap(&self, mod_id: usize, target: AliasTarget<'a>, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match target {
+            AliasTarget::Interface(iface) => {
+                (iface.extends.is_empty() && iface.body.body.is_empty())
+                    || (!iface.body.body.is_empty()
+                        && self.sigs_have_cap(mod_id, &iface.body.body, depth + 1))
+                    || iface.extends.iter().any(|h| {
+                        h.type_arguments.is_none()
+                            && matches!(&h.type_name, TSTypeName::IdentifierReference(pid)
+                                if matches!(self.aliases[mod_id].get(pid.name.as_str()),
+                                    Some(AliasEntry::Defined { module: pm, target: pt })
+                                    if self.target_has_cap(*pm, *pt, depth + 1)))
+                    })
+            }
+            AliasTarget::Type(t) => self.ty_has_cap(mod_id, t, depth + 1),
+        }
+    }
+
+    fn sigs_have_cap(&self, mod_id: usize, sigs: &'a [TSSignature<'a>], depth: usize) -> bool {
+        sigs.is_empty()
+            || sigs.iter().any(|s| match s {
+                TSSignature::TSPropertySignature(p) => p
+                    .type_annotation
+                    .as_ref()
+                    .is_some_and(|a| self.ty_has_cap(mod_id, &a.type_annotation, depth + 1)),
+                _ => true,
+            })
+    }
+
+    fn ty_has_cap(&self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match ty {
+            TSType::TSParenthesizedType(p) => {
+                self.ty_has_cap(mod_id, &p.type_annotation, depth + 1)
+            }
+            TSType::TSFunctionType(_) => true,
+            TSType::TSTypeLiteral(lit) => self.sigs_have_cap(mod_id, &lit.members, depth + 1),
+            TSType::TSTypeReference(r) => match &r.type_name {
+                TSTypeName::IdentifierReference(id) if id.name == "Promise" => true,
+                TSTypeName::IdentifierReference(id) if r.type_arguments.is_none() => {
+                    matches!(
+                        self.aliases[mod_id].get(id.name.as_str()),
+                        Some(AliasEntry::Defined { module: nm, target: nt })
+                            if self.target_has_cap(*nm, *nt, depth + 1)
+                    )
+                }
+                _ => false,
+            },
+            TSType::TSUnionType(u) => u
+                .types
+                .iter()
+                .any(|m| self.ty_has_cap(mod_id, m, depth + 1)),
+            _ => false,
+        }
+    }
+}
+
+pub(crate) fn collect_caps_aliases<'a>(
+    entry_mod: usize,
+    handle: &'a Function<'a>,
+    aliases: &AliasTable<'a>,
+) -> HashSet<(usize, &'a str)> {
+    let mut marker = CapMarker {
+        aliases,
+        seen: HashSet::new(),
+    };
+    if let Some(caps_param) = handle.params.items.get(2)
+        && let Some(ann) = &caps_param.type_annotation
+    {
+        marker.mark_ty(entry_mod, &ann.type_annotation, 0);
+    }
+    marker.seen
+}
+
+pub(crate) fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
+    let mut inner = ty;
+    while let TSType::TSParenthesizedType(p) = inner {
+        inner = &p.type_annotation;
+    }
+    let TSType::TSTypeReference(r) = inner else {
+        return None;
+    };
+    let TSTypeName::IdentifierReference(id) = &r.type_name else {
+        return None;
+    };
+    let args = r.type_arguments.as_ref()?;
+    (id.name == "Promise" && args.params.len() == 1).then(|| &args.params[0])
+}
+
+fn static_sig_name<'a>(key: &'a PropertyKey<'a>, computed: bool, span: Span) -> Allowed<&'a str> {
+    if !computed && let PropertyKey::StaticIdentifier(id) = key {
+        Ok(id.name.as_str())
+    } else {
+        refuse(span, "Caps capability must have a plain identifier name")
+    }
+}
+
+struct CapChecker<'a, 'b> {
+    sources: &'b [&'a str],
+    local_types: &'b [HashSet<&'a str>],
+    aliases: &'b AliasTable<'a>,
+    caps_aliases: &'b HashSet<(usize, &'a str)>,
+    names: &'b mut tts_kernel::names::Names,
+}
+
+impl<'a> CapChecker<'a, '_> {
+    fn flat(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<Vec<FlatNode<'a>>> {
+        message::flatten_union_nodes(mod_id, ty, self.aliases, true, 0)
+    }
+
+    fn node_props(
+        &self,
+        item: FlatNode<'a>,
+        err_span: Span,
+        err_msg: &str,
+    ) -> Allowed<(Span, Vec<FlatProp<'a>>)> {
+        match item {
+            (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit))) => Ok((
+                lit.span,
+                message::object_props(lit)?
+                    .into_iter()
+                    .map(|(k, o, t)| (m, k, o, t))
+                    .collect(),
+            )),
+            (m, ResolvedNode::Interface(iface)) => Ok((
+                iface.body.span,
+                message::flatten_interface_props(m, iface, self.aliases, 0)?,
+            )),
+            _ => refuse(err_span, err_msg.to_string()),
+        }
+    }
+
+    fn is_string_or_lit(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<bool> {
+        let list = self.flat(mod_id, ty)?;
+        Ok(!list.is_empty()
+            && list.iter().all(|m| match m {
+                (_, ResolvedNode::Type(TSType::TSStringKeyword(_))) => true,
+                (_, ResolvedNode::Type(TSType::TSLiteralType(l))) => {
+                    matches!(l.literal, TSLiteral::StringLiteral(_))
+                }
+                _ => false,
+            }))
+    }
+
+    fn is_number_or_lit(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<bool> {
+        let list = self.flat(mod_id, ty)?;
+        if list.is_empty() {
+            return Ok(false);
+        }
+        for m in list {
+            let ok = match m {
+                (_, ResolvedNode::Type(TSType::TSNumberKeyword(_))) => true,
+                (_, ResolvedNode::Type(TSType::TSLiteralType(lit)))
+                    if matches!(
+                        &lit.literal,
+                        TSLiteral::NumericLiteral(_) | TSLiteral::UnaryExpression(_)
+                    ) =>
+                {
+                    matches!(
+                        message::literal_of(&lit.literal)?,
+                        tts_kernel::message::Literal::Number(_)
+                    )
+                }
+                _ => false,
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn walk_flat(
+        &self,
+        mod_id: usize,
+        ty: &'a TSType<'a>,
+        crossing_only: bool,
+        visited: &mut HashSet<(usize, usize)>,
+        depth: usize,
+    ) -> Allowed<()> {
+        if depth > MAX_NESTING {
+            return too_deep(ty.span().start as usize);
+        }
+        if !visited.insert((mod_id, ty as *const TSType<'a> as usize)) {
+            return Ok(());
+        }
+        for item in self.flat(mod_id, ty)? {
+            match item {
+                (_, ResolvedNode::Type(TSType::TSUnknownKeyword(u))) if !crossing_only => {
+                    return refuse(
+                        u.span,
+                        "unknown is not allowed in Caps capability signatures",
+                    );
+                }
+                (
+                    _,
+                    ResolvedNode::Type(
+                        TSType::TSNumberKeyword(_)
+                        | TSType::TSStringKeyword(_)
+                        | TSType::TSBooleanKeyword(_)
+                        | TSType::TSNullKeyword(_)
+                        | TSType::TSUndefinedKeyword(_),
+                    ),
+                ) => {}
+                (_, ResolvedNode::Type(TSType::TSLiteralType(lit))) => {
+                    if crossing_only {
+                        let _ = message::literal_of(&lit.literal)?;
+                    }
+                }
+                (m, ResolvedNode::Type(TSType::TSArrayType(arr))) => {
+                    self.walk_flat(m, &arr.element_type, crossing_only, visited, depth + 1)?;
+                }
+                (m, ResolvedNode::Type(TSType::TSTupleType(tup))) => {
+                    for el in &tup.element_types {
+                        match el {
+                            TSTupleElement::TSOptionalType(_)
+                            | TSTupleElement::TSRestType(_)
+                            | TSTupleElement::TSNamedTupleMember(_) => {
+                                if crossing_only {
+                                    return refuse(
+                                        el.span(),
+                                        "only plain elements are allowed in a tuple type",
+                                    );
+                                }
+                            }
+                            plain => {
+                                self.walk_flat(
+                                    m,
+                                    plain.to_ts_type(),
+                                    crossing_only,
+                                    visited,
+                                    depth + 1,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit))) => {
+                    if crossing_only || label_brand(lit)?.is_none() {
+                        for (_, _, fty) in message::object_props(lit)? {
+                            self.walk_flat(m, fty, crossing_only, visited, depth + 1)?;
+                        }
+                    }
+                }
+                (m, ResolvedNode::Interface(iface)) => {
+                    if visited.insert((m, iface as *const TSInterfaceDeclaration<'a> as usize)) {
+                        for (pm, _, _, fty) in
+                            message::flatten_interface_props(m, iface, self.aliases, depth + 1)?
+                        {
+                            self.walk_flat(pm, fty, crossing_only, visited, depth + 1)?;
+                        }
+                    }
+                }
+                (m, ResolvedNode::Type(TSType::TSTypeReference(r))) => {
+                    if crossing_only {
+                        return refuse(
+                            r.span,
+                            "Map, Promise and generic types are not allowed in a crossing type",
+                        );
+                    }
+                    if let Some(args) = &r.type_arguments {
+                        for arg in &args.params {
+                            self.walk_flat(m, arg, crossing_only, visited, depth + 1)?;
+                        }
+                    }
+                }
+                (_, ResolvedNode::Type(TSType::TSFunctionType(f))) if crossing_only => {
+                    return refuse(f.span, "function types are not allowed in a message type");
+                }
+                (_, ResolvedNode::Type(other)) if crossing_only => {
+                    return refuse(other.span(), "this type is not allowed in a message type");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_crossing_shape(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<()> {
+        self.walk_flat(mod_id, ty, true, &mut HashSet::new(), 0)
+    }
+
+    fn check_non_caps_known(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<()> {
+        allow::type_non_caps(
+            ty,
+            &self.local_types[mod_id],
+            mod_id,
+            self.aliases,
+            self.caps_aliases,
+        )?;
+        self.walk_flat(mod_id, ty, false, &mut HashSet::new(), 0)?;
+        message::check_type_brands(mod_id, ty, self.aliases, false, 0)
+    }
+
+    fn validate_cap_member(
+        &mut self,
+        caps_mod: usize,
+        member: &'a TSSignature<'a>,
+        seen_keys: &mut HashSet<&'a str>,
+        info: &mut CapsInfo<'a>,
+    ) -> Allowed<()> {
+        let (op_name, span, optional, sig_mod, params, ret_ty): (
+            &'a str,
+            Span,
+            bool,
+            usize,
+            &'a [FormalParameter<'a>],
+            &'a TSType<'a>,
+        ) = match member {
+            TSSignature::TSMethodSignature(m) => {
+                if m.computed
+                    || m.kind != TSMethodSignatureKind::Method
+                    || m.type_parameters.is_some()
+                    || m.this_param.is_some()
+                    || m.params.rest.is_some()
+                {
+                    return refuse(m.span, "Caps capability must be a plain method signature");
+                }
+                let kname = static_sig_name(&m.key, false, m.span)?;
+                let Some(ret) = &m.return_type else {
+                    return refuse(m.span, format!("the key {kname} has no type"));
+                };
+                (
+                    kname,
+                    m.span,
+                    m.optional,
+                    caps_mod,
+                    &m.params.items,
+                    &ret.type_annotation,
+                )
+            }
+            TSSignature::TSPropertySignature(p) => {
+                let kname = static_sig_name(&p.key, p.computed, p.span)?;
+                if p.readonly && kname == "__label" {
+                    return refuse(
+                        p.span,
+                        "a __label brand must hold one non-empty string literal",
+                    );
+                }
+                let Some(ann) = &p.type_annotation else {
+                    return refuse(p.span, format!("the key {kname} has no type"));
+                };
+                let fn_list = self.flat(caps_mod, &ann.type_annotation)?;
+                let [(fm, ResolvedNode::Type(TSType::TSFunctionType(f)))] = fn_list.as_slice()
+                else {
+                    let msg = if CapOp::parse(kname).is_none() {
+                        format!("{kname} is not a valid Caps capability")
+                    } else {
+                        format!("Caps capability {kname} must be a method or function signature")
+                    };
+                    return refuse(p.span, msg);
+                };
+                if f.type_parameters.is_some() || f.this_param.is_some() || f.params.rest.is_some()
+                {
+                    return refuse(
+                        f.span,
+                        "Caps capability function type may not use generics or rest",
+                    );
+                }
+                (
+                    kname,
+                    p.span,
+                    p.optional,
+                    *fm,
+                    &f.params.items,
+                    &f.return_type.type_annotation,
+                )
+            }
+            other => {
+                return refuse(
+                    other.span(),
+                    "Caps capability must be a method or function signature",
+                );
+            }
+        };
+
+        if !seen_keys.insert(op_name) {
+            return refuse(span, format!("the key {op_name} is declared twice"));
+        }
+        let Some(cap_op) = CapOp::parse(op_name) else {
+            return refuse(span, format!("{op_name} is not a valid Caps capability"));
+        };
+        if optional {
+            return refuse(
+                span,
+                format!("Caps capability {op_name} may not be optional"),
+            );
+        }
+
+        let mut seen_pnames = HashSet::new();
+        let mut param_tys = Vec::with_capacity(params.len());
+        for p in params {
+            let (pname, pspan) = allow::plain_param(p)?;
+            if !seen_pnames.insert(pname) {
+                return refuse(pspan, format!("the parameter {pname} is declared twice"));
+            }
+            let (false, Some(ann)) = (p.optional, &p.type_annotation) else {
+                return refuse(
+                    p.span,
+                    format!("parameter {pname} of Caps.{op_name} must be required and typed"),
+                );
+            };
+            self.check_non_caps_known(sig_mod, &ann.type_annotation)?;
+            param_tys.push(&ann.type_annotation);
+        }
+
+        match cap_op {
+            CapOp::Ask => {
+                if param_tys.len() != 3 {
+                    return refuse(span, "Caps.ask must take (box, fn, args)");
+                }
+                if !self.is_string_or_lit(sig_mod, param_tys[0])?
+                    || !self.is_string_or_lit(sig_mod, param_tys[1])?
+                {
+                    return refuse(
+                        span,
+                        "Caps.ask box and fn parameters must be string or string literals",
+                    );
+                }
+                let args_list = self.flat(sig_mod, param_tys[2])?;
+                if args_list.is_empty()
+                    || !args_list.iter().all(|m| {
+                        matches!(
+                            m,
+                            (
+                                _,
+                                ResolvedNode::Type(TSType::TSArrayType(_) | TSType::TSTupleType(_))
+                            )
+                        )
+                    })
+                {
+                    return refuse(
+                        param_tys[2].span(),
+                        "Caps.ask args parameter must be a tuple or array type",
+                    );
+                }
+                self.check_crossing_shape(sig_mod, param_tys[2])?;
+            }
+            CapOp::Peer => {
+                if param_tys.len() != 2 {
+                    return refuse(span, "Caps.peer must take (to, msg)");
+                }
+                if !self.is_string_or_lit(sig_mod, param_tys[0])? {
+                    return refuse(
+                        param_tys[0].span(),
+                        "Caps.peer to parameter must be string or string literals",
+                    );
+                }
+                message::validate_crossing_type(
+                    self.sources,
+                    sig_mod,
+                    param_tys[1],
+                    self.aliases,
+                    self.names,
+                )?;
+            }
+            CapOp::Http => {
+                const HTTP_KEYS: &[&str] = &[
+                    "origin", "method", "path", "headers", "body", "json", "parse",
+                ];
+                if param_tys.len() != 1 {
+                    return refuse(span, "Caps.http must take (req)");
+                }
+                let req_list = self.flat(sig_mod, param_tys[0])?;
+                if req_list.is_empty() {
+                    return refuse(
+                        param_tys[0].span(),
+                        "Caps.http req parameter must be an object type",
+                    );
+                }
+                for &item in &req_list {
+                    let (_, props) = self.node_props(
+                        item,
+                        param_tys[0].span(),
+                        "Caps.http req parameter must be an object type",
+                    )?;
+                    for req_key in ["origin", "method", "path"] {
+                        let ok = props
+                            .iter()
+                            .find(|&&(_, k, opt, _)| k == req_key && !opt)
+                            .map(|&(pm, _, _, kt)| self.is_string_or_lit(pm, kt))
+                            .transpose()?
+                            .unwrap_or(false);
+                        if !ok {
+                            return refuse(
+                                param_tys[0].span(),
+                                format!("Caps.http req requires string field {req_key}"),
+                            );
+                        }
+                    }
+                    if let Some(&(_, k, _, _)) =
+                        props.iter().find(|&&(_, k, _, _)| !HTTP_KEYS.contains(&k))
+                    {
+                        return refuse(
+                            param_tys[0].span(),
+                            format!("Caps.http req field {k} is not allowed"),
+                        );
+                    }
+                }
+                self.check_crossing_shape(sig_mod, param_tys[0])?;
+            }
+            CapOp::Timer => {
+                if param_tys.len() != 1 || !self.is_number_or_lit(sig_mod, param_tys[0])? {
+                    return refuse(span, "Caps.timer must take (afterMs: number)");
+                }
+            }
+        }
+
+        let ret_list = self.flat(sig_mod, ret_ty)?;
+        let Some((pm, ans_ty)) = (match ret_list.as_slice() {
+            [(pm, ResolvedNode::Type(pr_ty))] => promise_inner(pr_ty).map(|ans| (*pm, ans)),
+            _ => None,
+        }) else {
+            return refuse(
+                ret_ty.span(),
+                format!("Caps.{op_name} must return Promise<Ans>"),
+            );
+        };
+        self.check_non_caps_known(pm, ans_ty)?;
+
+        let ans_members = self.flat(pm, ans_ty)?;
+        if ans_members.is_empty() {
+            return refuse(
+                ans_ty.span(),
+                format!("Caps.{op_name} answer type is empty"),
+            );
+        }
+        info.caps_ops.insert(cap_op);
+        let from_lit = SynthField::LiteralStr(cap_op.envelope_from());
+        let push_env =
+            |info: &mut CapsInfo<'a>, span: Span, extra: Vec<(&'a str, bool, SynthField<'a>)>| {
+                let mut fields = vec![
+                    ("from", false, from_lit),
+                    ("tag", false, SynthField::AnyString),
+                ];
+                fields.extend(extra);
+                info.envelopes.push(SynthEnvelope { span, fields });
+            };
+
+        for ans in ans_members {
+            let err_sp = ans.1.span();
+            let (aspan, props) = self.node_props(
+                ans,
+                err_sp,
+                &format!("Caps.{op_name} answer member must be an object type"),
+            )?;
+            if let [(am, "ok", false, ok_ty)] = props.as_slice() {
+                if cap_op == CapOp::Timer {
+                    let ok_flat = self.flat(*am, ok_ty)?;
+                    let is_true = matches!(
+                        ok_flat.as_slice(),
+                        [(_, ResolvedNode::Type(TSType::TSLiteralType(lit)))]
+                            if matches!(&lit.literal, TSLiteral::BooleanLiteral(b) if b.value)
+                    );
+                    if !is_true {
+                        return refuse(aspan, "Caps.timer ok member must be { ok: true }");
+                    }
+                    push_env(info, aspan, Vec::new());
+                } else {
+                    self.check_crossing_shape(*am, ok_ty)?;
+                    push_env(
+                        info,
+                        aspan,
+                        vec![("ok", false, SynthField::AstType(*am, ok_ty))],
+                    );
+                }
+            } else if props.iter().any(|&(_, k, opt, _)| k == "error" && !opt) {
+                for &(pm, k, _, kty) in &props {
+                    let allowed_key = match cap_op {
+                        CapOp::Ask => matches!(k, "error" | "code" | "text"),
+                        _ => k == "error",
+                    };
+                    if !allowed_key || !self.is_string_or_lit(pm, kty)? {
+                        return refuse(
+                            aspan,
+                            format!("Caps.{op_name} error member has invalid key {k}"),
+                        );
+                    }
+                    if cap_op == CapOp::Ask && !info.ask_err_keys.contains(&k) {
+                        info.ask_err_keys.push(k);
+                    }
+                }
+                let extra = props
+                    .into_iter()
+                    .map(|(pm, k, opt, kty)| (k, opt, SynthField::AstType(pm, kty)))
+                    .collect();
+                push_env(info, aspan, extra);
+            } else {
+                return refuse(
+                    aspan,
+                    format!("Caps.{op_name} answer member must be an ok or error object"),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_async_handle<'a>(
+    sources: &[&'a str],
+    entry_mod: usize,
+    function: &'a Function<'a>,
+    local_types: &[HashSet<&'a str>],
+    aliases: &AliasTable<'a>,
+    functions: &HashMap<&'a str, (u32, u32)>,
+    caps_aliases: &HashSet<(usize, &'a str)>,
+    names: &mut tts_kernel::names::Names,
+) -> Allowed<CapsInfo<'a>> {
+    if function.generator
+        || function.declare
+        || function.type_parameters.is_some()
+        || function.this_param.is_some()
+        || function.body.is_none()
+    {
+        return refuse(
+            function.span,
+            "generators, generics, this parameters and overloads are not allowed",
+        );
+    }
+    if let Some(rest) = &function.params.rest {
+        return refuse(rest.span, "a rest parameter is not allowed");
+    }
+    if function.params.items.len() > 3 {
+        return refuse(
+            function.params.span,
+            "async handle may declare at most three parameters",
+        );
+    }
+
+    let mut param_names = Vec::new();
+    for (idx, p) in function.params.items.iter().enumerate() {
+        let (pname, pspan) = allow::plain_param(p)?;
+        allow::local(pname, pspan, functions)?;
+        if param_names.contains(&pname) {
+            return refuse(pspan, format!("the parameter {pname} is declared twice"));
+        }
+        param_names.push(pname);
+        if idx < 2 {
+            allow::annotation_non_caps(
+                &p.type_annotation,
+                &local_types[entry_mod],
+                entry_mod,
+                aliases,
+                caps_aliases,
+            )?;
+            if let Some(ann) = &p.type_annotation {
+                message::check_type_brands(entry_mod, &ann.type_annotation, aliases, false, 0)?;
+            }
+        }
+    }
+
+    if let Some(ret) = &function.return_type {
+        let Some(inner_ty) = promise_inner(&ret.type_annotation) else {
+            return refuse(ret.span, "return type of async handle must be Promise<T>");
+        };
+        allow::type_non_caps(
+            inner_ty,
+            &local_types[entry_mod],
+            entry_mod,
+            aliases,
+            caps_aliases,
+        )?;
+        message::check_type_brands(entry_mod, inner_ty, aliases, false, 0)?;
+    }
+
+    let mut info = CapsInfo {
+        param_names,
+        ..CapsInfo::default()
+    };
+    let Some(caps_param) = function.params.items.get(2) else {
+        return Ok(info);
+    };
+    let (cname, _) = allow::plain_param(caps_param)?;
+    let Some(caps_ann) = &caps_param.type_annotation else {
+        return refuse(
+            caps_param.span,
+            "the caps parameter of async handle has no type",
+        );
+    };
+    info.caps_name = Some(cname);
+
+    let mut checker = CapChecker {
+        sources,
+        local_types,
+        aliases,
+        caps_aliases,
+        names,
+    };
+    let caps_flat = checker.flat(entry_mod, &caps_ann.type_annotation)?;
+    let sigs: Vec<(usize, &'a TSSignature<'a>)> = match caps_flat.as_slice() {
+        [(m, ResolvedNode::Type(TSType::TSTypeLiteral(lit)))] => {
+            if label_brand(lit)?.is_some() {
+                return refuse(lit.span, "Caps must be an interface or object type");
+            }
+            lit.members.iter().map(|s| (*m, s)).collect()
+        }
+        [(m, ResolvedNode::Interface(iface))] => {
+            message::flatten_interface_sigs(*m, iface, aliases, 0)?
+        }
+        _ => return refuse(caps_ann.span, "Caps must be an interface or object type"),
+    };
+    if sigs.is_empty() {
+        return refuse(caps_ann.span, "Caps must declare at least one capability");
+    }
+
+    let mut seen_keys = HashSet::new();
+    for (smod, member) in sigs {
+        checker.validate_cap_member(smod, member, &mut seen_keys, &mut info)?;
+    }
+    Ok(info)
+}

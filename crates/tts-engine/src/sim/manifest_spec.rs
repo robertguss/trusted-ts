@@ -6,225 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::runtime::Config;
 
-#[derive(Clone, Debug)]
-pub enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(Vec<(String, JsonVal)>),
-}
-
-impl JsonVal {
-    pub fn get(&self, key: &str) -> Option<&JsonVal> {
-        let JsonVal::Obj(entries) = self else {
-            return None;
-        };
-        entries.iter().rfind(|(k, _)| k == key).map(|(_, v)| v)
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonVal::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            JsonVal::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            JsonVal::Num(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
-            _ => None,
-        }
-    }
-
-    pub fn as_arr(&self) -> Option<&[JsonVal]> {
-        match self {
-            JsonVal::Arr(items) => Some(items.as_slice()),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn parse_comma_seq<T>(
-        &mut self,
-        close: u8,
-        err_msg: &str,
-        mut parse_elem: impl FnMut(&mut Self) -> Result<T, String>,
-    ) -> Result<Vec<T>, String> {
-        self.pos += 1;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.bytes.get(self.pos) == Some(&close) {
-            self.pos += 1;
-            return Ok(items);
-        }
-        loop {
-            items.push(parse_elem(self)?);
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(&c) if c == close => {
-                    self.pos += 1;
-                    return Ok(items);
-                }
-                _ => return Err(err_msg.to_string()),
-            }
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > 64 {
-            return Err("JSON exceeds maximum nesting depth".to_string());
-        }
-        self.skip_ws();
-        let Some(&b) = self.bytes.get(self.pos) else {
-            return Err("unexpected end of JSON".to_string());
-        };
-        match b {
-            b'n' if self.bytes[self.pos..].starts_with(b"null") => {
-                self.pos += 4;
-                Ok(JsonVal::Null)
-            }
-            b't' if self.bytes[self.pos..].starts_with(b"true") => {
-                self.pos += 4;
-                Ok(JsonVal::Bool(true))
-            }
-            b'f' if self.bytes[self.pos..].starts_with(b"false") => {
-                self.pos += 5;
-                Ok(JsonVal::Bool(false))
-            }
-            b'"' => self.parse_string().map(JsonVal::Str),
-            b'[' => self
-                .parse_comma_seq(b']', "expected ',' or ']' in JSON array", |p| {
-                    p.parse_value(depth + 1)
-                })
-                .map(JsonVal::Arr),
-            b'{' => self
-                .parse_comma_seq(b'}', "expected ',' or '}' in JSON object", |p| {
-                    p.skip_ws();
-                    if p.bytes.get(p.pos) != Some(&b'"') {
-                        return Err("expected string key in JSON object".to_string());
-                    }
-                    let key = p.parse_string()?;
-                    p.skip_ws();
-                    if p.bytes.get(p.pos) != Some(&b':') {
-                        return Err("expected ':' after object key".to_string());
-                    }
-                    p.pos += 1;
-                    Ok((key, p.parse_value(depth + 1)?))
-                })
-                .map(JsonVal::Obj),
-            b'-' | b'0'..=b'9' => {
-                let start = self.pos;
-                if self.bytes[self.pos] == b'-' {
-                    self.pos += 1;
-                }
-                while self.pos < self.bytes.len()
-                    && matches!(
-                        self.bytes[self.pos],
-                        b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-                    )
-                {
-                    self.pos += 1;
-                }
-                let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "invalid UTF-8 in number".to_string())?;
-                raw.parse::<f64>()
-                    .map(JsonVal::Num)
-                    .map_err(|_| format!("invalid JSON number {raw}"))
-            }
-            _ => Err("invalid JSON token".to_string()),
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1;
-        let mut units: Vec<u16> = Vec::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(String::from_utf16_lossy(&units));
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let Some(&esc) = self.bytes.get(self.pos) else {
-                    return Err("unterminated escape in JSON string".to_string());
-                };
-                self.pos += 1;
-                let unit = match esc {
-                    b'"' | b'\\' | b'/' => u16::from(esc),
-                    b'b' => 0x08,
-                    b'f' => 0x0c,
-                    b'n' => u16::from(b'\n'),
-                    b'r' => u16::from(b'\r'),
-                    b't' => u16::from(b'\t'),
-                    b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos..self.pos + 4)
-                            .ok_or_else(|| "short \\u escape".to_string())
-                            .and_then(|s| {
-                                std::str::from_utf8(s).map_err(|_| "invalid \\u escape".to_string())
-                            })?;
-                        let code = u16::from_str_radix(hex, 16)
-                            .map_err(|_| "invalid \\u hex digits".to_string())?;
-                        self.pos += 4;
-                        code
-                    }
-                    _ => return Err("invalid escape character in JSON string".to_string()),
-                };
-                units.push(unit);
-            } else {
-                if b < 0x20 {
-                    return Err("control character in JSON string".to_string());
-                }
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                let ch = rest.chars().next().unwrap();
-                let mut buf = [0u16; 2];
-                units.extend_from_slice(ch.encode_utf16(&mut buf));
-                self.pos += ch.len_utf8();
-            }
-        }
-        Err("unterminated JSON string".to_string())
-    }
-}
-
-pub fn parse_json(text: &str) -> Result<JsonVal, String> {
-    let mut parser = JsonParser {
-        bytes: text.as_bytes(),
-        pos: 0,
-    };
-    let val = parser.parse_value(1)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err("trailing characters after JSON value".to_string());
-    }
-    Ok(val)
-}
+pub use super::json_doc::{JsonVal, parse_json};
 
 #[derive(Clone, Debug)]
 pub struct ActorSpec {
@@ -296,12 +78,11 @@ fn string_list(val: Option<&JsonVal>, place: &str) -> Result<Vec<String>, String
     let Some(val) = val else {
         return Ok(Vec::new());
     };
-    let arr = val
-        .as_arr()
-        .ok_or_else(|| format!("{place} must be an array"))?;
-    arr.iter()
-        .map(|item| {
-            item.as_str()
+    val.as_arr()
+        .ok_or_else(|| format!("{place} must be an array"))?
+        .iter()
+        .map(|i| {
+            i.as_str()
                 .map(str::to_string)
                 .ok_or_else(|| format!("{place} must hold strings"))
         })
@@ -322,21 +103,11 @@ fn label_list(val: Option<&JsonVal>, place: &str) -> Result<Vec<String>, String>
     Ok(list)
 }
 
-fn is_header_token_spec(name: &str) -> bool {
+fn is_header_token(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-fn u64_in(val: Option<&JsonVal>, range: std::ops::RangeInclusive<u64>) -> bool {
-    val.and_then(JsonVal::as_u64)
-        .is_some_and(|n| range.contains(&n))
-}
-
-fn opt_u64_ok(obj: &JsonVal, key: &str, range: std::ops::RangeInclusive<u64>) -> bool {
-    obj.get(key)
-        .is_none_or(|v| v.as_u64().is_some_and(|n| range.contains(&n)))
 }
 
 fn is_exact_origin_spec(origin: &str) -> bool {
@@ -346,149 +117,98 @@ fn is_exact_origin_spec(origin: &str) -> bool {
     else {
         return false;
     };
-    if rest.is_empty()
-        || rest.bytes().any(|b| {
-            b <= b' ' || b == 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\' | b'/' | b'*')
-        })
-    {
+    let bad =
+        |b: u8| b <= b' ' || b == 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\' | b'/' | b'*');
+    if rest.is_empty() || rest.bytes().any(bad) {
         return false;
     }
-    let valid_port = |p: &str| {
+    let port_ok = |p: &str| {
         !p.is_empty()
             && p.bytes().all(|b| b.is_ascii_digit())
             && p.parse::<u16>().is_ok_and(|n| n > 0)
     };
-    if let Some(v6_rest) = rest.strip_prefix('[') {
-        let Some((v6_str, after)) = v6_rest.split_once(']') else {
+    if let Some(v6) = rest.strip_prefix('[') {
+        let Some((ip, after)) = v6.split_once(']') else {
             return false;
         };
-        if v6_str.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        after.is_empty() || after.strip_prefix(':').is_some_and(valid_port)
-    } else if let Some((h, port_str)) = rest.rsplit_once(':') {
-        !h.is_empty() && !h.contains([':', '[', ']']) && valid_port(port_str)
+        ip.parse::<std::net::Ipv6Addr>().is_ok()
+            && (after.is_empty() || after.strip_prefix(':').is_some_and(port_ok))
+    } else if let Some((h, p)) = rest.rsplit_once(':') {
+        !h.is_empty() && !h.contains([':', '[', ']']) && port_ok(p)
     } else {
         !rest.contains(['[', ']'])
     }
 }
 
-fn check_obj_keys(val: &JsonVal, allowed: &[&str], place: &str) -> Result<(), String> {
-    let JsonVal::Obj(entries) = val else {
-        return Err(format!("{place} must be an object"));
-    };
-    if let Some((unknown, _)) = entries.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
-        return Err(format!("{place} has unknown key {unknown}"));
-    }
-    Ok(())
-}
-
-fn opt_nonempty_path(
-    obj: &JsonVal,
-    key: &str,
-    base: &Path,
-    place: &str,
-) -> Result<Option<PathBuf>, String> {
-    let Some(v) = obj.get(key) else {
-        return Ok(None);
-    };
-    let s = v
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("{place}.{key} must be a non-empty string"))?;
-    Ok(Some(base.join(s)))
-}
-
-fn validate_cors_spec(cors_val: &JsonVal, listener: &str) -> Result<(), String> {
-    check_obj_keys(
-        cors_val,
-        &[
-            "allowedOrigins",
-            "allowedMethods",
-            "allowedHeaders",
-            "maxAgeSeconds",
-        ],
+fn validate_cors_spec(cors: &JsonVal, listener: &str) -> Result<(), String> {
+    const KEYS: &[&str] = &[
+        "allowedOrigins",
+        "allowedMethods",
+        "allowedHeaders",
+        "maxAgeSeconds",
+    ];
+    const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+    cors.check_spec(
+        KEYS,
         &format!("listen {listener}: cors"),
+        &[("maxAgeSeconds", false, 0..=86_400)],
+        &[],
+        || format!("listen {listener}: invalid cors.maxAgeSeconds"),
     )?;
-    let origins = cors_val
+    let origins = cors
         .get("allowedOrigins")
         .ok_or_else(|| format!("listen {listener}: cors missing allowedOrigins"))?;
-    let origins_list = string_list(
+    let list = string_list(
         Some(origins),
         &format!("listen {listener} cors.allowedOrigins"),
     )?;
-    if origins_list.is_empty() || !origins_list.iter().all(|o| is_exact_origin_spec(o)) {
+    if list.is_empty() || !list.iter().all(|o| is_exact_origin_spec(o)) {
         return Err(format!("listen {listener}: invalid cors.allowedOrigins"));
     }
-    if let Some(methods_val) = cors_val.get("allowedMethods") {
-        let methods = string_list(Some(methods_val), "cors.allowedMethods")?;
-        const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-        if methods.is_empty() || !methods.iter().all(|m| METHODS.contains(&m.as_str())) {
+    cors.check_opt("allowedMethods", |mv| {
+        let ms = string_list(Some(mv), "cors.allowedMethods")?;
+        if ms.is_empty() || !ms.iter().all(|m| METHODS.contains(&m.as_str())) {
             return Err(format!("listen {listener}: invalid cors.allowedMethods"));
         }
-    }
-    if let Some(hdrs_val) = cors_val.get("allowedHeaders") {
-        let hdrs = string_list(Some(hdrs_val), "cors.allowedHeaders")?;
-        if !hdrs.iter().all(|h| is_header_token_spec(h)) {
+        Ok(())
+    })?;
+    cors.check_opt("allowedHeaders", |hv| {
+        if !string_list(Some(hv), "cors.allowedHeaders")?
+            .iter()
+            .all(|h| is_header_token(h))
+        {
             return Err(format!("listen {listener}: invalid cors.allowedHeaders"));
         }
-    }
-    if cors_val
-        .get("maxAgeSeconds")
-        .is_some_and(|v| v.as_u64().is_none_or(|n| n > 86_400))
-    {
-        return Err(format!("listen {listener}: invalid cors.maxAgeSeconds"));
-    }
-    Ok(())
-}
-
-fn validate_keep_alive_spec(val: &JsonVal, name: &str) -> Result<(), String> {
-    if matches!(val, JsonVal::Bool(_)) {
-        return Ok(());
-    }
-    check_obj_keys(
-        val,
-        &["maxIdle", "idleTimeoutMs"],
-        &format!("http {name}: keepAlive"),
-    )?;
-    if !opt_u64_ok(val, "maxIdle", 1..=32) || !opt_u64_ok(val, "idleTimeoutMs", 1000..=300_000) {
-        return Err(format!("http {name}: keepAlive out of range"));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_retry_spec(val: &JsonVal, name: &str) -> Result<(), String> {
-    check_obj_keys(
-        val,
-        &[
-            "maxAttempts",
-            "initialBackoffMs",
-            "maxBackoffMs",
-            "retryStatuses",
-        ],
+    const KEYS: &[&str] = &[
+        "maxAttempts",
+        "initialBackoffMs",
+        "maxBackoffMs",
+        "retryStatuses",
+    ];
+    val.check_spec(
+        KEYS,
         &format!("http {name}: retry"),
+        &[
+            ("maxAttempts", true, 2..=5),
+            ("initialBackoffMs", false, 10..=5000),
+            ("maxBackoffMs", false, 10..=30_000),
+        ],
+        &[],
+        || format!("http {name}: invalid retry field"),
     )?;
-    if !u64_in(val.get("maxAttempts"), 2..=5)
-        || !opt_u64_ok(val, "initialBackoffMs", 10..=5000)
-        || !opt_u64_ok(val, "maxBackoffMs", 10..=30_000)
-    {
-        return Err(format!("http {name}: invalid retry field"));
-    }
-    let init_ms = val
-        .get("initialBackoffMs")
-        .and_then(JsonVal::as_u64)
-        .unwrap_or(50);
-    let max_ms = val
-        .get("maxBackoffMs")
-        .and_then(JsonVal::as_u64)
-        .unwrap_or(2000);
-    if init_ms > max_ms {
+    let u64_or = |k, def| val.get(k).and_then(JsonVal::as_u64).unwrap_or(def);
+    if u64_or("initialBackoffMs", 50) > u64_or("maxBackoffMs", 2000) {
         return Err(format!(
             "http {name}: retry.initialBackoffMs exceeds maxBackoffMs"
         ));
     }
-    if let Some(st_val) = val.get("retryStatuses") {
-        let arr = st_val
+    val.check_opt("retryStatuses", |sv| {
+        let arr = sv
             .as_arr()
             .filter(|a| !a.is_empty())
             .ok_or_else(|| format!("http {name}: retryStatuses must be a non-empty array"))?;
@@ -502,74 +222,72 @@ fn validate_retry_spec(val: &JsonVal, name: &str) -> Result<(), String> {
                 return Err(format!("http {name}: duplicate status in retryStatuses"));
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_circuit_breaker_spec(val: &JsonVal, name: &str) -> Result<(), String> {
-    check_obj_keys(
-        val,
+    val.check_spec(
         &["failureThreshold", "resetTimeoutMs", "halfOpenMaxCalls"],
         &format!("http {name}: circuitBreaker"),
-    )?;
-    if !u64_in(val.get("failureThreshold"), 1..=100)
-        || !u64_in(val.get("resetTimeoutMs"), 100..=300_000)
-        || !opt_u64_ok(val, "halfOpenMaxCalls", 1..=10)
-    {
-        return Err(format!("http {name}: invalid circuitBreaker"));
-    }
-    Ok(())
-}
-
-fn is_valid_cidr_spec(raw: &str) -> bool {
-    let Some((ip_str, prefix_str)) = raw.split_once('/') else {
-        return false;
-    };
-    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let Ok(prefix) = prefix_str.parse::<u8>() else {
-        return false;
-    };
-    (ip_str.parse::<std::net::Ipv4Addr>().is_ok() && prefix <= 32)
-        || (ip_str.parse::<std::net::Ipv6Addr>().is_ok() && prefix <= 128)
+        &[
+            ("failureThreshold", true, 1..=100),
+            ("resetTimeoutMs", true, 100..=300_000),
+            ("halfOpenMaxCalls", false, 1..=10),
+        ],
+        &[],
+        || format!("http {name}: invalid circuitBreaker"),
+    )
 }
 
 fn validate_cidr_list_spec(val: &JsonVal, field: &str, listener: &str) -> Result<(), String> {
     let cidrs = string_list(Some(val), &format!("listen {listener} {field}"))?;
-    if cidrs.is_empty() || cidrs.len() > 64 || !cidrs.iter().all(|c| is_valid_cidr_spec(c)) {
+    let valid_cidr = |raw: &str| {
+        let Some((ip, pfx)) = raw.split_once('/') else {
+            return false;
+        };
+        let Ok(bits) = pfx.parse::<u8>() else {
+            return false;
+        };
+        !pfx.is_empty()
+            && pfx.bytes().all(|b| b.is_ascii_digit())
+            && ((ip.parse::<std::net::Ipv4Addr>().is_ok() && bits <= 32)
+                || (ip.parse::<std::net::Ipv6Addr>().is_ok() && bits <= 128))
+    };
+    if cidrs.is_empty() || cidrs.len() > 64 || !cidrs.iter().all(|c| valid_cidr(c)) {
         return Err(format!("listen {listener}: invalid {field}"));
     }
     Ok(())
 }
 
 fn parse_field_ok(obj: &JsonVal) -> bool {
-    obj.get("parse")
-        .is_none_or(|p| matches!(p.as_str(), Some("text" | "json")))
+    obj.opt_str_ok("parse", |p| matches!(p, "text" | "json"))
 }
 
-fn validate_rate_limit_spec(rl_val: &JsonVal, listener: &str) -> Result<(), String> {
-    check_obj_keys(
-        rl_val,
+fn validate_rate_limit_spec(rl: &JsonVal, listener: &str) -> Result<(), String> {
+    rl.check_spec(
         &["requestsPerSecond", "burst", "key", "maxKeys"],
         &format!("listen {listener}: rateLimit"),
+        &[
+            ("requestsPerSecond", true, 1..=u64::MAX),
+            ("burst", true, 1..=u64::MAX),
+        ],
+        &[],
+        || format!("listen {listener}: invalid rateLimit"),
     )?;
-    let key = match rl_val.get("key") {
+    let key = match rl.get("key") {
         None => "global",
         Some(v) => v
             .as_str()
             .filter(|&k| matches!(k, "global" | "ip"))
             .ok_or_else(|| format!("listen {listener}: invalid rateLimit.key"))?,
     };
-    let max_keys_ok = match (key, rl_val.get("maxKeys")) {
+    let max_ok = match (key, rl.get("maxKeys")) {
         (_, None) => true,
-        ("ip", Some(_)) => opt_u64_ok(rl_val, "maxKeys", 16..=65_536),
+        ("ip", Some(_)) => rl.u64_ok("maxKeys", false, 16..=65_536),
         _ => false,
     };
-    if !u64_in(rl_val.get("requestsPerSecond"), 1..=u64::MAX)
-        || !u64_in(rl_val.get("burst"), 1..=u64::MAX)
-        || !max_keys_ok
-    {
+    if !max_ok {
         return Err(format!("listen {listener}: invalid rateLimit"));
     }
     Ok(())
@@ -586,12 +304,11 @@ fn validate_routes_spec(
         .ok_or_else(|| format!("listen {listener}: invalid routes"))?;
     let mut seen = HashSet::with_capacity(arr.len());
     for r in arr {
-        check_obj_keys(
-            r,
+        r.check_keys(
             &["prefix", "to", "parse", "auth", "rateLimit"],
             "listen route",
         )?;
-        let (pfx, to) = (req_str(r, "prefix", "prefix")?, req_str(r, "to", "to")?);
+        let (pfx, to) = (r.req_str("prefix", "prefix")?, r.req_str("to", "to")?);
         let bad_ch = |b: u8| b <= b' ' || b == 0x7f || b == b'?' || b == b'#';
         if !pfx.starts_with('/')
             || (pfx != "/" && pfx.ends_with('/'))
@@ -603,18 +320,10 @@ fn validate_routes_spec(
         {
             return Err(format!("listen {listener}: invalid route entry"));
         }
-        if let Some(av) = r.get("auth")
-            && !matches!(av, JsonVal::Null)
-        {
-            validate_auth_spec(av, listener)?;
-        }
-        if let Some(rv) = r.get("rateLimit")
-            && !matches!(rv, JsonVal::Null)
-        {
-            validate_rate_limit_spec(rv, listener)?;
-        }
+        r.check_opt_non_null("auth", |v| validate_auth_spec(v, listener))?;
+        r.check_opt_non_null("rateLimit", |v| validate_rate_limit_spec(v, listener))?;
     }
-    req_str(&arr[0], "to", "to")
+    arr[0].req_str("to", "to")
 }
 
 fn validate_schedule_spec(
@@ -625,25 +334,26 @@ fn validate_schedule_spec(
         .as_arr()
         .filter(|a| a.len() <= 64)
         .ok_or_else(|| "schedule must hold 0 to 64 entries".to_string())?;
-    let mut seen = HashSet::with_capacity(arr.len());
-    let mut out = Vec::with_capacity(arr.len());
+    let (mut seen, mut out) = (
+        HashSet::with_capacity(arr.len()),
+        Vec::with_capacity(arr.len()),
+    );
     for item in arr {
-        check_obj_keys(
-            item,
+        item.check_spec(
             &["name", "to", "everyMs", "startImmediately"],
             "schedule entry",
+            &[("everyMs", true, 50..=86_400_000)],
+            &["startImmediately"],
+            || "invalid schedule entry".to_string(),
         )?;
-        let name = req_str(item, "name", "schedule missing name")?;
-        let to = req_str(item, "to", "schedule missing to")?;
-        let imm_bad = item
-            .get("startImmediately")
-            .is_some_and(|v| v.as_bool().is_none());
+        let (name, to) = (
+            item.req_str("name", "schedule missing name")?,
+            item.req_str("to", "schedule missing to")?,
+        );
         if name.is_empty()
             || name.bytes().any(|b| b <= 0x1f || b == 0x7f)
             || !seen.insert(name.clone())
             || !procs.contains(&to)
-            || !u64_in(item.get("everyMs"), 50..=86_400_000)
-            || imm_bad
         {
             return Err(format!("schedule {name:?}: invalid schedule entry"));
         }
@@ -659,57 +369,44 @@ fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<()
     if matches!(val, JsonVal::Bool(_)) {
         return Ok(());
     }
-    check_obj_keys(
-        val,
+    val.check_spec(
         &["maxAgeSeconds", "includeSubDomains"],
         &format!("listen {listener}: hsts"),
-    )?;
-    if !u64_in(val.get("maxAgeSeconds"), 0..=63_072_000)
-        || val
-            .get("includeSubDomains")
-            .is_some_and(|v| v.as_bool().is_none())
-    {
-        return Err(format!("listen {listener}: invalid hsts"));
-    }
-    Ok(())
+        &[("maxAgeSeconds", true, 0..=63_072_000)],
+        &["includeSubDomains"],
+        || format!("listen {listener}: invalid hsts"),
+    )
 }
 
 fn validate_auth_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
-    let allowed: &[&str] = match val.get("type").and_then(JsonVal::as_str) {
-        Some("bearer") => &["type", "env", "prevEnv", "header", "prefix", "stripHeader"],
-        Some("hmac-sha256") if val.get("header").is_some() => &[
-            "type",
-            "header",
-            "env",
-            "prevEnv",
-            "prefix",
-            "encoding",
-            "stripHeader",
-        ],
+    const BEARER: &[&str] = &["type", "env", "prevEnv", "header", "prefix", "stripHeader"];
+    const HMAC: &[&str] = &[
+        "type",
+        "header",
+        "env",
+        "prevEnv",
+        "prefix",
+        "encoding",
+        "stripHeader",
+    ];
+    let allowed = match val.get("type").and_then(JsonVal::as_str) {
+        Some("bearer") => BEARER,
+        Some("hmac-sha256") if val.get("header").is_some() => HMAC,
         _ => return Err(format!("listen {listener}: invalid auth type or header")),
     };
-    check_obj_keys(val, allowed, &format!("listen {listener}: auth"))?;
+    val.check_keys(allowed, &format!("listen {listener}: auth"))?;
     let env_name = val
         .get("env")
         .and_then(JsonVal::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("listen {listener}: invalid auth env"))?;
-    if val
-        .get("prevEnv")
-        .is_some_and(|p| !p.as_str().is_some_and(|s| !s.is_empty() && s != env_name))
-        || val
-            .get("header")
-            .is_some_and(|h| !h.as_str().is_some_and(is_header_token_spec))
-        || val.get("prefix").is_some_and(|p| {
-            !p.as_str()
-                .is_some_and(|s| !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')))
+    if !val.opt_str_ok("prevEnv", |s| !s.is_empty() && s != env_name)
+        || !val.opt_str_ok("header", is_header_token)
+        || !val.opt_str_ok("prefix", |s| {
+            !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
         })
-        || val
-            .get("encoding")
-            .is_some_and(|e| !matches!(e.as_str(), Some("hex" | "base64")))
-        || val
-            .get("stripHeader")
-            .is_some_and(|s| s.as_bool().is_none())
+        || !val.opt_str_ok("encoding", |e| matches!(e, "hex" | "base64"))
+        || !val.opt_bool_ok("stripHeader")
     {
         return Err(format!("listen {listener}: invalid auth field"));
     }
@@ -725,83 +422,210 @@ fn parse_actor_entry(
     http: &BTreeMap<String, HttpGrantSpec>,
 ) -> Result<ActorSpec, String> {
     let role = if is_pool { "pool" } else { "process" };
-    let prog_rel = p
-        .get("program")
-        .and_then(JsonVal::as_str)
-        .ok_or_else(|| format!("a {role} is missing program"))?;
-    let program = base.join(prog_rel);
+    let program = base.join(p.req_str("program", &format!("a {role} is missing program"))?);
     let stem = program
         .file_name()
         .ok_or("invalid program path")?
         .to_string_lossy();
     let kind = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
-    let cap = if is_pool {
-        match p.get("cap") {
-            None => None,
-            Some(v) => Some(v.as_u64().filter(|&c| c >= 1).ok_or("invalid pool cap")?),
-        }
-    } else {
-        None
-    };
+    let cap = is_pool
+        .then(|| {
+            p.get("cap")
+                .map(|v| v.as_u64().filter(|&c| c >= 1).ok_or("invalid pool cap"))
+                .transpose()
+        })
+        .transpose()?
+        .flatten();
     let actor_boxes = if is_pool {
         Vec::new()
     } else {
         let bs = string_list(p.get("boxes"), "boxes")?;
-        for bx in &bs {
-            if !boxes.contains_key(bx) {
-                return Err(format!("process {name} names unknown box {bx}"));
-            }
+        if let Some(bx) = bs.iter().find(|bx| !boxes.contains_key(*bx)) {
+            return Err(format!("process {name} names unknown box {bx}"));
         }
         bs
     };
     let actor_http = string_list(p.get("http"), "http")?;
-    for ho in &actor_http {
-        if !http.contains_key(ho) {
-            return Err(format!("{role} {name} names unknown http origin {ho}"));
-        }
+    if let Some(ho) = actor_http.iter().find(|ho| !http.contains_key(*ho)) {
+        return Err(format!("{role} {name} names unknown http origin {ho}"));
     }
-    let peers = string_list(p.get("peers"), "peers")?;
-    let timer = match p.get("timer") {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| format!("{role} timer must be boolean"))?,
-    };
-    let allow_labels = label_list(p.get("allowLabels"), &format!("{role} {name} allowLabels"))?;
-    let reply_labels = label_list(p.get("replyLabels"), &format!("{role} {name} replyLabels"))?;
+    let timer = p
+        .get("timer")
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| format!("{role} timer must be boolean"))
+        })
+        .transpose()?
+        .unwrap_or(false);
     Ok(ActorSpec {
-        name,
         kind,
         program,
         is_pool,
         cap,
         boxes: actor_boxes,
         http: actor_http,
-        peers,
+        peers: string_list(p.get("peers"), "peers")?,
         timer,
-        allow_labels,
-        reply_labels,
+        allow_labels: label_list(p.get("allowLabels"), &format!("{role} {name} allowLabels"))?,
+        reply_labels: label_list(p.get("replyLabels"), &format!("{role} {name} replyLabels"))?,
+        name,
     })
 }
 
-fn req_str(val: &JsonVal, key: &str, err: &str) -> Result<String, String> {
-    val.get(key)
-        .and_then(JsonVal::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| err.to_string())
+fn parse_http_grant(h: &JsonVal, base: &Path) -> Result<HttpGrantSpec, String> {
+    let name = h.req_str("name", "an http entry is missing name")?;
+    let origin = h.req_str("origin", "an http entry is missing origin")?;
+    if !h.u64_ok("timeoutMs", false, 100..=300_000) {
+        return Err(format!(
+            "http {name}: timeoutMs must be a whole number from 100 to 300000"
+        ));
+    }
+    h.check_opt("keepAlive", |v| {
+        if matches!(v, JsonVal::Bool(_)) {
+            return Ok(());
+        }
+        v.check_spec(
+            &["maxIdle", "idleTimeoutMs"],
+            &format!("http {name}: keepAlive"),
+            &[
+                ("maxIdle", false, 1..=32),
+                ("idleTimeoutMs", false, 1000..=300_000),
+            ],
+            &[],
+            || format!("http {name}: keepAlive out of range"),
+        )
+    })?;
+    h.check_opt("retry", |v| validate_retry_spec(v, &name))?;
+    h.check_opt("circuitBreaker", |v| {
+        validate_circuit_breaker_spec(v, &name)
+    })?;
+    let tls = h
+        .get("tls")
+        .map(|tv| -> Result<HttpTlsSpec, String> {
+            if !origin.starts_with("https://") {
+                return Err(format!(
+                    "http {name}: tls is only allowed on https:// origins"
+                ));
+            }
+            let place = format!("http {name}: tls");
+            tv.check_keys(&["ca", "cert", "key"], &place)?;
+            let (ca, cert, key) = (
+                tv.opt_path("ca", base, &place)?,
+                tv.opt_path("cert", base, &place)?,
+                tv.opt_path("key", base, &place)?,
+            );
+            if cert.is_some() != key.is_some() || (ca.is_none() && cert.is_none()) {
+                return Err(format!("http {name}: invalid tls ca/cert/key combination"));
+            }
+            Ok(HttpTlsSpec { ca, cert, key })
+        })
+        .transpose()?;
+    Ok(HttpGrantSpec {
+        origin,
+        timeout_ms: h.get("timeoutMs").and_then(JsonVal::as_u64),
+        tls,
+        allow_labels: label_list(h.get("allowLabels"), &format!("http {name} allowLabels"))?,
+        name,
+    })
+}
+
+fn parse_listen_grant(
+    l: &JsonVal,
+    base: &Path,
+    line_limit: u64,
+    procs: &HashSet<String>,
+) -> Result<ListenGrantSpec, String> {
+    const ADMIN_BAN: &[&str] = &[
+        "to",
+        "routes",
+        "parse",
+        "path",
+        "allowedOrigins",
+        "cors",
+        "rateLimit",
+        "maxBodyBytes",
+    ];
+    let name = l.req_str("name", "listen missing name")?;
+    let bind = l.req_str("bind", "listen missing bind")?;
+    let to = match l.get("mode").and_then(JsonVal::as_str).unwrap_or("http") {
+        "http" if !l.has_any(&["path", "allowedOrigins"]) && parse_field_ok(l) => {
+            let top_to = l
+                .get("to")
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| procs.contains(*s))
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("listen {name}: invalid to"))
+                })
+                .transpose()?;
+            let route_to = l
+                .get("routes")
+                .map(|rv| validate_routes_spec(rv, procs, &name))
+                .transpose()?;
+            top_to
+                .or(route_to)
+                .ok_or_else(|| format!("listen {name} missing to or routes"))?
+        }
+        "mcp" if !l.has_any(&["to", "routes", "parse", "cors"]) => String::new(),
+        "admin" if !l.has_any(ADMIN_BAN) => String::new(),
+        _ => return Err("invalid listen mode or listener field".to_string()),
+    };
+    if !l.u64_ok("maxBodyBytes", false, 1..=line_limit) {
+        return Err(format!("listen {name}: invalid maxBodyBytes"));
+    }
+    l.check_opt("auth", |v| validate_auth_spec(v, &name))?;
+    for fld in ["allowCidrs", "trustedProxies"] {
+        l.check_opt(fld, |v| validate_cidr_list_spec(v, fld, &name))?;
+    }
+    l.check_opt("cors", |v| validate_cors_spec(v, &name))?;
+    l.check_opt("rateLimit", |v| validate_rate_limit_spec(v, &name))?;
+    let tls = l
+        .get("tls")
+        .map(|tv| -> Result<ListenTlsSpec, String> {
+            let place = format!("listen {name}: tls");
+            tv.check_keys(&["cert", "key", "clientCa"], &place)?;
+            Ok(ListenTlsSpec {
+                cert: tv
+                    .opt_path("cert", base, &place)?
+                    .ok_or_else(|| format!("{place}.cert is required"))?,
+                key: tv
+                    .opt_path("key", base, &place)?
+                    .ok_or_else(|| format!("{place}.key is required"))?,
+                client_ca: tv.opt_path("clientCa", base, &place)?,
+            })
+        })
+        .transpose()?;
+    l.check_opt("hsts", |v| validate_hsts_spec(v, tls.is_some(), &name))?;
+    Ok(ListenGrantSpec {
+        name,
+        bind,
+        to,
+        tls,
+    })
 }
 
 pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
+    const LIMIT_KEYS: &[&str] = &[
+        "deadline",
+        "waiting",
+        "snapshotEvery",
+        "compactEvery",
+        "memory",
+        "tasks",
+        "cpuWeight",
+        "addressSpace",
+        "descriptors",
+    ];
     let raw_bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let content = std::str::from_utf8(&raw_bytes)
         .map_err(|_| format!("{}: manifest is not valid UTF-8", path.display()))?;
     let root = parse_json(content).map_err(|e| format!("{}: {e}", path.display()))?;
-    let JsonVal::Obj(_) = &root else {
+    if !matches!(&root, JsonVal::Obj(_)) {
         return Err(format!(
             "{}: manifest must be a JSON object",
             path.display()
         ));
-    };
+    }
     let base = path.parent().unwrap_or_else(|| Path::new("."));
 
     let flags = string_list(root.get("flags"), "flags")?;
@@ -811,234 +635,78 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             .set(flag)
             .ok_or_else(|| format!("flags: {flag} is not a flag of tts run"))?;
     }
-    if let Some(limits_val) = root.get("limits") {
-        check_obj_keys(
-            limits_val,
-            &[
-                "deadline",
-                "waiting",
-                "snapshotEvery",
-                "compactEvery",
-                "memory",
-                "tasks",
-                "cpuWeight",
-                "addressSpace",
-                "descriptors",
-            ],
+    root.check_opt("limits", |limits| {
+        limits.check_spec(
+            LIMIT_KEYS,
             "limits",
-        )?;
-        if let Some(ce) = limits_val.get("compactEvery")
-            && !ce.as_u64().is_some_and(|n| (10..=1_000_000).contains(&n))
-        {
-            return Err("limits.compactEvery must be from 10 to 1000000".to_string());
-        }
-    }
+            &[("compactEvery", false, 10..=1_000_000)],
+            &[],
+            || "limits.compactEvery must be from 10 to 1000000".to_string(),
+        )
+    })?;
 
     let mut boxes = BTreeMap::new();
-    let boxes_arr: &[JsonVal] = match root.get("boxes") {
-        None => &[],
-        Some(v) => v
-            .as_arr()
-            .ok_or_else(|| format!("{}: boxes must be an array", path.display()))?,
-    };
-    for b in boxes_arr {
-        let name = req_str(b, "name", "a box is missing name")?;
+    for b in root.opt_arr("boxes", || {
+        format!("{}: boxes must be an array", path.display())
+    })? {
+        let name = b.req_str("name", "a box is missing name")?;
         let lockfile = b
             .get("lockfile")
             .and_then(JsonVal::as_str)
             .unwrap_or("")
             .to_string();
         let allow_labels = label_list(b.get("allowLabels"), &format!("box {name} allowLabels"))?;
-        if boxes
-            .insert(
-                name.clone(),
-                BoxGrantSpec {
-                    name,
-                    lockfile,
-                    allow_labels,
-                },
-            )
-            .is_some()
-        {
+        let spec = BoxGrantSpec {
+            name: name.clone(),
+            lockfile,
+            allow_labels,
+        };
+        if boxes.insert(name, spec).is_some() {
             return Err("duplicate box name in manifest".to_string());
         }
     }
 
     let mut http = BTreeMap::new();
-    if let Some(http_arr) = root.get("http").map(JsonVal::as_arr) {
-        let http_arr = http_arr.ok_or("http must be an array")?;
-        for h in http_arr {
-            let name = req_str(h, "name", "an http entry is missing name")?;
-            let origin = req_str(h, "origin", "an http entry is missing origin")?;
-            if !opt_u64_ok(h, "timeoutMs", 100..=300_000) {
-                return Err(format!(
-                    "http {name}: timeoutMs must be a whole number from 100 to 300000"
-                ));
-            }
-            let timeout_ms = h.get("timeoutMs").and_then(JsonVal::as_u64);
-            if let Some(ka_val) = h.get("keepAlive") {
-                validate_keep_alive_spec(ka_val, &name)?;
-            }
-            if let Some(retry_val) = h.get("retry") {
-                validate_retry_spec(retry_val, &name)?;
-            }
-            if let Some(cb_val) = h.get("circuitBreaker") {
-                validate_circuit_breaker_spec(cb_val, &name)?;
-            }
-            let tls = if let Some(tls_val) = h.get("tls") {
-                if !origin.starts_with("https://") {
-                    return Err(format!(
-                        "http {name}: tls is only allowed on https:// origins"
-                    ));
-                }
-                let place = format!("http {name}: tls");
-                check_obj_keys(tls_val, &["ca", "cert", "key"], &place)?;
-                let ca = opt_nonempty_path(tls_val, "ca", base, &place)?;
-                let cert = opt_nonempty_path(tls_val, "cert", base, &place)?;
-                let key = opt_nonempty_path(tls_val, "key", base, &place)?;
-                if cert.is_some() != key.is_some() || (ca.is_none() && cert.is_none()) {
-                    return Err(format!("http {name}: invalid tls ca/cert/key combination"));
-                }
-                Some(HttpTlsSpec { ca, cert, key })
-            } else {
-                None
-            };
-            let allow_labels =
-                label_list(h.get("allowLabels"), &format!("http {name} allowLabels"))?;
-            if http
-                .insert(
-                    name.clone(),
-                    HttpGrantSpec {
-                        name,
-                        origin,
-                        timeout_ms,
-                        tls,
-                        allow_labels,
-                    },
-                )
-                .is_some()
-            {
-                return Err("duplicate http entry in manifest".to_string());
-            }
+    for h in root.opt_arr("http", || "http must be an array".to_string())? {
+        let grant = parse_http_grant(h, base)?;
+        if http.insert(grant.name.clone(), grant).is_some() {
+            return Err("duplicate http entry in manifest".to_string());
         }
     }
 
-    let mut actors = Vec::new();
     let procs_entries: Vec<(String, &JsonVal)> = match root.get("processes") {
-        Some(JsonVal::Arr(procs_arr)) => procs_arr
+        Some(JsonVal::Arr(arr)) => arr
             .iter()
-            .map(|p| Ok((req_str(p, "name", "a process is missing name")?, p)))
+            .map(|p| Ok((p.req_str("name", "a process is missing name")?, p)))
             .collect::<Result<_, String>>()?,
-        Some(JsonVal::Obj(procs_map)) => procs_map.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        Some(JsonVal::Obj(map)) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
         _ => return Err(format!("{}: missing processes array", path.display())),
     };
     if procs_entries.is_empty() {
         return Err(format!("{}: processes must not be empty", path.display()));
     }
-    let mut seen_proc_names = HashSet::new();
+    let (mut actors, mut seen_proc_names) = (Vec::new(), HashSet::new());
     for (name, p) in procs_entries {
         if !seen_proc_names.insert(name.clone()) {
             return Err(format!("two processes are named {name}"));
         }
         actors.push(parse_actor_entry(name, p, false, base, &boxes, &http)?);
     }
-
-    if let Some(pools_val) = root.get("pools") {
-        for p in pools_val.as_arr().ok_or("pools must be an array")? {
-            let name = req_str(p, "name", "a pool is missing name")?;
-            actors.push(parse_actor_entry(name, p, true, base, &boxes, &http)?);
-        }
+    for p in root.opt_arr("pools", || "pools must be an array".to_string())? {
+        let name = p.req_str("name", "a pool is missing name")?;
+        actors.push(parse_actor_entry(name, p, true, base, &boxes, &http)?);
     }
 
-    let mut listen = Vec::new();
-    if let Some(listen_val) = root.get("listen") {
-        for l in listen_val.as_arr().ok_or("listen must be an array")? {
-            let name = req_str(l, "name", "listen missing name")?;
-            let bind = req_str(l, "bind", "listen missing bind")?;
-            let mode = l.get("mode").and_then(JsonVal::as_str).unwrap_or("http");
-            let has_any = |keys: &[&str]| keys.iter().any(|k| l.get(k).is_some());
-            let to = match mode {
-                "http" if !has_any(&["path", "allowedOrigins"]) && parse_field_ok(l) => {
-                    let top_to = l
-                        .get("to")
-                        .map(|v| {
-                            v.as_str()
-                                .filter(|s| seen_proc_names.contains(*s))
-                                .map(str::to_string)
-                                .ok_or_else(|| format!("listen {name}: invalid to"))
-                        })
-                        .transpose()?;
-                    let route_to = l
-                        .get("routes")
-                        .map(|rv| validate_routes_spec(rv, &seen_proc_names, &name))
-                        .transpose()?;
-                    top_to
-                        .or(route_to)
-                        .ok_or_else(|| format!("listen {name} missing to or routes"))?
-                }
-                "mcp" if !has_any(&["to", "routes", "parse", "cors"]) => String::new(),
-                "admin"
-                    if !has_any(&[
-                        "to",
-                        "routes",
-                        "parse",
-                        "path",
-                        "allowedOrigins",
-                        "cors",
-                        "rateLimit",
-                        "maxBodyBytes",
-                    ]) =>
-                {
-                    String::new()
-                }
-                _ => return Err("invalid listen mode or listener field".to_string()),
-            };
-            if !opt_u64_ok(l, "maxBodyBytes", 1..=(config.line as u64)) {
-                return Err(format!("listen {name}: invalid maxBodyBytes"));
-            }
-            if let Some(auth_val) = l.get("auth") {
-                validate_auth_spec(auth_val, &name)?;
-            }
-            for fld in ["allowCidrs", "trustedProxies"] {
-                if let Some(v) = l.get(fld) {
-                    validate_cidr_list_spec(v, fld, &name)?;
-                }
-            }
-            if let Some(cors_val) = l.get("cors") {
-                validate_cors_spec(cors_val, &name)?;
-            }
-            if let Some(rl_val) = l.get("rateLimit") {
-                validate_rate_limit_spec(rl_val, &name)?;
-            }
-            let tls = if let Some(tls_val) = l.get("tls") {
-                let place = format!("listen {name}: tls");
-                check_obj_keys(tls_val, &["cert", "key", "clientCa"], &place)?;
-                Some(ListenTlsSpec {
-                    cert: opt_nonempty_path(tls_val, "cert", base, &place)?
-                        .ok_or_else(|| format!("{place}.cert is required"))?,
-                    key: opt_nonempty_path(tls_val, "key", base, &place)?
-                        .ok_or_else(|| format!("{place}.key is required"))?,
-                    client_ca: opt_nonempty_path(tls_val, "clientCa", base, &place)?,
-                })
-            } else {
-                None
-            };
-            if let Some(hsts_val) = l.get("hsts") {
-                validate_hsts_spec(hsts_val, tls.is_some(), &name)?;
-            }
-            listen.push(ListenGrantSpec {
-                name,
-                bind,
-                to,
-                tls,
-            });
-        }
-    }
-
-    let schedule = match root.get("schedule") {
-        None => Vec::new(),
-        Some(sv) => validate_schedule_spec(sv, &seen_proc_names)?,
-    };
+    let listen = root
+        .opt_arr("listen", || "listen must be an array".to_string())?
+        .iter()
+        .map(|l| parse_listen_grant(l, base, config.line as u64, &seen_proc_names))
+        .collect::<Result<Vec<_>, _>>()?;
+    let schedule = root
+        .get("schedule")
+        .map(|sv| validate_schedule_spec(sv, &seen_proc_names))
+        .transpose()?
+        .unwrap_or_default();
 
     Ok(ManifestSpec {
         path: path.to_path_buf(),
@@ -1058,16 +726,30 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        is_exact_origin_spec, parse_json, validate_cidr_list_spec, validate_circuit_breaker_spec,
-        validate_cors_spec, validate_hsts_spec, validate_retry_spec, validate_routes_spec,
-        validate_schedule_spec,
+        JsonVal, is_exact_origin_spec, parse_json, validate_cidr_list_spec,
+        validate_circuit_breaker_spec, validate_cors_spec, validate_hsts_spec, validate_retry_spec,
+        validate_routes_spec, validate_schedule_spec,
     };
+
+    fn jp(s: &str) -> JsonVal {
+        parse_json(s).unwrap()
+    }
+
+    fn rejects<T>(lines: &str, f: impl Fn(&JsonVal) -> Result<T, String>) {
+        for raw in lines.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            assert!(f(&jp(raw)).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn validates_exact_origins_cors_retry_and_hsts_specs() {
-        assert!(is_exact_origin_spec("https://app.example.com"));
-        assert!(is_exact_origin_spec("http://localhost:3000"));
-        assert!(is_exact_origin_spec("http://[::1]:8080"));
+        for ok in [
+            "https://app.example.com",
+            "http://localhost:3000",
+            "http://[::1]:8080",
+        ] {
+            assert!(is_exact_origin_spec(ok), "{ok}");
+        }
         for bad in [
             "*",
             "http://*",
@@ -1080,177 +762,137 @@ mod tests {
             assert!(!is_exact_origin_spec(bad), "expected {bad} to be rejected");
         }
 
-        let ok = parse_json(
-            r#"{"allowedOrigins":["https://app.example.com"],"allowedMethods":["GET","POST"],"allowedHeaders":[],"maxAgeSeconds":600}"#,
-        )
-        .unwrap();
-        assert!(validate_cors_spec(&ok, "api").is_ok());
+        assert!(validate_cors_spec(
+            &jp(r#"{"allowedOrigins":["https://app.example.com"],"allowedMethods":["GET","POST"],"allowedHeaders":[],"maxAgeSeconds":600}"#),
+            "api",
+        ).is_ok());
+        rejects(
+            r#"{}
+            {"allowedOrigins":[]}
+            {"allowedOrigins":["https://a.com"],"extra":1}
+            {"allowedOrigins":["https://a.com"],"allowedMethods":["TRACE"]}
+            {"allowedOrigins":["https://a.com"],"allowedHeaders":["bad hdr"]}
+            {"allowedOrigins":["https://a.com"],"maxAgeSeconds":86401}"#,
+            |v| validate_cors_spec(v, "api"),
+        );
 
-        for bad_cors in [
-            r#"{}"#,
-            r#"{"allowedOrigins":[]}"#,
-            r#"{"allowedOrigins":["https://a.com"],"extra":1}"#,
-            r#"{"allowedOrigins":["https://a.com"],"allowedMethods":["TRACE"]}"#,
-            r#"{"allowedOrigins":["https://a.com"],"allowedHeaders":["bad hdr"]}"#,
-            r#"{"allowedOrigins":["https://a.com"],"maxAgeSeconds":86401}"#,
-        ] {
-            let v = parse_json(bad_cors).unwrap();
-            assert!(validate_cors_spec(&v, "api").is_err(), "{bad_cors}");
-        }
+        assert!(validate_retry_spec(
+            &jp(r#"{"maxAttempts":4,"initialBackoffMs":20,"maxBackoffMs":500,"retryStatuses":[408,429,500,502,503,504]}"#),
+            "up",
+        ).is_ok());
+        rejects(
+            r#"true
+            {}
+            {"maxAttempts":1}
+            {"maxAttempts":6}
+            {"maxAttempts":3,"initialBackoffMs":9}
+            {"maxAttempts":3,"maxBackoffMs":20}
+            {"maxAttempts":3,"retryStatuses":[]}
+            {"maxAttempts":3,"retryStatuses":[503,503]}
+            {"maxAttempts":3,"retryStatuses":[200]}
+            {"maxAttempts":3,"extra":1}"#,
+            |v| validate_retry_spec(v, "up"),
+        );
 
-        let ok_retry = parse_json(
-            r#"{"maxAttempts":4,"initialBackoffMs":20,"maxBackoffMs":500,"retryStatuses":[408,429,500,502,503,504]}"#,
-        )
-        .unwrap();
-        assert!(validate_retry_spec(&ok_retry, "up").is_ok());
-        for bad_retry in [
-            r#"true"#,
-            r#"{}"#,
-            r#"{"maxAttempts":1}"#,
-            r#"{"maxAttempts":6}"#,
-            r#"{"maxAttempts":3,"initialBackoffMs":9}"#,
-            r#"{"maxAttempts":3,"maxBackoffMs":20}"#,
-            r#"{"maxAttempts":3,"retryStatuses":[]}"#,
-            r#"{"maxAttempts":3,"retryStatuses":[503,503]}"#,
-            r#"{"maxAttempts":3,"retryStatuses":[200]}"#,
-            r#"{"maxAttempts":3,"extra":1}"#,
-        ] {
-            let v = parse_json(bad_retry).unwrap();
-            assert!(validate_retry_spec(&v, "up").is_err(), "{bad_retry}");
-        }
-
-        assert!(validate_hsts_spec(&parse_json("true").unwrap(), true, "api").is_ok());
-        assert!(validate_hsts_spec(&parse_json("false").unwrap(), false, "api").is_err());
+        assert!(validate_hsts_spec(&jp("true"), true, "api").is_ok());
+        assert!(validate_hsts_spec(&jp("false"), false, "api").is_err());
         assert!(
             validate_hsts_spec(
-                &parse_json(r#"{"maxAgeSeconds":0,"includeSubDomains":true}"#).unwrap(),
+                &jp(r#"{"maxAgeSeconds":0,"includeSubDomains":true}"#),
                 true,
                 "api"
             )
             .is_ok()
         );
-        for bad_hsts in [
-            r#"{}"#,
-            r#"{"maxAgeSeconds":63072001}"#,
-            r#"{"maxAgeSeconds":10,"includeSubDomains":1}"#,
-            r#"{"maxAgeSeconds":10,"preload":true}"#,
-        ] {
-            let v = parse_json(bad_hsts).unwrap();
-            assert!(validate_hsts_spec(&v, true, "api").is_err(), "{bad_hsts}");
-        }
+        rejects(
+            r#"{}
+            {"maxAgeSeconds":63072001}
+            {"maxAgeSeconds":10,"includeSubDomains":1}
+            {"maxAgeSeconds":10,"preload":true}"#,
+            |v| validate_hsts_spec(v, true, "api"),
+        );
 
         assert!(
             validate_circuit_breaker_spec(
-                &parse_json(r#"{"failureThreshold":3,"resetTimeoutMs":250,"halfOpenMaxCalls":2}"#)
-                    .unwrap(),
-                "svc"
+                &jp(r#"{"failureThreshold":3,"resetTimeoutMs":250,"halfOpenMaxCalls":2}"#),
+                "svc",
             )
             .is_ok()
         );
-        for bad_cb in [
-            r#"{}"#,
-            r#"{"failureThreshold":0,"resetTimeoutMs":250}"#,
-            r#"{"failureThreshold":101,"resetTimeoutMs":250}"#,
-            r#"{"failureThreshold":2,"resetTimeoutMs":99}"#,
-            r#"{"failureThreshold":2,"resetTimeoutMs":300001}"#,
-            r#"{"failureThreshold":2,"resetTimeoutMs":250,"halfOpenMaxCalls":0}"#,
-            r#"{"failureThreshold":2,"resetTimeoutMs":250,"halfOpenMaxCalls":11}"#,
-            r#"{"failureThreshold":2,"resetTimeoutMs":250,"extra":1}"#,
-        ] {
-            let v = parse_json(bad_cb).unwrap();
-            assert!(
-                validate_circuit_breaker_spec(&v, "svc").is_err(),
-                "{bad_cb}"
-            );
-        }
+        rejects(
+            r#"{}
+            {"failureThreshold":0,"resetTimeoutMs":250}
+            {"failureThreshold":101,"resetTimeoutMs":250}
+            {"failureThreshold":2,"resetTimeoutMs":99}
+            {"failureThreshold":2,"resetTimeoutMs":300001}
+            {"failureThreshold":2,"resetTimeoutMs":250,"halfOpenMaxCalls":0}
+            {"failureThreshold":2,"resetTimeoutMs":250,"halfOpenMaxCalls":11}
+            {"failureThreshold":2,"resetTimeoutMs":250,"extra":1}"#,
+            |v| validate_circuit_breaker_spec(v, "svc"),
+        );
 
         assert!(
-            validate_cidr_list_spec(
-                &parse_json(r#"["127.0.0.1/32","::1/128"]"#).unwrap(),
-                "allowCidrs",
-                "api",
-            )
-            .is_ok()
+            validate_cidr_list_spec(&jp(r#"["127.0.0.1/32","::1/128"]"#), "allowCidrs", "api")
+                .is_ok()
         );
-        for bad_cidrs in [
-            r#"[]"#,
-            r#"["127.0.0.1"]"#,
-            r#"["999.0.0.1/24"]"#,
-            r#"["127.0.0.1/33"]"#,
-            r#"["::1/129"]"#,
-        ] {
-            let v = parse_json(bad_cidrs).unwrap();
-            assert!(
-                validate_cidr_list_spec(&v, "trustedProxies", "api").is_err(),
-                "{bad_cidrs}"
-            );
-        }
+        rejects(
+            r#"[]
+            ["127.0.0.1"]
+            ["999.0.0.1/24"]
+            ["127.0.0.1/33"]
+            ["::1/129"]"#,
+            |v| validate_cidr_list_spec(v, "trustedProxies", "api"),
+        );
 
         let procs: HashSet<String> = ["wh".to_string(), "api".to_string()].into_iter().collect();
         assert_eq!(
             validate_routes_spec(
-                &parse_json(
-                    r#"[{"prefix":"/","to":"wh","auth":null,"rateLimit":null},{"prefix":"/api","to":"api","parse":"json","auth":{"type":"hmac-sha256","header":"x-sig","env":"S"},"rateLimit":{"requestsPerSecond":2,"burst":4,"key":"ip","maxKeys":32}}]"#
-                )
-                .unwrap(),
+                &jp(r#"[{"prefix":"/","to":"wh","auth":null,"rateLimit":null},{"prefix":"/api","to":"api","parse":"json","auth":{"type":"hmac-sha256","header":"x-sig","env":"S"},"rateLimit":{"requestsPerSecond":2,"burst":4,"key":"ip","maxKeys":32}}]"#),
                 &procs,
                 "edge",
-            )
-            .unwrap(),
+            ).unwrap(),
             "wh"
         );
-        for bad_routes in [
-            r#"[]"#,
-            r#"[{"prefix":"api","to":"api"}]"#,
-            r#"[{"prefix":"/api/","to":"api"}]"#,
-            r#"[{"prefix":"/api?x=1","to":"api"}]"#,
-            r#"[{"prefix":"/api","to":"api"},{"prefix":"/api","to":"wh"}]"#,
-            r#"[{"prefix":"/api","to":"missing"}]"#,
-            r#"[{"prefix":"/api","to":"api","parse":"xml"}]"#,
-            r#"[{"prefix":"/api","to":"api","auth":true}]"#,
-            r#"[{"prefix":"/api","to":"api","auth":{"type":"bogus","env":"S"}}]"#,
-            r#"[{"prefix":"/api","to":"api","rateLimit":false}]"#,
-            r#"[{"prefix":"/api","to":"api","rateLimit":{"requestsPerSecond":0,"burst":1}}]"#,
-            r#"[{"prefix":"/api","to":"api","rateLimit":{"requestsPerSecond":1,"burst":1,"maxKeys":32}}]"#,
-            r#"[{"prefix":"/api","to":"api","extra":1}]"#,
-        ] {
-            let v = parse_json(bad_routes).unwrap();
-            assert!(
-                validate_routes_spec(&v, &procs, "edge").is_err(),
-                "{bad_routes}"
-            );
-        }
+        rejects(
+            r#"[]
+            [{"prefix":"api","to":"api"}]
+            [{"prefix":"/api/","to":"api"}]
+            [{"prefix":"/api?x=1","to":"api"}]
+            [{"prefix":"/api","to":"api"},{"prefix":"/api","to":"wh"}]
+            [{"prefix":"/api","to":"missing"}]
+            [{"prefix":"/api","to":"api","parse":"xml"}]
+            [{"prefix":"/api","to":"api","auth":true}]
+            [{"prefix":"/api","to":"api","auth":{"type":"bogus","env":"S"}}]
+            [{"prefix":"/api","to":"api","rateLimit":false}]
+            [{"prefix":"/api","to":"api","rateLimit":{"requestsPerSecond":0,"burst":1}}]
+            [{"prefix":"/api","to":"api","rateLimit":{"requestsPerSecond":1,"burst":1,"maxKeys":32}}]
+            [{"prefix":"/api","to":"api","extra":1}]"#,
+            |v| validate_routes_spec(v, &procs, "edge"),
+        );
 
         assert!(
-            validate_schedule_spec(&parse_json("[]").unwrap(), &procs)
+            validate_schedule_spec(&jp("[]"), &procs)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             validate_schedule_spec(
-                &parse_json(
-                    r#"[{"name":"hb","to":"wh","everyMs":50,"startImmediately":true},{"name":"job","to":"api","everyMs":86400000}]"#
-                )
-                .unwrap(),
+                &jp(r#"[{"name":"hb","to":"wh","everyMs":50,"startImmediately":true},{"name":"job","to":"api","everyMs":86400000}]"#),
                 &procs,
-            )
-            .unwrap()
-            .len(),
+            ).unwrap().len(),
             2
         );
-        for bad_sched in [
-            r#"{}"#,
-            r#"[{"name":"","to":"wh","everyMs":50}]"#,
-            r#"[{"name":"a\u007fb","to":"wh","everyMs":50}]"#,
-            r#"[{"name":"hb","to":"wh","everyMs":50},{"name":"hb","to":"api","everyMs":50}]"#,
-            r#"[{"name":"hb","to":"missing","everyMs":50}]"#,
-            r#"[{"name":"hb","to":"wh","everyMs":49}]"#,
-            r#"[{"name":"hb","to":"wh","everyMs":86400001}]"#,
-            r#"[{"name":"hb","to":"wh","everyMs":50,"startImmediately":1}]"#,
-            r#"[{"name":"hb","to":"wh","everyMs":50,"unknown":true}]"#,
-        ] {
-            let v = parse_json(bad_sched).unwrap();
-            assert!(validate_schedule_spec(&v, &procs).is_err(), "{bad_sched}");
-        }
+        rejects(
+            r#"{}
+            [{"name":"","to":"wh","everyMs":50}]
+            [{"name":"a\u007fb","to":"wh","everyMs":50}]
+            [{"name":"hb","to":"wh","everyMs":50},{"name":"hb","to":"api","everyMs":50}]
+            [{"name":"hb","to":"missing","everyMs":50}]
+            [{"name":"hb","to":"wh","everyMs":49}]
+            [{"name":"hb","to":"wh","everyMs":86400001}]
+            [{"name":"hb","to":"wh","everyMs":50,"startImmediately":1}]
+            [{"name":"hb","to":"wh","everyMs":50,"unknown":true}]"#,
+            |v| validate_schedule_spec(v, &procs),
+        );
     }
 }

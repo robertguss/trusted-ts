@@ -9,9 +9,10 @@ use tts_kernel::image::Image;
 use tts_kernel::names::Names;
 use tts_kernel::value::Value;
 
-use super::allow::{self, Allowed, refuse};
+use super::super::diag::{Allowed, MAX_NESTING, refuse, too_deep};
+use super::allow;
 
-pub(super) fn find_direct_call_in_fn(
+pub(crate) fn find_direct_call_in_fn(
     func: &oxc_ast::ast::Function<'_>,
     fn_name: &str,
 ) -> Option<Span> {
@@ -76,7 +77,7 @@ fn find_in_decls<'a>(
     })
 }
 
-pub(super) fn find_in_stmt<'a>(
+pub(crate) fn find_in_stmt<'a>(
     st: &'a Statement<'a>,
     pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
 ) -> Option<Span> {
@@ -142,7 +143,7 @@ pub(super) fn find_in_stmt<'a>(
     }
 }
 
-pub(super) fn find_in_stmts<'a>(
+pub(crate) fn find_in_stmts<'a>(
     stmts: &'a [Statement<'a>],
     pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
 ) -> Option<Span> {
@@ -223,7 +224,7 @@ fn find_in_expr<'a>(
     }
 }
 
-pub(super) fn starting_state<'a>(
+pub(crate) fn starting_state<'a>(
     declaration: &'a Declaration<'a>,
     aliases: &HashSet<&str>,
     disallowed_aliases: &HashSet<&str>,
@@ -248,7 +249,7 @@ pub(super) fn starting_state<'a>(
     )
 }
 
-pub(super) fn constant(
+pub(crate) fn constant(
     expression: &Expression,
     image: &mut Image,
     names: &mut Names,
@@ -267,8 +268,8 @@ fn constant_at(
     depth: usize,
 ) -> Allowed<Value> {
     let (map_shadowed, set_shadowed) = shadowed;
-    if depth > allow::MAX_NESTING {
-        return allow::too_deep(expression.span().start as usize);
+    if depth > MAX_NESTING {
+        return too_deep(expression.span().start as usize);
     }
     Ok(match expression {
         Expression::NumericLiteral(literal) => Value::number(allow::number(literal)?),

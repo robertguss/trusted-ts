@@ -1,8 +1,10 @@
 //! Slice 15 & 16 ECMA-262 / Node 24 builtins: `**`, bitwise/shift, `reverse`/`shift`/`unshift`, `toSorted`/`sort`, `ObjOmit`, `MapClear`, `ArrWith`, `MathSqrt`, `MathSign`.
 
-use super::builtins::check_str_capacity;
-use super::builtins_ext::{collect_obj_entries, ecma_to_int32, ecma_to_uint32, entry_key_units};
-use super::interp::Machine;
+use super::alloc::{
+    check_str_capacity, collect_obj_entries, ecma_to_int32, ecma_to_uint32, entry_key_units,
+    require_tag,
+};
+use super::machine::Machine;
 use super::number::{js_pow, units_of};
 use tts_kernel::End;
 use tts_kernel::bytecode::{Builtin, Program};
@@ -10,22 +12,6 @@ use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
 
 impl Machine {
-    pub(super) fn set_elements_array(&mut self, mv: Value, fuel: &mut i64) -> Result<Value, End> {
-        let size = self.region.map_size(mv);
-        let used = self.region.map_used(mv);
-        let out = self.region.new_array(&mut self.meter, size)?;
-        let mut wi = 0usize;
-        for i in 0..used {
-            let (k, _) = self.region.map_entry(mv, i);
-            if k != Value::UNDEFINED {
-                *fuel -= 1;
-                self.region.set_item(out, wi, k);
-                wi += 1;
-            }
-        }
-        Ok(out)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn builtin_s15(
         &mut self,
@@ -40,9 +26,7 @@ impl Machine {
         let arg0 = args[0];
         match builtin {
             Builtin::BitNot => {
-                let Some(x) = recv.as_number() else {
-                    return Err(self.unsupported(program, 2));
-                };
+                let x = self.require_num(program, recv, 2)?;
                 Ok(Value::number(f64::from(!ecma_to_int32(x))))
             }
             Builtin::Pow
@@ -53,9 +37,10 @@ impl Machine {
             | Builtin::Shl
             | Builtin::Shr
             | Builtin::Ushr => {
-                let (Some(a), Some(b)) = (recv.as_number(), arg0.as_number()) else {
-                    return Err(self.unsupported(program, 2));
-                };
+                let (a, b) = (
+                    self.require_num(program, recv, 2)?,
+                    self.require_num(program, arg0, 2)?,
+                );
                 let out = match builtin {
                     Builtin::Pow => js_pow(a, b),
                     Builtin::MathImul => f64::from(ecma_to_int32(a).wrapping_mul(ecma_to_int32(b))),
@@ -63,40 +48,34 @@ impl Machine {
                     Builtin::BitOr => f64::from(ecma_to_int32(a) | ecma_to_int32(b)),
                     Builtin::BitXor => f64::from(ecma_to_int32(a) ^ ecma_to_int32(b)),
                     Builtin::Shl => {
-                        let cnt = ecma_to_uint32(b) & 0x1F;
-                        f64::from(ecma_to_int32(a).wrapping_shl(cnt))
+                        f64::from(ecma_to_int32(a).wrapping_shl(ecma_to_uint32(b) & 0x1F))
                     }
                     Builtin::Shr => {
-                        let cnt = ecma_to_uint32(b) & 0x1F;
-                        f64::from(ecma_to_int32(a).wrapping_shr(cnt))
+                        f64::from(ecma_to_int32(a).wrapping_shr(ecma_to_uint32(b) & 0x1F))
                     }
                     Builtin::Ushr => {
-                        let cnt = ecma_to_uint32(b) & 0x1F;
-                        f64::from(ecma_to_uint32(a).wrapping_shr(cnt))
+                        f64::from(ecma_to_uint32(a).wrapping_shr(ecma_to_uint32(b) & 0x1F))
                     }
                     _ => unreachable!(),
                 };
                 Ok(Value::number(out))
             }
             Builtin::ArrReverse => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let len = self.region.array_len(recv);
                 *fuel -= (len / 2) as i64;
-                let half = len / 2;
-                for i in 0..half {
-                    let left = self.region.item(recv, i);
-                    let right = self.region.item(recv, len - 1 - i);
+                for i in 0..len / 2 {
+                    let (left, right) = (
+                        self.region.item(recv, i),
+                        self.region.item(recv, len - 1 - i),
+                    );
                     self.region.set_item(recv, i, right);
                     self.region.set_item(recv, len - 1 - i, left);
                 }
                 Ok(recv)
             }
             Builtin::ArrShift => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let len = self.region.array_len(recv);
                 if len == 0 {
                     return Ok(Value::UNDEFINED);
@@ -111,9 +90,7 @@ impl Machine {
                 Ok(first)
             }
             Builtin::ArrUnshift => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let old_len = self.region.array_len(recv);
                 *fuel -= (old_len + 1) as i64;
                 self.region
@@ -126,9 +103,7 @@ impl Machine {
                 Ok(Value::number((old_len + 1) as f64))
             }
             Builtin::ArrToSorted | Builtin::ArrSort => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let len = self.region.array_len(recv);
                 let log_n = (usize::BITS - len.leading_zeros()).max(1) as i64;
                 *fuel -= (len as i64).saturating_mul(log_n);
@@ -173,9 +148,7 @@ impl Machine {
                 let mut omit_keys: Vec<Box<[u16]>> = Vec::with_capacity(omit_len);
                 for i in 0..omit_len {
                     let kv = self.region.item(arg0, i);
-                    if kv.tag() != Tag::Str {
-                        return Err(self.unsupported(program, 9));
-                    }
+                    self.require_str_arg(program, kv, 9)?;
                     omit_keys.push(self.region.units(kv).into());
                 }
                 let kept: Vec<(u64, Value)> = collect_obj_entries(&self.region, recv, fuel)
@@ -210,32 +183,11 @@ impl Machine {
                 Ok(Value::UNDEFINED)
             }
             Builtin::ArrWith => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let len = self.region.array_len(recv);
-                let raw_n = if arg0 == Value::UNDEFINED {
-                    0.0
-                } else if let Some(n) = arg0.as_number() {
-                    n
-                } else {
-                    return Err(self.unsupported(program, 8));
-                };
-                if raw_n.is_infinite() {
-                    return Err(End::Error);
-                }
-                let t = if raw_n.is_nan() { 0.0 } else { raw_n.trunc() };
-                let k = if t >= 0.0 {
-                    if t >= len as f64 {
-                        return Err(End::Error);
-                    }
-                    t as usize
-                } else {
-                    if -t > len as f64 {
-                        return Err(End::Error);
-                    }
-                    len - (-t as usize)
-                };
+                let k = self
+                    .indexed_pos(program, arg0, len, true)?
+                    .ok_or(End::Error)?;
                 *fuel -= (len as i64).max(1);
                 self.alloc_array_from(
                     len,
@@ -243,18 +195,15 @@ impl Machine {
                 )
             }
             Builtin::ArrFill => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let bounds = args[1];
                 if bounds.tag() != Tag::Arr || self.region.array_len(bounds) < 2 {
                     return Err(self.unsupported(program, 8));
                 }
                 let len = self.region.array_len(recv);
-                let s_arg = self.region.item(bounds, 0);
-                let e_arg = self.region.item(bounds, 1);
-                let k = self.relative_index(program, Some(s_arg), 0, len)?;
-                let end = self.relative_index(program, Some(e_arg), len, len)?;
+                let k = self.relative_index(program, Some(self.region.item(bounds, 0)), 0, len)?;
+                let end =
+                    self.relative_index(program, Some(self.region.item(bounds, 1)), len, len)?;
                 *fuel -= end.saturating_sub(k) as i64;
                 for i in k..end {
                     self.region.set_item(recv, i, arg0);
@@ -262,9 +211,7 @@ impl Machine {
                 Ok(recv)
             }
             Builtin::MathSqrt | Builtin::MathSign => {
-                let Some(x) = recv.as_number() else {
-                    return Err(self.unsupported(program, 10));
-                };
+                let x = self.require_num(program, recv, 10)?;
                 let out = if builtin == Builtin::MathSqrt {
                     if x == 0.0 {
                         x
@@ -290,9 +237,7 @@ impl Machine {
                 Ok(Value::boolean(same))
             }
             Builtin::StrCodePointAt => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Str)?;
                 let len = self.region.units(recv).len();
                 let Some(i) = self.indexed_pos(program, arg0, len, false)? else {
                     return Ok(Value::UNDEFINED);
@@ -310,9 +255,7 @@ impl Machine {
                 Ok(Value::number(f64::from(cp)))
             }
             Builtin::StrFromCodePoint => {
-                let Some(cp) = recv.as_number() else {
-                    return Err(self.unsupported(program, 10));
-                };
+                let cp = self.require_num(program, recv, 10)?;
                 if !cp.is_finite() || cp.trunc() != cp || cp < 0.0 || cp > f64::from(0x10_FFFFu32) {
                     return Err(End::Error);
                 }
@@ -331,15 +274,11 @@ impl Machine {
                 }
             }
             Builtin::MathClz32 => {
-                let Some(x) = recv.as_number() else {
-                    return Err(self.unsupported(program, 10));
-                };
+                let x = self.require_num(program, recv, 10)?;
                 Ok(Value::number(f64::from(ecma_to_uint32(x).leading_zeros())))
             }
             Builtin::MathFround => {
-                let Some(x) = recv.as_number() else {
-                    return Err(self.unsupported(program, 10));
-                };
+                let x = self.require_num(program, recv, 10)?;
                 Ok(Value::number(f64::from(x as f32)))
             }
             Builtin::SetNew => {
@@ -353,13 +292,10 @@ impl Machine {
                 }
                 match arg0.tag() {
                     Tag::Arr => {
-                        let len = self.region.array_len(arg0);
-                        for i in 0..len {
+                        for i in 0..self.region.array_len(arg0) {
                             *fuel -= 1;
                             let item = self.region.item(arg0, i);
-                            if item.tag() != Tag::Str {
-                                return Err(self.unsupported(program, 8));
-                            }
+                            self.require_str_arg(program, item, 8)?;
                             self.region.map_set(
                                 &mut self.meter,
                                 raw_map,
@@ -372,8 +308,7 @@ impl Machine {
                     }
                     Tag::Set => {
                         let src_mv = arg0.as_map_view();
-                        let used = self.region.map_used(src_mv);
-                        for i in 0..used {
+                        for i in 0..self.region.map_used(src_mv) {
                             let (k, _) = self.region.map_entry(src_mv, i);
                             if k != Value::UNDEFINED {
                                 *fuel -= 1;
@@ -392,12 +327,8 @@ impl Machine {
                 }
             }
             Builtin::SetAdd => {
-                if recv.tag() != Tag::Set {
-                    return Err(End::Error);
-                }
-                if arg0.tag() != Tag::Str {
-                    return Err(self.unsupported(program, 8));
-                }
+                require_tag(recv, Tag::Set)?;
+                self.require_str_arg(program, arg0, 8)?;
                 self.region.map_set(
                     &mut self.meter,
                     recv.as_map_view(),
@@ -416,38 +347,24 @@ impl Machine {
                     Tag::Set if mode < 2 => self.set_elements_array(recv.as_map_view(), fuel),
                     Tag::Map | Tag::Set => {
                         let is_set = recv.tag() == Tag::Set;
-                        let mv = recv.as_map_view();
-                        let (size, used) = (self.region.map_size(mv), self.region.map_used(mv));
-                        let out = self.region.new_array(&mut self.meter, size)?;
-                        let mut wi = 0usize;
-                        for i in 0..used {
-                            let (k, v) = self.region.map_entry(mv, i);
-                            if k == Value::UNDEFINED {
-                                continue;
-                            }
-                            *fuel -= 1;
-                            let item = if is_set {
-                                let pair = self.region.new_array(&mut self.meter, 2)?;
-                                self.region.set_item(pair, 0, k);
-                                self.region.set_item(pair, 1, k);
-                                pair
+                        self.collect_map_entries(recv.as_map_view(), fuel, |this, k, v| {
+                            if is_set {
+                                let pair = this.region.new_array(&mut this.meter, 2)?;
+                                this.region.set_item(pair, 0, k);
+                                this.region.set_item(pair, 1, k);
+                                Ok(pair)
                             } else if mode == 0 {
-                                k
+                                Ok(k)
                             } else {
-                                v
-                            };
-                            self.region.set_item(out, wi, item);
-                            wi += 1;
-                        }
-                        Ok(out)
+                                Ok(v)
+                            }
+                        })
                     }
                     _ => Err(End::Error),
                 }
             }
             Builtin::ArrToSpliced | Builtin::ArrSplice => {
-                if recv.tag() != Tag::Arr {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Arr)?;
                 let rest = args[1];
                 if rest.tag() != Tag::Arr {
                     return Err(self.unsupported(program, 8));
@@ -505,18 +422,15 @@ impl Machine {
                 Ok(removed)
             }
             Builtin::StrIsWellFormed => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Str)?;
                 let units = self.region.units(recv);
                 *fuel -= (units.len() as i64 / 16).max(1);
-                let ok = char::decode_utf16(units.iter().copied()).all(|r| r.is_ok());
-                Ok(Value::boolean(ok))
+                Ok(Value::boolean(
+                    char::decode_utf16(units.iter().copied()).all(|r| r.is_ok()),
+                ))
             }
             Builtin::StrToWellFormed => {
-                if recv.tag() != Tag::Str {
-                    return Err(End::Error);
-                }
+                require_tag(recv, Tag::Str)?;
                 let max_alloc = self.meter.largest();
                 let out: Vec<u16> = {
                     let units = self.region.units(recv);

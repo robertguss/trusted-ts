@@ -1,21 +1,15 @@
 //! Pure ECMA-262 / Node 24 object, array, and UTF-16 code-unit builtins (`contract.md` §3.3, §3.6).
 
-use super::builtins::check_str_capacity;
-use super::builtins_ext::{collect_obj_entries, dedup_sort_obj_entries, entry_key_units};
-use super::interp::Machine;
+use super::alloc::{
+    check_str_capacity, collect_obj_entries, dedup_sort_obj_entries, ecma_to_uint16,
+    entry_key_units, require_tag,
+};
+use super::machine::Machine;
 use tts_kernel::End;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::{Names, key_index};
 use tts_kernel::object::array_words;
 use tts_kernel::value::{Tag, Value};
-
-fn ecma_to_uint16(n: f64) -> u16 {
-    if !n.is_finite() || n == 0.0 {
-        0
-    } else {
-        n.trunc().rem_euclid(65_536.0) as u16
-    }
-}
 
 impl Machine {
     pub(super) fn builtin_arr_is_array(val: Value) -> Value {
@@ -44,12 +38,10 @@ impl Machine {
         program: &Program,
         code: Value,
     ) -> Result<Value, End> {
-        let Some(n) = code.as_number() else {
-            return Err(self.unsupported(program, 10));
-        };
+        let n = self.require_num(program, code, 10)?;
         check_str_capacity(1, self.meter.largest())?;
-        let unit = ecma_to_uint16(n);
-        self.region.new_string(&mut self.meter, &[unit])
+        self.region
+            .new_string(&mut self.meter, &[ecma_to_uint16(n)])
     }
 
     fn obj_has_own_key(&self, names: &Names, obj: Value, key: Value, fuel: &mut i64) -> bool {
@@ -91,9 +83,7 @@ impl Machine {
             }
             Tag::Arr | Tag::Map | Tag::Set => Err(self.unsupported(program, 9)),
             Tag::Obj => {
-                if k.tag() != Tag::Str {
-                    return Err(self.unsupported(program, 9));
-                }
+                self.require_str_arg(program, k, 9)?;
                 Ok(Value::boolean(self.obj_has_own_key(names, obj, k, fuel)))
             }
         }
@@ -156,15 +146,11 @@ impl Machine {
         depth_arg: Option<Value>,
         fuel: &mut i64,
     ) -> Result<Value, End> {
-        if recv.tag() != Tag::Arr {
-            return Err(End::Error);
-        }
+        require_tag(recv, Tag::Arr)?;
         let max_depth: u64 = match depth_arg.filter(|&v| v != Value::UNDEFINED) {
             None => 1,
             Some(v) => {
-                let Some(n) = v.as_number() else {
-                    return Err(self.unsupported(program, 9));
-                };
+                let n = self.require_num(program, v, 9)?;
                 if n.is_nan() || n <= 0.0 {
                     0
                 } else if n == f64::INFINITY || n.trunc() >= u64::MAX as f64 {
@@ -180,7 +166,7 @@ impl Machine {
             return self.alloc_array_from(root_len, |reg, i| reg.item(recv, i));
         }
         let max_alloc = self.meter.largest();
-        let depth_lim = self.depth_limit.max(1) as usize;
+        let depth_lim = self.depth_limit().max(1) as usize;
         let mut items: Vec<Value> = Vec::new();
         let mut stack: Vec<(Value, usize, usize, u64)> = vec![(recv, 0, root_len, max_depth)];
         while let Some((arr, idx, len, rem)) = stack.last_mut() {
@@ -234,9 +220,7 @@ impl Machine {
                         return Err(self.unsupported(program, 10));
                     }
                     let k_val = self.region.item(pair, 0);
-                    if k_val.tag() != Tag::Str {
-                        return Err(self.unsupported(program, 10));
-                    }
+                    self.require_str_arg(program, k_val, 10)?;
                     let v_val = if plen >= 2 {
                         self.region.item(pair, 1)
                     } else {

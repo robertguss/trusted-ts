@@ -5,8 +5,9 @@ use oxc_span::Span;
 use oxc_syntax::operator::{AssignmentOperator, UpdateOperator};
 use tts_kernel::bytecode::{Builtin, Op};
 
-use super::allow::{self, Allowed, refuse, refuse_kind};
-use super::emit::Emitter;
+use super::super::check::allow;
+use super::super::diag::{Allowed, refuse, refuse_kind};
+use super::Emitter;
 
 #[derive(Clone, Copy)]
 enum LogicalAssignKind {

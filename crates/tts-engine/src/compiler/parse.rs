@@ -1,27 +1,114 @@
 use std::collections::{HashMap, HashSet};
+use std::env;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    BindingPattern, Declaration, Function, Statement, TSInterfaceDeclaration,
-    TSTypeAliasDeclaration, VariableDeclaration, VariableDeclarationKind,
-};
+use oxc_ast::ast::{BindingPattern, Function, Statement, VariableDeclarationKind};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use tts_kernel::bytecode::Program;
 use tts_kernel::image::Image;
 use tts_kernel::names::Names;
 
-use super::allow::{self, Allowed, PrimConst, Refused, refuse};
-use super::bundle::{Module, format_refused};
-use super::cps;
-use super::cps_caps;
-use super::emit::{self, Context};
-use super::message::{self, AliasEntry, AliasTarget};
+use super::bundle::{Module, load_graph};
+use super::check::allow::{self, PrimConst};
+use super::check::cps_caps;
+use super::check::message;
+use super::check::start_const::{constant, find_direct_call_in_fn, starting_state};
+use super::diag::{
+    self, AliasEntry, AliasTarget, Allowed, Refused, format_refused, line_col, refuse,
+    top_function, top_interface, top_type_alias, top_var_decl,
+};
+use super::emit::{Context, Emitter};
 use super::meta;
-use super::start_const::{constant, find_direct_call_in_fn, starting_state};
 
-pub(super) fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
-    allow::nesting(source)?;
+#[derive(Debug)]
+pub struct Refusal {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
+pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
+    parse_in_memory(source, names).map_err(|refused| {
+        let (line, col) = line_col(source, refused.at);
+        Refusal {
+            line: line as usize,
+            column: col as usize,
+            message: refused.what,
+        }
+    })
+}
+
+pub const TSC_FLAGS: [&str; 12] = [
+    "--noEmit",
+    "--strict",
+    "--noUncheckedIndexedAccess",
+    "--exactOptionalPropertyTypes",
+    "--erasableSyntaxOnly",
+    "--allowImportingTsExtensions",
+    "--types",
+    "",
+    "--target",
+    "esnext",
+    "--module",
+    "nodenext",
+];
+
+pub fn find_tsc() -> PathBuf {
+    let beside = env::current_exe().ok();
+    [env::current_dir().ok(), beside]
+        .iter()
+        .flatten()
+        .flat_map(|start| start.ancestors())
+        .map(|folder| folder.join("node_modules/.bin/tsc"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("tsc"))
+}
+
+pub fn typecheck_files<P: AsRef<OsStr>>(files: &[P]) -> bool {
+    match Command::new(find_tsc())
+        .args(TSC_FLAGS)
+        .args(files)
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("tsc could not be run: {error}");
+            false
+        }
+    }
+}
+
+pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
+    let allocator = Allocator::default();
+    let modules = load_graph(path, &allocator)?;
+    translate_modules(&modules, names)
+}
+
+pub fn compile_test_file(
+    path: &Path,
+    names: &mut Names,
+) -> Result<(Program, Vec<(String, u32)>), String> {
+    let allocator = Allocator::default();
+    let modules = load_graph(path, &allocator)?;
+    translate_test_modules(&modules, names)
+}
+
+pub fn compile_file_with_meta(
+    path: &Path,
+    names: &mut Names,
+) -> Result<(Program, meta::ProgramMeta), String> {
+    let allocator = Allocator::default();
+    let modules = load_graph(path, &allocator)?;
+    let mut ignored = None;
+    translate_modules_full(&modules, names, &mut ignored, true).map(|(p, m)| (p, m.unwrap()))
+}
+
+fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
+    diag::nesting(source)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
@@ -46,19 +133,9 @@ pub(super) fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Progra
         is_entry: true,
     };
     let mut single_err: Option<Refused> = None;
-    translate_modules_with_err(std::slice::from_ref(&module), names, &mut single_err)
+    translate_modules_full(std::slice::from_ref(&module), names, &mut single_err, false)
+        .map(|(p, _)| p)
         .map_err(|msg| single_err.unwrap_or(Refused { at: 0, what: msg }))
-}
-
-pub(super) fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, bool)> {
-    match statement {
-        Statement::FunctionDeclaration(function) => Some((function, false)),
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::FunctionDeclaration(function) => Some((function, true)),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,62 +157,12 @@ fn check_non_caps_brands<'a>(
     message::check_type_brands(mod_id, ty, aliases, root, 0)
 }
 
-pub(super) fn top_type_alias<'a>(
-    statement: &'a Statement<'a>,
-) -> Option<(&'a TSTypeAliasDeclaration<'a>, bool)> {
-    match statement {
-        Statement::TSTypeAliasDeclaration(alias) => Some((alias, false)),
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::TSTypeAliasDeclaration(alias) => Some((alias, true)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(super) fn top_interface<'a>(
-    statement: &'a Statement<'a>,
-) -> Option<(&'a TSInterfaceDeclaration<'a>, bool)> {
-    match statement {
-        Statement::TSInterfaceDeclaration(iface) => Some((iface, false)),
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::TSInterfaceDeclaration(iface) => Some((iface, true)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(super) fn top_var_decl<'a>(
-    statement: &'a Statement<'a>,
-) -> Option<(&'a VariableDeclaration<'a>, bool)> {
-    match statement {
-        Statement::VariableDeclaration(v)
-            if !v.declare && v.kind == VariableDeclarationKind::Const =>
-        {
-            Some((v, false))
-        }
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::VariableDeclaration(v)
-                if !v.declare && v.kind == VariableDeclarationKind::Const =>
-            {
-                Some((v, true))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(super) fn translate_modules<'a>(
-    modules: &'a [Module<'a>],
-    names: &mut Names,
-) -> Result<Program, String> {
+fn translate_modules<'a>(modules: &'a [Module<'a>], names: &mut Names) -> Result<Program, String> {
     let mut ignored = None;
     translate_modules_full(modules, names, &mut ignored, false).map(|(p, _)| p)
 }
 
-pub(super) fn translate_test_modules<'a>(
+fn translate_test_modules<'a>(
     modules: &'a [Module<'a>],
     names: &mut Names,
 ) -> Result<(Program, Vec<(String, u32)>), String> {
@@ -144,15 +171,7 @@ pub(super) fn translate_test_modules<'a>(
         .map(|out| (out.program, out.test_fns))
 }
 
-fn translate_modules_with_err<'a>(
-    modules: &'a [Module<'a>],
-    names: &mut Names,
-    raw_out: &mut Option<Refused>,
-) -> Result<Program, String> {
-    translate_modules_full(modules, names, raw_out, false).map(|(p, _)| p)
-}
-
-pub(super) fn translate_modules_full<'a>(
+fn translate_modules_full<'a>(
     modules: &'a [Module<'a>],
     names: &mut Names,
     raw_out: &mut Option<Refused>,
@@ -168,6 +187,16 @@ struct TranslatedModules {
     test_fns: Vec<(String, u32)>,
 }
 
+fn err_at<T>(mod_idx: usize, at: u32, what: impl Into<String>) -> Result<T, (usize, Refused)> {
+    Err((
+        mod_idx,
+        Refused {
+            at,
+            what: what.into(),
+        },
+    ))
+}
+
 fn translate_modules_inner<'a>(
     modules: &'a [Module<'a>],
     names: &mut Names,
@@ -175,7 +204,7 @@ fn translate_modules_inner<'a>(
     want_meta: bool,
     entry_mode: EntryMode,
 ) -> Result<TranslatedModules, String> {
-    let fail = |mod_idx: usize, r: Refused, raw: &mut Option<Refused>| -> String {
+    translate_modules_core(modules, names, want_meta, entry_mode).map_err(|(mod_idx, r)| {
         let msg = format_refused(
             &modules[mod_idx].shown,
             modules[mod_idx].source,
@@ -184,20 +213,17 @@ fn translate_modules_inner<'a>(
                 what: r.what.clone(),
             },
         );
-        *raw = Some(r);
+        *raw_out = Some(r);
         msg
-    };
-    let fail_at = |mod_idx: usize, at: u32, what: &str, raw: &mut Option<Refused>| -> String {
-        fail(
-            mod_idx,
-            Refused {
-                at,
-                what: what.to_string(),
-            },
-            raw,
-        )
-    };
+    })
+}
 
+fn translate_modules_core<'a>(
+    modules: &'a [Module<'a>],
+    names: &mut Names,
+    want_meta: bool,
+    entry_mode: EntryMode,
+) -> Result<TranslatedModules, (usize, Refused)> {
     let n_mods = modules.len();
     let entry_idx = n_mods - 1;
     let sources: Vec<&'a str> = modules.iter().map(|m| m.source).collect();
@@ -218,12 +244,11 @@ fn translate_modules_inner<'a>(
         let ast_prog = &module.program;
         let first = ast_prog.hashbang.as_ref().map(|h| h.span);
         if let Some(span) = first.or(ast_prog.directives.first().map(|d| d.span)) {
-            return Err(fail_at(
+            return err_at(
                 m_idx,
                 span.start,
                 "a top-level statement that is not allowed: directive or hashbang",
-                raw_out,
-            ));
+            );
         }
 
         let mut seen_import_locals = HashSet::new();
@@ -235,28 +260,25 @@ fn translate_modules_inner<'a>(
                     && entry_mode == EntryMode::Actor
                     && (imp.local == "handle" || imp.local == "invariant"))
             {
-                return Err(fail_at(
+                return err_at(
                     m_idx,
                     imp.local_span.start,
-                    &format!("may not import under the reserved name {}", imp.local),
-                    raw_out,
-                ));
+                    format!("may not import under the reserved name {}", imp.local),
+                );
             }
             if !seen_import_locals.insert(imp.local) {
-                return Err(fail_at(
+                return err_at(
                     m_idx,
                     imp.local_span.start,
-                    &format!("the imported name {} is declared twice", imp.local),
-                    raw_out,
-                ));
+                    format!("the imported name {} is declared twice", imp.local),
+                );
             }
             if !imp.type_only && exported_async_fns[imp.target_module].contains(imp.imported) {
-                return Err(fail_at(
+                return err_at(
                     m_idx,
                     imp.local_span.start,
-                    &format!("importing async function {} is not allowed", imp.imported),
-                    raw_out,
-                ));
+                    format!("importing async function {} is not allowed", imp.imported),
+                );
             }
             let found_fn = (!imp.type_only)
                 .then(|| exported_fns[imp.target_module].get(imp.imported).copied())
@@ -270,15 +292,14 @@ fn translate_modules_inner<'a>(
                 .flatten();
             let found_ty = exported_types[imp.target_module].get(imp.imported).copied();
             if found_fn.is_none() && found_const.is_none() && found_ty.is_none() {
-                return Err(fail_at(
+                return err_at(
                     m_idx,
                     imp.local_span.start,
-                    &format!(
+                    format!(
                         "module {} does not export {}",
                         modules[imp.target_module].shown, imp.imported
                     ),
-                    raw_out,
-                ));
+                );
             }
             if let Some(fn_entry) = found_fn {
                 local_fns[m_idx].insert(imp.local, fn_entry);
@@ -297,12 +318,11 @@ fn translate_modules_inner<'a>(
             if let Some((function, is_exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
                 if seen_import_locals.contains(name) || local_consts[m_idx].contains_key(name) {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         function.span.start,
-                        &format!("the function {name} is declared twice"),
-                        raw_out,
-                    ));
+                        format!("the function {name} is declared twice"),
+                    );
                 }
                 if !module.is_entry && is_exported && name == "handle" && function.r#async {
                     exported_async_fns[m_idx].insert(name);
@@ -326,44 +346,39 @@ fn translate_modules_inner<'a>(
                 }
             } else if let Some((vdecl, is_exported)) = top_var_decl(statement) {
                 if vdecl.declare || vdecl.kind != VariableDeclarationKind::Const {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         vdecl.span.start,
                         "only primitive const declarations are allowed at top level",
-                        raw_out,
-                    ));
+                    );
                 }
                 let [declarator] = vdecl.declarations.as_slice() else {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         vdecl.span.start,
                         "two names in one declaration are not allowed",
-                        raw_out,
-                    ));
+                    );
                 };
                 if declarator.definite {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         declarator.span.start,
                         "declare and definite declarations are not allowed",
-                        raw_out,
-                    ));
+                    );
                 }
                 let BindingPattern::BindingIdentifier(id) = &declarator.id else {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         declarator.id.span().start,
                         "top-level const binding must be a plain identifier",
-                        raw_out,
-                    ));
+                    );
                 };
                 let Some(init) = &declarator.init else {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         declarator.span.start,
                         "a declaration without an initialiser is not allowed",
-                        raw_out,
-                    ));
+                    );
                 };
                 let name = id.name.as_str();
                 if name == "start" {
@@ -371,12 +386,11 @@ fn translate_modules_inner<'a>(
                         && ((module.is_entry && entry_mode == EntryMode::Actor)
                             || !module.is_entry);
                     if !allow_start {
-                        return Err(fail_at(
+                        return err_at(
                             m_idx,
                             id.span.start,
                             "a constant may not be named start here",
-                            raw_out,
-                        ));
+                        );
                     }
                     continue;
                 }
@@ -385,25 +399,23 @@ fn translate_modules_inner<'a>(
                         && entry_mode == EntryMode::Actor
                         && (name == "handle" || name == "invariant"))
                 {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         id.span.start,
-                        &format!("a constant may not be named {name} here"),
-                        raw_out,
-                    ));
+                        format!("a constant may not be named {name} here"),
+                    );
                 }
                 if seen_import_locals.contains(name)
                     || local_fns[m_idx].contains_key(name)
                     || local_consts[m_idx].contains_key(name)
                 {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         id.span.start,
-                        &format!("the constant {name} is declared twice"),
-                        raw_out,
-                    ));
+                        format!("the constant {name} is declared twice"),
+                    );
                 }
-                let pval = allow::prim_const(init).map_err(|r| fail(m_idx, r, raw_out))?;
+                let pval = allow::prim_const(init).map_err(|r| (m_idx, r))?;
                 local_consts[m_idx].insert(name, pval.clone());
                 if !module.is_entry && is_exported {
                     exported_consts[m_idx].insert(name, pval);
@@ -411,12 +423,11 @@ fn translate_modules_inner<'a>(
             } else if let Some((alias, is_exported)) = top_type_alias(statement) {
                 let name = alias.id.name.as_str();
                 if seen_interfaces.contains(name) {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         alias.id.span.start,
-                        &format!("the type {name} is declared twice"),
-                        raw_out,
-                    ));
+                        format!("the type {name} is declared twice"),
+                    );
                 }
                 local_types[m_idx].insert(name);
                 let next_entry =
@@ -435,12 +446,11 @@ fn translate_modules_inner<'a>(
             } else if let Some((iface, is_exported)) = top_interface(statement) {
                 let name = iface.id.name.as_str();
                 if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         iface.id.span.start,
-                        &format!("the type {name} is declared twice"),
-                        raw_out,
-                    ));
+                        format!("the type {name} is declared twice"),
+                    );
                 }
                 seen_interfaces.insert(name);
                 local_types[m_idx].insert(name);
@@ -515,12 +525,11 @@ fn translate_modules_inner<'a>(
                         && !exported
                         && entry_export);
                 if bad_name {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         function.span.start,
-                        &format!("a function may not be named {name} here"),
-                        raw_out,
-                    ));
+                        format!("a function may not be named {name} here"),
+                    );
                 }
                 if module.is_entry
                     && entry_mode == EntryMode::Test
@@ -528,44 +537,36 @@ fn translate_modules_inner<'a>(
                     && name.starts_with("test_")
                 {
                     if function.r#async {
-                        return Err(fail_at(
+                        return err_at(
                             m_idx,
                             function.span.start,
                             "test functions may not be async",
-                            raw_out,
-                        ));
+                        );
                     }
                     if !function.params.items.is_empty() || function.params.rest.is_some() {
-                        return Err(fail_at(
+                        return err_at(
                             m_idx,
                             function.params.span.start,
                             "test functions must take zero parameters",
-                            raw_out,
-                        ));
+                        );
                     }
                 }
-                if context
-                    .functions
-                    .get(name)
-                    .is_some_and(|entry| entry.0 != index)
-                {
-                    return Err(fail_at(
+                if context.functions.get(name).is_some_and(|e| e.0 != index) {
+                    return err_at(
                         m_idx,
                         function.span.start,
-                        &format!("the function {name} is declared twice"),
-                        raw_out,
-                    ));
+                        format!("the function {name} is declared twice"),
+                    );
                 }
                 if module.is_entry
                     && entry_async_handle.is_some()
                     && let Some(call_span) = find_direct_call_in_fn(function, "handle")
                 {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         call_span.start,
                         "async function handle may not be called directly",
-                        raw_out,
-                    ));
+                    );
                 }
                 let is_async_entry_handle = module.is_entry
                     && entry_mode == EntryMode::Actor
@@ -583,9 +584,9 @@ fn translate_modules_inner<'a>(
                         &caps_aliases,
                         context.names,
                     )
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
-                    let compiled = cps::compile_async_handle(&mut context, function, &cinfo)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                    .map_err(|r| (m_idx, r))?;
+                    let compiled = Emitter::compile_async_handle(&mut context, function, &cinfo)
+                        .map_err(|r| (m_idx, r))?;
                     context.program.functions.push(compiled);
                     context.program.handle = index;
                     context.program.async_handle = cinfo.caps_name.is_some();
@@ -600,12 +601,11 @@ fn translate_modules_inner<'a>(
                     && !function.r#async
                     && function.params.items.len() >= 3
                 {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         function.params.items[2].span.start,
                         "non-async handle may not declare a third parameter",
-                        raw_out,
-                    ));
+                    );
                 }
                 for param in &function.params.items {
                     if let Some(ann) = &param.type_annotation {
@@ -616,12 +616,12 @@ fn translate_modules_inner<'a>(
                             None,
                             false,
                         )
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        .map_err(|r| (m_idx, r))?;
                     }
                 }
                 if let Some(ret) = &function.return_type {
                     check_non_caps_brands(m_idx, &ret.type_annotation, &alias_maps, None, false)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        .map_err(|r| (m_idx, r))?;
                 }
                 if module.is_entry
                     && entry_mode == EntryMode::Actor
@@ -629,30 +629,28 @@ fn translate_modules_inner<'a>(
                     && name == "invariant"
                 {
                     if function.params.items.len() != 1 {
-                        return Err(fail_at(
+                        return err_at(
                             m_idx,
                             function.params.span.start,
                             "invariant must take exactly one parameter",
-                            raw_out,
-                        ));
+                        );
                     }
                     if let Some(ret) = &function.return_type
                         && !message::is_boolean_annotation(m_idx, &ret.type_annotation, &alias_maps)
                     {
-                        return Err(fail_at(
+                        return err_at(
                             m_idx,
                             ret.span.start,
                             "invariant must have return type boolean",
-                            raw_out,
-                        ));
+                        );
                     }
                 }
                 let allow_defaults = !(module.is_entry
                     && entry_mode == EntryMode::Actor
                     && exported
                     && entry_export);
-                let compiled = emit::function(&mut context, function, allow_defaults)
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                let compiled = Emitter::compile_function(&mut context, function, allow_defaults)
+                    .map_err(|r| (m_idx, r))?;
                 context.program.functions.push(compiled);
                 if module.is_entry && entry_mode == EntryMode::Actor && exported {
                     if name == "handle" {
@@ -676,7 +674,7 @@ fn translate_modules_inner<'a>(
             {
                 if !caps_aliases.contains(&(m_idx, alias.id.name.as_str())) {
                     allow::alias_type(&alias.type_annotation, &context.aliases)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        .map_err(|r| (m_idx, r))?;
                     check_non_caps_brands(
                         m_idx,
                         &alias.type_annotation,
@@ -684,28 +682,27 @@ fn translate_modules_inner<'a>(
                         Some(&context.disallowed_aliases),
                         true,
                     )
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                    .map_err(|r| (m_idx, r))?;
                 }
                 continue;
             }
             if let Some((iface, _)) = top_interface(statement) {
                 if !caps_aliases.contains(&(m_idx, iface.id.name.as_str())) {
                     allow::interface_declaration(iface, &context.aliases)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        .map_err(|r| (m_idx, r))?;
                     for h in &iface.extends {
                         if let oxc_ast::ast::TSTypeName::IdentifierReference(pid) = &h.type_name
                             && context.disallowed_aliases.contains(pid.name.as_str())
                         {
-                            return Err(fail_at(
+                            return err_at(
                                 m_idx,
                                 h.span.start,
                                 "Caps type may not be used outside async handle",
-                                raw_out,
-                            ));
+                            );
                         }
                     }
                     let props = message::flatten_interface_props(m_idx, iface, &alias_maps, 0)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        .map_err(|r| (m_idx, r))?;
                     for (pmod, _, _, fty) in props {
                         check_non_caps_brands(
                             pmod,
@@ -714,7 +711,7 @@ fn translate_modules_inner<'a>(
                             (pmod == m_idx).then_some(&context.disallowed_aliases),
                             false,
                         )
-                        .map_err(|r| fail(pmod, r, raw_out))?;
+                        .map_err(|r| (pmod, r))?;
                     }
                 }
                 continue;
@@ -725,7 +722,7 @@ fn translate_modules_inner<'a>(
                     && id.name != "start"
                 {
                     allow::annotation(&declarator.type_annotation, &context.aliases)
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        .map_err(|r| (m_idx, r))?;
                     if let Some(ann) = &declarator.type_annotation {
                         check_non_caps_brands(
                             m_idx,
@@ -734,7 +731,7 @@ fn translate_modules_inner<'a>(
                             Some(&context.disallowed_aliases),
                             false,
                         )
-                        .map_err(|r| fail(m_idx, r, raw_out))?;
+                        .map_err(|r| (m_idx, r))?;
                     }
                     continue;
                 }
@@ -748,14 +745,9 @@ fn translate_modules_inner<'a>(
                         &context.aliases,
                         &context.disallowed_aliases,
                     )
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                    .map_err(|r| (m_idx, r))?;
                     if mod_start {
-                        return Err(fail_at(
-                            m_idx,
-                            export.span.start,
-                            "start is exported twice",
-                            raw_out,
-                        ));
+                        return err_at(m_idx, export.span.start, "start is exported twice");
                     }
                     mod_start = true;
                     let map_shadowed =
@@ -775,22 +767,21 @@ fn translate_modules_inner<'a>(
                         &context.aliases,
                         (map_shadowed, set_shadowed),
                     )
-                    .map_err(|r| fail(m_idx, r, raw_out))?;
+                    .map_err(|r| (m_idx, r))?;
                     if module.is_entry {
                         context.program.start.seal(root);
                         start = true;
                     }
                 }
                 other => {
-                    return Err(fail_at(
+                    return err_at(
                         m_idx,
                         other.span().start,
-                        &format!(
+                        format!(
                             "a top-level statement that is not allowed: {}",
-                            allow::kind(other)
+                            diag::kind(other)
                         ),
-                        raw_out,
-                    ));
+                    );
                 }
             }
         }
@@ -818,7 +809,8 @@ fn translate_modules_inner<'a>(
             {
                 let wrap_idx = context.program.functions.len() as u32;
                 context.arity.push(1);
-                let wrap_fn = cps::emit_invariant_wrapper(&mut context, user_inv, entry_idx as u32);
+                let wrap_fn =
+                    Emitter::emit_invariant_wrapper(&mut context, user_inv, entry_idx as u32);
                 context.program.functions.push(wrap_fn);
                 context.program.invariant = Some(wrap_idx);
             }
@@ -833,7 +825,7 @@ fn translate_modules_inner<'a>(
                 envs,
                 context.names,
             )
-            .map_err(|r| fail(entry_idx, r, raw_out))?;
+            .map_err(|r| (entry_idx, r))?;
             debug_assert!(context.program.verify_stack_safety());
             debug_assert!(context.program.message.is_well_formed());
             let loops = context.loop_invs.take().unwrap_or_default();
@@ -855,17 +847,7 @@ fn translate_modules_inner<'a>(
                 test_fns: Vec::new(),
             })
         }
-        (false, _) => Err(fail_at(
-            entry_idx,
-            Span::default().start,
-            "missing export: start",
-            raw_out,
-        )),
-        (_, None) => Err(fail_at(
-            entry_idx,
-            Span::default().start,
-            "missing export: handle",
-            raw_out,
-        )),
+        (false, _) => err_at(entry_idx, Span::default().start, "missing export: start"),
+        (_, None) => err_at(entry_idx, Span::default().start, "missing export: handle"),
     }
 }

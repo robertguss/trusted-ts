@@ -1,14 +1,9 @@
-//! Loop `@invariant` JSDoc extraction and pure helper compilation for `tts prove` (`contract/contract.md` §10.2).
+//! Loop `@invariant` JSDoc metadata types and pure invariant extraction/purity checks (`contract/contract.md` §10.2).
 
-use oxc_allocator::Allocator;
 use oxc_ast::Comment;
-use oxc_parser::Parser;
-use oxc_span::{SourceType, Span};
 use tts_kernel::bytecode::{self, Builtin, Op};
 
-use super::allow::{self, Allowed, Refused};
-use super::bundle::line_col;
-use super::emit::{Emitter, Local, Scope};
+use super::diag::{Allowed, Refused};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopKindMeta {
@@ -64,7 +59,7 @@ pub struct AwaitSiteMeta {
     pub op_name: &'static str,
 }
 
-pub(super) type CompiledLoopInv = (u32, String, bytecode::Function);
+pub(crate) type CompiledLoopInv = (u32, String, bytecode::Function);
 
 fn extract_invariant_clauses(body: &str) -> Result<Vec<String>, &'static str> {
     let mut cleaned = String::with_capacity(body.len());
@@ -73,8 +68,7 @@ fn extract_invariant_clauses(body: &str) -> Result<Vec<String>, &'static str> {
             cleaned.push('\n');
         }
         let t = line.trim();
-        let line_body = t.strip_prefix('*').map_or(t, str::trim_start);
-        cleaned.push_str(line_body);
+        cleaned.push_str(t.strip_prefix('*').map_or(t, str::trim_start));
     }
 
     let bytes = cleaned.as_bytes();
@@ -145,7 +139,7 @@ fn extract_invariant_clauses(body: &str) -> Result<Vec<String>, &'static str> {
     Ok(clauses)
 }
 
-fn find_loop_invariant_jsdoc(
+pub(crate) fn find_loop_invariant_jsdoc(
     source: &str,
     comments: &[Comment],
     stmt_start: u32,
@@ -191,7 +185,7 @@ fn find_loop_invariant_jsdoc(
     Ok(Some((first_at, combined)))
 }
 
-fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<()> {
+pub(crate) fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<()> {
     for op in code {
         if matches!(
             op,
@@ -222,163 +216,4 @@ fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<()> {
         }
     }
     Ok(())
-}
-
-impl<'a, 'n> super::emit::Context<'a, 'n> {
-    pub(super) fn new_base(
-        names: &'n mut tts_kernel::names::Names,
-        files: Vec<String>,
-        want_meta: bool,
-    ) -> Self {
-        Self {
-            functions: std::collections::HashMap::new(),
-            consts: std::collections::HashMap::new(),
-            arity: Vec::new(),
-            aliases: std::collections::HashSet::new(),
-            disallowed_aliases: std::collections::HashSet::new(),
-            names,
-            program: bytecode::Program {
-                files,
-                ..bytecode::Program::default()
-            },
-            numbers: std::collections::HashMap::new(),
-            texts: std::collections::HashMap::new(),
-            shapes: std::collections::HashMap::new(),
-            source: "",
-            comments: &[],
-            file_id: 0,
-            cur_fn_id: 0,
-            loop_invs: want_meta.then(Vec::new),
-            await_sites: want_meta.then(Vec::new),
-        }
-    }
-}
-
-impl<'a> Emitter<'a, '_, '_> {
-    pub(super) fn compile_loop_inv(&mut self, stmt_start: u32) -> Allowed<Option<CompiledLoopInv>> {
-        if self.context.loop_invs.is_none() {
-            return Ok(None);
-        }
-        let Some((at, inv_src)) =
-            find_loop_invariant_jsdoc(self.context.source, self.context.comments, stmt_start)?
-        else {
-            return Ok(None);
-        };
-        allow::nesting(&inv_src).map_err(|r| Refused { at, what: r.what })?;
-        let alloc = Allocator::default();
-        let inv_text = inv_src.clone();
-        let expr = Parser::new(&alloc, &inv_text, SourceType::ts())
-            .parse_expression()
-            .map_err(|errs| Refused {
-                at,
-                what: format!(
-                    "invalid @invariant expression: {}",
-                    errs.first().map_or("syntax error", |e| &*e.message)
-                ),
-            })?;
-
-        let frozen_scopes: Vec<Scope<'_>> = self
-            .scopes
-            .iter()
-            .map(|sc| Scope {
-                declared: sc
-                    .declared
-                    .iter()
-                    .map(|(&k, loc)| {
-                        (
-                            k,
-                            Local {
-                                slot: loc.slot,
-                                constant: true,
-                            },
-                        )
-                    })
-                    .collect(),
-                later: sc.later.clone(),
-            })
-            .collect();
-        let (live_slots, caps_name) = (self.slots, self.caps_name);
-        let lc = line_col(self.context.source, at);
-        let mut tmp_ctx = super::emit::Context {
-            functions: self.context.functions.clone(),
-            consts: self.context.consts.clone(),
-            arity: std::mem::take(&mut self.context.arity),
-            aliases: self.context.aliases.clone(),
-            disallowed_aliases: self.context.disallowed_aliases.clone(),
-            names: self.context.names,
-            program: std::mem::take(&mut self.context.program),
-            numbers: std::mem::take(&mut self.context.numbers),
-            texts: std::mem::take(&mut self.context.texts),
-            shapes: std::mem::take(&mut self.context.shapes),
-            source: &inv_text,
-            comments: &[],
-            file_id: self.context.file_id,
-            cur_fn_id: self.context.cur_fn_id,
-            loop_invs: None,
-            await_sites: None,
-        };
-
-        let emit_res = (|| -> Allowed<bytecode::Function> {
-            let mut inv_em = Emitter::new(&mut tmp_ctx, Span::new(at, at));
-            inv_em.scopes = frozen_scopes;
-            inv_em.caps_name = caps_name;
-            inv_em.slots = live_slots;
-            inv_em.most_slots = live_slots;
-            inv_em
-                .expression(&expr)
-                .map_err(|r| Refused { at, what: r.what })?;
-            check_pure_code(&inv_em.code, live_slots, at)?;
-            inv_em.emit(bytecode::Op::Return);
-            inv_em.spans.fill(lc);
-            Ok(inv_em.into_function("__loop_inv", live_slots, live_slots))
-        })();
-        self.context.arity = tmp_ctx.arity;
-        self.context.program = tmp_ctx.program;
-        self.context.numbers = tmp_ctx.numbers;
-        self.context.texts = tmp_ctx.texts;
-        self.context.shapes = tmp_ctx.shapes;
-        Ok(Some((at, inv_src, emit_res?)))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_loop_meta(
-        &mut self,
-        head_pc: u32,
-        guard_jump_pc: Option<u32>,
-        body_pc: u32,
-        live_slots: u32,
-        kind: LoopKindMeta,
-        stmt_start: u32,
-        compiled_inv: Option<CompiledLoopInv>,
-    ) {
-        let exit_pc = self.code.len() as u32;
-        let Some(loops) = self.context.loop_invs.as_mut() else {
-            return;
-        };
-        let loc_at = compiled_inv.as_ref().map_or(stmt_start, |c| c.0);
-        let (line, col) = line_col(self.context.source, loc_at);
-        let file = self
-            .context
-            .program
-            .files
-            .get(self.context.file_id as usize)
-            .map_or("<input>", String::as_str);
-        let location = format!("{file}:{line}:{col}");
-        let (inv_src, inv_fn) = match compiled_inv {
-            Some((_, src, f)) => (Some(src), Some(f)),
-            None => (None, None),
-        };
-        loops.push(LoopMeta {
-            fn_id: self.context.cur_fn_id,
-            head_pc,
-            guard_jump_pc,
-            body_pc,
-            exit_pc,
-            live_slots,
-            kind,
-            location,
-            inv_src,
-            inv_fn,
-        });
-    }
 }

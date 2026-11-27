@@ -7,8 +7,9 @@ use oxc_ast::ast::{self, ImportDeclarationSpecifier, ModuleExportName, Statement
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
-use super::allow::{self, Refused};
-use super::parse::{top_function, top_interface, top_type_alias, top_var_decl};
+use super::diag::{
+    self, Refused, format_refused, top_function, top_interface, top_type_alias, top_var_decl,
+};
 
 pub(crate) struct ImportBinding<'a> {
     pub target_module: usize,
@@ -24,23 +25,6 @@ pub(crate) struct Module<'a> {
     pub program: ast::Program<'a>,
     pub imports: Vec<ImportBinding<'a>>,
     pub is_entry: bool,
-}
-
-pub(crate) fn line_col(source: &str, byte_offset: u32) -> (u32, u32) {
-    let mut end = (byte_offset as usize).min(source.len());
-    while end > 0 && !source.is_char_boundary(end) {
-        end -= 1;
-    }
-    let before = &source[..end];
-    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
-    let line = before.matches('\n').count() as u32 + 1;
-    let col = before[line_start..].encode_utf16().count() as u32 + 1;
-    (line, col)
-}
-
-pub(crate) fn format_refused(shown: &str, source: &str, refused: Refused) -> String {
-    let (line, col) = line_col(source, refused.at);
-    format!("{shown}:{line}:{col}: {}", refused.what)
 }
 
 fn err_at<T>(shown: &str, source: &str, at: u32, what: impl Into<String>) -> Result<T, String> {
@@ -60,7 +44,7 @@ pub(crate) fn parse_single<'a>(
     allocator: &'a Allocator,
     _is_entry: bool,
 ) -> Result<ast::Program<'a>, String> {
-    allow::nesting(source).map_err(|r| format_refused(&shown, source, r))?;
+    diag::nesting(source).map_err(|r| format_refused(&shown, source, r))?;
     let parsed = Parser::new(allocator, source, SourceType::ts().with_module(true)).parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
         let at = error.labels.first().map_or(0, |label| label.offset());
@@ -332,7 +316,7 @@ fn validate_imported_module(
             statement.span().start,
             format!(
                 "a top-level statement that is not allowed in an imported module: {}",
-                allow::kind(statement)
+                diag::kind(statement)
             ),
         );
     }
