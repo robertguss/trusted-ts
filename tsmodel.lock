@@ -19,7 +19,7 @@
     "src/bin/tts-box/host/mcp_rpc.rs#Host::replied": "65d1cac6ffb8",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::serve": "b5b1b6445918",
     "src/bin/tts-box/host/mcp_rpc.rs#say": "187b985cb5f1",
-    "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "5450ddce7d50",
+    "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "3db7af01b0ab",
     "src/bin/tts-box/peer.rs#Lines::pull": "5ee6a3397a65",
     "src/bin/tts-box/peer.rs#Writer::flush": "d179f6499c70",
     "src/bin/tts-box/replay.rs#compact_wal": "fd818480891c",

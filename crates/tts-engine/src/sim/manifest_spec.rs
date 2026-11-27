@@ -547,6 +547,33 @@ fn parse_field_ok(obj: &JsonVal) -> bool {
         .is_none_or(|p| matches!(p.as_str(), Some("text" | "json")))
 }
 
+fn validate_rate_limit_spec(rl_val: &JsonVal, listener: &str) -> Result<(), String> {
+    check_obj_keys(
+        rl_val,
+        &["requestsPerSecond", "burst", "key", "maxKeys"],
+        &format!("listen {listener}: rateLimit"),
+    )?;
+    let key = match rl_val.get("key") {
+        None => "global",
+        Some(v) => v
+            .as_str()
+            .filter(|&k| matches!(k, "global" | "ip"))
+            .ok_or_else(|| format!("listen {listener}: invalid rateLimit.key"))?,
+    };
+    let max_keys_ok = match (key, rl_val.get("maxKeys")) {
+        (_, None) => true,
+        ("ip", Some(_)) => opt_u64_ok(rl_val, "maxKeys", 16..=65_536),
+        _ => false,
+    };
+    if !u64_in(rl_val.get("requestsPerSecond"), 1..=u64::MAX)
+        || !u64_in(rl_val.get("burst"), 1..=u64::MAX)
+        || !max_keys_ok
+    {
+        return Err(format!("listen {listener}: invalid rateLimit"));
+    }
+    Ok(())
+}
+
 fn validate_routes_spec(
     val: &JsonVal,
     procs: &HashSet<String>,
@@ -558,7 +585,11 @@ fn validate_routes_spec(
         .ok_or_else(|| format!("listen {listener}: invalid routes"))?;
     let mut seen = HashSet::with_capacity(arr.len());
     for r in arr {
-        check_obj_keys(r, &["prefix", "to", "parse"], "listen route")?;
+        check_obj_keys(
+            r,
+            &["prefix", "to", "parse", "auth", "rateLimit"],
+            "listen route",
+        )?;
         let (pfx, to) = (req_str(r, "prefix", "prefix")?, req_str(r, "to", "to")?);
         let bad_ch = |b: u8| b <= b' ' || b == 0x7f || b == b'?' || b == b'#';
         if !pfx.starts_with('/')
@@ -570,6 +601,16 @@ fn validate_routes_spec(
             || !parse_field_ok(r)
         {
             return Err(format!("listen {listener}: invalid route entry"));
+        }
+        if let Some(av) = r.get("auth")
+            && !matches!(av, JsonVal::Null)
+        {
+            validate_auth_spec(av, listener)?;
+        }
+        if let Some(rv) = r.get("rateLimit")
+            && !matches!(rv, JsonVal::Null)
+        {
+            validate_rate_limit_spec(rv, listener)?;
         }
     }
     req_str(&arr[0], "to", "to")
@@ -931,29 +972,7 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
                 validate_cors_spec(cors_val, &name)?;
             }
             if let Some(rl_val) = l.get("rateLimit") {
-                check_obj_keys(
-                    rl_val,
-                    &["requestsPerSecond", "burst", "key", "maxKeys"],
-                    &format!("listen {name}: rateLimit"),
-                )?;
-                let key = match rl_val.get("key") {
-                    None => "global",
-                    Some(v) => v
-                        .as_str()
-                        .filter(|&k| matches!(k, "global" | "ip"))
-                        .ok_or_else(|| format!("listen {name}: invalid rateLimit.key"))?,
-                };
-                let max_keys_ok = match (key, rl_val.get("maxKeys")) {
-                    (_, None) => true,
-                    ("ip", Some(_)) => opt_u64_ok(rl_val, "maxKeys", 16..=65_536),
-                    _ => false,
-                };
-                if !u64_in(rl_val.get("requestsPerSecond"), 1..=u64::MAX)
-                    || !u64_in(rl_val.get("burst"), 1..=u64::MAX)
-                    || !max_keys_ok
-                {
-                    return Err(format!("listen {name}: invalid rateLimit"));
-                }
+                validate_rate_limit_spec(rl_val, &name)?;
             }
             let tls = if let Some(tls_val) = l.get("tls") {
                 let place = format!("listen {name}: tls");
@@ -1128,7 +1147,7 @@ mod tests {
         assert_eq!(
             validate_routes_spec(
                 &parse_json(
-                    r#"[{"prefix":"/","to":"wh"},{"prefix":"/api","to":"api","parse":"json"}]"#
+                    r#"[{"prefix":"/","to":"wh","auth":null,"rateLimit":null},{"prefix":"/api","to":"api","parse":"json","auth":{"type":"hmac-sha256","header":"x-sig","env":"S"},"rateLimit":{"requestsPerSecond":2,"burst":4,"key":"ip","maxKeys":32}}]"#
                 )
                 .unwrap(),
                 &procs,
@@ -1145,6 +1164,11 @@ mod tests {
             r#"[{"prefix":"/api","to":"api"},{"prefix":"/api","to":"wh"}]"#,
             r#"[{"prefix":"/api","to":"missing"}]"#,
             r#"[{"prefix":"/api","to":"api","parse":"xml"}]"#,
+            r#"[{"prefix":"/api","to":"api","auth":true}]"#,
+            r#"[{"prefix":"/api","to":"api","auth":{"type":"bogus","env":"S"}}]"#,
+            r#"[{"prefix":"/api","to":"api","rateLimit":false}]"#,
+            r#"[{"prefix":"/api","to":"api","rateLimit":{"requestsPerSecond":0,"burst":1}}]"#,
+            r#"[{"prefix":"/api","to":"api","rateLimit":{"requestsPerSecond":1,"burst":1,"maxKeys":32}}]"#,
             r#"[{"prefix":"/api","to":"api","extra":1}]"#,
         ] {
             let v = parse_json(bad_routes).unwrap();

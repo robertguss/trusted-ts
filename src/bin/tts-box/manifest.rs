@@ -17,7 +17,9 @@ use super::listen::cors::CorsSpec;
 use super::listen::rate_limit::RateLimitSpec;
 use super::listen::tls::LoadedTls;
 use super::lockfile::{check_boxes_supported, programs};
-use super::manifest_net::{parse_http_origins, parse_listen_entries};
+use super::manifest_net::{
+    LISTEN_OPT_KEYS, parse_http_origins, parse_listen_entries, parse_listen_name_and_cidrs,
+};
 use super::path::{beside, flag, links, real, settled};
 use super::supervise::RestartPolicy;
 use tts::runtime::Config;
@@ -89,11 +91,30 @@ pub struct Pool {
     pub reply_labels: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteOverride<T> {
+    Inherit,
+    Disabled,
+    Override(T),
+}
+
+impl<T> RouteOverride<T> {
+    pub(crate) fn resolve<'a>(&'a self, inherited: Option<&'a T>) -> Option<&'a T> {
+        match self {
+            Self::Override(v) => Some(v),
+            Self::Disabled => None,
+            Self::Inherit => inherited,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListenRoute {
     pub(crate) prefix: String,
     pub(crate) to: usize,
     pub(crate) parse: ListenParse,
+    pub(crate) auth: RouteOverride<InboundAuth>,
+    pub(crate) rate_limit: RouteOverride<RateLimitSpec>,
 }
 
 pub(crate) enum ListenTarget {
@@ -120,6 +141,18 @@ pub struct Listener {
     pub(crate) cors: Option<CorsSpec>,
     pub(crate) rate_limit: Option<RateLimitSpec>,
     pub(crate) max_body_bytes: Option<usize>,
+}
+
+impl Listener {
+    pub(crate) fn auth_entries(&self) -> impl Iterator<Item = &InboundAuth> {
+        let routes = match &self.target {
+            ListenTarget::Http { routes, .. } => routes.as_slice(),
+            ListenTarget::Mcp { .. } | ListenTarget::Admin => &[],
+        };
+        self.auth
+            .iter()
+            .chain(routes.iter().filter_map(|r| r.auth.resolve(None)))
+    }
 }
 
 pub struct Boxed {
@@ -525,6 +558,40 @@ fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<St
     Ok(Some(desc))
 }
 
+const MANIFEST_OPT_KEYS: [&str; 6] = ["boxes", "flags", "pools", "listen", "http", "limits"];
+
+pub(crate) type ListenerNetPolicy = (Option<Vec<CidrNet>>, Option<Vec<CidrNet>>);
+
+pub(crate) fn reload_listen_network_policies(
+    path: &Path,
+    listener_names: &[&str],
+) -> Result<Vec<ListenerNetPolicy>, String> {
+    let content =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
+    let json = object(&json, "the manifest", &["processes"], &MANIFEST_OPT_KEYS)?;
+    let items = match json.get("listen") {
+        Some(v) => list(v, "listen")?,
+        None => &[],
+    };
+    let mut parsed = Vec::with_capacity(items.len());
+    for found in items {
+        let found = object(found, "a listen entry", &["name", "bind"], &LISTEN_OPT_KEYS)?;
+        parsed.push(parse_listen_name_and_cidrs(found)?);
+    }
+    unique(parsed.iter().map(|(n, _)| n), "listen entries")?;
+    listener_names
+        .iter()
+        .map(|&want| {
+            parsed
+                .iter()
+                .find(|(n, _)| n == want)
+                .map(|(_, pol)| pol.clone())
+                .ok_or_else(|| format!("listen {want}: missing from manifest"))
+        })
+        .collect()
+}
+
 #[allow(dead_code)]
 pub fn read(file: &Path) -> Result<Manifest, String> {
     read_with_db(file, None)
@@ -536,12 +603,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let content =
         fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
-    let json = object(
-        &json,
-        "the manifest",
-        &["processes"],
-        &["boxes", "flags", "pools", "listen", "http", "limits"],
-    )?;
+    let json = object(&json, "the manifest", &["processes"], &MANIFEST_OPT_KEYS)?;
 
     let flags = json
         .get("flags")
@@ -850,7 +912,10 @@ mod tests {
         is_valid_route_prefix, parse_http_circuit_breaker, parse_listen_allow_cidrs,
         parse_listen_cidr_list, parse_listen_mode, parse_listen_rate_limit, parse_listen_routes,
     };
-    use super::{ListenParse, Process, parse_process_description};
+    use super::{
+        ListenParse, Process, RouteOverride, parse_process_description,
+        reload_listen_network_policies,
+    };
     use crate::json::{DEPTH, Json};
 
     #[test]
@@ -971,7 +1036,7 @@ mod tests {
         };
         let procs = vec![mk_proc("wh"), mk_proc("api"), mk_proc("v2")];
         let routes_json = Json::parse(
-            r#"[{"prefix":"/","to":"wh"},{"prefix":"/api","to":"api","parse":"json"},{"prefix":"/api/v2","to":"v2"}]"#,
+            r#"[{"prefix":"/","to":"wh","auth":null,"rateLimit":null},{"prefix":"/api","to":"api","parse":"json","rateLimit":{"requestsPerSecond":3,"burst":6}},{"prefix":"/api/v2","to":"v2"}]"#,
             DEPTH,
         )
         .unwrap();
@@ -980,9 +1045,14 @@ mod tests {
         assert_eq!(routes.len(), 3);
         assert_eq!(routes[0].prefix, "/api/v2");
         assert_eq!(routes[0].parse, ListenParse::Text);
+        assert_eq!(routes[0].auth, RouteOverride::Inherit);
+        assert_eq!(routes[0].rate_limit, RouteOverride::Inherit);
         assert_eq!(routes[1].prefix, "/api");
         assert_eq!(routes[1].parse, ListenParse::Json);
+        assert_eq!(routes[1].rate_limit.resolve(None).map(|r| r.burst), Some(6));
         assert_eq!(routes[2].prefix, "/");
+        assert_eq!(routes[2].auth, RouteOverride::Disabled);
+        assert_eq!(routes[2].rate_limit, RouteOverride::Disabled);
 
         let tp_ok = Json::parse(r#"["10.0.0.0/8","::1/128"]"#, DEPTH).unwrap();
         assert_eq!(
@@ -992,5 +1062,32 @@ mod tests {
                 .len(),
             2
         );
+
+        let tmp =
+            std::env::temp_dir().join(format!("tts-s21-reload-unit-{}.json", std::process::id()));
+        std::fs::write(
+            &tmp,
+            r#"{"processes":[],"listen":[{"name":"a","bind":"127.0.0.1:0","allowCidrs":["127.0.0.1/32"],"trustedProxies":["10.0.0.0/8"]},{"name":"b","bind":"127.0.0.1:0"}]}"#,
+        )
+        .unwrap();
+        let pol = reload_listen_network_policies(&tmp, &["b", "a"]).unwrap();
+        assert_eq!(pol.len(), 2);
+        assert!(pol[0].0.is_none() && pol[0].1.is_none());
+        assert!(pol[1].0.is_some() && pol[1].1.is_some());
+        assert!(reload_listen_network_policies(&tmp, &["missing"]).is_err());
+        for bad_doc in [
+            "{not-json",
+            "[]",
+            r#"{"processes":[],"listen":[{"name":"","bind":"127.0.0.1:0"}]}"#,
+            r#"{"processes":[],"listen":[{"name":"a","bind":"127.0.0.1:0","allowCidr":["127.0.0.1/32"]}]}"#,
+            r#"{"processes":[],"listen":[{"name":"a","bind":"127.0.0.1:0","allowCidrs":["bad"]}]}"#,
+        ] {
+            std::fs::write(&tmp, bad_doc).unwrap();
+            assert!(
+                reload_listen_network_policies(&tmp, &[]).is_err(),
+                "{bad_doc}"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

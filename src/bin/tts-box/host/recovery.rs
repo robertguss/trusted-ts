@@ -34,13 +34,14 @@ use super::super::timer::TimerWheel;
 use super::super::wal::{PendingWorkflow, WalStore};
 use super::{ConformLog, DurabilityConformLog, Held, Host, Mode, StartMode};
 
-struct StagedTls {
+struct StagedReload {
     listen: Vec<(usize, Arc<rustls::ServerConfig>)>,
     http: Vec<(usize, Arc<rustls::ClientConfig>)>,
+    net_policies: Vec<manifest::ListenerNetPolicy>,
 }
 
 impl Host {
-    fn stage_all_tls(&self) -> Result<StagedTls, String> {
+    fn stage_reload(&self) -> Result<StagedReload, String> {
         let listen = self.listen.stage_tls_reload()?;
         let mut http = Vec::new();
         for (idx, origin) in self.manifest.http.iter().enumerate() {
@@ -49,17 +50,24 @@ impl Host {
                 http.push((idx, cfg));
             }
         }
-        Ok(StagedTls { listen, http })
+        let names = self.listen.listener_names();
+        let net_policies = manifest::reload_listen_network_policies(&self.manifest_path, &names)?;
+        Ok(StagedReload {
+            listen,
+            http,
+            net_policies,
+        })
     }
 
     pub(super) fn check_reload(&mut self) {
         if listen::take_reload_signals() == 0 {
             return;
         }
-        match self.stage_all_tls() {
+        match self.stage_reload() {
             Ok(staged) => {
-                let count = staged.listen.len() + staged.http.len();
+                let count = staged.net_policies.len() + staged.http.len();
                 self.listen.commit_tls_reload(staged.listen);
+                self.listen.commit_net_policies(staged.net_policies);
                 for (idx, cfg) in staged.http {
                     self.http_tls.insert(idx, cfg);
                 }
@@ -146,12 +154,14 @@ fn engine_with_recovery(
             engine.env_remove(secret_var);
         }
     }
-    for listener in &manifest.listen {
-        if let Some(auth) = &listener.auth {
-            engine.env_remove(auth.env_name());
-            if let Some(prev) = auth.prev_env_name() {
-                engine.env_remove(prev);
-            }
+    for auth in manifest
+        .listen
+        .iter()
+        .flat_map(manifest::Listener::auth_entries)
+    {
+        engine.env_remove(auth.env_name());
+        if let Some(prev) = auth.prev_env_name() {
+            engine.env_remove(prev);
         }
     }
     engine.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -495,6 +505,8 @@ pub(super) fn start_with_mode(
     log_format: LogFormat,
 ) -> Result<Infallible, String> {
     let failed = |error: io::Error| error.to_string();
+    let manifest_path =
+        env::current_dir().map_or_else(|_| file.to_path_buf(), |cwd| cwd.join(file));
     let manifest = manifest::read_with_db(file, db_file)?;
     if matches!(start_mode, StartMode::Serve) && manifest.listen.is_empty() {
         return Err("serve requires at least one listen entry in the manifest".to_string());
@@ -579,6 +591,7 @@ pub(super) fn start_with_mode(
         dlog.write(r#"{"instance":"Host","key":"recover"}"#);
     }
     let mut host = Host {
+        manifest_path,
         manifest,
         own,
         node,

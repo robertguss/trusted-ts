@@ -190,7 +190,7 @@ pub(crate) enum AuthEncoding {
     Base64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum InboundAuth {
     Bearer {
         header: String,
@@ -211,6 +211,12 @@ pub(crate) enum InboundAuth {
         prev_env_name: Option<String>,
         strip_header: bool,
     },
+}
+
+impl std::fmt::Debug for InboundAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InboundAuth(..)")
+    }
 }
 
 impl InboundAuth {
@@ -599,5 +605,6 @@ mod tests {
         assert!(b64_auth.verify_request(&b64_hdrs, raw_pretty));
         b64_auth.strip_auth_headers(&mut b64_hdrs);
         assert_eq!(b64_hdrs.len(), 1);
+        assert_eq!(format!("{b64_auth:?}"), "InboundAuth(..)");
     }
 }

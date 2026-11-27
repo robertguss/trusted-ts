@@ -147,6 +147,7 @@ impl DurabilityConformLog {
 }
 
 pub(super) struct Host {
+    pub(super) manifest_path: PathBuf,
     pub(super) manifest: Manifest,
     pub(super) own: PathBuf,
     pub(super) node: Option<PathBuf>,
