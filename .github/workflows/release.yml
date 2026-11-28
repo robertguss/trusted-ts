@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -19,48 +21,38 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
-            include_box: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-            include_box: true
           - target: aarch64-apple-darwin
             runner: macos-latest
-            include_box: true
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.20.0
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --target ${{ matrix.target }}
-      - name: Build release binaries
-        if: matrix.include_box
-        run: cargo build --locked --release --target ${{ matrix.target }} --bin tts --bin tts-box
-      - name: Build release binary (tts only)
-        if: ${{ !matrix.include_box }}
-        run: cargo build --locked --release --target ${{ matrix.target }} --bin tts
-      - name: Verify binary version output
-        run: |
-          target/${{ matrix.target }}/release/tts --version
-          if [ "${{ matrix.include_box }}" = "true" ]; then
-            target/${{ matrix.target }}/release/tts-box --version
-          fi
-      - name: Package release archive
+      - name: Build, verify, and package release artifacts
         shell: bash
         run: |
-          set -euo pipefail
-          PKG_DIR="trusted-ts-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "stage/${PKG_DIR}/contract" dist
-          cp "target/${{ matrix.target }}/release/tts" "stage/${PKG_DIR}/"
-          if [ "${{ matrix.include_box }}" = "true" ]; then
-            cp "target/${{ matrix.target }}/release/tts-box" "stage/${PKG_DIR}/"
-          fi
-          cp README.md "stage/${PKG_DIR}/"
-          cp contract/contract.md contract/boxes.md "stage/${PKG_DIR}/contract/"
-          tar -czf "dist/${PKG_DIR}.tar.gz" -C stage "${PKG_DIR}"
+          ./scripts/package-release.sh \
+            --tag="${GITHUB_REF_NAME}" \
+            --target="${{ matrix.target }}" \
+            --out=dist
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.sbom.cdx.json
       - uses: actions/upload-artifact@v6
         with:
           name: archive-${{ matrix.target }}
-          path: dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          path: |
+            dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.sbom.cdx.json
           if-no-files-found: error
 
   publish:
@@ -83,13 +75,19 @@ jobs:
           set -euo pipefail
           cd dist
           ls -la
-          sha256sum trusted-ts-"${TAG}"-*.tar.gz | sort -k2 > SHA256SUMS
+          sha256sum trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json | LC_ALL=C sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
+          PRERELEASE_FLAG=""
+          case "${TAG}" in
+            v0.*|*-*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" trusted-ts-"${TAG}"-*.tar.gz SHA256SUMS --clobber
+            gh release upload "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS --clobber
           else
-            gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz SHA256SUMS \
+            # shellcheck disable=SC2086
+            gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS \
+              ${PRERELEASE_FLAG} \
               --title "trusted-ts ${TAG}" \
-              --notes "Platform note: Linux and macOS archives ship both \`tts\` and \`tts-box\` (strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`audit\`, \`wal\`, and \`replay\`); sandboxed npm box execution (\`tts-box run\`, \`add\`, \`install\`, \`status\`, and manifests with non-empty \`boxes\`) requires Linux Landlock v6+ and 64-bit seccomp-BPF." \
+              --notes "Platform note: Linux and macOS archives ship both \`tts\` and \`tts-box\` (strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`dev\`, \`doctor\`, \`audit\`, \`wal\`, and \`replay\`); sandboxed npm box execution (\`tts-box run\`, \`add\`, \`install\`, \`status\`, and manifests with non-empty \`boxes\`) requires Linux Landlock v6+ and 64-bit seccomp-BPF. Verify integrity with \`sha256sum -c SHA256SUMS\` or install via \`scripts/install.sh\`." \
               --generate-notes
           fi
