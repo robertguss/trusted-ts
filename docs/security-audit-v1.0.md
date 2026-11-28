@@ -1,0 +1,131 @@
+# Pre-1.0 Full-Surface Security Audit (`v1.0.0-rc.1`)
+
+**Audit Date**: 2026-11-28  
+**Target Baseline**: `trusted-ts` `v1.0.0-rc.1` (Engine Contract v20 / Box Contract v24, frozen per [docs/stability.md](stability.md))  
+**Scope**: Full 4-crate Rust workspace (`tts-kernel` → `tts-engine` → `tts-prove` → `tts` & `tts-box`), `entry.mjs` box bridge, SQLite WAL durability, host HTTP/TLS/SSE/MCP/KV/Crypto edge, Linux Landlock/seccomp/cgroup sandbox, supply-chain tooling (`add`/`audit`/`install`), and release packaging (`scripts/package-release.sh`, `scripts/install.sh`).
+
+---
+
+## Executive Summary
+
+**Verdict: PASS for `v1.0.0-rc.1` (0 Critical, 0 High, 0 Open P0/P1 Findings).**
+
+Every trust boundary in `trusted-ts` is backed by defense-in-depth enforcement, zero undocumented `unsafe` blocks (`123` total / `56` production sites enforced by `[workspace.lints]` `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`), mechanized proofs (**Verus `143` verified**, **Lean 4 `0 sorryAx`**, **Kani `18 / 18`**, **`@tsmodel` `6 / 6`**), `91.83%` workspace line coverage (`>= 90%` gate), `deslop-please: ok`, `0` `cargo atlas` violations (`49,002 / 50,500` core token-lines), and **`48 / 48`** external conformance against `trusted-ts-checks`.
+
+---
+
+## 1. Supply-Chain & Workspace Dependency Hygiene
+
+Audited via `cargo metadata --locked --format-version 1` and workspace `Cargo.toml` manifests:
+
+| Crate | Direct Runtime Dependencies | Pinning & Isolation Policy |
+| :--- | :--- | :--- |
+| **`tts-kernel`** | `libc = "=0.2.191"` (**1**) | Zero other deps; shared pure-Rust `crypto.rs` (SHA-256, HMAC-SHA256, `ct_eq`, strict Base64) and `regex_nfa.rs` (Thompson NFA) live inside `tts-kernel`. |
+| **`tts-engine`** | `libc`, `oxc_{allocator,ast,parser,span,syntax}` (`=0.158.0`), `ryu-js = "=1.0.3"` (**7**) | Zero SQLite, TLS, HTTP, or OS-sandbox dependencies; compiles and runs pure strict TypeScript with zero I/O. |
+| **`tts-prove`** | None (**0** external crates; depends only on `tts-kernel`, `tts-engine`) | `100%` safe Rust (`0` `unsafe` blocks); drives external `z3` over stdin/stdout pipes. |
+| **`tts` / `tts-box`** | `libc = "=0.2.191"`, `rusqlite = "=0.43.0"` (`bundled`), `rustls = "=0.23.46"` (`ring`), `rustls-native-certs = "=0.8.5"`, `rustls-pki-types = "=1.16.0"`, Linux-only `landlock = "=0.4.7"` (**6**) | Exact `=` version pinning on every direct runtime dependency; `124` resolved third-party crates (`128` total packages) exported in CycloneDX 1.5 SBOM (`*.sbom.cdx.json`) per release. |
+
+Release distribution integrity:
+- `scripts/package-release.sh` builds with `--locked --release`, asserts `tts --version` and `tts-box --version` match the exact 40-char `HEAD` SHA, runs `contract/smoke/run.mjs`, writes deterministic archives + CycloneDX 1.5 SBOM + `SHA256SUMS`, and verifies `sha256sum -c SHA256SUMS`.
+- `scripts/install.sh` verifies SHA-256 against `SHA256SUMS` **before** extracting any file (verified with a tampered-checksum negative control returning `exit 1` with zero extracted files).
+
+---
+
+## 2. Trust Boundary 1 — `tts-kernel` Memory, NaN-Boxing & `unsafe` Audit
+
+All **`56` production `unsafe` blocks** (`123` total including `67` test-harness sites) carry `// SAFETY:` proof comments enforced at compile time (`clippy::undocumented_unsafe_blocks = "deny"`):
+
+| Module | `unsafe` Sites | Audited Scope & Proof Coverage |
+| :--- | ---: | :--- |
+| `crates/tts-kernel/src/region.rs` | `9` | `mmap`, `munmap`, `madvise(MADV_DONTNEED)`, and in-bounds heap/stack word accesses. Proved by Verus (`143` verified) & Kani (`heap_and_stack_never_alias`, `bounded_buddy_never_overlaps_and_coalesces`, `page_bits_refines_ordered_set`). |
+| `crates/tts-kernel/src/object.rs` | `6` | Bounded `from_raw_parts` / `copy_nonoverlapping` within allocated `Region` words. Proved by Verus + Kani (`kani_object_chunk_set_get_consistency`, `kani_array_push_bounds_and_len`, `kani_map_*`). |
+| `crates/tts-kernel/src/image.rs` | `1` | UTF-16 slice view over validated `Image` word buffer. |
+| `crates/tts-kernel/src/crypto.rs` | `1` | `ptr::read_volatile` in `ct_eq` to prevent compiler short-circuit optimization. Proved by Kani `kani_crypto_sha256_hmac_ct_eq_properties` + NIST/RFC 4231 vectors (`tests/slice23_v022_fuzz_and_redteam.rs`). |
+| `crates/tts-kernel/src/kani_proofs.rs` | `1` | Kani proof harness helper (`#[cfg(kani)]` only, excluded from production builds). |
+| `crates/tts-engine/src/runtime/{io,mod}.rs` | `3` | `ManuallyDrop<File>` over `STDIN_FILENO`/`STDOUT_FILENO`, `poll`, and Linux `prctl(PR_SET_THP_DISABLE)`. |
+| `crates/tts-prove/**` | **`0`** | `100%` safe Rust. |
+| `src/bin/tts-box/sandbox/{lock,filter,group}.rs`, `cli/doctor.rs` | `15` | Linux-only sandbox syscalls (`SYS_landlock_create_ruleset`, `SYS_seccomp`, `PR_GET_SECCOMP`, `SYS_capget`, `getuid`/`geteuid`, `isatty`, `SYS_close_range`, `setsid`, `prctl`, `setpriority`, `prlimit64`, `sysconf`). 64-bit seccomp BPF verified for both `x86_64` and `aarch64` by `3` Kani harnesses (`cbpf_matches_64bit_spec_in_every_mode_*`, `never_list_is_always_refused_with_enosys`). |
+| `src/bin/tts-box/{host,listen,peer,cli/dev}` | `20` | Non-blocking pipe/socket/TLS `read`/`write`/`poll`/`shutdown`, `pipe2`/`FD_CLOEXEC`, `getrandom`/`arc4random_buf` 128-bit session IDs, self-pipe `SIGINT`/`SIGTERM`/`SIGHUP` handlers, and `tts-box dev` child `SIGTERM`. **`0` `unsafe` blocks** in `listen/sse.rs`, `host/kv_crypto.rs`, `net/{http,http_pool,http_cb}.rs`, `wal.rs`, `listen/cidr.rs`, `listen/auth.rs`, `pkg/**`, and `compiler/**`. |
+
+**Finding**: No unverified pointer arithmetic, no ambient transmutations, and NaN-tag isolation across `Tag::Obj`, `Tag::Map` (`MAP_BIT = 1 << 47`), and `Tag::Set` (`SET_BIT = 1 << 46`) is mechanized in both Verus and Lean 4 (`NanBox.lean`).
+
+---
+
+## 3. Trust Boundary 2 — Strict TypeScript Compiler, VM Fairness & ReDoS Immunity
+
+- **Strict allow-list ("refused unless listed")**: `crates/tts-engine/src/compiler/check/allow.rs` rejects `eval`, `Function`, prototype access (`__proto__`, `constructor`, `prototype`), classes, `this`, global clocks/env/I/O, dynamic `new RegExp(...)`, regex lookarounds/backreferences, and nesting above contract depth bounds.
+- **VM Ceiling & Stack Safety**: **`41` opcodes** (`<= 45` ceiling), verified by static bytecode stack/handler verifier (`crates/tts-kernel/src/bytecode.rs`) and Lean 4 `StackSafety.lean` (`emitter_frame_bound`, `unwindFrames_preserves_inv`, `stepMach_preserves_inv`, `runMachTrace_stack_safe`).
+- **Uncatchable Sandbox Faults**: `End::Memory`, `End::Stack`, `End::Unsupported`, and fuel preemption bypass every `try`/`catch`/`finally` handler (verified in `tests/slice13_exceptions.rs`, `tests/slice17_engine_v16.rs`, and `Verify.lean`).
+- **CPU Fairness & ReDoS Immunity**:
+  - Fuel-metered interpreter, copier, structural message checker, and Thompson NFA PikeVM (`<= 256` states, `<= 9` captures; Kani `kani_regex_nfa_compile_bounded_and_valid`).
+  - Measured `0.049 ms` p50 / `0.159 ms` p99 honest-turn latency beside dual infinite-loop + allocation-churn neighbours (`docs/benchmarks-v0.10.0.md`), and `0.093 ms` on `/^(a+)+$/.test("a".repeat(100) + "!")` vs `11,911 ms` on 28 `'a'`s in Node V8 (`docs/benchmarks-v0.22.0.md`, `tests/slice23_v022_fuzz_and_redteam.rs`).
+- **Differential & Simulator Assurance**: `contract/smoke` + `contract/compare.mjs corpus` (`20/20`) + `tests/slice19_fuzz_and_soak.rs` + `tests/slice23_v022_fuzz_and_redteam.rs` + `sim/run.mjs --seeds=1..100` (`0` divergences vs Node reference driver).
+
+---
+
+## 4. Trust Boundary 3 — Z3 Prover, Taint Non-Interference & Proof Cache
+
+- **Mechanized Soundness (`lean/TtsProofs/Verify.lean`, `0 sorryAx`)**:
+  1. `rollback_preserves_invariant` — transactional rollback preserves `invariant(state)` across arbitrary traces.
+  2. `inductive_vc_sound` — `init_invariant` + `handle_no_panic` + `inductive_invariant` imply zero faults and zero rollbacks.
+  3. `taint_crossing_noninterference` — static `__label` crossing taint with redacting sanitizers enforces non-interference at every sink (`reply`, `stop`, `ask`, `http`, `peer`, `kv`, `crypto`, `timer`).
+  4. `hoare_loop_sound` — Floyd-Hoare `/** @invariant ... */` Initiation/Consecution/Body No-Panic obligations imply fault-free loops for arbitrary iteration counts.
+  5. `cps_frame_isolation_sound` — `async` CPS frames isolate per-turn `workingState` and restore identically on `invariant_violated`.
+- **`VERIFIED`-Only Proof Cache (`crates/tts-prove/src/cache.rs`, `tts-prove-cache-v10`)**:
+  - Content-addressed by `SHA-256` over format tag, `TTS_COMMIT`, exact `z3 --version`, `--unwind`, `--timeout`, sorted canonical transitive `.ts` paths + source digests, and actor capability/taint manifest slices.
+  - Never caches `FALSIFIED`, `UNKNOWN`, or `TAINT_REFUSED` results (verified by `tests/slice12_prove_and_stdlib.rs` and conformance check `3c`).
+
+---
+
+## 5. Trust Boundary 4 — Linux Sandbox & Supply-Chain Containment
+
+- **Fail-Closed Platform Gate (`src/bin/tts-box/pkg/lockfile.rs`, `config/mod.rs`)**: Off Linux (macOS), `tts-box run`, `add`, `install`, `status`, and any manifest with non-empty `boxes` refuse immediately (`exit 2`, `"requires Linux (Landlock + seccomp)"`) — zero fallback to unsandboxed execution (`tests/slice11_cross_platform_box.rs`).
+- **Pre-Exec Hardening (`src/bin/tts-box/sandbox/lock.rs`, `tests/lock.rs`)**: Refuses execution as `root` (`uid/euid == 0`), with Linux capabilities, on a TTY (`fd 0..2`), or on kernels with Landlock ABI `< 6`. Applies environment allow-listing, `close_range(3, u32::MAX)`, `setsid()`, `PR_SET_PDEATHSIG(SIGKILL)`, `RLIMIT_CORE=0`, `nice(19)`, `oom_score_adj=1000`, `PR_SET_NO_NEW_PRIVS`, Landlock v6+ path/TCP-port/IPC rules, 64-bit seccomp-BPF allow-list (blocking 32-bit/x32 ABI confusion, `io_uring`, `ptrace`, namespaces), and `systemd-run --user` cgroup v2 (`MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `CPUWeight`).
+- **Write-Path Guards (`src/bin/tts-box/config/mod.rs`, `sandbox/group.rs`)**: Blocks box write grants into `$HOME`, `.git`, workspace files, `listen[].tls`, `http[].tls`, and user systemd unit dirs.
+- **Supply-Chain & `app/**` Hardening (`src/bin/tts-box/pkg/{add,audit,install,lockfile}.rs`)**:
+  - `npm` runs inside the install lock with `--ignore-scripts`, `--no-bin-links`, `--allow-git=none`, `--allow-remote=none`, and a default 7-day release-age cooldown.
+  - `optional_app` opens directories/files with `O_NOFOLLOW`, rejecting symlinks, dotfiles (`.env`, `.git`), `node_modules`, disallowed extensions, empty `app/`, depth `> 8`, `> 64` files, and `> 4 MiB` total size (`tests/slice23_v022_fuzz_and_redteam.rs`).
+  - Canonical `.stamp` SHA-256 binds `package-lock.json`, optional `adapter.mjs`, and sorted `app/**` hashes before launch and before every supervisor restart (`specs/supervision.ts`).
+  - Verified live against Shai-Hulud-style credential/FS/network/OOM attacks in `tests/mcp_and_shai_hulud.rs` and `tests/slice22_frameworks_and_box_v22.rs` (both Hono and Express boxes).
+
+---
+
+## 6. Trust Boundary 5 — Network Edge, Secrets, KV/Crypto, SSE & SQLite WAL
+
+| Control | Implementation & Audited Evidence |
+| :--- | :--- |
+| **TLS / mTLS & `SIGHUP` Reload** | `O_NOFOLLOW` PEM loading rejects symlinks and world-readable private keys (`mode & 0o004 != 0`); `SIGHUP` stages inbound/outbound TLS PEMs + `allowCidrs` + `trustedProxies` atomically, flushes idle `keepAlive` pools with dispatch-time `tls_gen` guards, and fails closed across all listeners/origins on any error (`tests/slice12`, `slice14`, `slice16`, `slice19`, `slice21`). |
+| **Spoof-Proof `trustedProxies` & Header-Stage `allowCidrs`** | Ignores `X-Forwarded-For` unless normalized socket peer IP matches `trustedProxies`; scans right-to-left failing closed to socket peer IP on malformed hops; enforces `allowCidrs` (`403` `ip_denied`) on header completion before body decoding/`maxBodyBytes`, CORS, auth, rateLimit, and routes (`tests/slice18`, `slice20`, `slice21`). |
+| **Route Policy & Constant-Time Dual-Secret Auth** | `listen[].routes` enforces segment-boundary prefix matching, per-route `auth`/`rateLimit` overrides, listener-level `401` before `404` on unmatched paths, and constant-time non-short-circuiting `env`/`prevEnv` verification via `tts_kernel::crypto::ct_eq` (`tests/slice16`, `slice21`). |
+| **Secret Scrubbing (`auth` & `crypto[]`)** | All `listen[].auth`, `routes[].auth`, and `crypto[]` `env`/`prevEnv` variables are scrubbed from both `tts run` and box child environments (verified directly against Linux `/proc/<pid>/environ` in `tests/slice24_box_v23_kv_crypto.rs`), redacted in `Debug`, `doctor`, and `--log-format=json`, and never written to SQLite WAL. |
+| **Outbound SSRF/IMDS & Retry/Breaker Bounds** | Post-DNS blocking of loopback, RFC1918, link-local, CGNAT, and cloud IMDS (`169.254.169.254`) unless `allowPrivate: true`; `http[].retry` restricted strictly to idempotent methods (`GET`/`HEAD`/`PUT`/`DELETE`); `http[].circuitBreaker` fast-fails with zero network I/O (`tests/slice10`, `slice17`, `slice18`). |
+| **Durable `wal_kv` Quotas & `SIGKILL` Durability** | Atomic SQLite WAL (`synchronous = FULL`) write-before-effect persistence across `wal_turns`, `wal_snapshots`, `wal_meta` (`schedule:<name>` monotonic ticks), and `wal_kv` (`maxKeys`, `maxValueBytes`, `maxTotalBytes`, `1..=512`-byte keys); verified by `@tsmodel` `specs/durability.ts`, `SIGKILL` recovery soaks (`tests/slice19`, `slice21`, `slice24`), `wal backup` (`VACUUM INTO`), and `wal verify --json`. |
+| **HTTP SSE Streaming (`sse` & `streamBox`)** | Strict CR/LF/NUL rejection in SSE `event`/`id` fields (`502`), mutually exclusive body/`bodyBase64`/`sse`/`streamBox`, per-actor box authorization (`502` on unauthorized `streamBox`), bounded stream events/bytes/duration, immediate disconnect abort without box/host crash, and clean mid-stream box-crash teardown (`tests/slice25_sse_streaming.rs`). |
+| **Checked Watch Reload (`tts-box dev`)** | Runs `tts check` before initial start and every edit reload (never replaces a healthy server on syntax/type error); Linux box fast-sync runs `audit --offline` + `pkg::lockfile::{optional_adapter,optional_app}` (`O_NOFOLLOW` + all `app/**` rules) + atomic `.stamp` update while preserving full Landlock + seccomp isolation (`tests/slice25_init_and_dev.rs`). |
+
+---
+
+## 7. Residual Risks & Explicit Non-Goals
+
+Consistent with [SECURITY.md](../SECURITY.md):
+1. Compromised host kernel, hardware, or same-UID/`root` host attackers remain outside the user-space sandbox boundary.
+2. Microarchitectural / speculative-execution side channels (Spectre/MDS) are not mitigated by the software VM.
+3. Operators remain responsible for host disk quotas (`--db` WAL with `limits.compactEvery`) and upstream L3/L4 volumetric DDoS mitigation.
+
+---
+
+## 8. Audit Sign-Off Matrix (`v1.0.0-rc.1`)
+
+| Gate | Result |
+| :--- | :--- |
+| `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc` | **PASS** |
+| `cargo test --workspace --locked` + `cargo test --doc` | **PASS** |
+| `cargo llvm-cov --workspace --locked --fail-under-lines 90` | **`91.83%` lines** (`91.14%` funcs, `89.18%` regions) |
+| `cargo atlas policy` & `stages` (`0` cap edits) | **`49,002 / 50,500` core token-lines (`0` violations)** |
+| `deslop-please --allow .deslop-please.allow` | **`ok`** (`0` unallowlisted errors) |
+| `./scripts/verify-verus.sh` | **`143` verified (`0` errors)** |
+| `./scripts/verify-lean.sh` | **PASS (`0 sorryAx`)** |
+| `cargo kani -p tts-kernel` | **`18 / 18` harnesses verified** |
+| `./specs/node_modules/.bin/tsmodel check` | **`6 / 6` protocol specs (`0` stale anchors)** |
+| `trusted-ts-checks` `slices/25/conformance.mjs` | **`48 / 48` PASS** |
+| `scripts/package-release.sh` & `scripts/install.sh` (positive + tampered SHA-256 control) | **PASS** |

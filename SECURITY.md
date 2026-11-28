@@ -8,8 +8,9 @@ For the full defense-in-depth architecture, `unsafe` audit inventory, and formal
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.25.x` | Yes | Current pre-1.0 release line (Slice 25: Engine Contract v20 / Box Contract v24 — `tts-box init --template=hono\|express`, `tts-box dev` checked watch-reload supervisor, HTTP SSE streaming `sse` + sandboxed box `streamBox`, and 28-family `/metrics`). Receives all security fixes. |
-| `< 0.25.0` (`0.1.0`–`0.24.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.25.x`. |
+| `1.0.0-rc.1` | Yes | Current release candidate freezing Engine Contract v20 and Box Contract v24 ([docs/stability.md](docs/stability.md), [docs/security-audit-v1.0.md](docs/security-audit-v1.0.md)). Receives all security fixes. |
+| `0.25.x` | Security fixes until `1.0.0` | Final `0.x` feature checkpoint (identical frozen Engine v20 / Box v24 contracts). Upgrade to `1.0.0-rc.1`. |
+| `< 0.25.0` (`0.1.0`–`0.24.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `1.0.0-rc.1`. |
 
 ## Reporting a Vulnerability
 
