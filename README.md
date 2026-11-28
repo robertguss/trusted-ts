@@ -4,7 +4,7 @@
 
 A runaway, buggy, or compromised actor or npm dependency cannot starve its neighbours, read ungranted files or secrets, violate declared state invariants, leak tainted data across capability boundaries, or escape its declared bounds.
 
-> **New here?** Follow the 10-minute [Getting Started Guide](docs/getting-started.md), or read the frozen [`v1.0` Stability Policy](docs/stability.md) and [Pre-1.0 Security Audit](docs/security-audit-v1.0.md).
+> **New here?** `trusted-ts` is currently **pre-1.0 (`v0.25.x`)**. Follow the 10-minute [Getting Started Guide](docs/getting-started.md), or read the [Draft `v1.0` Stability Policy](docs/stability.md) and [Pre-1.0 Security Audit](docs/security-audit-v1.0.md).
 
 ---
 
@@ -91,14 +91,14 @@ Reproducible methodology and hardware details are published in [docs/benchmarks-
 ## Documentation & Specifications
 
 - [docs/getting-started.md](docs/getting-started.md) — 10-minute quickstart: install, scaffold, test, prove, `dev`, and production checklist
-- [docs/stability.md](docs/stability.md) — Frozen `v1.0` contract guarantees, SemVer policy, WAL & CLI compatibility, and graduation checklist
+- [docs/stability.md](docs/stability.md) — Draft `v1.0` stability & SemVer policy (contracts remain pre-1.0 during ecosystem testing)
 - [docs/security-audit-v1.0.md](docs/security-audit-v1.0.md) — Pre-1.0 full-surface security audit across kernel, VM, prover, sandbox, network, and WAL
 - [docs/security-model.md](docs/security-model.md) — Defense-in-depth architecture, audited `unsafe` inventory, and formal proof mapping
 - [docs/hands-on-testing.md](docs/hands-on-testing.md) — 15-minute copy-paste evaluation playbook & verification checklist
 - [contract/contract.md](contract/contract.md) — Normative Engine Contract v20 specification
 - [contract/boxes.md](contract/boxes.md) — Normative Box Contract v24 specification
 - [SECURITY.md](SECURITY.md) — Supported versions, coordinated vulnerability disclosure policy, and threat-model boundaries
-- [CHANGELOG.md](CHANGELOG.md) — Chronological release history (`v0.1.0` through `v1.0.0-rc.1`)
+- [CHANGELOG.md](CHANGELOG.md) — Chronological release history (`v0.1.0` through `v0.25.0`)
 - [CLAUDE.md](CLAUDE.md) — Contributor architecture layout and complete local CI verification commands
 
 ---

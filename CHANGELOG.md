@@ -4,24 +4,13 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
-## [1.0.0-rc.1] - 2026-11-28
+## [Unreleased]
 
-**`v1.0` Release Candidate 1 — Contract Freeze (Engine v20 / Box v24), Reproducible Packaging, Installer, Homebrew & Full-Surface Security Audit**
+**Pre-1.0 Distribution Tooling, Onboarding Docs & Security Audit Baseline**
 
-Zero Rust `.rs` source changes vs `v0.25.0` (`41` VM opcodes, `0` new Cargo dependencies, `0` `.config/architecture.toml` cap edits, `0` `.deslop-please.allow` additions, `0` `crates/` `.rs` edits).
-
-### Added
-
-- **Contract freeze, stability policy & onboarding guide (`#91`)**:
-  - Published [docs/stability.md](docs/stability.md) freezing **Engine Contract v20** and **Box Contract v24** as the `v1.0` baseline and defining SemVer 2.0.0 backwards-compatibility guarantees across CLI flags/exit codes, JSON/SARIF schemas, `manifest.json`, additive SQLite WAL schema upgrades, all 28 Prometheus `/metrics` families, canonical `.stamp` digests, deprecation windows, and the `v1.0.0-rc.1 → v1.0.0` graduation checklist.
-  - Published [docs/getting-started.md](docs/getting-started.md) (10-minute quickstart from install to production ops) and refreshed [README.md](README.md) into a crisp, scannable entry point.
-- **Reproducible release packaging, SHA-256-verifying installer, Homebrew formula & SLSA workflow (`#92`)**:
-  - Added [scripts/package-release.sh](scripts/package-release.sh): builds `--locked --release` `tts` + `tts-box`, verifies exact 40-char `HEAD` SHA `--version`, `--help`, and `contract/smoke/run.mjs`, writes deterministic `trusted-ts-<tag>-<target>.tar.gz`, generates a `128`-component CycloneDX 1.5 SBOM (`*.sbom.cdx.json`), and emits + checks `SHA256SUMS`.
-  - Added [scripts/install.sh](scripts/install.sh): pure POSIX `sh` installer (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`) that strictly verifies SHA-256 against `SHA256SUMS` before extracting, installs `tts` and `tts-box` atomically, and supports `--version`, `--dir`, and `--base-url` (including `file://` offline testing).
-  - Added [packaging/homebrew/trusted-ts.rb](packaging/homebrew/trusted-ts.rb) Homebrew formula template and upgraded [.github/workflows/release.yml](.github/workflows/release.yml) with `./scripts/package-release.sh`, SLSA build provenance (`actions/attest-build-provenance@v2`), and automatic `--prerelease` tagging for `v0.*` and `*-*` tags.
-- **Pre-1.0 full-surface security audit (`docs/security-audit-v1.0.md`)**:
-  - Audited all 5 trust boundaries (`56` production / `123` total `unsafe` blocks, `100%` documented; `41` VM opcodes; exact-pinned dependencies; Verus `143` verified; Lean 4 `0 sorryAx`; fresh Kani `18/18` verified; `@tsmodel` `6/6`; `91.83%` workspace line coverage; `48/48` `trusted-ts-checks` conformance; `0` critical/high findings).
-- **Release candidate binaries & provenance**: Published `v1.0.0-rc.1` GitHub pre-release with `trusted-ts-v1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz`, CycloneDX 1.5 SBOM, and verified `SHA256SUMS`.
+- Added [docs/stability.md](docs/stability.md) (draft `v1.0` stability policy — contracts remain pre-1.0 until real-world framework and ecosystem testing is complete), [docs/getting-started.md](docs/getting-started.md), and refreshed [README.md](README.md) (`#91`).
+- Added reproducible release packager ([scripts/package-release.sh](scripts/package-release.sh)), SHA-256-verifying POSIX installer ([scripts/install.sh](scripts/install.sh)), Homebrew formula template ([packaging/homebrew/trusted-ts.rb](packaging/homebrew/trusted-ts.rb)), and SLSA-attested [.github/workflows/release.yml](.github/workflows/release.yml) (`#92`).
+- Published pre-1.0 full-surface security audit ([docs/security-audit-v1.0.md](docs/security-audit-v1.0.md)) with fresh Kani `18/18` verification (`#93`).
 
 ## [0.25.0] - 2026-11-28
 

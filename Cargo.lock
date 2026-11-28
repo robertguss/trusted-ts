@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "tts"
-version = "1.0.0-rc.1"
+version = "0.25.0"
 dependencies = [
  "landlock",
  "libc",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "tts-engine"
-version = "1.0.0-rc.1"
+version = "0.25.0"
 dependencies = [
  "libc",
  "oxc_allocator",
@@ -929,14 +929,14 @@ dependencies = [
 
 [[package]]
 name = "tts-kernel"
-version = "1.0.0-rc.1"
+version = "0.25.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tts-prove"
-version = "1.0.0-rc.1"
+version = "0.25.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
