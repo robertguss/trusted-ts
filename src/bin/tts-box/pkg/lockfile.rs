@@ -16,7 +16,13 @@ const UNWANTED: [&str; 4] = [
     "workspaces",
 ];
 const REGISTRY: &str = "https://registry.npmjs.org/";
+pub(super) const MAX_DEPS: usize = 64;
+const MAX_APP_FILES: usize = 64;
+const MAX_APP_DEPTH: usize = 8;
+const MAX_APP_BYTES: usize = 4 * 1024 * 1024;
+const APP_EXTS: [&str; 5] = ["ts", "mts", "js", "mjs", "json"];
 
+#[derive(Debug)]
 pub enum Failed {
     Refused(String),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -119,10 +125,26 @@ fn valid_resolved(resolved: &str, source: &Path) -> bool {
     false
 }
 
-pub(super) fn check(package: &Json, lock: &Json, source: &Path) -> Result<(), String> {
+pub(super) fn check(
+    package: &Json,
+    lock: &Json,
+    source: &Path,
+    has_adapter: bool,
+) -> Result<(), String> {
     let deps = package.get("dependencies").map_or(&[][..], Json::entries);
-    if deps.len() != 1 || deps[0].1.text().is_none() {
-        return Err("package.json must name exactly one package under dependencies".to_string());
+    if !has_adapter {
+        if deps.len() != 1 || deps[0].1.text().is_none() {
+            return Err(
+                "package.json must name exactly one package under dependencies".to_string(),
+            );
+        }
+    } else if deps.is_empty()
+        || deps.len() > MAX_DEPS
+        || deps.iter().any(|(_, v)| v.text().is_none())
+    {
+        return Err(format!(
+            "package.json must name 1 to {MAX_DEPS} packages under dependencies"
+        ));
     }
     if let Some(key) = UNWANTED.iter().find(|key| package.get(key).is_some()) {
         return Err(format!("package.json may not have {key}"));
@@ -184,9 +206,108 @@ pub(super) fn optional_adapter(source: &Path) -> Result<Option<Vec<u8>>, Failed>
     }
 }
 
+fn check_real_dir(path: &Path) -> Result<(), Failed> {
+    let meta = fs::symlink_metadata(path).map_err(io(path))?;
+    if !meta.file_type().is_dir() {
+        return Err(refused(path, "not a directory"));
+    }
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+        .map_err(io(path))?;
+    if !dir.metadata().map_err(io(path))?.file_type().is_dir() {
+        return Err(refused(path, "not a directory"));
+    }
+    Ok(())
+}
+
+fn walk_app(
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    total_bytes: &mut usize,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), Failed> {
+    check_real_dir(dir)?;
+    for entry in fs::read_dir(dir).map_err(io(dir))? {
+        let entry = entry.map_err(io(dir))?;
+        let path = entry.path();
+        let Ok(name) = entry.file_name().into_string() else {
+            return Err(refused(&path, "file name is not valid UTF-8"));
+        };
+        if name.starts_with('.') {
+            return Err(refused(&path, "hidden dot-entry not allowed in app/"));
+        }
+        if name == "node_modules" {
+            return Err(refused(&path, "node_modules not allowed in app/"));
+        }
+        let next_depth = depth + 1;
+        if next_depth > MAX_APP_DEPTH {
+            return Err(refused(&path, "app/ nesting depth exceeds 8"));
+        }
+        let meta = fs::symlink_metadata(&path).map_err(io(&path))?;
+        let ft = meta.file_type();
+        let rel_path = format!("{rel}/{name}");
+        if ft.is_dir() {
+            walk_app(&path, &rel_path, next_depth, total_bytes, out)?;
+        } else if ft.is_file() {
+            let ext_ok = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| APP_EXTS.contains(&e));
+            if !ext_ok {
+                return Err(refused(&path, "disallowed file extension in app/"));
+            }
+            if out.len() >= MAX_APP_FILES {
+                return Err(refused(&path, "app/ contains more than 64 files"));
+            }
+            if meta.len() > (MAX_APP_BYTES - *total_bytes) as u64 {
+                return Err(refused(&path, "app/ exceeds 4 MiB"));
+            }
+            let bytes = read_regular(&path)?;
+            if bytes.len() > MAX_APP_BYTES - *total_bytes {
+                return Err(refused(&path, "app/ exceeds 4 MiB"));
+            }
+            *total_bytes += bytes.len();
+            out.push((rel_path, bytes));
+        } else {
+            return Err(refused(&path, "not a regular file or directory in app/"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn optional_app(
+    source: &Path,
+    has_adapter: bool,
+) -> Result<Vec<(String, Vec<u8>)>, Failed> {
+    let root = source.join("app");
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(refused(&root, error)),
+        Ok(_) => {}
+    }
+    if !has_adapter {
+        return Err(refused(&root, "app/ requires adapter.mjs"));
+    }
+    let mut files = Vec::new();
+    let mut total_bytes = 0usize;
+    walk_app(&root, "app", 0, &mut total_bytes, &mut files)?;
+    if files.is_empty() {
+        return Err(refused(&root, "app/ contains no files"));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{check_boxes_supported, linux_only_refusal};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::super::super::json::{DEPTH, Json};
+    use super::{check, check_boxes_supported, linux_only_refusal, optional_app};
 
     #[test]
     fn linux_only_refusal_and_boxes_gate_format_cleanly() {
@@ -201,5 +322,62 @@ mod tests {
             check_boxes_supported(true, false),
             Err("boxes requires Linux (Landlock + seccomp)".to_string())
         );
+
+        let dir = std::env::temp_dir().join(format!("tts-lockfile-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lock = Json::parse(
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/a":{"integrity":"sha512-abc","resolved":"https://registry.npmjs.org/a/-/a-1.0.0.tgz"}}}"#,
+            DEPTH,
+        )
+        .unwrap();
+        let pkg2 = Json::parse(r#"{"dependencies":{"a":"1.0.0","b":"2.0.0"}}"#, DEPTH).unwrap();
+        assert!(check(&pkg2, &lock, &dir, false).is_err());
+        assert!(check(&pkg2, &lock, &dir, true).is_ok());
+
+        let pkg_empty = Json::parse(r#"{"dependencies":{}}"#, DEPTH).unwrap();
+        assert!(check(&pkg_empty, &lock, &dir, true).is_err());
+
+        // No app/ dir => empty list
+        assert!(optional_app(&dir, false).unwrap().is_empty());
+
+        // Valid app/ tree with sorted POSIX paths
+        let app = dir.join("app");
+        fs::create_dir_all(app.join("sub")).unwrap();
+        fs::write(app.join("sub/b.ts"), b"export const b = 1;\n").unwrap();
+        fs::write(app.join("a.json"), b"{}\n").unwrap();
+        assert!(optional_app(&dir, false).is_err());
+        let files = optional_app(&dir, true).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].0, "app/a.json");
+        assert_eq!(files[1].0, "app/sub/b.ts");
+
+        // Disallowed extension
+        fs::write(app.join("bad.sh"), b"echo hi").unwrap();
+        assert!(optional_app(&dir, true).is_err());
+        fs::remove_file(app.join("bad.sh")).unwrap();
+
+        // Dotfile
+        fs::write(app.join(".env"), b"SECRET=1").unwrap();
+        assert!(optional_app(&dir, true).is_err());
+        fs::remove_file(app.join(".env")).unwrap();
+
+        // node_modules dir
+        fs::create_dir_all(app.join("node_modules")).unwrap();
+        assert!(optional_app(&dir, true).is_err());
+        fs::remove_dir_all(app.join("node_modules")).unwrap();
+
+        // Symlink inside app/
+        symlink(app.join("a.json"), app.join("link.json")).unwrap();
+        assert!(optional_app(&dir, true).is_err());
+        fs::remove_file(app.join("link.json")).unwrap();
+
+        // Empty app/
+        fs::remove_dir_all(&app).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        assert!(optional_app(&dir, true).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

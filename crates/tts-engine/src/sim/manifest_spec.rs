@@ -261,7 +261,7 @@ fn validate_cidr_list_spec(val: &JsonVal, field: &str, listener: &str) -> Result
 }
 
 fn parse_field_ok(obj: &JsonVal) -> bool {
-    obj.opt_str_ok("parse", |p| matches!(p, "text" | "json"))
+    obj.opt_str_ok("parse", |p| matches!(p, "text" | "json" | "base64"))
 }
 
 fn validate_rate_limit_spec(rl: &JsonVal, listener: &str) -> Result<(), String> {

@@ -1,0 +1,40 @@
+{
+  "flags": ["--cap=1048576"],
+  "processes": [
+    {
+      "name": "policy",
+      "program": "policy.ts",
+      "description": "Verified gatekeeper fronting the sandboxed Hono Fetch web box.",
+      "boxes": ["web"]
+    }
+  ],
+  "boxes": [
+    {
+      "name": "web",
+      "folder": "box/installed",
+      "lockfile": "0000000000000000000000000000000000000000000000000000000000000000",
+      "grant": {
+        "read": [],
+        "write": [],
+        "env": [],
+        "net": false
+      }
+    }
+  ],
+  "listen": [
+    {
+      "name": "edge",
+      "bind": "127.0.0.1:8080",
+      "mode": "http",
+      "routes": [
+        { "prefix": "/binary", "to": "policy", "parse": "base64" },
+        { "prefix": "/", "to": "policy", "parse": "text" }
+      ]
+    }
+  ],
+  "limits": {
+    "deadline": 8000,
+    "waiting": 32,
+    "addressSpace": 2147483648
+  }
+}

@@ -759,6 +759,7 @@ mod tests {
         assert_eq!(parse_listen_mode(None, "web").unwrap(), ListenParse::Text);
         let t_json = Json::parse(r#""text""#, DEPTH).unwrap();
         let j_json = Json::parse(r#""json""#, DEPTH).unwrap();
+        let b_json = Json::parse(r#""base64""#, DEPTH).unwrap();
         assert_eq!(
             parse_listen_mode(Some(&t_json), "web").unwrap(),
             ListenParse::Text
@@ -766,6 +767,10 @@ mod tests {
         assert_eq!(
             parse_listen_mode(Some(&j_json), "web").unwrap(),
             ListenParse::Json
+        );
+        assert_eq!(
+            parse_listen_mode(Some(&b_json), "web").unwrap(),
+            ListenParse::Base64
         );
         for bad_parse in [r#""xml""#, r#""""#, "123", "true"] {
             let j = Json::parse(bad_parse, DEPTH).unwrap();

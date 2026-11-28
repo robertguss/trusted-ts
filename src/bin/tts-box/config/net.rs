@@ -440,7 +440,10 @@ pub(crate) fn parse_listen_mode(val: Option<&Json>, name: &str) -> Result<Listen
         Some(v) => match v.text() {
             Some("text") => Ok(ListenParse::Text),
             Some("json") => Ok(ListenParse::Json),
-            _ => Err(format!("listen {name}: parse must be \"text\" or \"json\"")),
+            Some("base64") => Ok(ListenParse::Base64),
+            _ => Err(format!(
+                "listen {name}: parse must be \"text\", \"json\" or \"base64\""
+            )),
         },
     }
 }

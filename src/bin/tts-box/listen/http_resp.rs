@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::super::json::{Json, Kind, quoted};
 use super::super::net::http_util::{is_header_token, is_header_value, single_header_ci};
 use super::super::net::tls_load::LoadedTls;
-use super::auth::InboundAuth;
+use super::auth::{InboundAuth, decode_base64_strict, encode_base64};
 use super::cidr::{CidrNet, resolve_client_ip};
 use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
 use super::rate_limit::{RateLimitSpec, RateLimiter};
@@ -56,6 +56,7 @@ pub(crate) enum InboundEvent {
 pub enum ListenParse {
     Text,
     Json,
+    Base64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -449,10 +450,9 @@ type ParsedActorReply = (u16, Vec<(String, String)>, Vec<u8>);
 fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedActorReply> {
     let json = Json::parse(value_raw, depth)?;
     if !matches!(json.kind, Kind::Object(_))
-        || json
-            .entries()
-            .iter()
-            .any(|(k, _)| !["status", "headers", "body", "json"].contains(&k.as_str()))
+        || json.entries().iter().any(|(k, _)| {
+            !["status", "headers", "body", "json", "bodyBase64"].contains(&k.as_str())
+        })
     {
         return None;
     }
@@ -477,12 +477,14 @@ fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedActorReply> 
         }
     }
 
-    let (body_bytes, add_json_ct) = match (json.get("body"), json.get("json")) {
-        (Some(_), Some(_)) => return None,
-        (Some(b), None) => (b.text()?.as_bytes().to_vec(), false),
-        (None, Some(j)) => (j.raw.as_bytes().to_vec(), true),
-        (None, None) => (Vec::new(), false),
-    };
+    let (body_bytes, add_json_ct) =
+        match (json.get("body"), json.get("json"), json.get("bodyBase64")) {
+            (Some(b), None, None) => (b.text()?.as_bytes().to_vec(), false),
+            (None, Some(j), None) => (j.raw.as_bytes().to_vec(), true),
+            (None, None, Some(b64)) => (decode_base64_strict(b64.text()?)?, false),
+            (None, None, None) => (Vec::new(), false),
+            _ => return None,
+        };
     if add_json_ct
         && !headers
             .iter()
@@ -611,13 +613,16 @@ pub(super) fn build_preflight_response(
 
 pub(super) fn encode_http_body(
     parse_mode: ListenParse,
-    body: &str,
+    body: &[u8],
     json_depth: usize,
 ) -> Result<String, u16> {
     match parse_mode {
-        ListenParse::Text => Ok(quoted(body)),
+        ListenParse::Base64 => Ok(quoted(&encode_base64(body))),
+        ListenParse::Text => std::str::from_utf8(body).map(quoted).map_err(|_| 400u16),
         ListenParse::Json if body.is_empty() => Ok("null".to_string()),
-        ListenParse::Json => Json::parse(body, json_depth)
+        ListenParse::Json => std::str::from_utf8(body)
+            .ok()
+            .and_then(|s| Json::parse(s, json_depth))
             .map(|p| compact_validated_json(p.raw))
             .ok_or(400u16),
     }
@@ -646,8 +651,9 @@ pub(super) fn format_listen_envelope(
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpDurationHistogram, extract_request_id, extract_traceparent, is_valid_request_id,
-        is_valid_traceparent,
+        HttpDurationHistogram, ListenParse, build_http_response, encode_http_body,
+        extract_request_id, extract_traceparent, is_valid_request_id, is_valid_traceparent,
+        parse_actor_reply,
     };
 
     #[test]
@@ -710,5 +716,45 @@ mod tests {
         assert!(prom.contains("tts_box_http_request_duration_seconds_bucket{le=\"5\"} 3\n"));
         assert!(prom.contains("tts_box_http_request_duration_seconds_bucket{le=\"+Inf\"} 4\n"));
         assert!(prom.contains("tts_box_http_request_duration_seconds_count 4\n"));
+
+        // Binary HTTP parse:base64, bodyBase64, mutual exclusion, and repeated Set-Cookie headers
+        let png = [0x89u8, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe];
+        assert_eq!(
+            encode_http_body(ListenParse::Base64, &png, 16),
+            Ok("\"iVBORwD//g==\"".to_string())
+        );
+        assert_eq!(encode_http_body(ListenParse::Text, &png, 16), Err(400));
+        assert_eq!(
+            encode_http_body(ListenParse::Json, b"", 16),
+            Ok("null".to_string())
+        );
+        assert_eq!(encode_http_body(ListenParse::Json, &png, 16), Err(400));
+
+        let (st, hdrs, body) = parse_actor_reply(
+            r#"{"status":200,"headers":[["set-cookie","a=1"],["set-cookie","b=2"]],"bodyBase64":"iVBORwD//g=="}"#,
+            16,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, png);
+        assert_eq!(hdrs.len(), 2);
+        let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let wire = String::from_utf8_lossy(&build_http_response(
+            st, "req-1", &refs, &body, true, false, None,
+        ))
+        .into_owned();
+        assert!(wire.contains("set-cookie: a=1\r\nset-cookie: b=2\r\n"));
+
+        for bad_reply in [
+            r#"{"status":200,"bodyBase64":"!!!bad!!!"}"#,
+            r#"{"status":200,"body":"hi","bodyBase64":"aGk="}"#,
+            r#"{"status":200,"json":1,"bodyBase64":"aGk="}"#,
+            r#"{"status":200,"bodyBase64":123}"#,
+        ] {
+            assert!(
+                parse_actor_reply(bad_reply, 16).is_none(),
+                "expected refusal for {bad_reply}"
+            );
+        }
     }
 }
