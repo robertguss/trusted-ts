@@ -1,7 +1,5 @@
 //! Structured exception lowering for `try`/`catch`/`finally` and `throw` (`contract/contract.md` §2.2, §3.5).
 
-use std::collections::HashMap;
-
 use oxc_ast::ast::{
     BindingPattern, CatchClause, Expression, LabeledStatement, Statement, ThrowStatement,
     TryStatement,
@@ -376,8 +374,8 @@ impl<'a> Emitter<'a, '_, '_> {
         let catch_saved_slots = self.slots;
         self.current_span = catch_clause.span;
         self.scopes.push(Scope {
-            declared: HashMap::new(),
             later: declared_in(&catch_clause.body.body),
+            ..Scope::default()
         });
         self.depth = try_depth + 1;
         self.most_depth = self.most_depth.max(self.depth);

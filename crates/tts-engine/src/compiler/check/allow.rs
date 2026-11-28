@@ -125,6 +125,41 @@ pub(crate) enum PrimConst {
     Bool(bool),
     Null,
     Undefined,
+    RegExp { spec: Box<[u16]>, has_g: bool },
+}
+
+pub(crate) fn regex_const(re: &oxc_ast::ast::RegExpLiteral<'_>) -> Allowed<(Box<[u16]>, bool)> {
+    let raw_flags = re
+        .raw
+        .as_ref()
+        .and_then(|r| r.as_str().rsplit_once('/').map(|(_, f)| f));
+    let fallback;
+    let flags = match raw_flags {
+        Some(f) => f,
+        None => {
+            fallback = re.regex.flags.to_string();
+            fallback.as_str()
+        }
+    };
+    super::regex_validate::encode_spec(re.regex.pattern.text.as_str(), flags).map_err(|msg| {
+        super::super::diag::Refused {
+            at: re.span.start,
+            what: msg,
+        }
+    })
+}
+
+pub(crate) fn is_regexp_annotation(
+    annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
+) -> bool {
+    annotation.as_ref().is_some_and(|ann| {
+        matches!(
+            unwrap_parens(&ann.type_annotation),
+            TSType::TSTypeReference(r)
+                if r.type_arguments.is_none()
+                    && matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "RegExp")
+        )
+    })
 }
 
 pub(crate) fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
@@ -136,7 +171,7 @@ pub(crate) fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
                 other => {
                     return refuse(
                         other.span(),
-                        "top-level const must hold a primitive literal",
+                        "top-level const must hold a primitive literal or regular expression",
                     );
                 }
             }
@@ -147,10 +182,14 @@ pub(crate) fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
         Expression::BooleanLiteral(literal) => PrimConst::Bool(literal.value),
         Expression::NullLiteral(_) => PrimConst::Null,
         Expression::Identifier(name) if name.name == "undefined" => PrimConst::Undefined,
+        Expression::RegExpLiteral(re) => {
+            let (spec, has_g) = regex_const(re)?;
+            PrimConst::RegExp { spec, has_g }
+        }
         other => {
             return refuse(
                 other.span(),
-                "top-level const must hold a primitive literal",
+                "top-level const must hold a primitive literal or regular expression",
             );
         }
     })

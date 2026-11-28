@@ -37,7 +37,7 @@ impl<'a> Emitter<'a, '_, '_> {
             );
         }
         let Some(local) = self.resolve(name, span)? else {
-            if self.context.consts.contains_key(name) {
+            if self.has_local_regex(name) || self.context.consts.contains_key(name) {
                 return refuse(span, format!("the constant {name} may not be assigned to"));
             }
             return refuse(

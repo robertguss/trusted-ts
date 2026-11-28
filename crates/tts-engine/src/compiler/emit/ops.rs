@@ -61,7 +61,10 @@ fn is_method_only_property(name: &str) -> bool {
     !matches!(name, "get" | "set" | "add" | "has" | "delete" | "clear")
         && (method_builtin(name).is_some()
             || HofKind::parse(name).is_some()
-            || matches!(name, "toSorted" | "sort" | "fill" | "splice" | "toSpliced"))
+            || matches!(
+                name,
+                "toSorted" | "sort" | "fill" | "splice" | "toSpliced" | "match"
+            ))
 }
 
 fn recv_namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, u8)> {
@@ -94,6 +97,16 @@ fn namespace_const(ns: &str, prop: &str) -> Option<f64> {
         ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
         ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
         ("Number", "NaN") => f64::NAN,
+        _ => return None,
+    })
+}
+
+fn recv_global_builtin(name: &str) -> Option<Builtin> {
+    Some(match name {
+        "encodeURIComponent" => Builtin::EncodeUriComponent,
+        "decodeURIComponent" => Builtin::DecodeUriComponent,
+        "btoa" => Builtin::Btoa,
+        "atob" => Builtin::Atob,
         _ => return None,
     })
 }
@@ -136,6 +149,7 @@ impl<'a> Emitter<'a, '_, '_> {
     fn is_unshadowed_global(&self, name: &str, span: Span) -> Allowed<bool> {
         Ok(self.caps_name != Some(name)
             && self.resolve(name, span)?.is_none()
+            && !self.has_local_regex(name)
             && !self.context.consts.contains_key(name)
             && !self.context.functions.contains_key(name))
     }
@@ -295,6 +309,63 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit(Op::Builtin(b, 2));
                 Ok(())
             }
+            "match" => {
+                Self::check_argc(call_span, "match", arguments.len(), 1, 1)?;
+                let arg0 = arguments[0].as_expression().expect("checked expression");
+                let Some((spec, _, _)) = self.resolve_regex(arg0)? else {
+                    return refuse(
+                        arg0.span(),
+                        "match requires a regular expression literal or const regex binding",
+                    );
+                };
+                self.emit(Op::Receiver);
+                self.emit_text_units(spec);
+                self.emit(Op::Builtin(Builtin::RegexMatch, 1));
+                Ok(())
+            }
+            "replace" => {
+                Self::check_argc(call_span, "replace", arguments.len(), 2, 2)?;
+                let arg0 = arguments[0].as_expression().expect("checked expression");
+                if let Some((spec, _, _)) = self.resolve_regex(arg0)? {
+                    self.emit(Op::Receiver);
+                    self.emit_text_units(spec);
+                    self.argument(&arguments[1])?;
+                    self.emit(Op::Builtin(Builtin::RegexReplace, 2));
+                    return Ok(());
+                }
+                self.emit_checked_builtin(
+                    call_span,
+                    "replace",
+                    Op::Receiver,
+                    Builtin::Replace,
+                    (2, 2),
+                    arguments,
+                )
+            }
+            "split" => {
+                if let Some(arg0) = arguments.first().and_then(|a| a.as_expression())
+                    && let Some((spec, _, _)) = self.resolve_regex(arg0)?
+                {
+                    if arguments.len() != 1 {
+                        return refuse(
+                            call_span,
+                            "split with a regular expression takes 1 argument",
+                        );
+                    }
+                    self.emit(Op::Receiver);
+                    self.emit_text_units(spec);
+                    self.emit(Op::Builtin(Builtin::RegexSplit, 1));
+                    return Ok(());
+                }
+                self.emit_checked_builtin(
+                    call_span,
+                    "split",
+                    Op::Receiver,
+                    Builtin::Split,
+                    (1, 2),
+                    arguments,
+                )
+            }
             _ => {
                 let Some((builtin, min_args, max_args)) = method_builtin(method_name) else {
                     return refuse(
@@ -328,7 +399,9 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         match &call.callee {
             Expression::Identifier(name) => {
-                if self.resolve(name.name.as_str(), name.span)?.is_some()
+                if self.caps_name == Some(name.name.as_str())
+                    || self.resolve(name.name.as_str(), name.span)?.is_some()
+                    || self.has_local_regex(name.name.as_str())
                     || self.context.consts.contains_key(name.name.as_str())
                 {
                     return refuse(
@@ -347,6 +420,12 @@ impl<'a> Emitter<'a, '_, '_> {
                         self.emit(Op::Undefined);
                     }
                     self.emit(Op::Call(callee));
+                    return Ok(());
+                }
+                if let Some(builtin) = recv_global_builtin(name.name.as_str()) {
+                    Self::check_argc(call.span, &name.name, call.arguments.len(), 1, 1)?;
+                    self.argument(&call.arguments[0])?;
+                    self.emit(Op::Builtin(builtin, 0));
                     return Ok(());
                 }
                 if let Some((builtin, min_args, max_args)) = global_builtin(name.name.as_str()) {
@@ -389,6 +468,22 @@ impl<'a> Emitter<'a, '_, '_> {
                         (min_args, max_args),
                         &call.arguments,
                     );
+                }
+                if let Some((spec, has_g, re_span)) = self.resolve_regex(&member.object)? {
+                    if member.property.name.as_str() != "test" {
+                        return refuse(
+                            member.property.span,
+                            "only .test(s) is allowed on a regular expression",
+                        );
+                    }
+                    if has_g {
+                        return refuse(re_span, "flag 'g' is not allowed on RegExp.test()");
+                    }
+                    Self::check_argc(call.span, "test", call.arguments.len(), 1, 1)?;
+                    self.argument(&call.arguments[0])?;
+                    self.emit_text_units(spec);
+                    self.emit(Op::Builtin(Builtin::RegexTest, 1));
+                    return Ok(());
                 }
                 self.expression(&member.object)?;
                 self.emit_method_after_receiver(
@@ -878,6 +973,12 @@ impl<'a> Emitter<'a, '_, '_> {
                     "await is only allowed as a direct statement, const/let initialiser, or local assignment in async handle",
                 );
             }
+            Expression::RegExpLiteral(re) => {
+                return refuse(
+                    re.span,
+                    "regular expression literals may only be used in const bindings or .test(), .match(), .replace(), or .split()",
+                );
+            }
             other => return refuse_kind(other),
         }
         Ok(())
@@ -902,6 +1003,13 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         if let Some(local) = self.resolve(text, name.span)? {
             self.emit(Op::Load(local.slot));
+        } else if self.has_local_regex(text) {
+            return refuse(
+                name.span,
+                format!(
+                    "regular expression binding {text} may only be used in .test(), .match(), .replace(), or .split()"
+                ),
+            );
         } else if text == "undefined" {
             self.emit(Op::Undefined);
         } else if text == "start" {
@@ -913,6 +1021,14 @@ impl<'a> Emitter<'a, '_, '_> {
                 PrimConst::Bool(b) => self.emit(if b { Op::True } else { Op::False }),
                 PrimConst::Null => self.emit(Op::Null),
                 PrimConst::Undefined => self.emit(Op::Undefined),
+                PrimConst::RegExp { .. } => {
+                    return refuse(
+                        name.span,
+                        format!(
+                            "regular expression binding {text} may only be used in .test(), .match(), .replace(), or .split()"
+                        ),
+                    );
+                }
             }
         } else if self.context.functions.contains_key(text) {
             return refuse(name.span, format!("the function {text} is used as a value"));

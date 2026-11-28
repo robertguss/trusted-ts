@@ -1,7 +1,5 @@
 //! Zero-opcode lowering of inline pure array higher-order methods (`contract/contract.md` §2.3, §3.3).
 
-use std::collections::HashMap;
-
 use oxc_ast::ast::{Argument, ArrowFunctionExpression, Expression, Statement};
 use oxc_span::{GetSpan, Span};
 use tts_kernel::bytecode::{Builtin, Op};
@@ -147,8 +145,8 @@ impl<'a> Emitter<'a, '_, '_> {
             .as_function_body()
             .map_or(&[], |fb| fb.statements.as_slice());
         self.scopes.push(Scope {
-            declared: HashMap::new(),
             later: declared_in(body_stmts),
+            ..Scope::default()
         });
         for (idx, &pname) in param_names.iter().enumerate() {
             let p_slot = self.declare(pname, false);

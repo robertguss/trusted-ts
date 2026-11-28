@@ -93,6 +93,14 @@ pub enum Builtin {
     StrIsWellFormed,
     StrToWellFormed,
     MathFround,
+    EncodeUriComponent,
+    DecodeUriComponent,
+    Btoa,
+    Atob,
+    RegexTest,
+    RegexMatch,
+    RegexReplace,
+    RegexSplit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -733,7 +733,15 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     return raw;
                 }
                 if !env.contains_key(id.name.as_str())
-                    && matches!(id.name.as_str(), "parseInt" | "parseFloat")
+                    && matches!(
+                        id.name.as_str(),
+                        "parseInt"
+                            | "parseFloat"
+                            | "encodeURIComponent"
+                            | "decodeURIComponent"
+                            | "btoa"
+                            | "atob"
+                    )
                 {
                     return ValSummary::from_taint(TaintVal::from_labels(args_labels(&arg_svs)));
                 }
@@ -819,7 +827,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 }
                 let out_tv = match method {
                     "has" | "delete" | "clear" | "startsWith" | "endsWith" | "indexOf"
-                    | "lastIndexOf" | "includes" | "unshift" | "isWellFormed" => {
+                    | "lastIndexOf" | "includes" | "unshift" | "isWellFormed" | "test" => {
                         TaintVal::default()
                     }
                     "add" => {
@@ -863,7 +871,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     "keys" => arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.direct)),
                     "values" => arr_taint(BTreeSet::new(), recv_tv.get_elem()),
                     "entries" => entry_list_taint(&recv_tv),
-                    "split" => {
+                    "split" | "match" => {
                         arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.all_labels()))
                     }
                     "charAt" | "charCodeAt" | "codePointAt" | "substring" | "toWellFormed"

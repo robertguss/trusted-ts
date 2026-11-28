@@ -71,9 +71,12 @@ pub(super) struct Local {
     pub constant: bool,
 }
 
+pub(super) type ResolvedRegex = (Box<[u16]>, bool, Span);
+
 #[derive(Default)]
 pub(super) struct Scope<'a> {
     pub declared: HashMap<&'a str, Local>,
+    pub regexes: HashMap<&'a str, (Box<[u16]>, bool)>,
     pub later: HashSet<&'a str>,
 }
 
@@ -365,6 +368,9 @@ impl<'a> Emitter<'a, '_, '_> {
             if let Some(local) = scope.declared.get(name) {
                 return Ok(Some(*local));
             }
+            if scope.regexes.contains_key(name) {
+                return Ok(None);
+            }
             if scope.later.contains(name) {
                 return refuse(span, format!("{name} is used before its declaration"));
             }
@@ -372,11 +378,62 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(None)
     }
 
+    pub(super) fn has_local_regex(&self, name: &str) -> bool {
+        for scope in self.scopes.iter().rev() {
+            if scope.declared.contains_key(name) {
+                return false;
+            }
+            if scope.regexes.contains_key(name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn resolve_regex(
+        &self,
+        mut expr: &'a Expression<'a>,
+    ) -> Allowed<Option<ResolvedRegex>> {
+        while let Expression::ParenthesizedExpression(p) = expr {
+            expr = &p.expression;
+        }
+        match expr {
+            Expression::RegExpLiteral(re) => {
+                let (spec, has_g) = allow::regex_const(re)?;
+                Ok(Some((spec, has_g, re.span)))
+            }
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                for scope in self.scopes.iter().rev() {
+                    if scope.declared.contains_key(name) {
+                        return Ok(None);
+                    }
+                    if let Some((spec, has_g)) = scope.regexes.get(name) {
+                        return Ok(Some((spec.clone(), *has_g, id.span)));
+                    }
+                    if scope.later.contains(name) {
+                        return refuse(id.span, format!("{name} is used before its declaration"));
+                    }
+                }
+                if self.caps_name == Some(name) {
+                    return Ok(None);
+                }
+                if let Some(allow::PrimConst::RegExp { spec, has_g }) =
+                    self.context.consts.get(name)
+                {
+                    return Ok(Some((spec.clone(), *has_g, id.span)));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn block(&mut self, statements: &'a [Statement<'a>]) -> Allowed<()> {
         let slots = self.slots;
         self.scopes.push(Scope {
-            declared: HashMap::new(),
             later: declared_in(statements),
+            ..Scope::default()
         });
         for statement in statements {
             self.statement(statement)?;
@@ -646,8 +703,8 @@ impl<'a> Emitter<'a, '_, '_> {
             }
         }
         self.scopes.push(Scope {
-            declared: HashMap::new(),
             later: init_later,
+            ..Scope::default()
         });
         if let Some(init) = &for_stmt.init {
             let msg =
@@ -741,10 +798,10 @@ impl<'a> Emitter<'a, '_, '_> {
             BindingPattern::BindingIdentifier(name) => {
                 self.check_local_name(&name.name, name.span)?;
                 if !seen.insert(name.name.as_str())
-                    || self
-                        .scopes
-                        .last()
-                        .is_some_and(|scope| scope.declared.contains_key(name.name.as_str()))
+                    || self.scopes.last().is_some_and(|scope| {
+                        scope.declared.contains_key(name.name.as_str())
+                            || scope.regexes.contains_key(name.name.as_str())
+                    })
                 {
                     return refuse(
                         name.span,
@@ -897,13 +954,30 @@ impl<'a> Emitter<'a, '_, '_> {
             );
         }
         self.validate_pattern(&declarator.id, &mut HashSet::new(), 0)?;
-        self.check_annotation(&declarator.type_annotation)?;
         let Some(initialiser) = &declarator.init else {
             return refuse(
                 declarator.span,
                 "a declaration without an initialiser is not allowed",
             );
         };
+        let mut init_unwrapped = initialiser;
+        while let Expression::ParenthesizedExpression(p) = init_unwrapped {
+            init_unwrapped = &p.expression;
+        }
+        if constant
+            && let BindingPattern::BindingIdentifier(id) = &declarator.id
+            && let Expression::RegExpLiteral(re) = init_unwrapped
+        {
+            if !allow::is_regexp_annotation(&declarator.type_annotation) {
+                self.check_annotation(&declarator.type_annotation)?;
+            }
+            let (spec, has_g) = allow::regex_const(re)?;
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.regexes.insert(id.name.as_str(), (spec, has_g));
+            }
+            return Ok(());
+        }
+        self.check_annotation(&declarator.type_annotation)?;
         self.expression(initialiser)?;
         self.emit_pattern_bind(&declarator.id, constant)
     }
@@ -961,8 +1035,8 @@ impl<'a> Emitter<'a, '_, '_> {
         let mut body_later = declared_in(body_stmts);
         collect_pattern_names(&declarator.id, &mut body_later);
         self.scopes.push(Scope {
-            declared: HashMap::new(),
             later: body_later,
+            ..Scope::default()
         });
         self.validate_pattern(&declarator.id, &mut HashSet::new(), 0)?;
         self.emit(Op::Load(items_slot));
@@ -1017,8 +1091,8 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit(Op::Store(disc_slot));
 
         self.scopes.push(Scope {
-            declared: HashMap::new(),
             later: all_later,
+            ..Scope::default()
         });
 
         let mut case_hits: Vec<Option<usize>> = Vec::with_capacity(sw.cases.len());

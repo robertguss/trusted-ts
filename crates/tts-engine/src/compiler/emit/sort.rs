@@ -52,6 +52,7 @@ impl<'a> Emitter<'a, '_, '_> {
                         )
                     })
                     .collect(),
+                regexes: sc.regexes.clone(),
                 later: sc.later.clone(),
             })
             .collect();

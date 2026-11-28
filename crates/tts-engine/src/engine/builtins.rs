@@ -519,6 +519,14 @@ impl Machine {
             | Builtin::MathFround => {
                 self.builtin_s15(program, names, builtin, recv, args, argc, fuel)
             }
+            Builtin::EncodeUriComponent
+            | Builtin::DecodeUriComponent
+            | Builtin::Btoa
+            | Builtin::Atob
+            | Builtin::RegexTest
+            | Builtin::RegexMatch
+            | Builtin::RegexReplace
+            | Builtin::RegexSplit => self.builtin_s22(program, builtin, recv, args, fuel),
             Builtin::ObjKeys => self.builtin_obj_keys(program, names, args[0], fuel),
             Builtin::ObjValues => self.builtin_obj_values(program, args[0], fuel),
             Builtin::ObjEntries => self.builtin_obj_entries(program, names, args[0], fuel),

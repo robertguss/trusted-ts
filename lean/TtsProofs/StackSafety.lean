@@ -109,6 +109,14 @@ inductive Builtin where
   | strIsWellFormed
   | strToWellFormed
   | mathFround
+  | encodeUriComponent
+  | decodeUriComponent
+  | btoa
+  | atob
+  | regexTest
+  | regexMatch
+  | regexReplace
+  | regexSplit
   deriving Repr, DecidableEq, Inhabited
 
 inductive Op where
