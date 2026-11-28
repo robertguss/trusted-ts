@@ -5,7 +5,6 @@ use oxc_span::Span;
 use oxc_syntax::operator::{AssignmentOperator, UpdateOperator};
 use tts_kernel::bytecode::{Builtin, Op};
 
-use super::super::check::allow;
 use super::super::diag::{Allowed, refuse, refuse_kind};
 use super::Emitter;
 
@@ -68,8 +67,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.jump(Op::JumpIfNot)
             }
             LogicalAssignKind::Nullish => {
-                let cur_slot = self.scratch_slot();
-                self.emit(Op::Store(cur_slot));
+                let cur_slot = self.emit_store_scratch();
                 self.emit_is_nullish(cur_slot);
                 self.jump(Op::JumpIfNot)
             }
@@ -80,7 +78,7 @@ impl<'a> Emitter<'a, '_, '_> {
         &mut self,
         op_kind: AssignOpKind,
         addr_slots: &[u32],
-        prop_or_idx: Option<&str>,
+        read_op: Op,
         write_op: Op,
         rhs: &'a oxc_ast::ast::Expression<'a>,
     ) -> Allowed<()> {
@@ -89,23 +87,17 @@ impl<'a> Emitter<'a, '_, '_> {
                 em.emit(Op::Load(s));
             }
         };
-        let emit_read = |em: &mut Self| {
-            emit_addr(em);
-            match (prop_or_idx, write_op) {
-                (Some(prop), Op::Set(key)) => em.emit_static_prop_read(prop, key),
-                _ => em.emit(Op::Index),
-            }
-        };
         match op_kind {
             AssignOpKind::Compound(op) => {
                 emit_addr(self);
-                emit_read(self);
+                emit_addr(self);
+                self.emit(read_op);
                 self.expression(rhs)?;
-                self.emit(op);
-                self.emit(write_op);
+                self.emit_ops(&[op, write_op]);
             }
             AssignOpKind::Logical(lkind) => {
-                emit_read(self);
+                emit_addr(self);
+                self.emit(read_op);
                 let done = self.emit_logical_assign_guard(lkind);
                 emit_addr(self);
                 self.expression(rhs)?;
@@ -117,156 +109,130 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn emit_static_prop_read(&mut self, prop: &str, key: u32) {
-        match prop {
-            "length" => self.emit(Op::Length),
-            "size" => self.emit(Op::Size),
-            _ => self.emit(Op::Get(key)),
-        }
-    }
-
     pub(super) fn assignment(&mut self, assignment: &'a AssignmentExpression<'a>) -> Allowed<()> {
+        use AssignOpKind::{Compound as C, Logical as L, Simple};
+        use AssignmentOperator as AO;
         let op_kind = match assignment.operator {
-            AssignmentOperator::Assign => AssignOpKind::Simple,
-            AssignmentOperator::Addition => AssignOpKind::Compound(Op::Add),
-            AssignmentOperator::Subtraction => AssignOpKind::Compound(Op::Sub),
-            AssignmentOperator::Multiplication => AssignOpKind::Compound(Op::Mul),
-            AssignmentOperator::Division => AssignOpKind::Compound(Op::Div),
-            AssignmentOperator::Remainder => AssignOpKind::Compound(Op::Rem),
-            AssignmentOperator::Exponential => AssignOpKind::Compound(Op::Builtin(Builtin::Pow, 1)),
-            AssignmentOperator::BitwiseAnd => {
-                AssignOpKind::Compound(Op::Builtin(Builtin::BitAnd, 1))
-            }
-            AssignmentOperator::BitwiseOR => AssignOpKind::Compound(Op::Builtin(Builtin::BitOr, 1)),
-            AssignmentOperator::BitwiseXOR => {
-                AssignOpKind::Compound(Op::Builtin(Builtin::BitXor, 1))
-            }
-            AssignmentOperator::ShiftLeft => AssignOpKind::Compound(Op::Builtin(Builtin::Shl, 1)),
-            AssignmentOperator::ShiftRight => AssignOpKind::Compound(Op::Builtin(Builtin::Shr, 1)),
-            AssignmentOperator::ShiftRightZeroFill => {
-                AssignOpKind::Compound(Op::Builtin(Builtin::Ushr, 1))
-            }
-            AssignmentOperator::LogicalOr => AssignOpKind::Logical(LogicalAssignKind::Or),
-            AssignmentOperator::LogicalAnd => AssignOpKind::Logical(LogicalAssignKind::And),
-            AssignmentOperator::LogicalNullish => AssignOpKind::Logical(LogicalAssignKind::Nullish),
+            AO::Assign => Simple,
+            AO::Addition => C(Op::Add),
+            AO::Subtraction => C(Op::Sub),
+            AO::Multiplication => C(Op::Mul),
+            AO::Division => C(Op::Div),
+            AO::Remainder => C(Op::Rem),
+            AO::Exponential => C(Op::Builtin(Builtin::Pow, 1)),
+            AO::BitwiseAnd => C(Op::Builtin(Builtin::BitAnd, 1)),
+            AO::BitwiseOR => C(Op::Builtin(Builtin::BitOr, 1)),
+            AO::BitwiseXOR => C(Op::Builtin(Builtin::BitXor, 1)),
+            AO::ShiftLeft => C(Op::Builtin(Builtin::Shl, 1)),
+            AO::ShiftRight => C(Op::Builtin(Builtin::Shr, 1)),
+            AO::ShiftRightZeroFill => C(Op::Builtin(Builtin::Ushr, 1)),
+            AO::LogicalOr => L(LogicalAssignKind::Or),
+            AO::LogicalAnd => L(LogicalAssignKind::And),
+            AO::LogicalNullish => L(LogicalAssignKind::Nullish),
         };
+        let saved = self.slots;
         match &assignment.left {
             AssignmentTarget::AssignmentTargetIdentifier(target) => {
                 let slot = self.resolve_mutable_local(target.name.as_str(), target.span, true)?;
-                match op_kind {
-                    AssignOpKind::Simple => {
-                        self.expression(&assignment.right)?;
-                        self.emit(Op::Store(slot));
-                    }
-                    AssignOpKind::Compound(op) => {
-                        self.emit(Op::Load(slot));
-                        self.expression(&assignment.right)?;
-                        self.emit(op);
-                        self.emit(Op::Store(slot));
-                    }
-                    AssignOpKind::Logical(lkind) => {
-                        let saved = self.slots;
-                        self.emit(Op::Load(slot));
-                        let done = self.emit_logical_assign_guard(lkind);
-                        self.expression(&assignment.right)?;
-                        self.emit(Op::Store(slot));
-                        self.land(done);
-                        self.slots = saved;
-                    }
+                if matches!(op_kind, Simple) {
+                    self.expression(&assignment.right)?;
+                    self.emit(Op::Store(slot));
+                } else {
+                    self.emit_member_compound_or_logical(
+                        op_kind,
+                        &[],
+                        Op::Load(slot),
+                        Op::Store(slot),
+                        &assignment.right,
+                    )?;
                 }
             }
-            AssignmentTarget::StaticMemberExpression(member) => match op_kind {
-                AssignOpKind::Simple => {
-                    let key = self.member(member)?;
+            AssignmentTarget::StaticMemberExpression(member) => {
+                let key = self.member(member)?;
+                if matches!(op_kind, Simple) {
                     self.expression(&assignment.right)?;
                     self.emit(Op::Set(key));
-                }
-                AssignOpKind::Compound(_) | AssignOpKind::Logical(_) => {
-                    if member.optional {
-                        return refuse(member.span, "optional chaining is not allowed");
-                    }
-                    let saved = self.slots;
-                    self.expression(&member.object)?;
-                    let prop = member.property.name.as_str();
-                    allow::property(member.property.span, prop)?;
-                    let key = self.context.names.intern_str(prop);
-                    let obj_slot = self.scratch_slot();
-                    self.emit(Op::Store(obj_slot));
+                } else {
+                    let obj_slot = self.emit_store_scratch();
+                    let read_op = match member.property.name.as_str() {
+                        "length" => Op::Length,
+                        "size" => Op::Size,
+                        _ => Op::Get(key),
+                    };
                     self.emit_member_compound_or_logical(
                         op_kind,
                         &[obj_slot],
-                        Some(prop),
+                        read_op,
                         Op::Set(key),
                         &assignment.right,
                     )?;
-                    self.slots = saved;
                 }
-            },
-            AssignmentTarget::ComputedMemberExpression(member) if !member.optional => match op_kind
-            {
-                AssignOpKind::Simple => {
-                    self.expression(&member.object)?;
+            }
+            AssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
+                self.expression(&member.object)?;
+                if matches!(op_kind, Simple) {
                     self.expression(&member.expression)?;
                     self.expression(&assignment.right)?;
                     self.emit(Op::SetIndex);
-                }
-                AssignOpKind::Compound(_) | AssignOpKind::Logical(_) => {
-                    let saved = self.slots;
-                    self.expression(&member.object)?;
-                    let arr_slot = self.scratch_slot();
-                    self.emit(Op::Store(arr_slot));
+                } else {
+                    let arr_slot = self.emit_store_scratch();
                     self.expression(&member.expression)?;
-                    let idx_slot = self.scratch_slot();
-                    self.emit(Op::Store(idx_slot));
+                    let idx_slot = self.emit_store_scratch();
                     self.emit_member_compound_or_logical(
                         op_kind,
                         &[arr_slot, idx_slot],
-                        None,
+                        Op::Index,
                         Op::SetIndex,
                         &assignment.right,
                     )?;
-                    self.slots = saved;
                 }
-            },
+            }
             other => return refuse_kind(other),
         }
+        self.slots = saved;
         Ok(())
     }
 
-    fn emit_update_tail(
+    fn emit_member_update(
         &mut self,
-        prefix_slots: &[u32],
+        addr_slots: &[u32],
+        read_op: Op,
         write_op: Op,
         sub_rhs: f64,
         keep_value: bool,
         prefix: bool,
     ) {
+        let load_addr = |em: &mut Self| {
+            for &s in addr_slots {
+                em.emit(Op::Load(s));
+            }
+        };
+        if !keep_value {
+            load_addr(self);
+        }
+        load_addr(self);
+        self.emit(read_op);
         if !keep_value {
             self.emit_number(sub_rhs);
-            self.emit(Op::Sub);
-            self.emit(write_op);
+            self.emit_ops(&[Op::Sub, write_op]);
             return;
         }
-        let val_slot = self.scratch_slot();
-        if prefix {
+        let val_slot = if prefix {
             self.emit_number(sub_rhs);
             self.emit(Op::Sub);
-            self.emit(Op::Store(val_slot));
-            for &s in prefix_slots {
-                self.emit(Op::Load(s));
-            }
-            self.emit(Op::Load(val_slot));
+            let s = self.emit_store_scratch();
+            load_addr(self);
+            self.emit(Op::Load(s));
+            s
         } else {
-            self.emit(Op::Store(val_slot));
-            for &s in prefix_slots {
-                self.emit(Op::Load(s));
-            }
-            self.emit(Op::Load(val_slot));
+            let s = self.emit_store_scratch();
+            load_addr(self);
+            self.emit(Op::Load(s));
             self.emit_number(sub_rhs);
             self.emit(Op::Sub);
-        }
-        self.emit(write_op);
-        self.emit(Op::Load(val_slot));
+            s
+        };
+        self.emit_ops(&[write_op, Op::Load(val_slot)]);
     }
 
     pub(super) fn update_expression(
@@ -286,59 +252,43 @@ impl<'a> Emitter<'a, '_, '_> {
                 if !keep_value || upd.prefix {
                     self.emit(Op::Load(slot));
                     self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
-                    self.emit(Op::Store(slot));
+                    self.emit_ops(&[Op::Sub, Op::Store(slot)]);
                     if keep_value {
                         self.emit(Op::Load(slot));
                     }
                 } else {
                     let saved = self.slots;
-                    let old_slot = self.scratch_slot();
                     self.emit(Op::Load(slot));
-                    self.emit(Op::Store(old_slot));
+                    let old_slot = self.emit_store_scratch();
                     self.emit(Op::Load(old_slot));
                     self.emit_number(sub_rhs);
-                    self.emit(Op::Sub);
-                    self.emit(Op::Store(slot));
-                    self.emit(Op::Load(old_slot));
+                    self.emit_ops(&[Op::Sub, Op::Store(slot), Op::Load(old_slot)]);
                     self.slots = saved;
                 }
             }
             SimpleAssignmentTarget::StaticMemberExpression(member) => {
-                if member.optional {
-                    return refuse(member.span, "optional chaining is not allowed");
-                }
-                allow::property(member.property.span, &member.property.name)?;
-                let key = self.context.names.intern_str(&member.property.name);
                 let saved = self.slots;
-                self.expression(&member.object)?;
-                let obj_slot = self.scratch_slot();
-                self.emit(Op::Store(obj_slot));
-                if !keep_value {
-                    self.emit(Op::Load(obj_slot));
-                }
-                self.emit(Op::Load(obj_slot));
-                self.emit(Op::Get(key));
-                self.emit_update_tail(&[obj_slot], Op::Set(key), sub_rhs, keep_value, upd.prefix);
+                let key = self.member(member)?;
+                let obj_slot = self.emit_store_scratch();
+                self.emit_member_update(
+                    &[obj_slot],
+                    Op::Get(key),
+                    Op::Set(key),
+                    sub_rhs,
+                    keep_value,
+                    upd.prefix,
+                );
                 self.slots = saved;
             }
             SimpleAssignmentTarget::ComputedMemberExpression(member) if !member.optional => {
                 let saved = self.slots;
                 self.expression(&member.object)?;
-                let arr_slot = self.scratch_slot();
-                self.emit(Op::Store(arr_slot));
+                let arr_slot = self.emit_store_scratch();
                 self.expression(&member.expression)?;
-                let idx_slot = self.scratch_slot();
-                self.emit(Op::Store(idx_slot));
-                if !keep_value {
-                    self.emit(Op::Load(arr_slot));
-                    self.emit(Op::Load(idx_slot));
-                }
-                self.emit(Op::Load(arr_slot));
-                self.emit(Op::Load(idx_slot));
-                self.emit(Op::Index);
-                self.emit_update_tail(
+                let idx_slot = self.emit_store_scratch();
+                self.emit_member_update(
                     &[arr_slot, idx_slot],
+                    Op::Index,
                     Op::SetIndex,
                     sub_rhs,
                     keep_value,

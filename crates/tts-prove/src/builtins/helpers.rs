@@ -7,7 +7,9 @@ use tts_kernel::message::{Literal, MessageType, Type};
 use tts_kernel::names::Names;
 
 use crate::domain::SymCtx;
-use crate::smt::{parse_const_finite, push_conds, smt_and_all, smt_or_all, smt_string_literal};
+use crate::smt::{
+    parse_const_finite, push_conds, smt_and_all, smt_not, smt_or_all, smt_string_literal,
+};
 use crate::types::{ElemOrigin, IntConstraint, ProveEnv, SymArr, SymField, SymHeap, SymVal};
 use crate::unwind_sym::{PathState, StepQueues, branch_choices, flatten_choices};
 
@@ -27,8 +29,79 @@ pub(super) fn fresh_str(ctx: &mut SymCtx<'_>, prefix: &str) -> SymVal {
     SymVal::Str(ctx.fresh_decl(&format!("{prefix}_s"), "String"))
 }
 
+pub(super) fn int_num(iv: String) -> SymVal {
+    SymVal::Num(format!("(num-finite (to_real {iv}))"))
+}
+
+pub(super) fn fresh_bounded_int(ctx: &mut SymCtx<'_>, prefix: &str, min: i64) -> SymVal {
+    int_num(ctx.fresh_int(prefix, IntConstraint::Range(min, None, false)))
+}
+
 pub(super) fn fresh_int_eq(ctx: &mut SymCtx<'_>, prefix: &str, expr: &str) -> String {
     ctx.fresh_int(prefix, IntConstraint::Eq(expr, None))
+}
+
+pub(super) fn exact_arg_arr(st: &PathState, args: &[SymVal], idx: usize) -> Option<Vec<SymVal>> {
+    let SymVal::Arr(aid) = args.get(idx)? else {
+        return None;
+    };
+    match &st.heap.arrays[*aid] {
+        SymArr::Exact(items) => Some(items.clone()),
+        SymArr::Symbolic { .. } => None,
+    }
+}
+
+pub(super) fn fork_err_cond(
+    mut st: PathState,
+    err_cond: String,
+    catchable: bool,
+    q: &mut StepQueues<'_, '_, '_>,
+) -> Option<PathState> {
+    if let Some(bad) = st.forked_with(err_cond.clone()) {
+        if catchable {
+            q.catchable_error(bad);
+        } else {
+            q.unsupported(bad);
+        }
+    }
+    st.push_cond(smt_not(&err_cond)).then_some(st)
+}
+
+fn for_each_typed_arg(
+    st: &PathState,
+    args: &[SymVal],
+    idx: usize,
+    want_str: bool,
+    q: &mut StepQueues<'_, '_, '_>,
+    mut f: impl FnMut(PathState, String, &mut StepQueues<'_, '_, '_>),
+) {
+    let arg = arg_or_undef(args, idx);
+    for (next, v) in branch_choices(st, &arg) {
+        match (want_str, v) {
+            (true, SymVal::Str(s)) | (false, SymVal::Num(s)) => f(next, s, q),
+            _ => q.unsupported(next),
+        }
+    }
+}
+
+pub(super) fn for_each_str_arg(
+    st: &PathState,
+    args: &[SymVal],
+    idx: usize,
+    q: &mut StepQueues<'_, '_, '_>,
+    f: impl FnMut(PathState, String, &mut StepQueues<'_, '_, '_>),
+) {
+    for_each_typed_arg(st, args, idx, true, q, f);
+}
+
+pub(super) fn for_each_num_arg(
+    st: &PathState,
+    args: &[SymVal],
+    idx: usize,
+    q: &mut StepQueues<'_, '_, '_>,
+    f: impl FnMut(PathState, String, &mut StepQueues<'_, '_, '_>),
+) {
+    for_each_typed_arg(st, args, idx, false, q, f);
 }
 
 pub(super) fn alloc_or_update_arr(
@@ -59,6 +132,37 @@ pub(super) fn fork_empty_sym_arr(
     }
     if st.push_cond(format!("(> {len_var} 0)")) {
         on_nonempty(st, q);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_sym_arr_checked(
+    mut st: PathState,
+    f_idx: usize,
+    len_var: &str,
+    origin: &ElemOrigin,
+    writes: &[(String, SymVal)],
+    pushed: &[SymVal],
+    check: OriginCheck,
+    elem_ok: impl Fn(&SymHeap, &SymVal) -> bool,
+    make_ok: impl FnOnce(&mut SymHeap) -> SymVal,
+    make_empty: impl FnOnce(&mut SymHeap) -> SymVal,
+    q: &mut StepQueues<'_, '_, '_>,
+) {
+    if !pushed
+        .iter()
+        .chain(writes.iter().map(|(_, v)| v))
+        .all(|it| elem_ok(&st.heap, it))
+    {
+        return q.unsupported(st);
+    }
+    let origin_ok = origin_matches(q.env, origin, check)
+        .unwrap_or_else(|| matches!(origin, ElemOrigin::Filled(v) if elem_ok(&st.heap, v)));
+    if origin_ok {
+        let out = make_ok(&mut st.heap);
+        q.push_val(st, f_idx, out);
+    } else {
+        fork_empty_sym_arr(st, len_var, f_idx, q, make_empty, |st, q| q.unsupported(st));
     }
 }
 
@@ -205,21 +309,17 @@ pub(super) fn check_arr_no_composite(
             writes,
             pushed,
         } => {
-            let origin_bad = match (
+            match (
                 &origin,
                 origin_matches(q.env, &origin, OriginCheck::CanBeComposite),
             ) {
-                (_, Some(bad)) => bad,
-                (ElemOrigin::Filled(v), None) => {
-                    if emit_bad(v, q) {
-                        return false;
+                (_, Some(true)) => {
+                    if let Some(bst) = st.forked_with(format!("(> {len_var} 0)")) {
+                        q.unsupported(bst);
                     }
-                    false
                 }
-                _ => false,
-            };
-            if origin_bad && let Some(bst) = st.forked_with(format!("(> {len_var} 0)")) {
-                q.unsupported(bst);
+                (ElemOrigin::Filled(v), None) if emit_bad(v, q) => return false,
+                _ => {}
             }
             !pushed
                 .iter()
@@ -277,11 +377,7 @@ pub(super) fn check_str_arg(
 
 pub(super) fn combine_arrays(ctx: &mut SymCtx<'_>, left: &SymArr, right: &SymArr) -> SymArr {
     match (left, right) {
-        (SymArr::Exact(a), SymArr::Exact(b)) => {
-            let mut out = a.clone();
-            out.extend(b.iter().cloned());
-            SymArr::Exact(out)
-        }
+        (SymArr::Exact(a), SymArr::Exact(b)) => SymArr::Exact(a.iter().chain(b).cloned().collect()),
         (SymArr::Exact(a), sym @ SymArr::Symbolic { .. }) if a.is_empty() => sym.clone(),
         (
             SymArr::Symbolic {
@@ -291,16 +387,12 @@ pub(super) fn combine_arrays(ctx: &mut SymCtx<'_>, left: &SymArr, right: &SymArr
                 pushed,
             },
             SymArr::Exact(b),
-        ) => {
-            let mut p = pushed.clone();
-            p.extend(b.iter().cloned());
-            SymArr::Symbolic {
-                len_var: len_var.clone(),
-                origin: origin.clone(),
-                writes: writes.clone(),
-                pushed: p,
-            }
-        }
+        ) => SymArr::Symbolic {
+            len_var: len_var.clone(),
+            origin: origin.clone(),
+            writes: writes.clone(),
+            pushed: pushed.iter().chain(b).cloned().collect(),
+        },
         _ => {
             let lv = fresh_int_eq(
                 ctx,
@@ -342,23 +434,21 @@ pub(super) fn for_each_slice_bounds(
     q: &mut StepQueues<'_, '_, '_>,
     mut body: impl FnMut(PathState, Option<i64>, Option<Option<i64>>, &mut StepQueues<'_, '_, '_>),
 ) {
+    let parse_b = |v: &SymVal, undef: Option<Option<i64>>| match v {
+        SymVal::Undefined => Ok(undef),
+        SymVal::Num(n) => Ok(parse_const_slice_bound(n).map(Some)),
+        _ => Err(()),
+    };
     for (st0, v0) in branch_choices(st, start_raw) {
-        let start_i64 = match &v0 {
-            SymVal::Undefined => Some(0),
-            SymVal::Num(n) => parse_const_slice_bound(n),
-            _ => {
-                q.unsupported(st0);
-                continue;
-            }
+        let Ok(s_opt) = parse_b(&v0, Some(Some(0))) else {
+            q.unsupported(st0);
+            continue;
         };
+        let start_i64 = s_opt.flatten();
         for (st1, v1) in branch_choices(&st0, end_raw) {
-            let end_opt = match &v1 {
-                SymVal::Undefined => Some(None),
-                SymVal::Num(n) => parse_const_slice_bound(n).map(Some),
-                _ => {
-                    q.unsupported(st1);
-                    continue;
-                }
+            let Ok(end_opt) = parse_b(&v1, Some(None)) else {
+                q.unsupported(st1);
+                continue;
             };
             body(st1, start_i64, end_opt, q);
         }
@@ -367,29 +457,26 @@ pub(super) fn for_each_slice_bounds(
 
 fn decode_smt_str_lit(lit: &str) -> Option<Vec<u16>> {
     let inner = lit.strip_prefix('"')?.strip_suffix('"')?;
-    let mut units = Vec::with_capacity(inner.len());
-    let mut chars = inner.chars().peekable();
+    let (mut units, mut chars, mut buf) =
+        (Vec::with_capacity(inner.len()), inner.chars(), [0u16; 2]);
     while let Some(c) = chars.next() {
-        if c == '"' {
-            if chars.next() != Some('"') {
-                return None;
+        match c {
+            '"' => {
+                (chars.next() == Some('"')).then(|| units.push(u16::from(b'"')))?;
             }
-            units.push(u16::from(b'"'));
-        } else if c == '\\' {
-            if chars.next() != Some('u') || chars.next() != Some('{') {
-                return None;
+            '\\' => {
+                if chars.next() != Some('u') || chars.next() != Some('{') {
+                    return None;
+                }
+                let hex: String = chars.by_ref().take_while(|&hc| hc != '}').collect();
+                let cp = u32::from_str_radix(&hex, 16).ok()?;
+                if cp <= 0xFFFF {
+                    units.push(cp as u16);
+                } else {
+                    units.extend_from_slice(char::from_u32(cp)?.encode_utf16(&mut buf));
+                }
             }
-            let hex: String = chars.by_ref().take_while(|&hc| hc != '}').collect();
-            let cp = u32::from_str_radix(&hex, 16).ok()?;
-            if cp <= 0xFFFF {
-                units.push(cp as u16);
-            } else {
-                let mut buf = [0u16; 2];
-                units.extend_from_slice(char::from_u32(cp)?.encode_utf16(&mut buf));
-            }
-        } else {
-            let mut buf = [0u16; 2];
-            units.extend_from_slice(c.encode_utf16(&mut buf));
+            _ => units.extend_from_slice(c.encode_utf16(&mut buf)),
         }
     }
     Some(units)

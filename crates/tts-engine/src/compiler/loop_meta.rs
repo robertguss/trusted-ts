@@ -186,8 +186,8 @@ pub(crate) fn find_loop_invariant_jsdoc(
 }
 
 pub(crate) fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<()> {
-    for op in code {
-        if matches!(
+    let impure = code.iter().any(|op| {
+        matches!(
             op,
             Op::Set(_)
                 | Op::SetIndex
@@ -208,12 +208,12 @@ pub(crate) fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<
                     _
                 )
         ) || matches!(op, Op::Store(s) if *s < live_slots)
-        {
-            return Err(Refused {
-                at,
-                what: "@invariant expression must be side-effect-free".into(),
-            });
-        }
+    });
+    if impure {
+        return Err(Refused {
+            at,
+            what: "@invariant expression must be side-effect-free".into(),
+        });
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ use tts_kernel::bytecode::{Builtin, Op};
 use super::super::check::allow;
 use super::super::diag::{Allowed, refuse, refuse_kind};
 use super::super::loop_meta::LoopKindMeta;
-use super::{CallbackCtx, Emitter, Scope, declared_in};
+use super::{CallbackCtx, Emitter, declared_in};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HofKind {
@@ -25,40 +25,28 @@ pub(super) enum HofKind {
     Every,
 }
 
+const HOF_KINDS: [(HofKind, &str); 12] = [
+    (HofKind::Map, "map"),
+    (HofKind::Filter, "filter"),
+    (HofKind::ForEach, "forEach"),
+    (HofKind::FlatMap, "flatMap"),
+    (HofKind::Reduce, "reduce"),
+    (HofKind::ReduceRight, "reduceRight"),
+    (HofKind::Find, "find"),
+    (HofKind::FindIndex, "findIndex"),
+    (HofKind::FindLast, "findLast"),
+    (HofKind::FindLastIndex, "findLastIndex"),
+    (HofKind::Some, "some"),
+    (HofKind::Every, "every"),
+];
+
 impl HofKind {
     pub(super) fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "map" => Self::Map,
-            "filter" => Self::Filter,
-            "forEach" => Self::ForEach,
-            "flatMap" => Self::FlatMap,
-            "reduce" => Self::Reduce,
-            "reduceRight" => Self::ReduceRight,
-            "find" => Self::Find,
-            "findIndex" => Self::FindIndex,
-            "findLast" => Self::FindLast,
-            "findLastIndex" => Self::FindLastIndex,
-            "some" => Self::Some,
-            "every" => Self::Every,
-            _ => return None,
-        })
+        HOF_KINDS.iter().find(|&&(_, n)| n == name).map(|&(k, _)| k)
     }
 
     fn as_str(self) -> &'static str {
-        match self {
-            Self::Map => "map",
-            Self::Filter => "filter",
-            Self::ForEach => "forEach",
-            Self::FlatMap => "flatMap",
-            Self::Reduce => "reduce",
-            Self::ReduceRight => "reduceRight",
-            Self::Find => "find",
-            Self::FindIndex => "findIndex",
-            Self::FindLast => "findLast",
-            Self::FindLastIndex => "findLastIndex",
-            Self::Some => "some",
-            Self::Every => "every",
-        }
+        HOF_KINDS.iter().find(|&&(k, _)| k == self).unwrap().1
     }
 
     fn is_reverse(self) -> bool {
@@ -120,14 +108,14 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn emit_check_array_receiver(&mut self, arr_slot: u32) {
-        self.emit(Op::Undefined);
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Builtin(Builtin::ArrIsArray, 1));
-        self.emit(Op::Not);
+        self.emit_ops(&[
+            Op::Undefined,
+            Op::Load(arr_slot),
+            Op::Builtin(Builtin::ArrIsArray, 1),
+            Op::Not,
+        ]);
         let is_arr = self.jump(Op::JumpIfNot);
-        self.emit(Op::Null);
-        self.emit(Op::Length);
-        self.emit(Op::Pop);
+        self.emit_ops(&[Op::Null, Op::Length, Op::Pop]);
         self.land(is_arr);
     }
 
@@ -144,32 +132,26 @@ impl<'a> Emitter<'a, '_, '_> {
             .body
             .as_function_body()
             .map_or(&[], |fb| fb.statements.as_slice());
-        self.scopes.push(Scope {
-            later: declared_in(body_stmts),
-            ..Scope::default()
-        });
-        for (idx, &pname) in param_names.iter().enumerate() {
+        self.push_scope(declared_in(body_stmts));
+        for (&pname, &src) in param_names.iter().zip(arg_sources) {
             let p_slot = self.declare(pname, false);
-            self.emit(Op::Load(arg_sources[idx]));
-            self.emit(Op::Store(p_slot));
+            self.emit_ops(&[Op::Load(src), Op::Store(p_slot)]);
         }
 
         let mut next_outer_labels = self.outer_cb_labels.clone();
-        for fl in &self.flows {
-            if let Some(lbl) = fl.label {
-                next_outer_labels.insert(lbl);
-            }
-        }
-        let saved_outer_labels = std::mem::replace(&mut self.outer_cb_labels, next_outer_labels);
-        let saved_cps = self.cps.take();
-        let saved_flows = std::mem::take(&mut self.flows);
-        let saved_finalizers = std::mem::take(&mut self.finalizers);
-        let saved_fn_ret_slot = self.fn_ret_slot.take();
-        let saved_cb = self.callback.replace(CallbackCtx {
-            min_mutable_slot: cb_min_slot,
-            res_slot: cb_res_slot,
-            return_jumps: Vec::new(),
-        });
+        next_outer_labels.extend(self.flows.iter().filter_map(|fl| fl.label));
+        let saved = (
+            std::mem::replace(&mut self.outer_cb_labels, next_outer_labels),
+            self.cps.take(),
+            std::mem::take(&mut self.flows),
+            std::mem::take(&mut self.finalizers),
+            self.fn_ret_slot.take(),
+            self.callback.replace(CallbackCtx {
+                min_mutable_slot: cb_min_slot,
+                res_slot: cb_res_slot,
+                return_jumps: Vec::new(),
+            }),
+        );
 
         let body_res = if let Some(expr) = arrow.body.as_expression() {
             self.expression(expr).map(|()| {
@@ -178,28 +160,23 @@ impl<'a> Emitter<'a, '_, '_> {
                 }
             })
         } else if let Some(fb) = arrow.body.as_function_body() {
-            let mut st_res = Ok(());
-            for stmt in &fb.statements {
-                if let Err(e) = self.statement(stmt) {
-                    st_res = Err(e);
-                    break;
-                }
-            }
-            st_res.map(|()| {
-                self.emit(Op::Undefined);
-                self.emit(Op::Store(cb_res_slot));
-            })
+            fb.statements
+                .iter()
+                .try_for_each(|stmt| self.statement(stmt))
+                .map(|()| self.emit_ops(&[Op::Undefined, Op::Store(cb_res_slot)]))
         } else {
             refuse(arrow.span, "expected callback body")
         };
 
         let finished_cb = self.callback.take();
-        self.callback = saved_cb;
-        self.fn_ret_slot = saved_fn_ret_slot;
-        self.finalizers = saved_finalizers;
-        self.flows = saved_flows;
-        self.cps = saved_cps;
-        self.outer_cb_labels = saved_outer_labels;
+        (
+            self.outer_cb_labels,
+            self.cps,
+            self.flows,
+            self.finalizers,
+            self.fn_ret_slot,
+            self.callback,
+        ) = saved;
         self.scopes.pop();
         self.slots = cb_min_slot;
         body_res?;
@@ -218,37 +195,26 @@ impl<'a> Emitter<'a, '_, '_> {
         kind: HofKind,
         arguments: &'a [Argument<'a>],
     ) -> Allowed<()> {
-        for arg in arguments {
-            if arg.as_expression().is_none() {
-                return refuse_kind(arg);
-            }
-        }
-        let expected_argc = if kind.is_reduce() { 2 } else { 1 };
+        Self::check_expr_args(arguments)?;
+        let (expected_argc, max_params) = if kind.is_reduce() { (2, 3) } else { (1, 2) };
+        let kname = kind.as_str();
         if arguments.len() != expected_argc {
             return refuse(
                 call_span,
-                format!(
-                    "{} requires exactly {expected_argc} argument(s)",
-                    kind.as_str()
-                ),
+                format!("{kname} requires exactly {expected_argc} argument(s)"),
             );
         }
         let Some(Expression::ArrowFunctionExpression(arrow)) = arguments[0].as_expression() else {
             return refuse(
                 arguments[0].span(),
-                format!(
-                    "{} requires an inline arrow function callback",
-                    kind.as_str()
-                ),
+                format!("{kname} requires an inline arrow function callback"),
             );
         };
-        let max_params = if kind.is_reduce() { 3 } else { 2 };
-        let param_names = self.validate_inline_arrow(kind.as_str(), max_params, arrow)?;
+        let param_names = self.validate_inline_arrow(kname, max_params, arrow)?;
 
         let saved_slots = self.slots;
         self.emit(Op::Receiver);
-        let arr_slot = self.scratch_slot();
-        self.emit(Op::Store(arr_slot));
+        let arr_slot = self.emit_store_scratch();
 
         let res_slot = self.scratch_slot();
         if kind.is_reduce() {
@@ -273,50 +239,35 @@ impl<'a> Emitter<'a, '_, '_> {
             self.emit(Op::Store(res_slot));
         }
 
-        let len_slot = self.scratch_slot();
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Length);
-        self.emit(Op::Store(len_slot));
-
-        let step_slot = self.scratch_slot();
-        self.emit_number(0.0);
-        self.emit(Op::Store(step_slot));
-
+        self.emit_ops(&[Op::Load(arr_slot), Op::Length]);
+        let len_slot = self.emit_store_scratch();
+        let step_slot = self.emit_num_scratch(0.0);
         let idx_slot = if kind.is_reverse() {
-            let s = self.scratch_slot();
-            self.emit_number(0.0);
-            self.emit(Op::Store(s));
-            s
+            self.emit_num_scratch(0.0)
         } else {
             step_slot
         };
+        let (elem_slot, cb_res_slot) = (self.scratch_slot(), self.scratch_slot());
 
-        let elem_slot = self.scratch_slot();
-        let cb_res_slot = self.scratch_slot();
-
-        let head_pc = self.code.len() as u32;
-        let live_slots = self.slots;
-        self.emit(Op::Load(step_slot));
-        self.emit(Op::Load(len_slot));
-        self.emit(Op::Lt);
+        let (head_pc, live_slots) = (self.code.len() as u32, self.slots);
+        self.emit_ops(&[Op::Load(step_slot), Op::Load(len_slot), Op::Lt]);
         let exit_jump = self.jump(Op::JumpIfNot);
         let body_pc = self.code.len() as u32;
 
         if kind.is_reverse() {
             self.emit(Op::Load(len_slot));
             self.emit_number(1.0);
-            self.emit(Op::Sub);
-            self.emit(Op::Load(step_slot));
-            self.emit(Op::Sub);
-            self.emit(Op::Store(idx_slot));
+            self.emit_ops(&[Op::Sub, Op::Load(step_slot), Op::Sub, Op::Store(idx_slot)]);
         }
 
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Load(idx_slot));
-        self.emit(Op::Index);
-        self.emit(Op::Store(elem_slot));
+        self.emit_ops(&[
+            Op::Load(arr_slot),
+            Op::Load(idx_slot),
+            Op::Index,
+            Op::Store(elem_slot),
+        ]);
 
-        let arg_sources: [u32; 3] = if kind.is_reduce() {
+        let arg_sources = if kind.is_reduce() {
             [res_slot, elem_slot, idx_slot]
         } else {
             [elem_slot, idx_slot, idx_slot]
@@ -331,7 +282,7 @@ impl<'a> Emitter<'a, '_, '_> {
             expr_direct,
         )?;
 
-        let mut short_jump: Option<usize> = None;
+        let mut short_jump = None;
         if !expr_direct && !uses_cb_slot {
             self.emit(Op::Load(cb_res_slot));
         }
@@ -339,14 +290,18 @@ impl<'a> Emitter<'a, '_, '_> {
             HofKind::ForEach => {}
             HofKind::Map => self.emit_arr_push_slot(res_slot, cb_res_slot),
             HofKind::FlatMap => {
-                self.emit(Op::Undefined);
-                self.emit(Op::Load(cb_res_slot));
-                self.emit(Op::Builtin(Builtin::ArrIsArray, 1));
+                self.emit_ops(&[
+                    Op::Undefined,
+                    Op::Load(cb_res_slot),
+                    Op::Builtin(Builtin::ArrIsArray, 1),
+                ]);
                 let not_arr = self.jump(Op::JumpIfNot);
-                self.emit(Op::Load(res_slot));
-                self.emit(Op::Load(cb_res_slot));
-                self.emit(Op::Builtin(Builtin::ArrSpread, 1));
-                self.emit(Op::Pop);
+                self.emit_ops(&[
+                    Op::Load(res_slot),
+                    Op::Load(cb_res_slot),
+                    Op::Builtin(Builtin::ArrSpread, 1),
+                    Op::Pop,
+                ]);
                 let done_flat = self.jump(Op::Jump);
                 self.land(not_arr);
                 self.emit_arr_push_slot(res_slot, cb_res_slot);
@@ -357,9 +312,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit_arr_push_slot(res_slot, elem_slot);
                 self.land(skip);
             }
-            HofKind::Reduce | HofKind::ReduceRight => {
-                self.emit(Op::Store(res_slot));
-            }
+            HofKind::Reduce | HofKind::ReduceRight => self.emit(Op::Store(res_slot)),
             HofKind::Find
             | HofKind::FindLast
             | HofKind::FindIndex
@@ -370,14 +323,14 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.emit(Op::Not);
                 }
                 let next = self.jump(Op::JumpIfNot);
-                match kind {
-                    HofKind::Find | HofKind::FindLast => self.emit(Op::Load(elem_slot)),
-                    HofKind::FindIndex | HofKind::FindLastIndex => self.emit(Op::Load(idx_slot)),
-                    HofKind::Some => self.emit(Op::True),
-                    HofKind::Every => self.emit(Op::False),
+                let val_op = match kind {
+                    HofKind::Find | HofKind::FindLast => Op::Load(elem_slot),
+                    HofKind::FindIndex | HofKind::FindLastIndex => Op::Load(idx_slot),
+                    HofKind::Some => Op::True,
+                    HofKind::Every => Op::False,
                     _ => unreachable!(),
-                }
-                self.emit(Op::Store(res_slot));
+                };
+                self.emit_ops(&[val_op, Op::Store(res_slot)]);
                 short_jump = Some(self.jump(Op::Jump));
                 self.land(next);
             }
@@ -385,18 +338,19 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.emit_inc_slot(step_slot);
         self.emit(Op::Jump(head_pc));
-
         self.land(exit_jump);
         if let Some(sj) = short_jump {
             self.land(sj);
         }
         self.finish_loop_meta(
-            head_pc,
-            Some(exit_jump as u32),
-            body_pc,
-            live_slots,
+            (
+                head_pc,
+                Some(exit_jump as u32),
+                body_pc,
+                live_slots,
+                call_span.start,
+            ),
             LoopKindMeta::Hof,
-            call_span.start,
             None,
         );
         self.emit(Op::Load(res_slot));

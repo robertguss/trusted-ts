@@ -101,17 +101,13 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(Some((at, inv_src, emit_res?)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_loop_meta(
         &mut self,
-        head_pc: u32,
-        guard_jump_pc: Option<u32>,
-        body_pc: u32,
-        live_slots: u32,
+        pcs: (u32, Option<u32>, u32, u32, u32),
         kind: LoopKindMeta,
-        stmt_start: u32,
         compiled_inv: Option<CompiledLoopInv>,
     ) {
+        let (head_pc, guard_jump_pc, body_pc, live_slots, stmt_start) = pcs;
         let exit_pc = self.code.len() as u32;
         let Some(loops) = self.context.loop_invs.as_mut() else {
             return;
@@ -124,7 +120,6 @@ impl<'a> Emitter<'a, '_, '_> {
             .files
             .get(self.context.file_id as usize)
             .map_or("<input>", String::as_str);
-        let location = format!("{file}:{line}:{col}");
         let (inv_src, inv_fn) = match compiled_inv {
             Some((_, src, f)) => (Some(src), Some(f)),
             None => (None, None),
@@ -137,7 +132,7 @@ impl<'a> Emitter<'a, '_, '_> {
             exit_pc,
             live_slots,
             kind,
-            location,
+            location: format!("{file}:{line}:{col}"),
             inv_src,
             inv_fn,
         });
@@ -162,95 +157,69 @@ impl<'a> Emitter<'a, '_, '_> {
 
         let saved_slots = self.slots;
         self.emit(Op::Receiver);
-        let arr_slot = self.scratch_slot();
-        self.emit(Op::Store(arr_slot));
+        let arr_slot = self.emit_store_scratch();
         self.emit_check_array_receiver(arr_slot);
 
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Builtin(Builtin::Slice, 0));
-        let src_slot = self.scratch_slot();
-        self.emit(Op::Store(src_slot));
-
-        let len_slot = self.scratch_slot();
-        self.emit(Op::Load(src_slot));
-        self.emit(Op::Length);
-        self.emit(Op::Store(len_slot));
-
-        let width_slot = self.scratch_slot();
-        self.emit_number(1.0);
-        self.emit(Op::Store(width_slot));
-
-        let dst_slot = self.scratch_slot();
+        self.emit_ops(&[Op::Load(arr_slot), Op::Builtin(Builtin::Slice, 0)]);
+        let src_slot = self.emit_store_scratch();
+        self.emit_ops(&[Op::Load(src_slot), Op::Length]);
+        let len_slot = self.emit_store_scratch();
+        let width_slot = self.emit_num_scratch(1.0);
         self.emit(Op::Undefined);
-        self.emit(Op::Store(dst_slot));
+        let dst_slot = self.emit_store_scratch();
 
-        let base_slot = self.scratch_slot();
-        let mid_slot = self.scratch_slot();
-        let end_slot = self.scratch_slot();
-        let i_slot = self.scratch_slot();
-        let j_slot = self.scratch_slot();
-        for s in [base_slot, mid_slot, end_slot, i_slot, j_slot] {
-            self.emit_number(0.0);
-            self.emit(Op::Store(s));
-        }
-        let left_val_slot = self.scratch_slot();
-        let right_val_slot = self.scratch_slot();
-        let cb_res_slot = self.scratch_slot();
-        for s in [left_val_slot, right_val_slot, cb_res_slot] {
+        let [base_slot, mid_slot, end_slot, i_slot, j_slot] =
+            std::array::from_fn(|_| self.emit_num_scratch(0.0));
+        let [left_val_slot, right_val_slot, cb_res_slot] = std::array::from_fn(|_| {
             self.emit(Op::Undefined);
-            self.emit(Op::Store(s));
-        }
+            self.emit_store_scratch()
+        });
 
-        let outer_head = self.code.len() as u32;
-        let live_slots = self.slots;
-        self.emit(Op::Load(width_slot));
-        self.emit(Op::Load(len_slot));
-        self.emit(Op::Lt);
+        let (outer_head, live_slots) = (self.code.len() as u32, self.slots);
+        self.emit_ops(&[Op::Load(width_slot), Op::Load(len_slot), Op::Lt]);
         let outer_exit = self.jump(Op::JumpIfNot);
         let outer_body = self.code.len() as u32;
 
-        self.emit(Op::Array(0));
-        self.emit(Op::Store(dst_slot));
-        self.emit_number(0.0);
-        self.emit(Op::Store(base_slot));
+        self.emit_ops(&[Op::Array(0), Op::Store(dst_slot)]);
+        self.emit_num_store(0.0, base_slot);
 
         let pair_head = self.code.len() as u32;
-        self.emit(Op::Load(base_slot));
-        self.emit(Op::Load(len_slot));
-        self.emit(Op::Lt);
+        self.emit_ops(&[Op::Load(base_slot), Op::Load(len_slot), Op::Lt]);
         let pair_exit = self.jump(Op::JumpIfNot);
 
         for (from_s, dst_s) in [(base_slot, mid_slot), (mid_slot, end_slot)] {
-            self.emit(Op::Undefined);
-            self.emit(Op::Load(from_s));
-            self.emit(Op::Load(width_slot));
-            self.emit(Op::Add);
-            self.emit(Op::Load(len_slot));
-            self.emit(Op::Builtin(Builtin::MathMin, 2));
-            self.emit(Op::Store(dst_s));
+            self.emit_ops(&[
+                Op::Undefined,
+                Op::Load(from_s),
+                Op::Load(width_slot),
+                Op::Add,
+                Op::Load(len_slot),
+                Op::Builtin(Builtin::MathMin, 2),
+                Op::Store(dst_s),
+            ]);
         }
 
-        self.emit(Op::Load(base_slot));
-        self.emit(Op::Store(i_slot));
-        self.emit(Op::Load(mid_slot));
-        self.emit(Op::Store(j_slot));
+        self.emit_ops(&[
+            Op::Load(base_slot),
+            Op::Store(i_slot),
+            Op::Load(mid_slot),
+            Op::Store(j_slot),
+        ]);
 
         let merge_head = self.code.len() as u32;
-        self.emit(Op::Load(i_slot));
-        self.emit(Op::Load(mid_slot));
-        self.emit(Op::Lt);
+        self.emit_ops(&[Op::Load(i_slot), Op::Load(mid_slot), Op::Lt]);
         let both_ok = self.jump(Op::And);
-        self.emit(Op::Load(j_slot));
-        self.emit(Op::Load(end_slot));
-        self.emit(Op::Lt);
+        self.emit_ops(&[Op::Load(j_slot), Op::Load(end_slot), Op::Lt]);
         self.land(both_ok);
         let merge_exit = self.jump(Op::JumpIfNot);
 
         for (idx_s, val_s) in [(i_slot, left_val_slot), (j_slot, right_val_slot)] {
-            self.emit(Op::Load(src_slot));
-            self.emit(Op::Load(idx_s));
-            self.emit(Op::Index);
-            self.emit(Op::Store(val_s));
+            self.emit_ops(&[
+                Op::Load(src_slot),
+                Op::Load(idx_s),
+                Op::Index,
+                Op::Store(val_s),
+            ]);
         }
 
         let cmp_start_pc = self.code.len() as u32;
@@ -279,58 +248,66 @@ impl<'a> Emitter<'a, '_, '_> {
 
         for (idx_s, lim_s) in [(i_slot, mid_slot), (j_slot, end_slot)] {
             let rem_head = self.code.len() as u32;
-            self.emit(Op::Load(idx_s));
-            self.emit(Op::Load(lim_s));
-            self.emit(Op::Lt);
+            self.emit_ops(&[Op::Load(idx_s), Op::Load(lim_s), Op::Lt]);
             let rem_exit = self.jump(Op::JumpIfNot);
-            self.emit(Op::Load(dst_slot));
-            self.emit(Op::Load(src_slot));
-            self.emit(Op::Load(idx_s));
-            self.emit(Op::Index);
-            self.emit(Op::Push);
-            self.emit(Op::Pop);
+            self.emit_ops(&[
+                Op::Load(dst_slot),
+                Op::Load(src_slot),
+                Op::Load(idx_s),
+                Op::Index,
+                Op::Push,
+                Op::Pop,
+            ]);
             self.emit_inc_slot(idx_s);
             self.emit(Op::Jump(rem_head));
             self.land(rem_exit);
         }
 
-        self.emit(Op::Load(end_slot));
-        self.emit(Op::Store(base_slot));
-        self.emit(Op::Jump(pair_head));
+        self.emit_ops(&[
+            Op::Load(end_slot),
+            Op::Store(base_slot),
+            Op::Jump(pair_head),
+        ]);
         self.land(pair_exit);
 
-        self.emit(Op::Load(dst_slot));
-        self.emit(Op::Store(src_slot));
-        self.emit(Op::Load(width_slot));
+        self.emit_ops(&[
+            Op::Load(dst_slot),
+            Op::Store(src_slot),
+            Op::Load(width_slot),
+        ]);
         self.emit_number(2.0);
-        self.emit(Op::Mul);
-        self.emit(Op::Store(width_slot));
-        self.emit(Op::Jump(outer_head));
+        self.emit_ops(&[Op::Mul, Op::Store(width_slot), Op::Jump(outer_head)]);
         self.land(outer_exit);
 
         if in_place {
             let clr_head = self.code.len() as u32;
-            self.emit(Op::Load(arr_slot));
-            self.emit(Op::Length);
+            self.emit_ops(&[Op::Load(arr_slot), Op::Length]);
             self.emit_number(0.0);
             self.emit(Op::Gt);
             let clr_exit = self.jump(Op::JumpIfNot);
-            self.emit(Op::Load(arr_slot));
-            self.emit(Op::Builtin(Builtin::Pop, 0));
-            self.emit(Op::Pop);
-            self.emit(Op::Jump(clr_head));
+            self.emit_ops(&[
+                Op::Load(arr_slot),
+                Op::Builtin(Builtin::Pop, 0),
+                Op::Pop,
+                Op::Jump(clr_head),
+            ]);
             self.land(clr_exit);
-            self.emit(Op::Load(arr_slot));
-            self.emit(Op::Load(src_slot));
-            self.emit(Op::Builtin(Builtin::ArrSpread, 1));
-            self.emit(Op::Pop);
+            self.emit_ops(&[
+                Op::Load(arr_slot),
+                Op::Load(src_slot),
+                Op::Builtin(Builtin::ArrSpread, 1),
+                Op::Pop,
+            ]);
         }
 
         self.finish_loop_meta(
-            outer_head,
-            Some(outer_exit as u32),
-            outer_body,
-            live_slots,
+            (
+                outer_head,
+                Some(outer_exit as u32),
+                outer_body,
+                live_slots,
+                call_span.start,
+            ),
             LoopKindMeta::Sort {
                 arr_slot,
                 src_slot,
@@ -340,7 +317,6 @@ impl<'a> Emitter<'a, '_, '_> {
                 cmp_end_pc,
                 in_place,
             },
-            call_span.start,
             None,
         );
         self.emit(Op::Load(if in_place { arr_slot } else { src_slot }));

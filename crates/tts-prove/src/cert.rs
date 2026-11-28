@@ -145,22 +145,22 @@ pub fn render_certificate(
         }
     };
     if let Some(m) = manifest {
-        for actor in &m.actors {
-            let role = if actor.is_pool {
-                format!("{}:* (pool)", actor.name)
+        for a in &m.actors {
+            let role = if a.is_pool {
+                format!("{}:* (pool)", a.name)
             } else {
-                actor.name.clone()
+                a.name.clone()
             };
             let _ = writeln!(
                 md,
                 "| `{role}` | `{}` | `{}` | `{}` | `{}` | `{}` | `in:[{}] out:[{}]` |",
-                actor.kind,
-                join_or_none(&actor.boxes),
-                join_or_none(&actor.http),
-                join_or_none(&actor.peers),
-                actor.timer,
-                actor.allow_labels.join(","),
-                actor.reply_labels.join(","),
+                a.kind,
+                join_or_none(&a.boxes),
+                join_or_none(&a.http),
+                join_or_none(&a.peers),
+                a.timer,
+                a.allow_labels.join(","),
+                a.reply_labels.join(","),
             );
         }
     } else {
@@ -173,14 +173,12 @@ pub fn render_certificate(
         }
     }
 
-    let _ = write!(
-        md,
+    md.push_str(
         "\n## 3. Crossing Taint & Sanitizer Audit\n\n\
          | Actor | Declared `__label`s | Sinks Checked | Sanitizer Call Sites | Status |\n\
-         |---|---|---|---|---|\n"
+         |---|---|---|---|---|\n",
     );
     for audit in taint_audits {
-        let lbls = join_or_none(&audit.declared_labels);
         let sans = if audit.sanitizer_calls.is_empty() {
             "none".to_string()
         } else {
@@ -199,15 +197,17 @@ pub fn render_certificate(
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        let status = if audit.violations.is_empty() {
-            "PASS"
-        } else {
-            "REFUSED"
-        };
         let _ = writeln!(
             md,
-            "| `{}` | `{lbls}` | {} | `{sans}` | **{status}** |",
-            audit.actor, audit.sinks_checked
+            "| `{}` | `{}` | {} | `{sans}` | **{}** |",
+            audit.actor,
+            join_or_none(&audit.declared_labels),
+            audit.sinks_checked,
+            if audit.violations.is_empty() {
+                "PASS"
+            } else {
+                "REFUSED"
+            },
         );
     }
 
@@ -229,28 +229,27 @@ pub fn render_certificate(
             );
         }
     }
-    let _ = writeln!(md);
+    md.push('\n');
 
     if proof_reports.iter().any(|r| !r.loop_invariants.is_empty()) {
-        let _ = write!(
-            md,
+        md.push_str(
             "### Inductive Loop Invariants (Floyd-Hoare)\n\n\
-             | Actor | Location | Kind | Invariant | Status |\n|---|---|---|---|---|\n"
+             | Actor | Location | Kind | Invariant | Status |\n|---|---|---|---|---|\n",
         );
         for rep in proof_reports {
             for li in &rep.loop_invariants {
-                let norm_loc = normalize_loc_path(&li.location, anchor_dir);
-                let escaped = li.formula.replace('|', "\\|");
                 let _ = writeln!(
                     md,
-                    "| `{}` | `{norm_loc}` | {} | `{escaped}` | **{}** |",
+                    "| `{}` | `{}` | {} | `{}` | **{}** |",
                     rep.actor,
+                    normalize_loc_path(&li.location, anchor_dir),
                     li.kind,
+                    li.formula.replace('|', "\\|"),
                     li.status.label()
                 );
             }
         }
-        let _ = writeln!(md);
+        md.push('\n');
     }
 
     if let Some(sim) = sim_summary {

@@ -190,127 +190,114 @@ impl PreservingCopier {
     }
 }
 
+struct Cloner<'a> {
+    region: &'a mut Region,
+    meter: &'a mut Meter,
+    fuel: &'a mut i64,
+    seen: HashMap<usize, Value>,
+    work: Vec<(Value, Value)>,
+}
+
+impl Cloner<'_> {
+    fn shallow(&mut self, val: Value) -> Result<Value, End> {
+        if !val.is_ref() {
+            return Ok(val);
+        }
+        let at = val.index();
+        if let Some(&existing) = self.seen.get(&at) {
+            return Ok(existing);
+        }
+        let (cloned, push) = match val.tag() {
+            Tag::Str => {
+                let len = self.region.units(val).len();
+                *self.fuel -= str_words(len) as i64 / 2;
+                (self.region.slice_string(self.meter, val, 0, len)?, false)
+            }
+            Tag::Arr => {
+                let len = self.region.array_len(val);
+                *self.fuel -= array_words(len) as i64 / 2;
+                (self.region.new_array(self.meter, len)?, len > 0)
+            }
+            Tag::Map | Tag::Set => {
+                let size = self.region.map_size(val.as_map_view());
+                *self.fuel -= (3 + 2 * size) as i64 / 2;
+                let m = self.region.new_map(self.meter)?;
+                let c = if val.tag() == Tag::Set {
+                    Value::reference(Tag::Set, m.index())
+                } else {
+                    m
+                };
+                (c, size > 0)
+            }
+            _ => {
+                let n: usize = chunks(self.region, at).map(|(_, used)| used).sum();
+                *self.fuel -= object_words(n) as i64 / 2;
+                let dst_at = self.region.alloc(self.meter, object_words(n))?;
+                write_object(self.region.words_mut(dst_at, 2), n);
+                (Value::reference(Tag::Obj, dst_at), n > 0)
+            }
+        };
+        if push {
+            self.work.push((val, cloned));
+        }
+        self.seen.insert(at, cloned);
+        Ok(cloned)
+    }
+}
+
 pub(crate) fn clone_in_region(
     region: &mut Region,
     meter: &mut Meter,
     fuel: &mut i64,
     root: Value,
 ) -> Result<Value, End> {
-    let mut seen: HashMap<usize, Value> = HashMap::new();
-    let mut work: Vec<(Value, Value)> = Vec::new();
-
-    let shallow = |region: &mut Region,
-                   meter: &mut Meter,
-                   fuel: &mut i64,
-                   seen: &mut HashMap<usize, Value>,
-                   work: &mut Vec<(Value, Value)>,
-                   val: Value|
-     -> Result<Value, End> {
-        if !val.is_ref() {
-            return Ok(val);
-        }
-        let at = val.index();
-        if let Some(&existing) = seen.get(&at) {
-            return Ok(existing);
-        }
-        let cloned = match val.tag() {
-            Tag::Str => {
-                let len = region.units(val).len();
-                *fuel -= str_words(len) as i64 / 2;
-                region.slice_string(meter, val, 0, len)?
-            }
-            Tag::Arr => {
-                let len = region.array_len(val);
-                *fuel -= array_words(len) as i64 / 2;
-                let c = region.new_array(meter, len)?;
-                if len > 0 {
-                    work.push((val, c));
-                }
-                c
-            }
-            Tag::Map | Tag::Set => {
-                let mv = val.as_map_view();
-                let size = region.map_size(mv);
-                *fuel -= (3 + 2 * size) as i64 / 2;
-                let m = region.new_map(meter)?;
-                let c = if val.tag() == Tag::Set {
-                    Value::reference(Tag::Set, m.index())
-                } else {
-                    m
-                };
-                if size > 0 {
-                    work.push((val, c));
-                }
-                c
-            }
-            _ => {
-                let n: usize = chunks(region, at).map(|(_, used)| used).sum();
-                *fuel -= object_words(n) as i64 / 2;
-                let dst_at = region.alloc(meter, object_words(n))?;
-                write_object(region.words_mut(dst_at, 2), n);
-                let c = Value::reference(Tag::Obj, dst_at);
-                if n > 0 {
-                    work.push((val, c));
-                }
-                c
-            }
-        };
-        seen.insert(at, cloned);
-        Ok(cloned)
+    let mut c = Cloner {
+        region,
+        meter,
+        fuel,
+        seen: HashMap::new(),
+        work: Vec::new(),
     };
-
-    let out = shallow(region, meter, fuel, &mut seen, &mut work, root)?;
-    while let Some((src, dst)) = work.pop() {
+    let out = c.shallow(root)?;
+    while let Some((src, dst)) = c.work.pop() {
         match src.tag() {
             Tag::Arr => {
-                let len = region.array_len(src);
-                for i in 0..len {
-                    *fuel -= 1;
-                    let item = region.item(src, i);
-                    let ci = shallow(region, meter, fuel, &mut seen, &mut work, item)?;
-                    region.set_item(dst, i, ci);
+                for i in 0..c.region.array_len(src) {
+                    *c.fuel -= 1;
+                    let ci = c.shallow(c.region.item(src, i))?;
+                    c.region.set_item(dst, i, ci);
                 }
             }
             Tag::Map | Tag::Set => {
-                let src_m = src.as_map_view();
-                let dst_m = dst.as_map_view();
-                let used = region.map_used(src_m);
-                for idx in 0..used {
-                    let (k, v) = region.map_entry(src_m, idx);
+                let (src_m, dst_m) = (src.as_map_view(), dst.as_map_view());
+                for idx in 0..c.region.map_used(src_m) {
+                    let (k, v) = c.region.map_entry(src_m, idx);
                     if k == Value::UNDEFINED {
                         continue;
                     }
-                    *fuel -= 1;
-                    let ck = shallow(region, meter, fuel, &mut seen, &mut work, k)?;
-                    let cv = shallow(region, meter, fuel, &mut seen, &mut work, v)?;
-                    region.map_set(meter, dst_m, ck, cv, fuel)?;
+                    *c.fuel -= 1;
+                    let (ck, cv) = (c.shallow(k)?, c.shallow(v)?);
+                    c.region.map_set(c.meter, dst_m, ck, cv, c.fuel)?;
                 }
             }
             _ => {
-                let mut entries = Vec::new();
-                for (ch, used) in chunks(region, src.index()) {
-                    for i in 0..used {
-                        entries.push(region.entry(ch, i));
-                    }
-                }
+                let entries: Vec<_> = {
+                    let r: &Region = c.region;
+                    chunks(r, src.index())
+                        .flat_map(|(ch, used)| (0..used).map(move |i| r.entry(ch, i)))
+                        .collect()
+                };
                 let dst_at = dst.index();
                 for (idx, (ek, ev)) in entries.into_iter().enumerate() {
-                    *fuel -= 1;
-                    let ck = match u32::try_from(ek) {
-                        Ok(_) => ek,
-                        Err(_) => shallow(
-                            region,
-                            meter,
-                            fuel,
-                            &mut seen,
-                            &mut work,
-                            Value::from_bits(ek),
-                        )?
-                        .bits(),
+                    *c.fuel -= 1;
+                    let ck = if u32::try_from(ek).is_ok() {
+                        ek
+                    } else {
+                        c.shallow(Value::from_bits(ek))?.bits()
                     };
-                    let cv = shallow(region, meter, fuel, &mut seen, &mut work, ev)?;
-                    region.set(dst_at + 2 + 2 * idx, ck);
-                    region.set(dst_at + 3 + 2 * idx, cv.bits());
+                    let cv = c.shallow(ev)?;
+                    c.region.set(dst_at + 2 + 2 * idx, ck);
+                    c.region.set(dst_at + 3 + 2 * idx, cv.bits());
                 }
             }
         }

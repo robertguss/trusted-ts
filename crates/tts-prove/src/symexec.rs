@@ -154,12 +154,12 @@ impl ObTrack {
     }
 }
 
-fn unwind_cex(location: String) -> Counterexample {
+fn plain_cex(location: String, vm_confirmation: Option<String>) -> Counterexample {
     Counterexample {
         location,
         state_json: None,
         msg_json: None,
-        vm_confirmation: None,
+        vm_confirmation,
     }
 }
 
@@ -283,20 +283,21 @@ pub fn verify_actor_program_with_session(
             msg_tpl: &msg_tpl,
         };
 
-        let inv_pre = if let Some(inv_fn) = program.invariant {
-            let pre_sum = explore_fn(
-                env,
-                &mut ctx,
-                inv_fn,
-                std::slice::from_ref(&state_val),
-                heap.clone(),
-                Vec::new(),
-                unwind,
-            );
-            returns_true_smt(&pre_sum.returns)
-        } else {
-            "true".to_string()
-        };
+        let inv_pre = program.invariant.map_or_else(
+            || "true".to_string(),
+            |inv_fn| {
+                let pre = explore_fn(
+                    env,
+                    &mut ctx,
+                    inv_fn,
+                    std::slice::from_ref(&state_val),
+                    heap.clone(),
+                    Vec::new(),
+                    unwind,
+                );
+                returns_true_smt(&pre.returns)
+            },
+        );
         if inv_pre == "false" {
             continue;
         }
@@ -329,12 +330,12 @@ pub fn verify_actor_program_with_session(
         }
 
         if panic.is_proved() && !handle_sum.faults.is_empty() {
-            let fault_exprs: Vec<String> = handle_sum
+            let exprs: Vec<String> = handle_sum
                 .faults
                 .iter()
                 .map(|f| smt_and_all(&f.conds))
                 .collect();
-            match ctx.check_disjuncts(&fault_exprs)? {
+            match ctx.check_disjuncts(&exprs)? {
                 CheckResult::Unsat => {}
                 CheckResult::Unknown(r) => panic.fail(
                     ObligationStatus::Unproved,
@@ -354,12 +355,12 @@ pub fn verify_actor_program_with_session(
         }
 
         if panic.is_proved() && !handle_sum.unwinds.is_empty() {
-            let unwind_exprs: Vec<String> = handle_sum
+            let exprs: Vec<String> = handle_sum
                 .unwinds
                 .iter()
                 .map(|u| smt_and_all(&u.conds))
                 .collect();
-            if !matches!(ctx.check_disjuncts(&unwind_exprs)?, CheckResult::Unsat)
+            if !matches!(ctx.check_disjuncts(&exprs)?, CheckResult::Unsat)
                 && let Some(u) = first_non_unsat_unwind(&mut ctx, &[], &handle_sum.unwinds)?
             {
                 panic.fail(
@@ -368,7 +369,7 @@ pub fn verify_actor_program_with_session(
                         "loop/recursion bound (--unwind={unwind}) exceeded at {}",
                         u.location
                     ),
-                    Some(unwind_cex(u.location.clone())),
+                    Some(plain_cex(u.location.clone(), None)),
                 );
             }
         }
@@ -396,14 +397,9 @@ pub fn verify_actor_program_with_session(
                     }
                     continue;
                 };
-
-                let Some(inv_fn) = program.invariant else {
+                let Some(inv_fn) = program.invariant.filter(|_| ind.is_proved()) else {
                     continue;
                 };
-                if !ind.is_proved() {
-                    continue;
-                }
-
                 let next_state = match &rheap.arrays[ret_aid] {
                     SymArr::Exact(items) => items.first().cloned().unwrap_or(SymVal::Undefined),
                     SymArr::Symbolic { .. } => SymVal::Undefined,
@@ -430,20 +426,16 @@ pub fn verify_actor_program_with_session(
                 {
                     ind.fail(
                         ObligationStatus::Unproved,
-                        format!(
-                            "loop bound (--unwind={unwind}) exceeded in `invariant(nextState)` at {}",
-                            u.location
-                        ),
-                        Some(unwind_cex(u.location.clone())),
+                        format!("loop bound (--unwind={unwind}) exceeded in `invariant(nextState)` at {}", u.location),
+                        Some(plain_cex(u.location.clone(), None)),
                     );
-                } else {
-                    let inv_post_true = returns_true_smt(&post_sum.returns);
-                    let mut viol = path_cs;
-                    if push_conds(&mut viol, &[smt_not(&inv_post_true)]) {
-                        let conj = smt_and_all(&viol);
-                        if !branch_ind_viols.contains(&conj) {
-                            branch_ind_viols.push(conj);
-                        }
+                } else if push_conds(
+                    &mut path_cs,
+                    &[smt_not(&returns_true_smt(&post_sum.returns))],
+                ) {
+                    let conj = smt_and_all(&path_cs);
+                    if !branch_ind_viols.contains(&conj) {
+                        branch_ind_viols.push(conj);
                     }
                 }
             }
@@ -455,44 +447,46 @@ pub fn verify_actor_program_with_session(
         {
             let viol_loc = format_loc(program, inv_fn, 0);
             let viol_msg = "`invariant(nextState)` evaluates to non-`true` (`invariant_violated`)";
-            match ctx.check_disjuncts(&branch_ind_viols)? {
+            let res = match ctx.check_disjuncts(&branch_ind_viols)? {
+                CheckResult::Unknown(r) => {
+                    let mut out = CheckResult::Unsat;
+                    for single in &branch_ind_viols {
+                        match ctx.query(single)? {
+                            CheckResult::Unsat => {}
+                            CheckResult::Sat(m) => {
+                                out = CheckResult::Sat(m);
+                                break;
+                            }
+                            CheckResult::Unknown(r2) => {
+                                out = CheckResult::Unknown(format!(
+                                    "{r2}` checking `inductive_invariant` (after `{r}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    out
+                }
+                other => other,
+            };
+            match res {
                 CheckResult::Unsat => {}
                 CheckResult::Sat(model) => ind.fail(
                     ObligationStatus::Falsified,
                     viol_msg.to_string(),
                     Some(cex_env.build(&ctx, &model, viol_loc)),
                 ),
-                CheckResult::Unknown(r) => {
-                    for single in &branch_ind_viols {
-                        match ctx.query(single)? {
-                            CheckResult::Unsat => {}
-                            CheckResult::Sat(model) => {
-                                ind.fail(
-                                    ObligationStatus::Falsified,
-                                    viol_msg.to_string(),
-                                    Some(cex_env.build(&ctx, &model, viol_loc)),
-                                );
-                                break;
-                            }
-                            CheckResult::Unknown(r2) => {
-                                ind.fail(
-                                    ObligationStatus::Unproved,
-                                    format!(
-                                        "solver returned `{r2}` checking `inductive_invariant` (after `{r}`)"
-                                    ),
-                                    None,
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
+                CheckResult::Unknown(r) => ind.fail(
+                    ObligationStatus::Unproved,
+                    format!("solver returned `{r}`)"),
+                    None,
+                ),
             }
         }
     }
 
-    if let Some((lf, st_j, msg_j)) = loop_fail {
-        obligations.push(ObligationReport {
+    let loop_rep = match loop_fail {
+        Some((lf, st_j, msg_j)) => Some(ObligationReport {
             name: "loop_invariant",
             paths_checked: loop_certs.len().max(1),
             status: lf.status,
@@ -503,9 +497,8 @@ pub fn verify_actor_program_with_session(
                 msg_json: msg_j,
                 vm_confirmation: None,
             }),
-        });
-    } else if !loop_certs.is_empty() {
-        obligations.push(ObligationReport {
+        }),
+        None if !loop_certs.is_empty() => Some(ObligationReport {
             name: "loop_invariant",
             paths_checked: loop_certs.len(),
             status: ObligationStatus::Proved,
@@ -514,8 +507,10 @@ pub fn verify_actor_program_with_session(
                 loop_certs.len()
             ),
             counterexample: None,
-        });
-    }
+        }),
+        None => None,
+    };
+    obligations.extend(loop_rep);
 
     obligations.push(panic.into_report("handle_no_panic"));
     if program.invariant.is_some() {
@@ -601,11 +596,11 @@ fn check_init_invariant(
     );
     let mut ob = ObTrack::proved("initial `start` satisfies `invariant(start) === true`");
     ob.paths = summary.paths_checked;
-    let init_cex = |location: String| Counterexample {
-        location,
-        state_json: None,
-        msg_json: None,
-        vm_confirmation: confirm_in_vm(kind_name, env.program, env.names, None, None),
+    let init_cex = |location: String| {
+        plain_cex(
+            location,
+            confirm_in_vm(kind_name, env.program, env.names, None, None),
+        )
     };
 
     for f in &summary.faults {
@@ -630,20 +625,21 @@ fn check_init_invariant(
         }
     }
 
-    if ob.is_proved() && !summary.unwinds.is_empty() {
+    if ob.is_proved()
+        && let Some(u) = summary.unwinds.first()
+    {
         ob.fail(
             ObligationStatus::Unproved,
             format!(
                 "loop unwinding bound ({unwind}) exceeded in `invariant(start)` at {}",
-                summary.unwinds[0].location
+                u.location
             ),
-            Some(unwind_cex(summary.unwinds[0].location.clone())),
+            Some(plain_cex(u.location.clone(), None)),
         );
     }
 
     if ob.is_proved() {
-        let formula = smt_not(&returns_true_smt(&summary.returns));
-        match ctx.query(&formula)? {
+        match ctx.query(&smt_not(&returns_true_smt(&summary.returns)))? {
             CheckResult::Unsat => {}
             CheckResult::Sat(_) => ob.fail(
                 ObligationStatus::Falsified,

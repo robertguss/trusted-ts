@@ -157,17 +157,19 @@ pub fn render_sarif(
             };
             let rule_id = rule_id_for_obligation(ob.name);
             let msg = format_obligation_message(&rep.actor, ob);
-            let (uri, region) = match ob
+            let (uri, region) = ob
                 .counterexample
                 .as_ref()
                 .and_then(|c| parse_location_triple(&c.location))
-            {
-                Some((raw_file, line, col)) => (
-                    normalize_uri(Path::new(raw_file), anchor_dir),
-                    Some((line, col)),
-                ),
-                None => (default_uri.clone(), None),
-            };
+                .map_or_else(
+                    || (default_uri.clone(), None),
+                    |(raw_file, line, col)| {
+                        (
+                            normalize_uri(Path::new(raw_file), anchor_dir),
+                            Some((line, col)),
+                        )
+                    },
+                );
             push_sarif_result(&mut out, &mut first, rule_id, level, &msg, &uri, region);
         }
     }

@@ -8,7 +8,7 @@ use oxc_span::Span;
 use tts_kernel::bytecode::{self, Op};
 
 use super::super::diag::{Allowed, MAX_NESTING, refuse, too_deep};
-use super::{Emitter, FlowKind, Scope, declared_in};
+use super::{Emitter, FlowKind, declared_in};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FinallyExit {
@@ -26,14 +26,14 @@ pub(super) struct FinallyCtx {
 
 impl FinallyCtx {
     fn register_exit(&mut self, exit: FinallyExit) -> f64 {
-        let idx = match self.exits.iter().position(|&existing| existing == exit) {
-            Some(pos) => pos,
-            None => {
-                let pos = self.exits.len();
+        let idx = self
+            .exits
+            .iter()
+            .position(|&existing| existing == exit)
+            .unwrap_or_else(|| {
                 self.exits.push(exit);
-                pos
-            }
-        };
+                self.exits.len() - 1
+            });
         (idx + 2) as f64
     }
 }
@@ -81,39 +81,36 @@ impl<'a> Emitter<'a, '_, '_> {
         refuse(lbl_span, format!("unknown label {lbl}"))
     }
 
-    pub(super) fn emit_break(&mut self, span: Span, label: Option<(&'a str, Span)>) -> Allowed<()> {
-        let target_flow_idx = match label {
-            Some((lbl, lbl_span)) => self.resolve_target_label(lbl, lbl_span)?,
-            None => {
-                let Some(idx) = self.flows.len().checked_sub(1) else {
-                    return refuse(span, "break is only allowed inside a loop or switch");
-                };
-                idx
-            }
-        };
-        self.route_break(target_flow_idx);
-        Ok(())
-    }
-
-    pub(super) fn emit_continue(
+    pub(super) fn emit_flow_jump(
         &mut self,
         span: Span,
         label: Option<(&'a str, Span)>,
+        is_continue: bool,
     ) -> Allowed<()> {
         let target_flow_idx = match label {
             Some((lbl, lbl_span)) => self.resolve_target_label(lbl, lbl_span)?,
             None => {
-                let Some(idx) = self
-                    .flows
-                    .iter()
-                    .rposition(|f| matches!(f.kind, FlowKind::Loop { .. }))
-                else {
-                    return refuse(span, "continue is only allowed inside a loop");
+                let found = if is_continue {
+                    self.flows
+                        .iter()
+                        .rposition(|f| matches!(f.kind, FlowKind::Loop { .. }))
+                } else {
+                    self.flows.len().checked_sub(1)
+                };
+                let Some(idx) = found else {
+                    return refuse(
+                        span,
+                        if is_continue {
+                            "continue is only allowed inside a loop"
+                        } else {
+                            "break is only allowed inside a loop or switch"
+                        },
+                    );
                 };
                 idx
             }
         };
-        self.route_continue(target_flow_idx);
+        self.route_flow(target_flow_idx, is_continue);
         Ok(())
     }
 
@@ -170,28 +167,27 @@ impl<'a> Emitter<'a, '_, '_> {
         else {
             return false;
         };
-        self.emit_number(tag);
-        self.emit(Op::Store(kind_slot));
+        self.emit_num_store(tag, kind_slot);
         let j = self.jump(Op::Jump);
         self.finalizers.last_mut().unwrap().to_finally_jumps.push(j);
         true
     }
 
-    fn route_break(&mut self, target_flow_idx: usize) {
-        if !self.try_route_to_finally(Some(target_flow_idx), FinallyExit::Break(target_flow_idx)) {
+    fn route_flow(&mut self, target_flow_idx: usize, is_continue: bool) {
+        let exit = if is_continue {
+            FinallyExit::Continue(target_flow_idx)
+        } else {
+            FinallyExit::Break(target_flow_idx)
+        };
+        if !self.try_route_to_finally(Some(target_flow_idx), exit) {
             let j = self.jump(Op::Jump);
-            self.flows[target_flow_idx].break_jumps.push(j);
-        }
-    }
-
-    fn route_continue(&mut self, target_flow_idx: usize) {
-        if !self.try_route_to_finally(
-            Some(target_flow_idx),
-            FinallyExit::Continue(target_flow_idx),
-        ) {
-            let j = self.jump(Op::Jump);
-            if let FlowKind::Loop { continue_jumps } = &mut self.flows[target_flow_idx].kind {
-                continue_jumps.push(j);
+            let flow = &mut self.flows[target_flow_idx];
+            if is_continue {
+                if let FlowKind::Loop { continue_jumps } = &mut flow.kind {
+                    continue_jumps.push(j);
+                }
+            } else {
+                flow.break_jumps.push(j);
             }
         }
     }
@@ -210,18 +206,25 @@ impl<'a> Emitter<'a, '_, '_> {
             if self.cps.is_some() {
                 self.emit_terminal_return_slot(ret_slot);
             } else {
-                self.emit(Op::Load(ret_slot));
-                self.emit(Op::Return);
+                self.emit_ops(&[Op::Load(ret_slot), Op::Return]);
             }
         }
     }
 
-    fn emit_finally_exit(&mut self, exit: FinallyExit) {
-        match exit {
-            FinallyExit::Return => self.route_return_after_store(),
-            FinallyExit::Break(target_flow_idx) => self.route_break(target_flow_idx),
-            FinallyExit::Continue(target_flow_idx) => self.route_continue(target_flow_idx),
-        }
+    fn emit_kind_eq_jump(&mut self, kind_slot: u32, tag: f64) -> usize {
+        self.emit(Op::Load(kind_slot));
+        self.emit_number(tag);
+        self.emit(Op::Eq);
+        self.jump(Op::JumpIfNot)
+    }
+
+    fn push_handler(&mut self, start: u32, end: u32, target: u32, stack_depth: u32) {
+        self.handlers.push(bytecode::Handler {
+            start,
+            end,
+            target,
+            stack_depth,
+        });
     }
 
     pub(super) fn try_statement(&mut self, try_stmt: &'a TryStatement<'a>) -> Allowed<()> {
@@ -232,30 +235,21 @@ impl<'a> Emitter<'a, '_, '_> {
             return too_deep(try_stmt.span.start as usize);
         }
 
-        let saved_slots = self.slots;
-        let try_depth = self.depth;
+        let (saved_slots, try_depth) = (self.slots, self.depth);
 
         let Some(fin_block) = try_stmt.finalizer.as_deref() else {
-            let catch_clause = try_stmt
-                .handler
-                .as_deref()
-                .expect("invariant: catch present when finalizer absent");
-            self.emit_try_catch(&try_stmt.block.body, catch_clause)?;
+            self.emit_try_catch(&try_stmt.block.body, try_stmt.handler.as_deref().unwrap())?;
             self.slots = saved_slots;
             debug_assert_eq!(self.depth, try_depth);
             return Ok(());
         };
 
-        let allocated_fn_ret = if self.callback.is_none() && self.fn_ret_slot.is_none() {
-            let slot = self.scratch_slot();
-            self.fn_ret_slot = Some(slot);
-            true
-        } else {
-            false
-        };
+        let allocated_fn_ret = self.callback.is_none() && self.fn_ret_slot.is_none();
+        if allocated_fn_ret {
+            self.fn_ret_slot = Some(self.scratch_slot());
+        }
         let res = (|| -> Allowed<()> {
-            let kind_slot = self.scratch_slot();
-            let exc_slot = self.scratch_slot();
+            let (kind_slot, exc_slot) = (self.scratch_slot(), self.scratch_slot());
             self.finalizers.push(FinallyCtx {
                 kind_slot,
                 flow_depth: self.flows.len(),
@@ -268,32 +262,22 @@ impl<'a> Emitter<'a, '_, '_> {
                 Some(catch_clause) => self.emit_try_catch(&try_stmt.block.body, catch_clause),
                 None => self.block(&try_stmt.block.body),
             };
-            let fin_ctx = self
-                .finalizers
-                .pop()
-                .expect("invariant: matching FinallyCtx pop");
+            let fin_ctx = self.finalizers.pop().unwrap();
             guarded_res?;
             let guarded_end = self.code.len() as u32;
 
             self.current_span = fin_block.span;
-            self.emit_number(0.0);
-            self.emit(Op::Store(kind_slot));
+            self.emit_num_store(0.0, kind_slot);
             let normal_to_fin = self.jump(Op::Jump);
 
             let has_rethrow_handler = guarded_start < guarded_end;
             if has_rethrow_handler {
                 let rethrow_stub_pc = self.code.len() as u32;
-                self.handlers.push(bytecode::Handler {
-                    start: guarded_start,
-                    end: guarded_end,
-                    target: rethrow_stub_pc,
-                    stack_depth: try_depth,
-                });
+                self.push_handler(guarded_start, guarded_end, rethrow_stub_pc, try_depth);
                 self.depth = try_depth + 1;
                 self.most_depth = self.most_depth.max(self.depth);
                 self.emit(Op::Store(exc_slot));
-                self.emit_number(1.0);
-                self.emit(Op::Store(kind_slot));
+                self.emit_num_store(1.0, kind_slot);
             }
 
             self.land(normal_to_fin);
@@ -304,20 +288,17 @@ impl<'a> Emitter<'a, '_, '_> {
 
             self.current_span = try_stmt.span;
             if has_rethrow_handler {
-                self.emit(Op::Load(kind_slot));
-                self.emit_number(1.0);
-                self.emit(Op::Eq);
-                let not_exc = self.jump(Op::JumpIfNot);
-                self.emit(Op::Load(exc_slot));
-                self.emit(Op::Throw);
+                let not_exc = self.emit_kind_eq_jump(kind_slot, 1.0);
+                self.emit_ops(&[Op::Load(exc_slot), Op::Throw]);
                 self.land(not_exc);
             }
             for (idx, exit) in fin_ctx.exits.into_iter().enumerate() {
-                self.emit(Op::Load(kind_slot));
-                self.emit_number((idx + 2) as f64);
-                self.emit(Op::Eq);
-                let not_this = self.jump(Op::JumpIfNot);
-                self.emit_finally_exit(exit);
+                let not_this = self.emit_kind_eq_jump(kind_slot, (idx + 2) as f64);
+                match exit {
+                    FinallyExit::Return => self.route_return_after_store(),
+                    FinallyExit::Break(i) => self.route_flow(i, false),
+                    FinallyExit::Continue(i) => self.route_flow(i, true),
+                }
                 self.land(not_this);
             }
             Ok(())
@@ -363,37 +344,24 @@ impl<'a> Emitter<'a, '_, '_> {
 
         let catch_target = self.code.len() as u32;
         if try_start < try_end {
-            self.handlers.push(bytecode::Handler {
-                start: try_start,
-                end: try_end,
-                target: catch_target,
-                stack_depth: try_depth,
-            });
+            self.push_handler(try_start, try_end, catch_target, try_depth);
         }
 
         let catch_saved_slots = self.slots;
         self.current_span = catch_clause.span;
-        self.scopes.push(Scope {
-            later: declared_in(&catch_clause.body.body),
-            ..Scope::default()
-        });
+        self.push_scope(declared_in(&catch_clause.body.body));
         self.depth = try_depth + 1;
         self.most_depth = self.most_depth.max(self.depth);
-        match catch_name {
-            Some(name) => {
-                let slot = self.declare(name, false);
-                self.emit(Op::Store(slot));
-            }
-            None => {
-                self.emit(Op::Pop);
-            }
-        }
-        let catch_res = (|| -> Allowed<()> {
-            for stmt in &catch_clause.body.body {
-                self.statement(stmt)?;
-            }
-            Ok(())
-        })();
+        let op = match catch_name {
+            Some(name) => Op::Store(self.declare(name, false)),
+            None => Op::Pop,
+        };
+        self.emit(op);
+        let catch_res = catch_clause
+            .body
+            .body
+            .iter()
+            .try_for_each(|stmt| self.statement(stmt));
         self.scopes.pop();
         self.slots = catch_saved_slots;
         catch_res?;

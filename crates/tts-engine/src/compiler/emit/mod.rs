@@ -72,6 +72,7 @@ pub(super) struct Local {
 }
 
 pub(super) type ResolvedRegex = (Box<[u16]>, bool, Span);
+type ScopeHit<'a> = Result<Option<Local>, &'a (Box<[u16]>, bool)>;
 
 #[derive(Default)]
 pub(super) struct Scope<'a> {
@@ -153,17 +154,14 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             &context.functions,
             allow_defaults,
         )?;
-        for p in &function.params.items {
-            if let Some(ann) = &p.type_annotation {
-                allow::check_no_disallowed_alias(
-                    &ann.type_annotation,
-                    &context.disallowed_aliases,
-                    0,
-                )?;
-            }
-        }
-        if let Some(ret) = &function.return_type {
-            allow::check_no_disallowed_alias(&ret.type_annotation, &context.disallowed_aliases, 0)?;
+        for ann in function
+            .params
+            .items
+            .iter()
+            .filter_map(|p| p.type_annotation.as_deref())
+            .chain(function.return_type.as_deref())
+        {
+            allow::check_no_disallowed_alias(&ann.type_annotation, &context.disallowed_aliases, 0)?;
         }
         let Some(body) = &function.body else {
             return refuse(function.span, "a function needs a body");
@@ -171,14 +169,9 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         let mut emitter = Emitter::new(context, function.span);
         let body_decls = declared_in(&body.statements);
         let mut init_later = body_decls.clone();
-        for &(name, _) in &params {
-            init_later.insert(name);
-        }
+        init_later.extend(params.iter().map(|&(name, _)| name));
         emitter.scopes[0].later = init_later;
-        let mut param_slots = Vec::with_capacity(params.len());
-        for _ in &params {
-            param_slots.push(emitter.scratch_slot());
-        }
+        let param_slots: Vec<u32> = (0..params.len()).map(|_| emitter.scratch_slot()).collect();
         let base_slots = emitter.slots;
         for (&(name, default_expr), &slot) in params.iter().zip(&param_slots) {
             if let Some(init_expr) = default_expr {
@@ -199,8 +192,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             emitter.statement(statement)?;
         }
         emitter.current_span = body.span;
-        emitter.emit(Op::Undefined);
-        emitter.emit(Op::Return);
+        emitter.emit_ops(&[Op::Undefined, Op::Return]);
         let fname = function
             .id
             .as_ref()
@@ -285,6 +277,10 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
+    pub(super) fn intern(&mut self, name: &str) -> u32 {
+        self.context.names.intern_str(name)
+    }
+
     pub(super) fn emit(&mut self, op: Op) {
         let (pops, pushes) =
             bytecode::stack_effect(op, &self.context.program.shapes, &self.context.arity);
@@ -293,6 +289,35 @@ impl<'a> Emitter<'a, '_, '_> {
         self.code.push(op);
         self.spans
             .push(line_col(self.context.source, self.current_span.start));
+    }
+
+    pub(super) fn emit_ops(&mut self, ops: &[Op]) {
+        for &op in ops {
+            self.emit(op);
+        }
+    }
+
+    pub(super) fn emit_store_scratch(&mut self) -> u32 {
+        let slot = self.scratch_slot();
+        self.emit(Op::Store(slot));
+        slot
+    }
+
+    pub(super) fn emit_num_store(&mut self, value: f64, slot: u32) {
+        self.emit_number(value);
+        self.emit(Op::Store(slot));
+    }
+
+    pub(super) fn emit_num_scratch(&mut self, value: f64) -> u32 {
+        self.emit_number(value);
+        self.emit_store_scratch()
+    }
+
+    pub(super) fn push_scope(&mut self, later: HashSet<&'a str>) {
+        self.scopes.push(Scope {
+            later,
+            ..Scope::default()
+        });
     }
 
     pub(super) fn emit_number(&mut self, value: f64) {
@@ -363,31 +388,36 @@ impl<'a> Emitter<'a, '_, '_> {
         slot
     }
 
-    pub(super) fn resolve(&self, name: &str, span: Span) -> Allowed<Option<Local>> {
+    fn lookup_scope(&self, name: &str, span: Span) -> Allowed<ScopeHit<'_>> {
         for scope in self.scopes.iter().rev() {
-            if let Some(local) = scope.declared.get(name) {
-                return Ok(Some(*local));
+            if let Some(&local) = scope.declared.get(name) {
+                return Ok(Ok(Some(local)));
             }
-            if scope.regexes.contains_key(name) {
-                return Ok(None);
+            if let Some(re) = scope.regexes.get(name) {
+                return Ok(Err(re));
             }
             if scope.later.contains(name) {
                 return refuse(span, format!("{name} is used before its declaration"));
             }
         }
-        Ok(None)
+        Ok(Ok(None))
+    }
+
+    pub(super) fn resolve(&self, name: &str, span: Span) -> Allowed<Option<Local>> {
+        Ok(self.lookup_scope(name, span)?.ok().flatten())
     }
 
     pub(super) fn has_local_regex(&self, name: &str) -> bool {
-        for scope in self.scopes.iter().rev() {
-            if scope.declared.contains_key(name) {
-                return false;
-            }
-            if scope.regexes.contains_key(name) {
-                return true;
-            }
-        }
-        false
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| {
+                s.declared
+                    .contains_key(name)
+                    .then_some(false)
+                    .or_else(|| s.regexes.contains_key(name).then_some(true))
+            })
+            .unwrap_or(false)
     }
 
     pub(super) fn resolve_regex(
@@ -404,26 +434,20 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
-                for scope in self.scopes.iter().rev() {
-                    if scope.declared.contains_key(name) {
-                        return Ok(None);
-                    }
-                    if let Some((spec, has_g)) = scope.regexes.get(name) {
-                        return Ok(Some((spec.clone(), *has_g, id.span)));
-                    }
-                    if scope.later.contains(name) {
-                        return refuse(id.span, format!("{name} is used before its declaration"));
+                match self.lookup_scope(name, id.span)? {
+                    Ok(Some(_)) => Ok(None),
+                    Err((spec, has_g)) => Ok(Some((spec.clone(), *has_g, id.span))),
+                    Ok(None) => {
+                        if self.caps_name != Some(name)
+                            && let Some(allow::PrimConst::RegExp { spec, has_g }) =
+                                self.context.consts.get(name)
+                        {
+                            Ok(Some((spec.clone(), *has_g, id.span)))
+                        } else {
+                            Ok(None)
+                        }
                     }
                 }
-                if self.caps_name == Some(name) {
-                    return Ok(None);
-                }
-                if let Some(allow::PrimConst::RegExp { spec, has_g }) =
-                    self.context.consts.get(name)
-                {
-                    return Ok(Some((spec.clone(), *has_g, id.span)));
-                }
-                Ok(None)
             }
             _ => Ok(None),
         }
@@ -431,10 +455,7 @@ impl<'a> Emitter<'a, '_, '_> {
 
     pub(super) fn block(&mut self, statements: &'a [Statement<'a>]) -> Allowed<()> {
         let slots = self.slots;
-        self.scopes.push(Scope {
-            later: declared_in(statements),
-            ..Scope::default()
-        });
+        self.push_scope(declared_in(statements));
         for statement in statements {
             self.statement(statement)?;
         }
@@ -467,9 +488,7 @@ impl<'a> Emitter<'a, '_, '_> {
     ) -> Allowed<()> {
         let prev_span = self.current_span;
         self.current_span = init_expr.span();
-        self.emit(Op::Load(slot));
-        self.emit(Op::Undefined);
-        self.emit(Op::Eq);
+        self.emit_ops(&[Op::Load(slot), Op::Undefined, Op::Eq]);
         let keep = self.jump(Op::JumpIfNot);
         self.expression(init_expr)?;
         self.current_span = prev_span;
@@ -491,15 +510,11 @@ impl<'a> Emitter<'a, '_, '_> {
     pub(super) fn emit_inc_slot(&mut self, slot: u32) {
         self.emit(Op::Load(slot));
         self.emit_number(1.0);
-        self.emit(Op::Add);
-        self.emit(Op::Store(slot));
+        self.emit_ops(&[Op::Add, Op::Store(slot)]);
     }
 
     pub(super) fn emit_arr_push_slot(&mut self, arr_slot: u32, val_slot: u32) {
-        self.emit(Op::Load(arr_slot));
-        self.emit(Op::Load(val_slot));
-        self.emit(Op::Push);
-        self.emit(Op::Pop);
+        self.emit_ops(&[Op::Load(arr_slot), Op::Load(val_slot), Op::Push, Op::Pop]);
     }
 
     fn emit_for_step_expr(&mut self, expr: &'a Expression<'a>, err: &str) -> Allowed<()> {
@@ -520,13 +535,15 @@ impl<'a> Emitter<'a, '_, '_> {
         });
     }
 
-    fn finish_loop_body(&mut self, cont_target: u32, back_target: u32, exit: Option<usize>) {
-        let flow = self.flows.pop().unwrap();
+    fn land_continues(&mut self, flow: &Flow<'a>, target: u32) {
         if let FlowKind::Loop { continue_jumps } = &flow.kind {
             for &c in continue_jumps {
-                self.land_to(c, cont_target);
+                self.land_to(c, target);
             }
         }
+    }
+
+    fn land_loop_exit(&mut self, flow: Flow<'a>, back_target: u32, exit: Option<usize>) {
         self.emit(Op::Jump(back_target));
         if let Some(e) = exit {
             self.land(e);
@@ -542,13 +559,7 @@ impl<'a> Emitter<'a, '_, '_> {
 
     fn statement_inner(&mut self, statement: &'a Statement<'a>) -> Allowed<()> {
         match statement {
-            Statement::VariableDeclaration(declaration) => {
-                if self.cps.is_some() {
-                    self.cps_declaration(declaration)?;
-                } else {
-                    self.declaration(declaration)?;
-                }
-            }
+            Statement::VariableDeclaration(declaration) => self.declaration(declaration)?,
             Statement::ExpressionStatement(statement) => match &statement.expression {
                 Expression::AwaitExpression(aw) if self.cps.is_some() => {
                     self.emit_await_suspend(aw)?;
@@ -579,40 +590,28 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.land(otherwise);
                 }
             }
-            Statement::WhileStatement(repeat) => {
-                self.while_statement(repeat, None, repeat.span.start)?;
-            }
-            Statement::DoWhileStatement(repeat) => {
-                self.do_while_statement(repeat, None, repeat.span.start)?;
-            }
-            Statement::ForStatement(for_stmt) => {
-                self.for_statement(for_stmt, None, for_stmt.span.start)?;
-            }
-            Statement::ForOfStatement(for_of) => {
-                self.for_of(for_of, None, for_of.span.start)?;
-            }
-            Statement::LabeledStatement(labeled) => self.labeled_statement(labeled)?,
+            Statement::WhileStatement(r) => self.while_statement(r, None, r.span.start)?,
+            Statement::DoWhileStatement(r) => self.do_while_statement(r, None, r.span.start)?,
+            Statement::ForStatement(f) => self.for_statement(f, None, f.span.start)?,
+            Statement::ForOfStatement(f) => self.for_of(f, None, f.span.start)?,
+            Statement::LabeledStatement(l) => self.labeled_statement(l)?,
             Statement::SwitchStatement(sw) => {
                 if self.cps.is_some() {
                     cps::check_switch_await_fallthrough(sw)?;
                 }
                 self.switch_statement(sw)?;
             }
-            Statement::BreakStatement(brk) => {
-                self.emit_break(
-                    brk.span,
-                    brk.label.as_ref().map(|l| (l.name.as_str(), l.span)),
-                )?;
-            }
-            Statement::ContinueStatement(cont) => {
-                self.emit_continue(
-                    cont.span,
-                    cont.label.as_ref().map(|l| (l.name.as_str(), l.span)),
-                )?;
-            }
-            Statement::ReturnStatement(done) => {
-                self.emit_return(done.argument.as_ref())?;
-            }
+            Statement::BreakStatement(brk) => self.emit_flow_jump(
+                brk.span,
+                brk.label.as_ref().map(|l| (l.name.as_str(), l.span)),
+                false,
+            )?,
+            Statement::ContinueStatement(cont) => self.emit_flow_jump(
+                cont.span,
+                cont.label.as_ref().map(|l| (l.name.as_str(), l.span)),
+                true,
+            )?,
+            Statement::ReturnStatement(done) => self.emit_return(done.argument.as_ref())?,
             Statement::ThrowStatement(thr) => self.throw_statement(thr)?,
             Statement::TryStatement(try_stmt) => self.try_statement(try_stmt)?,
             Statement::BlockStatement(block) => self.block(&block.body)?,
@@ -640,14 +639,12 @@ impl<'a> Emitter<'a, '_, '_> {
         let body_pc = self.code.len() as u32;
         self.push_loop_flow(label);
         self.block(std::slice::from_ref(&repeat.body))?;
-        self.finish_loop_body(again, again, Some(exit));
+        let flow = self.flows.pop().unwrap();
+        self.land_continues(&flow, again);
+        self.land_loop_exit(flow, again, Some(exit));
         self.finish_loop_meta(
-            again,
-            Some(exit as u32),
-            body_pc,
-            live_slots,
+            (again, Some(exit as u32), body_pc, live_slots, stmt_start),
             LoopKindMeta::While,
-            stmt_start,
             inv,
         );
         Ok(())
@@ -664,26 +661,13 @@ impl<'a> Emitter<'a, '_, '_> {
         self.push_loop_flow(label);
         self.block(std::slice::from_ref(&repeat.body))?;
         let flow = self.flows.pop().unwrap();
-        let test_pc = self.code.len() as u32;
-        if let FlowKind::Loop { continue_jumps } = &flow.kind {
-            for &c in continue_jumps {
-                self.land_to(c, test_pc);
-            }
-        }
+        self.land_continues(&flow, self.code.len() as u32);
         self.expression(&repeat.test)?;
         let exit = self.jump(Op::JumpIfNot);
-        self.emit(Op::Jump(body_pc));
-        self.land(exit);
-        for b in flow.break_jumps {
-            self.land(b);
-        }
+        self.land_loop_exit(flow, body_pc, Some(exit));
         self.finish_loop_meta(
-            body_pc,
-            None,
-            body_pc,
-            live_slots,
+            (body_pc, None, body_pc, live_slots, stmt_start),
             LoopKindMeta::DoWhile,
-            stmt_start,
             inv,
         );
         Ok(())
@@ -702,10 +686,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 collect_pattern_names(&declarator.id, &mut init_later);
             }
         }
-        self.scopes.push(Scope {
-            later: init_later,
-            ..Scope::default()
-        });
+        self.push_scope(init_later);
         if let Some(init) = &for_stmt.init {
             let msg =
                 "for initialiser must be a const or let declaration, assignment or ++/-- update";
@@ -729,29 +710,20 @@ impl<'a> Emitter<'a, '_, '_> {
         self.push_loop_flow(label);
         self.block(std::slice::from_ref(&for_stmt.body))?;
         let flow = self.flows.pop().unwrap();
-        let update_pc = self.code.len() as u32;
-        if let FlowKind::Loop { continue_jumps } = &flow.kind {
-            for &c in continue_jumps {
-                self.land_to(c, update_pc);
-            }
-        }
+        self.land_continues(&flow, self.code.len() as u32);
         if let Some(upd) = &for_stmt.update {
             self.emit_for_step_expr(upd, "for update must be an assignment or ++/-- update")?;
         }
-        self.emit(Op::Jump(head));
-        if let Some(e) = exit {
-            self.land(e);
-        }
-        for b in flow.break_jumps {
-            self.land(b);
-        }
+        self.land_loop_exit(flow, head, exit);
         self.finish_loop_meta(
-            head,
-            exit.map(|e| e as u32),
-            body_pc,
-            live_slots,
+            (
+                head,
+                exit.map(|e| e as u32),
+                body_pc,
+                live_slots,
+                stmt_start,
+            ),
             LoopKindMeta::For,
-            stmt_start,
             inv,
         );
         self.scopes.pop();
@@ -861,12 +833,10 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             BindingPattern::ObjectPattern(obj) => {
                 if obj.properties.is_empty() && obj.rest.is_none() {
-                    self.emit(Op::Receiver);
-                    self.emit(Op::Pop);
+                    self.emit_ops(&[Op::Receiver, Op::Pop]);
                     return Ok(());
                 }
-                let tmp = self.scratch_slot();
-                self.emit(Op::Store(tmp));
+                let tmp = self.emit_store_scratch();
                 let mut omitted: Vec<&'a str> = Vec::new();
                 for prop in &obj.properties {
                     let PropertyKey::StaticIdentifier(key_id) = &prop.key else {
@@ -877,14 +847,12 @@ impl<'a> Emitter<'a, '_, '_> {
                         omitted.push(kname);
                     }
                     self.emit(Op::Load(tmp));
-                    match kname {
-                        "length" => self.emit(Op::Length),
-                        "size" => self.emit(Op::Size),
-                        other => {
-                            let key = self.context.names.intern_str(other);
-                            self.emit(Op::Get(key));
-                        }
-                    }
+                    let op = match kname {
+                        "length" => Op::Length,
+                        "size" => Op::Size,
+                        other => Op::Get(self.intern(other)),
+                    };
+                    self.emit(op);
                     self.emit_pattern_bind(&prop.value, constant)?;
                 }
                 if let Some(rest) = &obj.rest {
@@ -892,25 +860,27 @@ impl<'a> Emitter<'a, '_, '_> {
                     for kname in &omitted {
                         self.emit_text_str(kname);
                     }
-                    self.emit(Op::Array(omitted.len() as u32));
-                    self.emit(Op::Builtin(Builtin::ObjOmit, 1));
+                    self.emit_ops(&[
+                        Op::Array(omitted.len() as u32),
+                        Op::Builtin(Builtin::ObjOmit, 1),
+                    ]);
                     self.emit_pattern_bind(&rest.argument, constant)?;
                 }
             }
             BindingPattern::ArrayPattern(arr) => {
-                let tmp = self.scratch_slot();
-                self.emit(Op::Store(tmp));
+                let tmp = self.emit_store_scratch();
                 if arr.elements.is_empty() {
                     if let Some(rest) = &arr.rest {
-                        self.emit(Op::Array(0));
-                        self.emit(Op::Load(tmp));
-                        self.emit(Op::Builtin(Builtin::ArrSpread, 1));
+                        self.emit_ops(&[
+                            Op::Array(0),
+                            Op::Load(tmp),
+                            Op::Builtin(Builtin::ArrSpread, 1),
+                        ]);
                         self.emit_pattern_bind(&rest.argument, constant)?;
                     } else {
                         self.emit(Op::Load(tmp));
                         self.emit_number(0.0);
-                        self.emit(Op::Index);
-                        self.emit(Op::Pop);
+                        self.emit_ops(&[Op::Index, Op::Pop]);
                     }
                     return Ok(());
                 }
@@ -929,8 +899,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 }
             }
             BindingPattern::AssignmentPattern(assign) => {
-                let val_slot = self.scratch_slot();
-                self.emit(Op::Store(val_slot));
+                let val_slot = self.emit_store_scratch();
                 self.emit_undef_default(val_slot, &assign.right)?;
                 self.emit(Op::Load(val_slot));
                 self.emit_pattern_bind(&assign.left, constant)?;
@@ -978,7 +947,14 @@ impl<'a> Emitter<'a, '_, '_> {
             return Ok(());
         }
         self.check_annotation(&declarator.type_annotation)?;
-        self.expression(initialiser)?;
+        if self.cps.is_some()
+            && let Expression::AwaitExpression(aw) = initialiser
+        {
+            self.emit_await_suspend(aw)?;
+            self.emit(Op::Load(cps::SLOT_ANS));
+        } else {
+            self.expression(initialiser)?;
+        }
         self.emit_pattern_bind(&declarator.id, constant)
     }
 
@@ -1011,19 +987,12 @@ impl<'a> Emitter<'a, '_, '_> {
             self.expression(&for_of.right)?;
             self.emit(Op::Builtin(Builtin::MapEntries, 0));
         }
-        let items_slot = self.scratch_slot();
-        self.emit(Op::Store(items_slot));
-        let idx_slot = self.scratch_slot();
-        self.emit_number(0.0);
-        self.emit(Op::Store(idx_slot));
+        let items_slot = self.emit_store_scratch();
+        let idx_slot = self.emit_num_scratch(0.0);
 
-        let head = self.code.len() as u32;
-        let live_slots = self.slots;
+        let (head, live_slots) = (self.code.len() as u32, self.slots);
         let inv = self.compile_loop_inv(stmt_start)?;
-        self.emit(Op::Load(idx_slot));
-        self.emit(Op::Load(items_slot));
-        self.emit(Op::Length);
-        self.emit(Op::Lt);
+        self.emit_ops(&[Op::Load(idx_slot), Op::Load(items_slot), Op::Length, Op::Lt]);
         let exit = self.jump(Op::JumpIfNot);
         let body_pc = self.code.len() as u32;
 
@@ -1034,14 +1003,9 @@ impl<'a> Emitter<'a, '_, '_> {
         };
         let mut body_later = declared_in(body_stmts);
         collect_pattern_names(&declarator.id, &mut body_later);
-        self.scopes.push(Scope {
-            later: body_later,
-            ..Scope::default()
-        });
+        self.push_scope(body_later);
         self.validate_pattern(&declarator.id, &mut HashSet::new(), 0)?;
-        self.emit(Op::Load(items_slot));
-        self.emit(Op::Load(idx_slot));
-        self.emit(Op::Index);
+        self.emit_ops(&[Op::Load(items_slot), Op::Load(idx_slot), Op::Index]);
         self.emit_pattern_bind(&declarator.id, constant)?;
 
         self.push_loop_flow(label);
@@ -1052,28 +1016,15 @@ impl<'a> Emitter<'a, '_, '_> {
         self.scopes.pop();
         self.slots = iter_slots;
 
-        let step_pc = self.code.len() as u32;
-        if let FlowKind::Loop { continue_jumps } = &flow.kind {
-            for &c in continue_jumps {
-                self.land_to(c, step_pc);
-            }
-        }
+        self.land_continues(&flow, self.code.len() as u32);
         self.emit_inc_slot(idx_slot);
-        self.emit(Op::Jump(head));
-        self.land(exit);
-        for b in flow.break_jumps {
-            self.land(b);
-        }
+        self.land_loop_exit(flow, head, Some(exit));
         self.finish_loop_meta(
-            head,
-            Some(exit as u32),
-            body_pc,
-            live_slots,
+            (head, Some(exit as u32), body_pc, live_slots, stmt_start),
             LoopKindMeta::ForOf {
                 idx_slot,
                 items_slot,
             },
-            stmt_start,
             inv,
         );
         self.slots = saved_slots;
@@ -1087,24 +1038,18 @@ impl<'a> Emitter<'a, '_, '_> {
             all_later.extend(declared_in(&case.consequent));
         }
         self.expression(&sw.discriminant)?;
-        let disc_slot = self.scratch_slot();
-        self.emit(Op::Store(disc_slot));
+        let disc_slot = self.emit_store_scratch();
+        self.push_scope(all_later);
 
-        self.scopes.push(Scope {
-            later: all_later,
-            ..Scope::default()
-        });
-
-        let mut case_hits: Vec<Option<usize>> = Vec::with_capacity(sw.cases.len());
-        let mut default_idx: Option<usize> = None;
+        let mut case_hits = Vec::with_capacity(sw.cases.len());
+        let mut default_idx = None;
         for (idx, case) in sw.cases.iter().enumerate() {
             match &case.test {
                 Some(test_expr) => {
                     self.emit(Op::Load(disc_slot));
                     self.expression(test_expr)?;
                     self.emit(Op::Ne);
-                    let hit = self.jump(Op::JumpIfNot);
-                    case_hits.push(Some(hit));
+                    case_hits.push(Some(self.jump(Op::JumpIfNot)));
                 }
                 None => {
                     if default_idx.is_some() {
@@ -1123,11 +1068,7 @@ impl<'a> Emitter<'a, '_, '_> {
             break_jumps: Vec::new(),
         });
         for (idx, case) in sw.cases.iter().enumerate() {
-            if let Some(hit) = case_hits[idx] {
-                self.land(hit);
-            } else {
-                self.land(unmatched);
-            }
+            self.land(case_hits[idx].unwrap_or(unmatched));
             for stmt in &case.consequent {
                 self.statement(stmt)?;
             }

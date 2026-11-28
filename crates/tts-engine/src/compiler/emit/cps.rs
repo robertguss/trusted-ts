@@ -1,14 +1,13 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, AwaitExpression, Expression, Function, Statement,
-    SwitchStatement, VariableDeclaration,
+    SwitchStatement,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::AssignmentOperator;
 use tts_kernel::bytecode::{self, Builtin, Op};
 
-use super::super::check::allow;
 use super::super::check::cps_caps::{CapOp, CapsInfo};
 use super::super::check::start_const::find_in_stmt;
 use super::super::diag::{Allowed, refuse, refuse_kind};
@@ -20,7 +19,7 @@ const SLOT_MSG: u32 = 1;
 const SLOT_WORK_STATE: u32 = 2;
 const SLOT_SEQ: u32 = 3;
 const SLOT_FRAMES: u32 = 4;
-const SLOT_ANS: u32 = 5;
+pub(super) const SLOT_ANS: u32 = 5;
 const SLOT_LOCALS: u32 = 6;
 const SLOT_RESUME_K: u32 = 7;
 const FIRST_USER_SLOT: u32 = 8;
@@ -39,16 +38,6 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
 
     fn cps_mut(&mut self) -> &mut CpsState<'a, 'c> {
         self.cps.as_mut().expect("invariant: CPS state initialized")
-    }
-
-    fn intern(&mut self, name: &str) -> u32 {
-        self.context.names.intern_str(name)
-    }
-
-    fn emit_ops(&mut self, ops: &[Op]) {
-        for &op in ops {
-            self.emit(op);
-        }
     }
 
     pub(crate) fn emit_invariant_wrapper(
@@ -89,7 +78,7 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
 
         let Some(caps_name) = caps_info.caps_name else {
             for stmt in &body.statements {
-                if stmt_has_await(stmt) {
+                if find_await_stmt(stmt).is_some() {
                     return refuse(
                         stmt.span(),
                         "async handle without a caps parameter may not use await",
@@ -225,22 +214,18 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
 impl<'a> Emitter<'a, '_, '_> {
     fn emit_answer_check_and_resume(&mut self) -> usize {
         let saved = self.slots;
-        let from_slot = self.scratch_slot();
-        let tag_slot = self.scratch_slot();
-        let idx_slot = self.scratch_slot();
-        let next_frames_slot = self.scratch_slot();
-        let matched_slot = self.scratch_slot();
-        let cur_frame_slot = self.scratch_slot();
-        let out_slot = self.scratch_slot();
+        let [
+            from_slot,
+            tag_slot,
+            idx_slot,
+            next_frames_slot,
+            matched_slot,
+            cur_frame_slot,
+            out_slot,
+        ] = std::array::from_fn(|_| self.scratch_slot());
 
-        let (k_from, k_tag, k_locals, k_k, k_ok, k_error) = (
-            self.intern("from"),
-            self.intern("tag"),
-            self.intern("locals"),
-            self.intern("k"),
-            self.intern("ok"),
-            self.intern("error"),
-        );
+        let [k_from, k_tag, k_locals, k_k, k_ok, k_error] =
+            ["from", "tag", "locals", "k", "ok", "error"].map(|k| self.intern(k));
 
         self.emit_is_not_nullish(SLOT_MSG);
         let not_obj = self.jump(Op::JumpIfNot);
@@ -338,6 +323,10 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit_get_to_slot(matched_slot, k_locals, SLOT_LOCALS);
         self.emit_get_to_slot(matched_slot, k_k, SLOT_RESUME_K);
 
+        let emit_copy_prop = |em: &mut Self, key: u32| {
+            em.emit_ops(&[Op::Load(SLOT_MSG), Op::Get(key)]);
+            em.emit_single_prop_obj_to_slot(key, SLOT_ANS);
+        };
         self.emit(Op::Load(from_slot));
         self.emit_text_str("timer");
         self.emit(Op::Eq);
@@ -345,8 +334,7 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.emit_has_key_str("error", SLOT_MSG);
         let timer_ok = self.jump(Op::JumpIfNot);
-        self.emit_ops(&[Op::Load(SLOT_MSG), Op::Get(k_error)]);
-        self.emit_single_prop_obj_to_slot(k_error, SLOT_ANS);
+        emit_copy_prop(self, k_error);
         let timer_done = self.jump(Op::Jump);
 
         self.land(timer_ok);
@@ -358,8 +346,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.land(not_timer);
         self.emit_has_key_str("ok", SLOT_MSG);
         let is_err = self.jump(Op::JumpIfNot);
-        self.emit_ops(&[Op::Load(SLOT_MSG), Op::Get(k_ok)]);
-        self.emit_single_prop_obj_to_slot(k_ok, SLOT_ANS);
+        emit_copy_prop(self, k_ok);
         let ok_done = self.jump(Op::Jump);
 
         self.land(is_err);
@@ -385,13 +372,11 @@ impl<'a> Emitter<'a, '_, '_> {
 
         self.land(ok_done);
         self.land(after_strip);
-
         self.slots = saved;
         let to_dispatch = self.jump(Op::Jump);
-
-        for j in [not_obj, not_from, has_peer, not_str_tag] {
-            self.land(j);
-        }
+        [not_obj, not_from, has_peer, not_str_tag]
+            .into_iter()
+            .for_each(|j| self.land(j));
         to_dispatch
     }
 
@@ -489,31 +474,16 @@ impl<'a> Emitter<'a, '_, '_> {
         let mut arg_slots = Vec::with_capacity(args.len());
         for expr in args {
             self.expression(expr)?;
-            let s = self.scratch_slot();
-            self.emit(Op::Store(s));
-            arg_slots.push(s);
+            arg_slots.push(self.emit_store_scratch());
         }
 
         let (tag_slot, eff_slot) = (self.scratch_slot(), self.scratch_slot());
-
-        self.emit(Op::Load(SLOT_SEQ));
-        self.emit_number(1.0);
-        self.emit_ops(&[Op::Add, Op::Store(SLOT_SEQ)]);
+        self.emit_inc_slot(SLOT_SEQ);
         self.emit_text_str("__k");
         self.emit_ops(&[Op::Load(SLOT_SEQ), Op::Add, Op::Store(tag_slot)]);
 
         let k_tag = self.intern("tag");
         match cap_op {
-            CapOp::Ask => self.emit_tagged_cap_effect(
-                &arg_slots,
-                tag_slot,
-                k_tag,
-                &["box", "fn", "args"],
-                "ask",
-            ),
-            CapOp::Peer => {
-                self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, &["to", "msg"], "peer")
-            }
             CapOp::Http => {
                 let k_http = self.intern("http");
                 let req_obj_slot = self.scratch_slot();
@@ -531,8 +501,14 @@ impl<'a> Emitter<'a, '_, '_> {
                     Op::Object(outer_sh),
                 ]);
             }
-            CapOp::Timer => {
-                self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, &["afterMs"], "timer")
+            _ => {
+                let (fields, outer): (&[&str], &str) = match cap_op {
+                    CapOp::Ask => (&["box", "fn", "args"], "ask"),
+                    CapOp::Peer => (&["to", "msg"], "peer"),
+                    CapOp::Timer => (&["afterMs"], "timer"),
+                    CapOp::Http => unreachable!(),
+                };
+                self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, fields, outer);
             }
         }
         self.emit(Op::Store(eff_slot));
@@ -542,8 +518,8 @@ impl<'a> Emitter<'a, '_, '_> {
         for &s in &captured {
             self.emit(Op::Load(s));
         }
-        let locals_arr_slot = self.scratch_slot();
-        self.emit_ops(&[Op::Array(captured.len() as u32), Op::Store(locals_arr_slot)]);
+        self.emit(Op::Array(captured.len() as u32));
+        let locals_arr_slot = self.emit_store_scratch();
 
         let k_id = (self.cps().resume_pcs.len() + 1) as u32;
         let (k_k, k_locals) = (self.intern("k"), self.intern("locals"));
@@ -551,8 +527,8 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit_number(f64::from(k_id));
         self.emit(Op::Load(locals_arr_slot));
         let frame_sh = self.intern_shape(vec![k_tag, k_k, k_locals]);
-        let frame_obj_slot = self.scratch_slot();
-        self.emit_ops(&[Op::Object(frame_sh), Op::Store(frame_obj_slot)]);
+        self.emit(Op::Object(frame_sh));
+        let frame_obj_slot = self.emit_store_scratch();
 
         self.emit_push_slot(SLOT_FRAMES, frame_obj_slot);
 
@@ -594,8 +570,7 @@ impl<'a> Emitter<'a, '_, '_> {
         };
         let saved = self.slots;
         self.expression(value)?;
-        let ret_slot = self.scratch_slot();
-        self.emit(Op::Store(ret_slot));
+        let ret_slot = self.emit_store_scratch();
         self.emit_terminal_return_slot(ret_slot);
         self.slots = saved;
         Ok(())
@@ -630,29 +605,6 @@ impl<'a> Emitter<'a, '_, '_> {
         self.emit_ops(&[Op::Index, Op::Array(2), Op::Return]);
     }
 
-    pub(super) fn cps_declaration(
-        &mut self,
-        declaration: &'a VariableDeclaration<'a>,
-    ) -> Allowed<()> {
-        if let [declarator] = declaration.declarations.as_slice()
-            && let Some(Expression::AwaitExpression(aw)) = &declarator.init
-        {
-            let constant = allow::decl_is_const(declaration.kind, declaration.span)?;
-            if declaration.declare || declarator.definite {
-                return refuse(
-                    declaration.span,
-                    "declare and definite declarations are not allowed",
-                );
-            }
-            self.validate_pattern(&declarator.id, &mut HashSet::new(), 0)?;
-            self.check_annotation(&declarator.type_annotation)?;
-            self.emit_await_suspend(aw)?;
-            self.emit(Op::Load(SLOT_ANS));
-            return self.emit_pattern_bind(&declarator.id, constant);
-        }
-        self.declaration(declaration)
-    }
-
     pub(super) fn await_assignment(&mut self, assign: &'a AssignmentExpression<'a>) -> Allowed<()> {
         if assign.operator != AssignmentOperator::Assign {
             return refuse(assign.span, "compound assignment with await is not allowed");
@@ -674,16 +626,15 @@ impl<'a> Emitter<'a, '_, '_> {
 }
 
 pub(super) fn check_switch_await_fallthrough(sw: &SwitchStatement<'_>) -> Allowed<()> {
+    let has_await = |stmts: &[Statement<'_>]| stmts.iter().any(|s| find_await_stmt(s).is_some());
     for idx in 0..sw.cases.len().saturating_sub(1) {
         let cur = &sw.cases[idx];
         if cur.consequent.is_empty() || stmts_terminate_switch_clause(&cur.consequent) {
             continue;
         }
-        let mut crosses_await = cur.consequent.iter().any(stmt_has_await);
+        let mut crosses_await = has_await(&cur.consequent);
         for next in &sw.cases[idx + 1..] {
-            if next.consequent.iter().any(stmt_has_await) {
-                crosses_await = true;
-            }
+            crosses_await |= has_await(&next.consequent);
             if !next.consequent.is_empty() && stmts_terminate_switch_clause(&next.consequent) {
                 break;
             }
@@ -696,10 +647,6 @@ pub(super) fn check_switch_await_fallthrough(sw: &SwitchStatement<'_>) -> Allowe
         }
     }
     Ok(())
-}
-
-fn stmt_has_await(stmt: &Statement<'_>) -> bool {
-    find_await_stmt(stmt).is_some()
 }
 
 pub(super) fn find_await_stmt(stmt: &Statement<'_>) -> Option<Span> {
@@ -724,16 +671,13 @@ fn stmt_terminates_switch_clause(stmt: &Statement<'_>) -> bool {
             stmt_terminates_switch_clause(&i.consequent) && stmt_terminates_switch_clause(alt)
         }),
         Statement::TryStatement(t) => {
-            let try_terms = stmts_terminate_switch_clause(&t.block.body);
-            let catch_terms = t
-                .handler
+            t.finalizer
                 .as_ref()
-                .is_none_or(|c| stmts_terminate_switch_clause(&c.body.body));
-            let fin_terms = t
-                .finalizer
-                .as_ref()
-                .is_some_and(|f| stmts_terminate_switch_clause(&f.body));
-            fin_terms || (try_terms && catch_terms)
+                .is_some_and(|f| stmts_terminate_switch_clause(&f.body))
+                || (stmts_terminate_switch_clause(&t.block.body)
+                    && t.handler
+                        .as_ref()
+                        .is_none_or(|c| stmts_terminate_switch_clause(&c.body.body)))
         }
         _ => false,
     }

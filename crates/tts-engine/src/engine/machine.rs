@@ -448,10 +448,12 @@ impl Machine {
                 };
                 self.push(text);
             }
-            Op::Undefined => self.push(Value::UNDEFINED),
-            Op::Null => self.push(Value::NULL),
-            Op::True => self.push(Value::TRUE),
-            Op::False => self.push(Value::FALSE),
+            Op::Undefined | Op::Null | Op::True | Op::False => self.push(match op {
+                Op::Undefined => Value::UNDEFINED,
+                Op::Null => Value::NULL,
+                Op::True => Value::TRUE,
+                _ => Value::FALSE,
+            }),
             Op::Load(slot) => self.push(Value::from_bits(
                 self.region.slot(self.base + slot as usize),
             )),
@@ -484,34 +486,21 @@ impl Machine {
                 let map = self.new_map(program, argc, fuel)?;
                 self.push(map);
             }
-            Op::Get(key) => {
+            Op::Get(_) | Op::Length | Op::Size => {
                 let target = self.pop();
-                self.push(match target.tag() {
-                    Tag::Undefined | Tag::Null => return Err(End::Error),
-                    Tag::Obj => self.region.field(target, key, fuel),
-                    _ => Value::UNDEFINED,
-                });
-            }
-            Op::Length => {
-                let target = self.pop();
-                self.push(match target.tag() {
-                    Tag::Undefined | Tag::Null => return Err(End::Error),
-                    Tag::Obj => self.region.field(target, LENGTH, fuel),
-                    Tag::Arr => Value::number(self.region.array_len(target) as f64),
-                    Tag::Str => Value::number(self.region.units(target).len() as f64),
-                    _ => Value::UNDEFINED,
-                });
-            }
-            Op::Size => {
-                let target = self.pop();
-                self.push(match target.tag() {
-                    Tag::Undefined | Tag::Null => return Err(End::Error),
-                    Tag::Obj => self.region.field(target, SIZE, fuel),
-                    Tag::Map | Tag::Set => {
+                let val = match (op, target.tag()) {
+                    (_, Tag::Undefined | Tag::Null) => return Err(End::Error),
+                    (Op::Get(key), Tag::Obj) => self.region.field(target, key, fuel),
+                    (Op::Length, Tag::Obj) => self.region.field(target, LENGTH, fuel),
+                    (Op::Length, Tag::Arr) => Value::number(self.region.array_len(target) as f64),
+                    (Op::Length, Tag::Str) => Value::number(self.region.units(target).len() as f64),
+                    (Op::Size, Tag::Obj) => self.region.field(target, SIZE, fuel),
+                    (Op::Size, Tag::Map | Tag::Set) => {
                         Value::number(self.region.map_size(target.as_map_view()) as f64)
                     }
                     _ => Value::UNDEFINED,
-                });
+                };
+                self.push(val);
             }
             Op::Set(key) => {
                 let value = self.pop();

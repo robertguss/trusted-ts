@@ -175,13 +175,13 @@ fn find_in_expr<'a>(
     match expr {
         Expression::CallExpression(c) => find_in_call(c, pred),
         Expression::StaticMemberExpression(m) => find_in_expr(&m.object, pred),
-        Expression::ComputedMemberExpression(m) => {
-            find_in_expr(&m.object, pred).or_else(|| find_in_expr(&m.expression, pred))
-        }
         Expression::ParenthesizedExpression(p) => find_in_expr(&p.expression, pred),
         Expression::AwaitExpression(a) => find_in_expr(&a.argument, pred),
         Expression::AssignmentExpression(a) => find_in_expr(&a.right, pred),
         Expression::UnaryExpression(u) => find_in_expr(&u.argument, pred),
+        Expression::ComputedMemberExpression(m) => {
+            find_in_expr(&m.object, pred).or_else(|| find_in_expr(&m.expression, pred))
+        }
         Expression::BinaryExpression(b) => {
             find_in_expr(&b.left, pred).or_else(|| find_in_expr(&b.right, pred))
         }
@@ -249,6 +249,13 @@ pub(crate) fn starting_state<'a>(
     )
 }
 
+struct ConstBuilder<'a, 'n> {
+    image: &'a mut Image,
+    names: &'n mut Names,
+    aliases: &'a HashSet<&'a str>,
+    shadowed: (bool, bool),
+}
+
 pub(crate) fn constant(
     expression: &Expression,
     image: &mut Image,
@@ -256,147 +263,131 @@ pub(crate) fn constant(
     aliases: &HashSet<&str>,
     shadowed: (bool, bool),
 ) -> Allowed<Value> {
-    constant_at(expression, image, names, aliases, shadowed, 0)
+    let mut b = ConstBuilder {
+        image,
+        names,
+        aliases,
+        shadowed,
+    };
+    b.build(expression, 0)
 }
 
-fn constant_at(
-    expression: &Expression,
-    image: &mut Image,
-    names: &mut Names,
-    aliases: &HashSet<&str>,
-    shadowed: (bool, bool),
-    depth: usize,
-) -> Allowed<Value> {
-    let (map_shadowed, set_shadowed) = shadowed;
-    if depth > MAX_NESTING {
-        return too_deep(expression.span().start as usize);
-    }
-    Ok(match expression {
-        Expression::NumericLiteral(literal) => Value::number(allow::number(literal)?),
-        Expression::StringLiteral(literal) => {
-            image.string(&literal.value.encode_utf16().collect::<Vec<u16>>())
+impl ConstBuilder<'_, '_> {
+    fn build(&mut self, expression: &Expression, depth: usize) -> Allowed<Value> {
+        let (map_shadowed, set_shadowed) = self.shadowed;
+        if depth > MAX_NESTING {
+            return too_deep(expression.span().start as usize);
         }
-        Expression::BooleanLiteral(literal) => Value::boolean(literal.value),
-        Expression::NullLiteral(_) => Value::NULL,
-        Expression::Identifier(name) if name.name == "undefined" => Value::UNDEFINED,
-        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
-            match &unary.argument {
-                Expression::NumericLiteral(literal) => Value::number(-allow::number(literal)?),
-                other => return const_err(other.span()),
+        Ok(match expression {
+            Expression::NumericLiteral(literal) => Value::number(allow::number(literal)?),
+            Expression::StringLiteral(literal) => {
+                let units: Vec<u16> = literal.value.encode_utf16().collect();
+                self.image.string(&units)
             }
-        }
-        Expression::ObjectExpression(object) => {
-            let mut entries: Vec<(u64, Value)> = Vec::new();
-            for property in &object.properties {
-                let (name, span, value) = allow::key(property)?;
-                let key = u64::from(names.intern_str(name));
-                if entries.iter().any(|entry| entry.0 == key) {
-                    return refuse(span, format!("the key {name} is repeated"));
+            Expression::BooleanLiteral(literal) => Value::boolean(literal.value),
+            Expression::NullLiteral(_) => Value::NULL,
+            Expression::Identifier(name) if name.name == "undefined" => Value::UNDEFINED,
+            Expression::UnaryExpression(unary)
+                if unary.operator == UnaryOperator::UnaryNegation =>
+            {
+                match &unary.argument {
+                    Expression::NumericLiteral(literal) => Value::number(-allow::number(literal)?),
+                    other => return const_err(other.span()),
                 }
-                entries.push((
-                    key,
-                    constant_at(value, image, names, aliases, shadowed, depth + 1)?,
-                ));
             }
-            image.object(entries.into_iter())
-        }
-        Expression::ArrayExpression(array) => {
-            let mut items = Vec::with_capacity(array.elements.len());
-            for element in &array.elements {
-                let Some(item) = element.as_expression() else {
-                    return const_err(element.span());
-                };
-                items.push(constant_at(
-                    item,
-                    image,
-                    names,
-                    aliases,
-                    shadowed,
-                    depth + 1,
-                )?);
-            }
-            image.array(&items)
-        }
-        Expression::NewExpression(made)
-            if !map_shadowed
-                && matches!(&made.callee, Expression::Identifier(id) if id.name == "Map") =>
-        {
-            if let Some(targs) = &made.type_arguments {
-                if targs.params.len() != 2 {
-                    return refuse(targs.span, "Map requires exactly two type arguments");
+            Expression::ObjectExpression(object) => {
+                let mut entries: Vec<(u64, Value)> = Vec::new();
+                for property in &object.properties {
+                    let (name, span, value) = allow::key(property)?;
+                    let key = u64::from(self.names.intern_str(name));
+                    if entries.iter().any(|entry| entry.0 == key) {
+                        return refuse(span, format!("the key {name} is repeated"));
+                    }
+                    entries.push((key, self.build(value, depth + 1)?));
                 }
-                allow::type_of(&targs.params[0], aliases)?;
-                allow::type_of(&targs.params[1], aliases)?;
+                self.image.object(entries.into_iter())
             }
-            match made.arguments.as_slice() {
-                [] => image.map(&[]),
-                [arg] => {
-                    let Some(Expression::ArrayExpression(arr)) = arg.as_expression() else {
-                        return const_err(arg.span());
+            Expression::ArrayExpression(array) => {
+                let mut items = Vec::with_capacity(array.elements.len());
+                for element in &array.elements {
+                    let Some(item) = element.as_expression() else {
+                        return const_err(element.span());
                     };
-                    let mut keys_seen: Vec<Vec<u16>> = Vec::new();
-                    let mut entries: Vec<(Value, Value)> = Vec::new();
-                    for element in &arr.elements {
-                        let Some(Expression::ArrayExpression(pair_arr)) = element.as_expression()
-                        else {
-                            return const_err(element.span());
-                        };
-                        let [k_el, v_el] = pair_arr.elements.as_slice() else {
-                            return const_err(pair_arr.span);
-                        };
-                        let (Some(Expression::StringLiteral(k_lit)), Some(v_expr)) =
-                            (k_el.as_expression(), v_el.as_expression())
-                        else {
-                            return const_err(pair_arr.span);
-                        };
-                        let units: Vec<u16> = k_lit.value.encode_utf16().collect();
-                        let val = constant_at(v_expr, image, names, aliases, shadowed, depth + 1)?;
-                        if let Some(pos) = keys_seen.iter().position(|seen| seen == &units) {
-                            entries[pos].1 = val;
+                    items.push(self.build(item, depth + 1)?);
+                }
+                self.image.array(&items)
+            }
+            Expression::NewExpression(made)
+                if matches!(
+                    &made.callee,
+                    Expression::Identifier(id)
+                        if (id.name == "Map" && !map_shadowed)
+                            || (id.name == "Set" && !set_shadowed)
+                ) =>
+            {
+                let is_map = matches!(&made.callee, Expression::Identifier(id) if id.name == "Map");
+                allow::check_collection_targs(&made.type_arguments, !is_map, self.aliases, None)?;
+                match made.arguments.as_slice() {
+                    [] => {
+                        if is_map {
+                            self.image.map(&[])
                         } else {
-                            let k_val = image.string(&units);
-                            keys_seen.push(units);
-                            entries.push((k_val, val));
+                            self.image.set(&[])
                         }
                     }
-                    image.map(&entries)
-                }
-                _ => return const_err(made.span),
-            }
-        }
-        Expression::NewExpression(made)
-            if !set_shadowed
-                && matches!(&made.callee, Expression::Identifier(id) if id.name == "Set") =>
-        {
-            if let Some(targs) = &made.type_arguments {
-                if targs.params.len() != 1 {
-                    return refuse(targs.span, "Set requires exactly one type argument");
-                }
-                allow::type_of(&targs.params[0], aliases)?;
-            }
-            match made.arguments.as_slice() {
-                [] => image.set(&[]),
-                [arg] => {
-                    let Some(Expression::ArrayExpression(arr)) = arg.as_expression() else {
-                        return const_err(arg.span());
-                    };
-                    let mut keys_seen: Vec<Vec<u16>> = Vec::new();
-                    let mut keys: Vec<Value> = Vec::new();
-                    for element in &arr.elements {
-                        let Some(Expression::StringLiteral(k_lit)) = element.as_expression() else {
-                            return const_err(element.span());
+                    [arg] => {
+                        let Some(Expression::ArrayExpression(arr)) = arg.as_expression() else {
+                            return const_err(arg.span());
                         };
-                        let units: Vec<u16> = k_lit.value.encode_utf16().collect();
-                        if !keys_seen.contains(&units) {
-                            keys.push(image.string(&units));
-                            keys_seen.push(units);
+                        let mut keys_seen: Vec<Vec<u16>> = Vec::new();
+                        if is_map {
+                            let mut entries: Vec<(Value, Value)> = Vec::new();
+                            for element in &arr.elements {
+                                let Some(Expression::ArrayExpression(pair_arr)) =
+                                    element.as_expression()
+                                else {
+                                    return const_err(element.span());
+                                };
+                                let [k_el, v_el] = pair_arr.elements.as_slice() else {
+                                    return const_err(pair_arr.span);
+                                };
+                                let (Some(Expression::StringLiteral(k_lit)), Some(v_expr)) =
+                                    (k_el.as_expression(), v_el.as_expression())
+                                else {
+                                    return const_err(pair_arr.span);
+                                };
+                                let units: Vec<u16> = k_lit.value.encode_utf16().collect();
+                                let val = self.build(v_expr, depth + 1)?;
+                                if let Some(pos) = keys_seen.iter().position(|seen| seen == &units)
+                                {
+                                    entries[pos].1 = val;
+                                } else {
+                                    entries.push((self.image.string(&units), val));
+                                    keys_seen.push(units);
+                                }
+                            }
+                            self.image.map(&entries)
+                        } else {
+                            let mut keys: Vec<Value> = Vec::new();
+                            for element in &arr.elements {
+                                let Some(Expression::StringLiteral(k_lit)) =
+                                    element.as_expression()
+                                else {
+                                    return const_err(element.span());
+                                };
+                                let units: Vec<u16> = k_lit.value.encode_utf16().collect();
+                                if !keys_seen.contains(&units) {
+                                    keys.push(self.image.string(&units));
+                                    keys_seen.push(units);
+                                }
+                            }
+                            self.image.set(&keys)
                         }
                     }
-                    image.set(&keys)
+                    _ => return const_err(made.span),
                 }
-                _ => return const_err(made.span),
             }
-        }
-        other => return const_err(other.span()),
-    })
+            other => return const_err(other.span()),
+        })
+    }
 }

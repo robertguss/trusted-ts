@@ -190,13 +190,7 @@ fn append_sub(
     Ok(())
 }
 
-pub fn regex_replace_units(
-    re: &CompiledRegex,
-    hay: &[u16],
-    repl: &[u16],
-    max_alloc: usize,
-    fuel: &mut i64,
-) -> Result<Option<Vec<u16>>, End> {
+fn find_all_matches(re: &CompiledRegex, hay: &[u16], fuel: &mut i64) -> Vec<RegexMatch> {
     let (mut ms, mut pos) = (Vec::new(), 0usize);
     while pos <= hay.len() {
         let Some(m) = find_at(re, hay, pos, fuel) else {
@@ -208,6 +202,17 @@ pub fn regex_replace_units(
             break;
         }
     }
+    ms
+}
+
+pub fn regex_replace_units(
+    re: &CompiledRegex,
+    hay: &[u16],
+    repl: &[u16],
+    max_alloc: usize,
+    fuel: &mut i64,
+) -> Result<Option<Vec<u16>>, End> {
+    let ms = find_all_matches(re, hay, fuel);
     if ms.is_empty() {
         return Ok(None);
     }
@@ -255,6 +260,11 @@ pub fn regex_split_spans(
 }
 
 impl Machine {
+    fn compile_regex_arg(&self, program: &Program, val: Value) -> Result<CompiledRegex, End> {
+        self.require_str_arg(program, val, 10)?;
+        CompiledRegex::compile_spec(self.region.units(val)).map_err(|_| End::Error)
+    }
+
     fn slice_spans(
         &mut self,
         recv: Value,
@@ -298,39 +308,28 @@ impl Machine {
             }
             Builtin::RegexTest => {
                 self.require_str_arg(program, recv, 10)?;
-                self.require_str_arg(program, args[0], 10)?;
-                let re = CompiledRegex::compile_spec(self.region.units(args[0]))
-                    .map_err(|_| End::Error)?;
+                let re = self.compile_regex_arg(program, args[0])?;
                 Ok(Value::boolean(
                     find_at(&re, self.region.units(recv), 0, fuel).is_some(),
                 ))
             }
             Builtin::RegexMatch | Builtin::RegexSplit => {
                 require_tag(recv, Tag::Str)?;
-                self.require_str_arg(program, args[0], 10)?;
-                let re = CompiledRegex::compile_spec(self.region.units(args[0]))
-                    .map_err(|_| End::Error)?;
+                let re = self.compile_regex_arg(program, args[0])?;
+                let hay = self.region.units(recv);
                 let spans = if builtin == Builtin::RegexSplit {
-                    regex_split_spans(&re, self.region.units(recv), fuel)
+                    regex_split_spans(&re, hay, fuel)
+                } else if !re.is_global() {
+                    find_at(&re, hay, 0, fuel).map_or_else(Vec::new, |m| {
+                        std::iter::once(Some((m.start, m.end)))
+                            .chain((1..=re.num_captures()).map(|k| m.capture(k)))
+                            .collect()
+                    })
                 } else {
-                    let hay = self.region.units(recv);
-                    if !re.is_global() {
-                        find_at(&re, hay, 0, fuel).map_or_else(Vec::new, |m| {
-                            std::iter::once(Some((m.start, m.end)))
-                                .chain((1..=re.num_captures()).map(|k| m.capture(k)))
-                                .collect()
-                        })
-                    } else {
-                        let (mut acc, mut pos) = (Vec::new(), 0usize);
-                        while pos <= hay.len() {
-                            let Some(m) = find_at(&re, hay, pos, fuel) else {
-                                break;
-                            };
-                            acc.push(Some((m.start, m.end)));
-                            pos = if m.end == m.start { m.end + 1 } else { m.end };
-                        }
-                        acc
-                    }
+                    find_all_matches(&re, hay, fuel)
+                        .into_iter()
+                        .map(|m| Some((m.start, m.end)))
+                        .collect()
                 };
                 if builtin == Builtin::RegexMatch && spans.is_empty() {
                     Ok(Value::NULL)
@@ -340,10 +339,8 @@ impl Machine {
             }
             Builtin::RegexReplace => {
                 require_tag(recv, Tag::Str)?;
-                self.require_str_arg(program, args[0], 10)?;
+                let re = self.compile_regex_arg(program, args[0])?;
                 self.require_str_arg(program, args[1], 8)?;
-                let re = CompiledRegex::compile_spec(self.region.units(args[0]))
-                    .map_err(|_| End::Error)?;
                 match regex_replace_units(
                     &re,
                     self.region.units(recv),

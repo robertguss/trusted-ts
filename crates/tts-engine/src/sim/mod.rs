@@ -11,9 +11,7 @@ use std::path::Path;
 pub use self::runner::{SimFailure, SimOptions, SimSummary, run_simulation};
 
 fn parse_args(arguments: &[OsString]) -> Result<(SimOptions, &Path), String> {
-    let mut options = SimOptions::default();
-    let mut target: Option<&Path> = None;
-
+    let (mut options, mut target) = (SimOptions::default(), None);
     for arg in arguments {
         let s = arg
             .to_str()
@@ -27,21 +25,18 @@ fn parse_args(arguments: &[OsString]) -> Result<(SimOptions, &Path), String> {
             if start > end {
                 return Err(format!("{s}: start seed must be <= end seed"));
             }
-            options.seed_start = start;
-            options.seed_end = end;
+            (options.seed_start, options.seed_end) = (start, end);
         } else if let Some(single) = s.strip_prefix("--seed=") {
             let seed: u64 = single
                 .parse()
                 .map_err(|_| format!("{s}: invalid seed number"))?;
-            options.seed_start = seed;
-            options.seed_end = seed;
+            (options.seed_start, options.seed_end) = (seed, seed);
         } else if let Some(steps_str) = s.strip_prefix("--steps=") {
-            let steps: usize = steps_str
+            options.steps = steps_str
                 .parse()
                 .ok()
                 .filter(|&n| n >= 1)
                 .ok_or_else(|| format!("{s}: --steps must be a whole number >= 1"))?;
-            options.steps = steps;
         } else if s.starts_with("--") {
             return Err(format!("{s}: not a flag of tts sim"));
         } else if target.is_some() {
@@ -50,7 +45,6 @@ fn parse_args(arguments: &[OsString]) -> Result<(SimOptions, &Path), String> {
             target = Some(Path::new(arg));
         }
     }
-
     let Some(target) = target else {
         return Err(
             "usage: tts sim [--seeds=<start>..<end> | --seed=<n>] [--steps=<n>] <file.ts | manifest.json>"

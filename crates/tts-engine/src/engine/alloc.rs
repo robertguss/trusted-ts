@@ -70,19 +70,11 @@ pub(super) fn ecma_to_int32(n: f64) -> i32 {
 }
 
 pub(super) fn ecma_to_uint16(n: f64) -> u16 {
-    if !n.is_finite() || n == 0.0 {
-        0
-    } else {
-        n.trunc().rem_euclid(65_536.0) as u16
-    }
+    ecma_to_uint32(n) as u16
 }
 
 pub(super) fn require_tag(val: Value, tag: Tag) -> Result<(), End> {
-    if val.tag() == tag {
-        Ok(())
-    } else {
-        Err(End::Error)
-    }
+    (val.tag() == tag).then_some(()).ok_or(End::Error)
 }
 
 pub(super) fn entry_key_units<'a>(region: &'a Region, names: &'a Names, key: u64) -> &'a [u16] {
@@ -146,6 +138,36 @@ pub(super) fn trim_leading_ws_and_sign(units: &[u16]) -> (&[u16], bool) {
     }
 }
 
+pub(super) fn find_u16_subslice(
+    hay: &[u16],
+    needle: &[u16],
+    start: usize,
+    end_incl: usize,
+    rev: bool,
+    fuel: &mut i64,
+) -> Option<usize> {
+    let mut hit = |pos: usize| {
+        *fuel -= 1 + (needle.len() as i64 / 32);
+        &hay[pos..pos + needle.len()] == needle
+    };
+    if rev {
+        (start..=end_incl).rev().find(|&p| hit(p))
+    } else {
+        (start..=end_incl).find(|&p| hit(p))
+    }
+}
+
+pub(super) fn write_obj_slice(
+    region: &mut Region,
+    base: usize,
+    items: impl IntoIterator<Item = (u64, Value)>,
+) {
+    for (i, (k, v)) in items.into_iter().enumerate() {
+        region.set(base + 2 + 2 * i, k);
+        region.set(base + 3 + 2 * i, v.bits());
+    }
+}
+
 impl Machine {
     pub(super) fn require_num(&self, program: &Program, val: Value, code: u8) -> Result<f64, End> {
         val.as_number()
@@ -198,10 +220,7 @@ impl Machine {
     ) -> Result<Value, End> {
         let at = self.region.alloc(&mut self.meter, object_words(n))?;
         write_object(self.region.words_mut(at, 2), n);
-        for (i, (k, v)) in items.into_iter().enumerate() {
-            self.region.set(at + 2 + 2 * i, k);
-            self.region.set(at + 3 + 2 * i, v.bits());
-        }
+        write_obj_slice(&mut self.region, at, items);
         Ok(Value::reference(Tag::Obj, at))
     }
 

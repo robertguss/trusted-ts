@@ -67,21 +67,6 @@ fn is_method_only_property(name: &str) -> bool {
             ))
 }
 
-fn recv_namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, u8)> {
-    Some(match (ns, prop) {
-        ("Math", "sqrt") => (Builtin::MathSqrt, 0),
-        ("Math", "sign") => (Builtin::MathSign, 0),
-        ("Math", "clz32") => (Builtin::MathClz32, 0),
-        ("Math", "fround") => (Builtin::MathFround, 0),
-        ("Math", "pow") => (Builtin::Pow, 1),
-        ("Math", "imul") => (Builtin::MathImul, 1),
-        ("String", "fromCodePoint") => (Builtin::StrFromCodePoint, 0),
-        ("Object", "assign") => (Builtin::ObjAssign, 1),
-        ("Object", "is") => (Builtin::ObjIs, 1),
-        _ => return None,
-    })
-}
-
 fn namespace_const(ns: &str, prop: &str) -> Option<f64> {
     Some(match (ns, prop) {
         ("Math", "PI") => std::f64::consts::PI,
@@ -101,57 +86,63 @@ fn namespace_const(ns: &str, prop: &str) -> Option<f64> {
     })
 }
 
-fn recv_global_builtin(name: &str) -> Option<Builtin> {
+fn global_builtin(name: &str) -> Option<(Builtin, bool, usize, usize)> {
     Some(match name {
-        "encodeURIComponent" => Builtin::EncodeUriComponent,
-        "decodeURIComponent" => Builtin::DecodeUriComponent,
-        "btoa" => Builtin::Btoa,
-        "atob" => Builtin::Atob,
+        "encodeURIComponent" => (Builtin::EncodeUriComponent, false, 1, 1),
+        "decodeURIComponent" => (Builtin::DecodeUriComponent, false, 1, 1),
+        "btoa" => (Builtin::Btoa, false, 1, 1),
+        "atob" => (Builtin::Atob, false, 1, 1),
+        "parseInt" => (Builtin::ParseInt, true, 1, 2),
+        "parseFloat" => (Builtin::ParseFloat, true, 1, 1),
         _ => return None,
     })
 }
 
-fn global_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
-    Some(match name {
-        "parseInt" => (Builtin::ParseInt, 1, 2),
-        "parseFloat" => (Builtin::ParseFloat, 1, 1),
-        _ => return None,
-    })
-}
-
-fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, usize, usize)> {
+fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, bool, usize, usize)> {
     Some(match (ns, prop) {
-        ("Array", "isArray") => (Builtin::ArrIsArray, 1, 1),
-        ("String", "fromCharCode") => (Builtin::StrFromCharCode, 1, 1),
-        ("Math", "floor") => (Builtin::MathFloor, 1, 1),
-        ("Math", "ceil") => (Builtin::MathCeil, 1, 1),
-        ("Math", "round") => (Builtin::MathRound, 1, 1),
-        ("Math", "trunc") => (Builtin::MathTrunc, 1, 1),
-        ("Math", "abs") => (Builtin::MathAbs, 1, 1),
-        ("Math", "min") => (Builtin::MathMin, 2, 2),
-        ("Math", "max") => (Builtin::MathMax, 2, 2),
-        ("Number", "isFinite") => (Builtin::NumIsFinite, 1, 1),
-        ("Number", "isNaN") => (Builtin::NumIsNaN, 1, 1),
-        ("Number", "isInteger") => (Builtin::NumIsInteger, 1, 1),
-        ("Number", "isSafeInteger") => (Builtin::NumIsSafeInteger, 1, 1),
-        ("Object", "keys") => (Builtin::ObjKeys, 1, 1),
-        ("Object", "values") => (Builtin::ObjValues, 1, 1),
-        ("Object", "entries") => (Builtin::ObjEntries, 1, 1),
-        ("Object", "fromEntries") => (Builtin::ObjFromEntries, 1, 1),
-        ("Object", "hasOwn") => (Builtin::ObjHasOwn, 2, 2),
-        ("JSON", "stringify") => (Builtin::JsonStringify, 1, 1),
-        ("JSON", "parse") => (Builtin::JsonParse, 1, 1),
+        ("Math", "sqrt") => (Builtin::MathSqrt, false, 1, 1),
+        ("Math", "sign") => (Builtin::MathSign, false, 1, 1),
+        ("Math", "clz32") => (Builtin::MathClz32, false, 1, 1),
+        ("Math", "fround") => (Builtin::MathFround, false, 1, 1),
+        ("Math", "pow") => (Builtin::Pow, false, 2, 2),
+        ("Math", "imul") => (Builtin::MathImul, false, 2, 2),
+        ("String", "fromCodePoint") => (Builtin::StrFromCodePoint, false, 1, 1),
+        ("Object", "assign") => (Builtin::ObjAssign, false, 2, 2),
+        ("Object", "is") => (Builtin::ObjIs, false, 2, 2),
+        ("Array", "isArray") => (Builtin::ArrIsArray, true, 1, 1),
+        ("String", "fromCharCode") => (Builtin::StrFromCharCode, true, 1, 1),
+        ("Math", "floor") => (Builtin::MathFloor, true, 1, 1),
+        ("Math", "ceil") => (Builtin::MathCeil, true, 1, 1),
+        ("Math", "round") => (Builtin::MathRound, true, 1, 1),
+        ("Math", "trunc") => (Builtin::MathTrunc, true, 1, 1),
+        ("Math", "abs") => (Builtin::MathAbs, true, 1, 1),
+        ("Math", "min") => (Builtin::MathMin, true, 2, 2),
+        ("Math", "max") => (Builtin::MathMax, true, 2, 2),
+        ("Number", "isFinite") => (Builtin::NumIsFinite, true, 1, 1),
+        ("Number", "isNaN") => (Builtin::NumIsNaN, true, 1, 1),
+        ("Number", "isInteger") => (Builtin::NumIsInteger, true, 1, 1),
+        ("Number", "isSafeInteger") => (Builtin::NumIsSafeInteger, true, 1, 1),
+        ("Object", "keys") => (Builtin::ObjKeys, true, 1, 1),
+        ("Object", "values") => (Builtin::ObjValues, true, 1, 1),
+        ("Object", "entries") => (Builtin::ObjEntries, true, 1, 1),
+        ("Object", "fromEntries") => (Builtin::ObjFromEntries, true, 1, 1),
+        ("Object", "hasOwn") => (Builtin::ObjHasOwn, true, 2, 2),
+        ("JSON", "stringify") => (Builtin::JsonStringify, true, 1, 1),
+        ("JSON", "parse") => (Builtin::JsonParse, true, 1, 1),
         _ => return None,
     })
 }
 
 impl<'a> Emitter<'a, '_, '_> {
+    fn is_local_or_const(&self, name: &str, span: Span) -> Allowed<bool> {
+        Ok(self.caps_name == Some(name)
+            || self.resolve(name, span)?.is_some()
+            || self.has_local_regex(name)
+            || self.context.consts.contains_key(name))
+    }
+
     fn is_unshadowed_global(&self, name: &str, span: Span) -> Allowed<bool> {
-        Ok(self.caps_name != Some(name)
-            && self.resolve(name, span)?.is_none()
-            && !self.has_local_regex(name)
-            && !self.context.consts.contains_key(name)
-            && !self.context.functions.contains_key(name))
+        Ok(!self.is_local_or_const(name, span)? && !self.context.functions.contains_key(name))
     }
 
     fn unshadowed_ns(&self, expr: &'a Expression<'a>) -> Allowed<Option<&'a str>> {
@@ -168,13 +159,9 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn emit_is_nullish(&mut self, slot: u32) {
-        self.emit(Op::Load(slot));
-        self.emit(Op::Null);
-        self.emit(Op::Eq);
+        self.emit_ops(&[Op::Load(slot), Op::Null, Op::Eq]);
         let is_null = self.jump(Op::Or);
-        self.emit(Op::Load(slot));
-        self.emit(Op::Undefined);
-        self.emit(Op::Eq);
+        self.emit_ops(&[Op::Load(slot), Op::Undefined, Op::Eq]);
         self.land(is_null);
     }
 
@@ -217,6 +204,15 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
+    pub(super) fn check_expr_args(arguments: &[Argument<'a>]) -> Allowed<()> {
+        for argument in arguments {
+            if argument.as_expression().is_none() {
+                return refuse_kind(argument);
+            }
+        }
+        Ok(())
+    }
+
     fn emit_args(&mut self, arguments: &'a [Argument<'a>]) -> Allowed<()> {
         for argument in arguments {
             self.argument(argument)?;
@@ -228,15 +224,20 @@ impl<'a> Emitter<'a, '_, '_> {
         &mut self,
         span: Span,
         label: &str,
-        recv: Op,
+        recv: Option<Op>,
         builtin: Builtin,
         bounds: (usize, usize),
         arguments: &'a [Argument<'a>],
     ) -> Allowed<()> {
         Self::check_argc(span, label, arguments.len(), bounds.0, bounds.1)?;
-        self.emit(recv);
+        let argc = if let Some(op) = recv {
+            self.emit(op);
+            arguments.len()
+        } else {
+            arguments.len() - 1
+        };
         self.emit_args(arguments)?;
-        self.emit(Op::Builtin(builtin, arguments.len() as u8));
+        self.emit(Op::Builtin(builtin, argc as u8));
         Ok(())
     }
 
@@ -254,24 +255,19 @@ impl<'a> Emitter<'a, '_, '_> {
             let in_place = method_name == "sort";
             return match arguments {
                 [] => {
-                    self.emit(Op::Receiver);
                     let b = if in_place {
                         Builtin::ArrSort
                     } else {
                         Builtin::ArrToSorted
                     };
-                    self.emit(Op::Builtin(b, 0));
+                    self.emit_ops(&[Op::Receiver, Op::Builtin(b, 0)]);
                     Ok(())
                 }
                 [arg] => self.emit_array_sort(call_span, method_name, in_place, arg),
                 _ => refuse(call_span, format!("{method_name} takes at most 1 argument")),
             };
         }
-        for argument in arguments {
-            if argument.as_expression().is_none() {
-                return refuse_kind(argument);
-            }
-        }
+        Self::check_expr_args(arguments)?;
         match method_name {
             "push" => {
                 let [argument] = arguments else {
@@ -292,21 +288,19 @@ impl<'a> Emitter<'a, '_, '_> {
                         None => self.emit(Op::Undefined),
                     }
                 }
-                self.emit(Op::Array(2));
-                self.emit(Op::Builtin(Builtin::ArrFill, 2));
+                self.emit_ops(&[Op::Array(2), Op::Builtin(Builtin::ArrFill, 2)]);
                 Ok(())
             }
             "splice" | "toSpliced" => {
                 Self::check_argc(call_span, method_name, arguments.len(), 1, 3)?;
                 self.emit(Op::Receiver);
                 self.emit_args(arguments)?;
-                self.emit(Op::Array((arguments.len() - 1) as u32));
                 let b = if method_name == "splice" {
                     Builtin::ArrSplice
                 } else {
                     Builtin::ArrToSpliced
                 };
-                self.emit(Op::Builtin(b, 2));
+                self.emit_ops(&[Op::Array((arguments.len() - 1) as u32), Op::Builtin(b, 2)]);
                 Ok(())
             }
             "match" | "replace" | "split" => {
@@ -346,7 +340,14 @@ impl<'a> Emitter<'a, '_, '_> {
                 } else {
                     (Builtin::Split, (1, 2))
                 };
-                self.emit_checked_builtin(call_span, method_name, Op::Receiver, b, range, arguments)
+                self.emit_checked_builtin(
+                    call_span,
+                    method_name,
+                    Some(Op::Receiver),
+                    b,
+                    range,
+                    arguments,
+                )
             }
             _ => {
                 let Some((builtin, min_args, max_args)) = method_builtin(method_name) else {
@@ -358,7 +359,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit_checked_builtin(
                     call_span,
                     method_name,
-                    Op::Receiver,
+                    Some(Op::Receiver),
                     builtin,
                     (min_args, max_args),
                     arguments,
@@ -374,18 +375,10 @@ impl<'a> Emitter<'a, '_, '_> {
                 "optional calls and type arguments are not allowed",
             );
         }
-        for argument in &call.arguments {
-            if argument.as_expression().is_none() {
-                return refuse_kind(argument);
-            }
-        }
+        Self::check_expr_args(&call.arguments)?;
         match &call.callee {
             Expression::Identifier(name) => {
-                if self.caps_name == Some(name.name.as_str())
-                    || self.resolve(name.name.as_str(), name.span)?.is_some()
-                    || self.has_local_regex(name.name.as_str())
-                    || self.context.consts.contains_key(name.name.as_str())
-                {
+                if self.is_local_or_const(name.name.as_str(), name.span)? {
                     return refuse(
                         name.span,
                         "only a declared function or built-in method may be called",
@@ -404,19 +397,13 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.emit(Op::Call(callee));
                     return Ok(());
                 }
-                if let Some(builtin) = recv_global_builtin(name.name.as_str()) {
-                    Self::check_argc(call.span, &name.name, call.arguments.len(), 1, 1)?;
-                    self.argument(&call.arguments[0])?;
-                    self.emit(Op::Builtin(builtin, 0));
-                    return Ok(());
-                }
-                if let Some((builtin, min_args, max_args)) = global_builtin(name.name.as_str()) {
+                if let Some((b, undef_recv, min, max)) = global_builtin(name.name.as_str()) {
                     return self.emit_checked_builtin(
                         call.span,
                         &name.name,
-                        Op::Undefined,
-                        builtin,
-                        (min_args, max_args),
+                        undef_recv.then_some(Op::Undefined),
+                        b,
+                        (min, max),
                         &call.arguments,
                     );
                 }
@@ -429,14 +416,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 if let Some(ns) = self.unshadowed_ns(&member.object)? {
                     let prop = member.property.name.as_str();
                     let label = format!("{ns}.{prop}");
-                    if let Some((b, extra_argc)) = recv_namespace_builtin(ns, prop) {
-                        let req = 1 + usize::from(extra_argc);
-                        Self::check_argc(call.span, &label, call.arguments.len(), req, req)?;
-                        self.emit_args(&call.arguments)?;
-                        self.emit(Op::Builtin(b, extra_argc));
-                        return Ok(());
-                    }
-                    let Some((builtin, min_args, max_args)) = namespace_builtin(ns, prop) else {
+                    let Some((b, undef_recv, min, max)) = namespace_builtin(ns, prop) else {
                         return refuse(
                             call.callee.span(),
                             format!("{label} is not an allowed built-in call"),
@@ -445,9 +425,9 @@ impl<'a> Emitter<'a, '_, '_> {
                     return self.emit_checked_builtin(
                         call.span,
                         &label,
-                        Op::Undefined,
-                        builtin,
-                        (min_args, max_args),
+                        undef_recv.then_some(Op::Undefined),
+                        b,
+                        (min, max),
                         &call.arguments,
                     );
                 }
@@ -483,12 +463,10 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn emit_optional_guard(&mut self, short_jumps: &mut Vec<usize>) {
-        let tmp = self.scratch_slot();
-        self.emit(Op::Store(tmp));
+        let tmp = self.emit_store_scratch();
         self.emit_is_nullish(tmp);
         self.emit(Op::Not);
-        let sc = self.jump(Op::JumpIfNot);
-        short_jumps.push(sc);
+        short_jumps.push(self.jump(Op::JumpIfNot));
         self.emit(Op::Load(tmp));
     }
 
@@ -649,22 +627,19 @@ impl<'a> Emitter<'a, '_, '_> {
             return Ok(());
         }
         let saved = self.slots;
-        let obj_slot = self.scratch_slot();
         let empty_shape = self.intern_shape(Vec::new());
         self.emit(Op::Object(empty_shape));
-        self.emit(Op::Store(obj_slot));
+        let obj_slot = self.emit_store_scratch();
         for property in &object.properties {
+            self.emit(Op::Load(obj_slot));
             match property {
                 ObjectPropertyKind::SpreadProperty(spread) => {
-                    self.emit(Op::Load(obj_slot));
                     self.expression(&spread.argument)?;
-                    self.emit(Op::Builtin(Builtin::ObjAssign, 1));
-                    self.emit(Op::Store(obj_slot));
+                    self.emit_ops(&[Op::Builtin(Builtin::ObjAssign, 1), Op::Store(obj_slot)]);
                 }
                 plain => {
                     let (name, _, value) = allow::key(plain)?;
-                    let key = self.context.names.intern_str(name);
-                    self.emit(Op::Load(obj_slot));
+                    let key = self.intern(name);
                     self.expression(value)?;
                     self.emit(Op::Set(key));
                 }
@@ -710,49 +685,36 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn array_expression(&mut self, array: &'a ArrayExpression<'a>) -> Allowed<()> {
-        let has_spread = array
-            .elements
-            .iter()
-            .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)));
+        let mut has_spread = false;
+        for element in &array.elements {
+            if matches!(element, ArrayExpressionElement::SpreadElement(_)) {
+                has_spread = true;
+            } else if element.as_expression().is_none() {
+                return refuse_kind(element);
+            }
+        }
         if !has_spread {
             for element in &array.elements {
-                match element.as_expression() {
-                    Some(item) => self.expression(item)?,
-                    None => return refuse_kind(element),
-                }
+                self.expression(element.as_expression().unwrap())?;
             }
             self.emit(Op::Array(array.elements.len() as u32));
             return Ok(());
         }
-        for element in &array.elements {
-            if !matches!(element, ArrayExpressionElement::SpreadElement(_))
-                && element.as_expression().is_none()
-            {
-                return refuse_kind(element);
-            }
-        }
         let saved = self.slots;
-        let arr_slot = self.scratch_slot();
         self.emit(Op::Array(0));
-        self.emit(Op::Store(arr_slot));
+        let arr_slot = self.emit_store_scratch();
         for element in &array.elements {
+            self.emit(Op::Load(arr_slot));
             match element {
                 ArrayExpressionElement::SpreadElement(spread) => {
-                    self.emit(Op::Load(arr_slot));
                     if !self.try_emit_map_iter_entries(&spread.argument)? {
                         self.expression(&spread.argument)?;
                     }
-                    self.emit(Op::Builtin(Builtin::ArrSpread, 1));
-                    self.emit(Op::Pop);
+                    self.emit_ops(&[Op::Builtin(Builtin::ArrSpread, 1), Op::Pop]);
                 }
                 other => {
-                    let item = other
-                        .as_expression()
-                        .expect("invariant: checked expression");
-                    self.emit(Op::Load(arr_slot));
-                    self.expression(item)?;
-                    self.emit(Op::Push);
-                    self.emit(Op::Pop);
+                    self.expression(other.as_expression().unwrap())?;
+                    self.emit_ops(&[Op::Push, Op::Pop]);
                 }
             }
         }
@@ -793,26 +755,12 @@ impl<'a> Emitter<'a, '_, '_> {
                     return refuse_kind(expression);
                 }
                 let is_set = cname == "Set";
-                if let Some(targs) = &made.type_arguments {
-                    if targs.params.len() != if is_set { 1 } else { 2 } {
-                        return refuse(
-                            targs.span,
-                            if is_set {
-                                "Set requires exactly one type argument"
-                            } else {
-                                "Map requires exactly two type arguments"
-                            },
-                        );
-                    }
-                    for param in &targs.params {
-                        allow::type_of(param, &self.context.aliases)?;
-                        allow::check_no_disallowed_alias(
-                            param,
-                            &self.context.disallowed_aliases,
-                            0,
-                        )?;
-                    }
-                }
+                allow::check_collection_targs(
+                    &made.type_arguments,
+                    is_set,
+                    &self.context.aliases,
+                    Some(&self.context.disallowed_aliases),
+                )?;
                 if made.arguments.len() > 1 {
                     return refuse(made.span, format!("new {cname} takes at most one argument"));
                 }
@@ -922,8 +870,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 LogicalOperator::Coalesce => {
                     let saved = self.slots;
                     self.expression(&logical.left)?;
-                    let tmp = self.scratch_slot();
-                    self.emit(Op::Store(tmp));
+                    let tmp = self.emit_store_scratch();
                     self.emit_is_nullish(tmp);
                     self.emit_if_else(
                         |this| this.expression(&logical.right),
@@ -983,15 +930,18 @@ impl<'a> Emitter<'a, '_, '_> {
                 format!("the caps parameter {text} may appear only in await {text}.<op>(...)"),
             );
         }
-        if let Some(local) = self.resolve(text, name.span)? {
-            self.emit(Op::Load(local.slot));
-        } else if self.has_local_regex(text) {
-            return refuse(
+        let regex_err = || {
+            refuse(
                 name.span,
                 format!(
                     "regular expression binding {text} may only be used in .test(), .match(), .replace(), or .split()"
                 ),
-            );
+            )
+        };
+        if let Some(local) = self.resolve(text, name.span)? {
+            self.emit(Op::Load(local.slot));
+        } else if self.has_local_regex(text) {
+            return regex_err();
         } else if text == "undefined" {
             self.emit(Op::Undefined);
         } else if text == "start" {
@@ -1003,14 +953,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 PrimConst::Bool(b) => self.emit(if b { Op::True } else { Op::False }),
                 PrimConst::Null => self.emit(Op::Null),
                 PrimConst::Undefined => self.emit(Op::Undefined),
-                PrimConst::RegExp { .. } => {
-                    return refuse(
-                        name.span,
-                        format!(
-                            "regular expression binding {text} may only be used in .test(), .match(), .replace(), or .split()"
-                        ),
-                    );
-                }
+                PrimConst::RegExp { .. } => return regex_err(),
             }
         } else if self.context.functions.contains_key(text) {
             return refuse(name.span, format!("the function {text} is used as a value"));

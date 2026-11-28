@@ -82,29 +82,34 @@ pub fn typecheck_files<P: AsRef<OsStr>>(files: &[P]) -> bool {
     }
 }
 
-pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
+fn compile_path_inner(
+    path: &Path,
+    names: &mut Names,
+    want_meta: bool,
+    entry_mode: EntryMode,
+) -> Result<TranslatedModules, String> {
     let allocator = Allocator::default();
     let modules = load_graph(path, &allocator)?;
-    translate_modules(&modules, names)
+    let mut ignored = None;
+    translate_modules_inner(&modules, names, &mut ignored, want_meta, entry_mode)
+}
+
+pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
+    compile_path_inner(path, names, false, EntryMode::Actor).map(|o| o.program)
 }
 
 pub fn compile_test_file(
     path: &Path,
     names: &mut Names,
 ) -> Result<(Program, Vec<(String, u32)>), String> {
-    let allocator = Allocator::default();
-    let modules = load_graph(path, &allocator)?;
-    translate_test_modules(&modules, names)
+    compile_path_inner(path, names, false, EntryMode::Test).map(|o| (o.program, o.test_fns))
 }
 
 pub fn compile_file_with_meta(
     path: &Path,
     names: &mut Names,
 ) -> Result<(Program, meta::ProgramMeta), String> {
-    let allocator = Allocator::default();
-    let modules = load_graph(path, &allocator)?;
-    let mut ignored = None;
-    translate_modules_full(&modules, names, &mut ignored, true).map(|(p, m)| (p, m.unwrap()))
+    compile_path_inner(path, names, true, EntryMode::Actor).map(|o| (o.program, o.meta.unwrap()))
 }
 
 fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
@@ -133,9 +138,15 @@ fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
         is_entry: true,
     };
     let mut single_err: Option<Refused> = None;
-    translate_modules_full(std::slice::from_ref(&module), names, &mut single_err, false)
-        .map(|(p, _)| p)
-        .map_err(|msg| single_err.unwrap_or(Refused { at: 0, what: msg }))
+    translate_modules_inner(
+        std::slice::from_ref(&module),
+        names,
+        &mut single_err,
+        false,
+        EntryMode::Actor,
+    )
+    .map(|o| o.program)
+    .map_err(|msg| single_err.unwrap_or(Refused { at: 0, what: msg }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,30 +166,6 @@ fn check_non_caps_brands<'a>(
         allow::check_no_disallowed_alias(ty, dis, 0)?;
     }
     message::check_type_brands(mod_id, ty, aliases, root, 0)
-}
-
-fn translate_modules<'a>(modules: &'a [Module<'a>], names: &mut Names) -> Result<Program, String> {
-    let mut ignored = None;
-    translate_modules_full(modules, names, &mut ignored, false).map(|(p, _)| p)
-}
-
-fn translate_test_modules<'a>(
-    modules: &'a [Module<'a>],
-    names: &mut Names,
-) -> Result<(Program, Vec<(String, u32)>), String> {
-    let mut ignored = None;
-    translate_modules_inner(modules, names, &mut ignored, false, EntryMode::Test)
-        .map(|out| (out.program, out.test_fns))
-}
-
-fn translate_modules_full<'a>(
-    modules: &'a [Module<'a>],
-    names: &mut Names,
-    raw_out: &mut Option<Refused>,
-    want_meta: bool,
-) -> Result<(Program, Option<meta::ProgramMeta>), String> {
-    translate_modules_inner(modules, names, raw_out, want_meta, EntryMode::Actor)
-        .map(|out| (out.program, out.meta))
 }
 
 struct TranslatedModules {
@@ -230,20 +217,29 @@ fn translate_modules_core<'a>(
     let files: Vec<String> = modules.iter().map(|m| m.shown.clone()).collect();
     let mut context = Context::new_base(names, files, want_meta);
 
-    let mut exported_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
-    let mut exported_consts: Vec<HashMap<&'a str, PrimConst>> = vec![HashMap::new(); n_mods];
-    let mut exported_async_fns: Vec<HashSet<&'a str>> = vec![HashSet::new(); n_mods];
-    let mut exported_types: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
-    let mut local_fns: Vec<HashMap<&'a str, (u32, u32)>> = vec![HashMap::new(); n_mods];
-    let mut local_consts: Vec<HashMap<&'a str, PrimConst>> = vec![HashMap::new(); n_mods];
-    let mut local_types: Vec<HashSet<&'a str>> = vec![HashSet::new(); n_mods];
-    let mut alias_maps: Vec<HashMap<&'a str, AliasEntry<'a>>> = vec![HashMap::new(); n_mods];
+    let (mut exported_fns, mut exported_consts, mut exported_async_fns, mut exported_types) = (
+        vec![HashMap::<&'a str, (u32, u32)>::new(); n_mods],
+        vec![HashMap::<&'a str, PrimConst>::new(); n_mods],
+        vec![HashSet::<&'a str>::new(); n_mods],
+        vec![HashMap::<&'a str, AliasEntry<'a>>::new(); n_mods],
+    );
+    let (mut local_fns, mut local_consts, mut local_types, mut alias_maps) = (
+        vec![HashMap::<&'a str, (u32, u32)>::new(); n_mods],
+        vec![HashMap::<&'a str, PrimConst>::new(); n_mods],
+        vec![HashSet::<&'a str>::new(); n_mods],
+        vec![HashMap::<&'a str, AliasEntry<'a>>::new(); n_mods],
+    );
 
     // Pass 1: Resolve imports, register function signatures, consts & type aliases in topological order.
     for (m_idx, module) in modules.iter().enumerate() {
+        let is_actor = module.is_entry && entry_mode == EntryMode::Actor;
         let ast_prog = &module.program;
-        let first = ast_prog.hashbang.as_ref().map(|h| h.span);
-        if let Some(span) = first.or(ast_prog.directives.first().map(|d| d.span)) {
+        if let Some(span) = ast_prog
+            .hashbang
+            .as_ref()
+            .map(|h| h.span)
+            .or_else(|| ast_prog.directives.first().map(|d| d.span))
+        {
             return err_at(
                 m_idx,
                 span.start,
@@ -253,30 +249,28 @@ fn translate_modules_core<'a>(
 
         let mut seen_import_locals = HashSet::new();
         for imp in &module.imports {
-            if imp.local == "undefined"
-                || imp.local == "start"
+            let at = imp.local_span.start;
+            if matches!(imp.local, "undefined" | "start")
                 || imp.imported == "start"
-                || (module.is_entry
-                    && entry_mode == EntryMode::Actor
-                    && (imp.local == "handle" || imp.local == "invariant"))
+                || (is_actor && matches!(imp.local, "handle" | "invariant"))
             {
                 return err_at(
                     m_idx,
-                    imp.local_span.start,
+                    at,
                     format!("may not import under the reserved name {}", imp.local),
                 );
             }
             if !seen_import_locals.insert(imp.local) {
                 return err_at(
                     m_idx,
-                    imp.local_span.start,
+                    at,
                     format!("the imported name {} is declared twice", imp.local),
                 );
             }
             if !imp.type_only && exported_async_fns[imp.target_module].contains(imp.imported) {
                 return err_at(
                     m_idx,
-                    imp.local_span.start,
+                    at,
                     format!("importing async function {} is not allowed", imp.imported),
                 );
             }
@@ -294,22 +288,22 @@ fn translate_modules_core<'a>(
             if found_fn.is_none() && found_const.is_none() && found_ty.is_none() {
                 return err_at(
                     m_idx,
-                    imp.local_span.start,
+                    at,
                     format!(
                         "module {} does not export {}",
                         modules[imp.target_module].shown, imp.imported
                     ),
                 );
             }
-            if let Some(fn_entry) = found_fn {
-                local_fns[m_idx].insert(imp.local, fn_entry);
+            if let Some(e) = found_fn {
+                local_fns[m_idx].insert(imp.local, e);
             }
-            if let Some(const_val) = found_const {
-                local_consts[m_idx].insert(imp.local, const_val);
+            if let Some(c) = found_const {
+                local_consts[m_idx].insert(imp.local, c);
             }
-            if let Some(ty_entry) = found_ty {
+            if let Some(t) = found_ty {
                 local_types[m_idx].insert(imp.local);
-                alias_maps[m_idx].insert(imp.local, ty_entry);
+                alias_maps[m_idx].insert(imp.local, t);
             }
         }
 
@@ -328,12 +322,7 @@ fn translate_modules_core<'a>(
                     exported_async_fns[m_idx].insert(name);
                     continue;
                 }
-                let fn_arity = if module.is_entry
-                    && entry_mode == EntryMode::Actor
-                    && is_exported
-                    && name == "handle"
-                    && function.r#async
-                {
+                let fn_arity = if is_actor && is_exported && name == "handle" && function.r#async {
                     2
                 } else {
                     function.params.items.len() as u32
@@ -382,10 +371,7 @@ fn translate_modules_core<'a>(
                 };
                 let name = id.name.as_str();
                 if name == "start" {
-                    let allow_start = is_exported
-                        && ((module.is_entry && entry_mode == EntryMode::Actor)
-                            || !module.is_entry);
-                    if !allow_start {
+                    if !(is_exported && (is_actor || !module.is_entry)) {
                         return err_at(
                             m_idx,
                             id.span.start,
@@ -394,11 +380,7 @@ fn translate_modules_core<'a>(
                     }
                     continue;
                 }
-                if name == "undefined"
-                    || (module.is_entry
-                        && entry_mode == EntryMode::Actor
-                        && (name == "handle" || name == "invariant"))
-                {
+                if name == "undefined" || (is_actor && matches!(name, "handle" | "invariant")) {
                     return err_at(
                         m_idx,
                         id.span.start,
@@ -420,43 +402,48 @@ fn translate_modules_core<'a>(
                 if !module.is_entry && is_exported {
                     exported_consts[m_idx].insert(name, pval);
                 }
-            } else if let Some((alias, is_exported)) = top_type_alias(statement) {
-                let name = alias.id.name.as_str();
-                if seen_interfaces.contains(name) {
+            } else if let Some((name, span, target, is_iface, is_exported)) =
+                top_type_alias(statement)
+                    .map(|(a, e)| {
+                        (
+                            a.id.name.as_str(),
+                            a.id.span,
+                            AliasTarget::Type(&a.type_annotation),
+                            false,
+                            e,
+                        )
+                    })
+                    .or_else(|| {
+                        top_interface(statement).map(|(i, e)| {
+                            (
+                                i.id.name.as_str(),
+                                i.id.span,
+                                AliasTarget::Interface(i),
+                                true,
+                                e,
+                            )
+                        })
+                    })
+            {
+                let dup = seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name);
+                if (is_iface && dup) || (!is_iface && seen_interfaces.contains(name)) {
                     return err_at(
                         m_idx,
-                        alias.id.span.start,
+                        span.start,
                         format!("the type {name} is declared twice"),
                     );
                 }
-                local_types[m_idx].insert(name);
-                let next_entry =
-                    if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
-                        AliasEntry::Duplicate
-                    } else {
-                        AliasEntry::Defined {
-                            module: m_idx,
-                            target: AliasTarget::Type(&alias.type_annotation),
-                        }
-                    };
-                alias_maps[m_idx].insert(name, next_entry);
-                if !module.is_entry && is_exported {
-                    exported_types[m_idx].insert(name, next_entry);
+                if is_iface {
+                    seen_interfaces.insert(name);
                 }
-            } else if let Some((iface, is_exported)) = top_interface(statement) {
-                let name = iface.id.name.as_str();
-                if seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name) {
-                    return err_at(
-                        m_idx,
-                        iface.id.span.start,
-                        format!("the type {name} is declared twice"),
-                    );
-                }
-                seen_interfaces.insert(name);
                 local_types[m_idx].insert(name);
-                let next_entry = AliasEntry::Defined {
-                    module: m_idx,
-                    target: AliasTarget::Interface(iface),
+                let next_entry = if dup {
+                    AliasEntry::Duplicate
+                } else {
+                    AliasEntry::Defined {
+                        module: m_idx,
+                        target,
+                    }
                 };
                 alias_maps[m_idx].insert(name, next_entry);
                 if !module.is_entry && is_exported {
@@ -466,16 +453,7 @@ fn translate_modules_core<'a>(
         }
     }
 
-    let entry_async_handle: Option<&Function<'a>> = (entry_mode == EntryMode::Actor)
-        .then(|| {
-            modules[entry_idx].program.body.iter().find_map(|st| {
-                top_function(st).and_then(|(f, exp)| {
-                    let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
-                    (exp && fname == "handle" && f.r#async).then_some(f)
-                })
-            })
-        })
-        .flatten();
+    let mut entry_async_handle: Option<&Function<'a>> = None;
     let mut caps_aliases: HashSet<(usize, &'a str)> = HashSet::new();
     for (m_idx, module) in modules.iter().enumerate() {
         if m_idx < entry_idx || entry_mode == EntryMode::Actor {
@@ -484,6 +462,9 @@ fn translate_modules_core<'a>(
                     && f.r#async
                     && f.id.as_ref().is_some_and(|id| id.name == "handle")
                 {
+                    if m_idx == entry_idx {
+                        entry_async_handle = Some(f);
+                    }
                     caps_aliases.extend(cps_caps::collect_caps_aliases(m_idx, f, &alias_maps));
                 }
             }
@@ -496,6 +477,9 @@ fn translate_modules_core<'a>(
     let mut handle_caps_info: Option<cps_caps::CapsInfo<'a>> = None;
     let mut test_fns: Vec<(String, u32)> = Vec::new();
     for (m_idx, module) in modules.iter().enumerate() {
+        let at_m = |r| (m_idx, r);
+        let is_actor = module.is_entry && entry_mode == EntryMode::Actor;
+        let is_test = module.is_entry && entry_mode == EntryMode::Test;
         let mut mod_start = false;
         context.functions = local_fns[m_idx].clone();
         context.consts = local_consts[m_idx].clone();
@@ -517,25 +501,16 @@ fn translate_modules_core<'a>(
                 }
                 let index = context.program.functions.len() as u32;
                 context.cur_fn_id = index;
-                let entry_export = name == "handle" || name == "invariant";
-                let bad_name = name == "undefined"
-                    || name == "start"
-                    || (module.is_entry
-                        && entry_mode == EntryMode::Actor
-                        && !exported
-                        && entry_export);
-                if bad_name {
+                let entry_export = matches!(name, "handle" | "invariant");
+                if matches!(name, "undefined" | "start") || (is_actor && !exported && entry_export)
+                {
                     return err_at(
                         m_idx,
                         function.span.start,
                         format!("a function may not be named {name} here"),
                     );
                 }
-                if module.is_entry
-                    && entry_mode == EntryMode::Test
-                    && exported
-                    && name.starts_with("test_")
-                {
+                if is_test && exported && name.starts_with("test_") {
                     if function.r#async {
                         return err_at(
                             m_idx,
@@ -568,12 +543,7 @@ fn translate_modules_core<'a>(
                         "async function handle may not be called directly",
                     );
                 }
-                let is_async_entry_handle = module.is_entry
-                    && entry_mode == EntryMode::Actor
-                    && exported
-                    && name == "handle"
-                    && function.r#async;
-                if is_async_entry_handle {
+                if is_actor && exported && name == "handle" && function.r#async {
                     let cinfo = cps_caps::validate_async_handle(
                         &sources,
                         m_idx,
@@ -584,9 +554,9 @@ fn translate_modules_core<'a>(
                         &caps_aliases,
                         context.names,
                     )
-                    .map_err(|r| (m_idx, r))?;
+                    .map_err(at_m)?;
                     let compiled = Emitter::compile_async_handle(&mut context, function, &cinfo)
-                        .map_err(|r| (m_idx, r))?;
+                        .map_err(at_m)?;
                     context.program.functions.push(compiled);
                     context.program.handle = index;
                     context.program.async_handle = cinfo.caps_name.is_some();
@@ -594,8 +564,7 @@ fn translate_modules_core<'a>(
                     handle_caps_info = Some(cinfo);
                     continue;
                 }
-                if module.is_entry
-                    && entry_mode == EntryMode::Actor
+                if is_actor
                     && exported
                     && name == "handle"
                     && !function.r#async
@@ -607,27 +576,17 @@ fn translate_modules_core<'a>(
                         "non-async handle may not declare a third parameter",
                     );
                 }
-                for param in &function.params.items {
-                    if let Some(ann) = &param.type_annotation {
-                        check_non_caps_brands(
-                            m_idx,
-                            &ann.type_annotation,
-                            &alias_maps,
-                            None,
-                            false,
-                        )
-                        .map_err(|r| (m_idx, r))?;
-                    }
-                }
-                if let Some(ret) = &function.return_type {
-                    check_non_caps_brands(m_idx, &ret.type_annotation, &alias_maps, None, false)
-                        .map_err(|r| (m_idx, r))?;
-                }
-                if module.is_entry
-                    && entry_mode == EntryMode::Actor
-                    && exported
-                    && name == "invariant"
+                for ann in function
+                    .params
+                    .items
+                    .iter()
+                    .filter_map(|p| p.type_annotation.as_deref())
+                    .chain(function.return_type.as_deref())
                 {
+                    check_non_caps_brands(m_idx, &ann.type_annotation, &alias_maps, None, false)
+                        .map_err(at_m)?;
+                }
+                if is_actor && exported && name == "invariant" {
                     if function.params.items.len() != 1 {
                         return err_at(
                             m_idx,
@@ -645,25 +604,18 @@ fn translate_modules_core<'a>(
                         );
                     }
                 }
-                let allow_defaults = !(module.is_entry
-                    && entry_mode == EntryMode::Actor
-                    && exported
-                    && entry_export);
+                let allow_defaults = !(is_actor && exported && entry_export);
                 let compiled = Emitter::compile_function(&mut context, function, allow_defaults)
-                    .map_err(|r| (m_idx, r))?;
+                    .map_err(at_m)?;
                 context.program.functions.push(compiled);
-                if module.is_entry && entry_mode == EntryMode::Actor && exported {
+                if is_actor && exported {
                     if name == "handle" {
                         context.program.handle = index;
                         handle = Some(function);
                     } else if name == "invariant" {
                         context.program.invariant = Some(index);
                     }
-                } else if module.is_entry
-                    && entry_mode == EntryMode::Test
-                    && exported
-                    && name.starts_with("test_")
-                {
+                } else if is_test && exported && name.starts_with("test_") {
                     test_fns.push((name.to_string(), index));
                 }
                 continue;
@@ -673,23 +625,16 @@ fn translate_modules_core<'a>(
                 && !alias.declare
             {
                 if !caps_aliases.contains(&(m_idx, alias.id.name.as_str())) {
-                    allow::alias_type(&alias.type_annotation, &context.aliases)
-                        .map_err(|r| (m_idx, r))?;
-                    check_non_caps_brands(
-                        m_idx,
-                        &alias.type_annotation,
-                        &alias_maps,
-                        Some(&context.disallowed_aliases),
-                        true,
-                    )
-                    .map_err(|r| (m_idx, r))?;
+                    allow::alias_type(&alias.type_annotation, &context.aliases).map_err(at_m)?;
+                    let dis = Some(&context.disallowed_aliases);
+                    check_non_caps_brands(m_idx, &alias.type_annotation, &alias_maps, dis, true)
+                        .map_err(at_m)?;
                 }
                 continue;
             }
             if let Some((iface, _)) = top_interface(statement) {
                 if !caps_aliases.contains(&(m_idx, iface.id.name.as_str())) {
-                    allow::interface_declaration(iface, &context.aliases)
-                        .map_err(|r| (m_idx, r))?;
+                    allow::interface_declaration(iface, &context.aliases).map_err(at_m)?;
                     for h in &iface.extends {
                         if let oxc_ast::ast::TSTypeName::IdentifierReference(pid) = &h.type_name
                             && context.disallowed_aliases.contains(pid.name.as_str())
@@ -701,17 +646,13 @@ fn translate_modules_core<'a>(
                             );
                         }
                     }
-                    let props = message::flatten_interface_props(m_idx, iface, &alias_maps, 0)
-                        .map_err(|r| (m_idx, r))?;
-                    for (pmod, _, _, fty) in props {
-                        check_non_caps_brands(
-                            pmod,
-                            fty,
-                            &alias_maps,
-                            (pmod == m_idx).then_some(&context.disallowed_aliases),
-                            false,
-                        )
-                        .map_err(|r| (pmod, r))?;
+                    for (pmod, _, _, fty) in
+                        message::flatten_interface_props(m_idx, iface, &alias_maps, 0)
+                            .map_err(at_m)?
+                    {
+                        let dis = (pmod == m_idx).then_some(&context.disallowed_aliases);
+                        check_non_caps_brands(pmod, fty, &alias_maps, dis, false)
+                            .map_err(|r| (pmod, r))?;
                     }
                 }
                 continue;
@@ -727,39 +668,38 @@ fn translate_modules_core<'a>(
                     );
                     if !(is_re && allow::is_regexp_annotation(&declarator.type_annotation)) {
                         allow::annotation(&declarator.type_annotation, &context.aliases)
-                            .map_err(|r| (m_idx, r))?;
+                            .map_err(at_m)?;
                         if let Some(ann) = &declarator.type_annotation {
+                            let dis = Some(&context.disallowed_aliases);
                             check_non_caps_brands(
                                 m_idx,
                                 &ann.type_annotation,
                                 &alias_maps,
-                                Some(&context.disallowed_aliases),
+                                dis,
                                 false,
                             )
-                            .map_err(|r| (m_idx, r))?;
+                            .map_err(at_m)?;
                         }
                     }
                     continue;
                 }
             }
             match statement {
-                Statement::ExportDeclaration(export)
-                    if (module.is_entry && entry_mode == EntryMode::Actor) || !module.is_entry =>
-                {
+                Statement::ExportDeclaration(export) if is_actor || !module.is_entry => {
                     let initialiser = starting_state(
                         &export.declaration,
                         &context.aliases,
                         &context.disallowed_aliases,
                     )
-                    .map_err(|r| (m_idx, r))?;
+                    .map_err(at_m)?;
                     if mod_start {
                         return err_at(m_idx, export.span.start, "start is exported twice");
                     }
                     mod_start = true;
-                    let map_shadowed =
-                        context.consts.contains_key("Map") || context.functions.contains_key("Map");
-                    let set_shadowed =
-                        context.consts.contains_key("Set") || context.functions.contains_key("Set");
+                    let shadowed = (
+                        context.consts.contains_key("Map") || context.functions.contains_key("Map"),
+                        context.consts.contains_key("Set") || context.functions.contains_key("Set"),
+                    );
                     let mut ignored_img = Image::default();
                     let target_img = if module.is_entry {
                         &mut context.program.start
@@ -771,9 +711,9 @@ fn translate_modules_core<'a>(
                         target_img,
                         context.names,
                         &context.aliases,
-                        (map_shadowed, set_shadowed),
+                        shadowed,
                     )
-                    .map_err(|r| (m_idx, r))?;
+                    .map_err(at_m)?;
                     if module.is_entry {
                         context.program.start.seal(root);
                         start = true;

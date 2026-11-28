@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use oxc_ast::ast::{
-    BindingPattern, Function, PropertyKey, TSSignature, TSTupleElement, TSType, TSTypeName,
-};
+use oxc_ast::ast::{BindingPattern, Function, PropertyKey, TSSignature, TSType, TSTypeName};
 use tts_kernel::message::Literal;
 use tts_kernel::names::Names;
 
@@ -19,7 +17,9 @@ use super::check::taint_types::FnAst;
 pub use super::check::taint_types::{
     CrossingEffect, HandleReturnSite, SanitizerCallSite, SanitizerInfo, TaintVal,
 };
-use super::diag::{AliasEntry, AliasTarget, ResolvedNode, line_col, top_function, top_var_decl};
+use super::diag::{
+    AliasEntry, AliasTarget, ResolvedNode, line_col, plain_tuple_elem, top_function, top_var_decl,
+};
 
 #[derive(Clone, Debug)]
 pub struct ShapeField {
@@ -70,31 +70,40 @@ impl Default for ShapeSchema {
     }
 }
 
+fn reachable_labels_in(
+    nodes: &[ShapeNode],
+    id: u32,
+    seen: &mut HashSet<u32>,
+    out: &mut BTreeSet<String>,
+) {
+    if !seen.insert(id) {
+        return;
+    }
+    let Some(node) = nodes.get(id as usize) else {
+        return;
+    };
+    out.extend(node.labels.iter().cloned());
+    match &node.kind {
+        ShapeKind::Array(e) | ShapeKind::Map(e) | ShapeKind::Set(e) => {
+            reachable_labels_in(nodes, *e, seen, out)
+        }
+        ShapeKind::Tuple(items) | ShapeKind::Union(items) => {
+            for &item in items {
+                reachable_labels_in(nodes, item, seen, out);
+            }
+        }
+        ShapeKind::Object(fields) => {
+            for f in fields {
+                reachable_labels_in(nodes, f.ty, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ShapeSchema {
     pub fn reachable_labels(&self, id: u32, seen: &mut HashSet<u32>, out: &mut BTreeSet<String>) {
-        if !seen.insert(id) {
-            return;
-        }
-        let Some(node) = self.nodes.get(id as usize) else {
-            return;
-        };
-        out.extend(node.labels.iter().cloned());
-        match &node.kind {
-            ShapeKind::Array(e) | ShapeKind::Map(e) | ShapeKind::Set(e) => {
-                self.reachable_labels(*e, seen, out)
-            }
-            ShapeKind::Tuple(items) | ShapeKind::Union(items) => {
-                for &item in items {
-                    self.reachable_labels(item, seen, out);
-                }
-            }
-            ShapeKind::Object(fields) => {
-                for f in fields {
-                    self.reachable_labels(f.ty, seen, out);
-                }
-            }
-            _ => {}
-        }
+        reachable_labels_in(&self.nodes, id, seen, out);
     }
 }
 
@@ -120,26 +129,18 @@ struct SchemaBuilder<'a, 's, 'n> {
 }
 
 impl<'a> SchemaBuilder<'a, '_, '_> {
-    fn new<'s, 'n>(
-        aliases: &'s [HashMap<&'a str, AliasEntry<'a>>],
-        names: &'n mut Names,
-    ) -> SchemaBuilder<'a, 's, 'n> {
-        SchemaBuilder {
-            aliases,
-            names,
-            nodes: Vec::new(),
-            memo: HashMap::new(),
-        }
-    }
-
     fn alloc(&mut self, kind: ShapeKind, labels: BTreeSet<String>) -> u32 {
         let id = self.nodes.len() as u32;
         self.nodes.push(ShapeNode { kind, labels });
         id
     }
 
+    fn leaf(&mut self, kind: ShapeKind) -> u32 {
+        self.alloc(kind, BTreeSet::new())
+    }
+
     fn alloc_memo(&mut self, key: (usize, usize)) -> u32 {
-        let slot = self.alloc(ShapeKind::Any, BTreeSet::new());
+        let slot = self.leaf(ShapeKind::Any);
         self.memo.insert(key, slot);
         slot
     }
@@ -164,40 +165,9 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
         slot
     }
 
-    fn build_object_signatures(
-        &mut self,
-        mod_id: usize,
-        members: &'a [TSSignature<'a>],
-        key: (usize, usize),
-        depth: usize,
-    ) -> u32 {
-        let props = members.iter().filter_map(|m| {
-            if let TSSignature::TSPropertySignature(p) = m
-                && let PropertyKey::StaticIdentifier(k) = &p.key
-                && let Some(a) = &p.type_annotation
-            {
-                Some((mod_id, k.name.as_str(), p.optional, &a.type_annotation))
-            } else {
-                None
-            }
-        });
-        self.build_fields(props, key, depth)
-    }
-
-    fn build_interface(
-        &mut self,
-        mod_id: usize,
-        iface: &'a oxc_ast::ast::TSInterfaceDeclaration<'a>,
-        key: (usize, usize),
-        depth: usize,
-    ) -> u32 {
-        let props = flatten_interface_props(mod_id, iface, self.aliases, 0).unwrap_or_default();
-        self.build_fields(props, key, depth)
-    }
-
     fn build(&mut self, mod_id: usize, ty: &'a TSType<'a>, depth: usize) -> u32 {
         if depth > 96 {
-            return self.alloc(ShapeKind::Any, BTreeSet::new());
+            return self.leaf(ShapeKind::Any);
         }
         let key = (mod_id, ty as *const TSType<'a> as usize);
         if let Some(&existing) = self.memo.get(&key) {
@@ -219,32 +189,26 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
             }
             TSType::TSTypeReference(r) => {
                 if let TSTypeName::IdentifierReference(id_ref) = &r.type_name {
-                    if id_ref.name == "Map"
-                        && let Some(targs) = &r.type_arguments
-                        && targs.params.len() == 2
+                    if let Some(targs) = &r.type_arguments
+                        && matches!(
+                            (id_ref.name.as_str(), targs.params.len()),
+                            ("Map", 2) | ("Set", 1)
+                        )
                     {
-                        let key_ty = self.build(mod_id, &targs.params[0], depth + 1);
-                        let val_ty = self.build(mod_id, &targs.params[1], depth + 1);
-                        let mut key_labels = BTreeSet::new();
-                        let tmp = ShapeSchema {
-                            root: key_ty,
-                            nodes: self.nodes.clone(),
+                        let first_ty = self.build(mod_id, &targs.params[0], depth + 1);
+                        let mut labels = BTreeSet::new();
+                        reachable_labels_in(
+                            &self.nodes,
+                            first_ty,
+                            &mut HashSet::new(),
+                            &mut labels,
+                        );
+                        let kind = if id_ref.name == "Map" {
+                            ShapeKind::Map(self.build(mod_id, &targs.params[1], depth + 1))
+                        } else {
+                            ShapeKind::Set(first_ty)
                         };
-                        tmp.reachable_labels(key_ty, &mut HashSet::new(), &mut key_labels);
-                        return self.alloc(ShapeKind::Map(val_ty), key_labels);
-                    }
-                    if id_ref.name == "Set"
-                        && let Some(targs) = &r.type_arguments
-                        && targs.params.len() == 1
-                    {
-                        let elem_ty = self.build(mod_id, &targs.params[0], depth + 1);
-                        let mut elem_labels = BTreeSet::new();
-                        let tmp = ShapeSchema {
-                            root: elem_ty,
-                            nodes: self.nodes.clone(),
-                        };
-                        tmp.reachable_labels(elem_ty, &mut HashSet::new(), &mut elem_labels);
-                        return self.alloc(ShapeKind::Set(elem_ty), elem_labels);
+                        return self.alloc(kind, labels);
                     }
                     if r.type_arguments.is_none()
                         && let Some(AliasEntry::Defined {
@@ -259,30 +223,34 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                             }
                             AliasTarget::Interface(iface) => {
                                 let ikey = (*target_mod, iface as *const _ as usize);
-                                if let Some(&existing) = self.memo.get(&ikey) {
-                                    existing
-                                } else {
-                                    self.build_interface(*target_mod, iface, ikey, depth + 1)
-                                }
+                                self.memo.get(&ikey).copied().unwrap_or_else(|| {
+                                    let props = flatten_interface_props(
+                                        *target_mod,
+                                        iface,
+                                        self.aliases,
+                                        0,
+                                    )
+                                    .unwrap_or_default();
+                                    self.build_fields(props, ikey, depth + 1)
+                                })
                             }
                         };
                         self.nodes[slot as usize] = self.nodes[built as usize].clone();
                         return slot;
                     }
                 }
-                self.alloc(ShapeKind::Any, BTreeSet::new())
+                self.leaf(ShapeKind::Any)
             }
-            TSType::TSNumberKeyword(_) => self.alloc(ShapeKind::Number, BTreeSet::new()),
-            TSType::TSStringKeyword(_) => self.alloc(ShapeKind::String, BTreeSet::new()),
-            TSType::TSBooleanKeyword(_) => self.alloc(ShapeKind::Boolean, BTreeSet::new()),
-            TSType::TSNullKeyword(_) => self.alloc(ShapeKind::Null, BTreeSet::new()),
+            TSType::TSNumberKeyword(_) => self.leaf(ShapeKind::Number),
+            TSType::TSStringKeyword(_) => self.leaf(ShapeKind::String),
+            TSType::TSBooleanKeyword(_) => self.leaf(ShapeKind::Boolean),
+            TSType::TSNullKeyword(_) => self.leaf(ShapeKind::Null),
             TSType::TSUndefinedKeyword(_) | TSType::TSVoidKeyword(_) => {
-                self.alloc(ShapeKind::Undefined, BTreeSet::new())
+                self.leaf(ShapeKind::Undefined)
             }
-            TSType::TSLiteralType(lit) => match literal_of(&lit.literal) {
-                Ok(l) => self.alloc(ShapeKind::Literal(l), BTreeSet::new()),
-                Err(_) => self.alloc(ShapeKind::Any, BTreeSet::new()),
-            },
+            TSType::TSLiteralType(lit) => {
+                self.leaf(literal_of(&lit.literal).map_or(ShapeKind::Any, ShapeKind::Literal))
+            }
             TSType::TSArrayType(arr) => {
                 let slot = self.alloc_memo(key);
                 let elem = self.build(mod_id, &arr.element_type, depth + 1);
@@ -291,16 +259,12 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
             }
             TSType::TSTupleType(tup) => {
                 let slot = self.alloc_memo(key);
-                let items: Vec<u32> = tup
+                let items = tup
                     .element_types
                     .iter()
-                    .map(|el| match el {
-                        TSTupleElement::TSOptionalType(_)
-                        | TSTupleElement::TSRestType(_)
-                        | TSTupleElement::TSNamedTupleMember(_) => {
-                            self.alloc(ShapeKind::Any, BTreeSet::new())
-                        }
-                        plain => self.build(mod_id, plain.to_ts_type(), depth + 1),
+                    .map(|el| match plain_tuple_elem(el) {
+                        Ok(t) => self.build(mod_id, t, depth + 1),
+                        Err(_) => self.leaf(ShapeKind::Any),
                     })
                     .collect();
                 self.nodes[slot as usize].kind = ShapeKind::Tuple(items);
@@ -322,9 +286,19 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                 slot
             }
             TSType::TSTypeLiteral(lit) => {
-                self.build_object_signatures(mod_id, &lit.members, key, depth)
+                let props = lit.members.iter().filter_map(|m| {
+                    if let TSSignature::TSPropertySignature(p) = m
+                        && let PropertyKey::StaticIdentifier(k) = &p.key
+                        && let Some(a) = &p.type_annotation
+                    {
+                        Some((mod_id, k.name.as_str(), p.optional, &a.type_annotation))
+                    } else {
+                        None
+                    }
+                });
+                self.build_fields(props, key, depth)
             }
-            _ => self.alloc(ShapeKind::Any, BTreeSet::new()),
+            _ => self.leaf(ShapeKind::Any),
         }
     }
 }
@@ -371,28 +345,21 @@ fn build_schema<'a>(
     ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
     names: &mut Names,
+    labels_out: &mut BTreeSet<String>,
 ) -> ShapeSchema {
-    let mut sb = SchemaBuilder::new(aliases, names);
+    let mut sb = SchemaBuilder {
+        aliases,
+        names,
+        nodes: Vec::new(),
+        memo: HashMap::new(),
+    };
     let root = sb.build(mod_id, ty, 0);
-    ShapeSchema {
+    let schema = ShapeSchema {
         root,
         nodes: sb.nodes,
-    }
-}
-
-fn ann_taint<'a>(
-    mod_id: usize,
-    ann: Option<&'a oxc_ast::ast::TSTypeAnnotation<'a>>,
-    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
-    names: &mut Names,
-    labels_out: &mut BTreeSet<String>,
-) -> TaintVal {
-    let Some(a) = ann else {
-        return TaintVal::default();
     };
-    let schema = build_schema(mod_id, &a.type_annotation, aliases, names);
-    schema.reachable_labels(schema.root, &mut HashSet::new(), labels_out);
-    schema_to_taint(&schema, schema.root, 0)
+    schema.reachable_labels(root, &mut HashSet::new(), labels_out);
+    schema
 }
 
 pub(crate) fn extract_meta<'a>(
@@ -460,13 +427,19 @@ pub(crate) fn extract_meta<'a>(
                         start_type_ann = Some(&ann.type_annotation);
                     }
                 } else {
-                    let tv = ann_taint(
-                        m_idx,
-                        decl.type_annotation.as_deref(),
-                        alias_maps,
-                        names,
-                        &mut const_labels,
-                    );
+                    let tv = decl
+                        .type_annotation
+                        .as_deref()
+                        .map_or_else(TaintVal::default, |a| {
+                            let sc = build_schema(
+                                m_idx,
+                                &a.type_annotation,
+                                alias_maps,
+                                names,
+                                &mut const_labels,
+                            );
+                            schema_to_taint(&sc, sc.root, 0)
+                        });
                     module_const_taints[m_idx].insert(id.name.to_string(), tv.clone());
                     if exported && !module.is_entry {
                         exported_const_taints[m_idx].insert(id.name.as_str(), tv);
@@ -484,24 +457,19 @@ pub(crate) fn extract_meta<'a>(
             .as_ref()
             .map(|a| &a.type_annotation)
     };
-    let state_ty_ast = param_ty(handle_ast, 0)
-        .or_else(|| param_ty(invariant_ast, 0))
-        .or(start_type_ann);
-
-    let state_schema = state_ty_ast
-        .map(|ty| build_schema(entry_idx, ty, alias_maps, names))
-        .unwrap_or_default();
-    let msg_schema = param_ty(handle_ast, 1)
-        .map(|ty| build_schema(entry_idx, ty, alias_maps, names))
-        .unwrap_or_default();
-
     let mut declared_labels = const_labels;
-    state_schema.reachable_labels(state_schema.root, &mut HashSet::new(), &mut declared_labels);
-    msg_schema.reachable_labels(msg_schema.root, &mut HashSet::new(), &mut declared_labels);
+    let state_schema = param_ty(handle_ast, 0)
+        .or_else(|| param_ty(invariant_ast, 0))
+        .or(start_type_ann)
+        .map_or_else(ShapeSchema::default, |ty| {
+            build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
+        });
+    let msg_schema = param_ty(handle_ast, 1).map_or_else(ShapeSchema::default, |ty| {
+        build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
+    });
 
-    let mut caps_name: Option<String> = None;
-    let mut caps_ans_taint: HashMap<String, TaintVal> = HashMap::new();
-    let mut caps_ans_schemas: HashMap<String, ShapeSchema> = HashMap::new();
+    let (mut caps_name, mut caps_ans_taint, mut caps_ans_schemas) =
+        (None, HashMap::new(), HashMap::new());
     if let Some(h) = handle_ast
         && h.r#async
         && let Some(cp) = h.params.items.get(2)
@@ -530,19 +498,32 @@ pub(crate) fn extract_meta<'a>(
             continue;
         }
         let mut param_labels = BTreeSet::new();
-        for p in &f.params.items {
-            if let Some(ann) = &p.type_annotation {
-                let schema = build_schema(entry.mod_idx, &ann.type_annotation, alias_maps, names);
-                schema.reachable_labels(schema.root, &mut HashSet::new(), &mut param_labels);
-            }
+        for ann in f
+            .params
+            .items
+            .iter()
+            .filter_map(|p| p.type_annotation.as_deref())
+        {
+            build_schema(
+                entry.mod_idx,
+                &ann.type_annotation,
+                alias_maps,
+                names,
+                &mut param_labels,
+            );
         }
         declared_labels.extend(param_labels.iter().cloned());
         if !param_labels.is_empty()
             && let Some(ret_ann) = &f.return_type
         {
-            let schema = build_schema(entry.mod_idx, &ret_ann.type_annotation, alias_maps, names);
             let mut ret_labels = BTreeSet::new();
-            schema.reachable_labels(schema.root, &mut HashSet::new(), &mut ret_labels);
+            build_schema(
+                entry.mod_idx,
+                &ret_ann.type_annotation,
+                alias_maps,
+                names,
+                &mut ret_labels,
+            );
             declared_labels.extend(ret_labels.iter().cloned());
             let stripped: Vec<String> = param_labels.difference(&ret_labels).cloned().collect();
             if !stripped.is_empty() {
@@ -562,17 +543,14 @@ pub(crate) fn extract_meta<'a>(
 
     let state_seed = schema_to_taint(&state_schema, state_schema.root, 0);
     let msg_seed = schema_to_taint(&msg_schema, msg_schema.root, 0);
-    let mut analyzer = TaintAnalyzer::new(
+    let (sanitizer_calls, handle_returns) = TaintAnalyzer::analyze(
         modules,
         &fn_asts,
         local_fns,
         &module_const_taints,
-        caps_name,
-        caps_ans_taint,
+        (caps_name, caps_ans_taint),
+        (handle_fn_id as usize, state_seed, msg_seed),
     );
-    if fn_asts.get(handle_fn_id as usize).is_some() {
-        analyzer.run_handle(handle_fn_id as usize, state_seed, msg_seed);
-    }
 
     ProgramMeta {
         module_sources,
@@ -580,8 +558,8 @@ pub(crate) fn extract_meta<'a>(
         msg_schema,
         declared_labels,
         sanitizers,
-        sanitizer_calls: analyzer.sanitizer_calls,
-        handle_returns: analyzer.handle_returns,
+        sanitizer_calls,
+        handle_returns,
         loops,
         await_sites,
         caps_ans_schemas,
@@ -630,8 +608,7 @@ fn extract_caps_taint<'a>(
             _ => continue,
         };
         if let Some(ans_ty) = promise_inner(ret_ty) {
-            let schema = build_schema(smod, ans_ty, alias_maps, names);
-            schema.reachable_labels(schema.root, &mut HashSet::new(), declared_labels);
+            let schema = build_schema(smod, ans_ty, alias_maps, names, declared_labels);
             out.insert(
                 op_name.to_string(),
                 schema_to_taint(&schema, schema.root, 0),

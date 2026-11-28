@@ -65,11 +65,14 @@ impl JsonVal {
             .map_or(Ok(&[]), |v| v.as_arr().ok_or_else(err))
     }
 
-    pub(super) fn check_keys(&self, allowed: &[&str], place: &str) -> Result<(), String> {
+    pub(super) fn check_keys(&self, allowed: &str, place: &str) -> Result<(), String> {
         let JsonVal::Obj(entries) = self else {
             return Err(format!("{place} must be an object"));
         };
-        if let Some((k, _)) = entries.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        if let Some((k, _)) = entries
+            .iter()
+            .find(|(k, _)| !allowed.split(' ').any(|a| a == k))
+        {
             return Err(format!("{place} has unknown key {k}"));
         }
         Ok(())
@@ -84,7 +87,7 @@ impl JsonVal {
 
     pub(super) fn check_spec(
         &self,
-        keys: &[&str],
+        keys: &str,
         place: &str,
         u64s: &[(&str, bool, RangeInclusive<u64>)],
         bools: &[&str],
@@ -144,8 +147,8 @@ impl JsonVal {
             .map_or(Ok(()), f)
     }
 
-    pub(super) fn has_any(&self, keys: &[&str]) -> bool {
-        keys.iter().any(|k| self.get(k).is_some())
+    pub(super) fn has_any(&self, keys: &str) -> bool {
+        keys.split(' ').any(|k| self.get(k).is_some())
     }
 }
 

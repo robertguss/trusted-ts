@@ -4,14 +4,15 @@ use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
     BindingPattern, Expression, FormalParameter, Function, NumericLiteral, ObjectPropertyKind,
-    PropertyKey, PropertyKind, TSInterfaceDeclaration, TSLiteral, TSSignature, TSTupleElement,
-    TSType, TSTypeAnnotation, TSTypeName, VariableDeclarationKind,
+    PropertyKey, PropertyKind, TSInterfaceDeclaration, TSLiteral, TSSignature, TSType,
+    TSTypeAnnotation, TSTypeName, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
 use super::super::diag::{
-    AliasEntry, Allowed, MAX_NESTING, label_brand, refuse, refuse_kind, too_deep, unwrap_parens,
+    AliasEntry, Allowed, MAX_NESTING, label_brand, plain_tuple_elem, refuse, refuse_kind, too_deep,
+    unwrap_parens,
 };
 
 const REFUSED_PROPERTIES: &str = "\
@@ -44,22 +45,22 @@ pub(crate) enum PrimConst {
 }
 
 pub(crate) fn regex_const(re: &oxc_ast::ast::RegExpLiteral<'_>) -> Allowed<(Box<[u16]>, bool)> {
-    let raw_flags = re
+    let fallback;
+    let flags = match re
         .raw
         .as_ref()
-        .and_then(|r| r.as_str().rsplit_once('/').map(|(_, f)| f));
-    let fallback;
-    let flags = match raw_flags {
+        .and_then(|r| r.as_str().rsplit_once('/').map(|(_, f)| f))
+    {
         Some(f) => f,
         None => {
             fallback = re.regex.flags.to_string();
             fallback.as_str()
         }
     };
-    tts_kernel::regex_nfa::encode_spec(re.regex.pattern.text.as_str(), flags).map_err(|msg| {
+    tts_kernel::regex_nfa::encode_spec(re.regex.pattern.text.as_str(), flags).map_err(|what| {
         super::super::diag::Refused {
             at: re.span.start,
-            what: msg,
+            what,
         }
     })
 }
@@ -78,17 +79,18 @@ pub(crate) fn is_regexp_annotation(
 }
 
 pub(crate) fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
+    let bad = |span| {
+        refuse(
+            span,
+            "top-level const must hold a primitive literal or regular expression",
+        )
+    };
     Ok(match expression {
         Expression::NumericLiteral(literal) => PrimConst::Number(number(literal)?),
         Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
             match &unary.argument {
                 Expression::NumericLiteral(literal) => PrimConst::Number(-number(literal)?),
-                other => {
-                    return refuse(
-                        other.span(),
-                        "top-level const must hold a primitive literal or regular expression",
-                    );
-                }
+                other => return bad(other.span()),
             }
         }
         Expression::StringLiteral(literal) => {
@@ -101,12 +103,7 @@ pub(crate) fn prim_const(expression: &Expression) -> Allowed<PrimConst> {
             let (spec, has_g) = regex_const(re)?;
             PrimConst::RegExp { spec, has_g }
         }
-        other => {
-            return refuse(
-                other.span(),
-                "top-level const must hold a primitive literal or regular expression",
-            );
-        }
+        other => return bad(other.span()),
     })
 }
 
@@ -125,16 +122,18 @@ pub(crate) fn annotation(
     annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
-    annotation_at(annotation, aliases, 0)
+    annotation
+        .as_ref()
+        .map_or(Ok(()), |a| type_at(&a.type_annotation, aliases, 0))
 }
 
 pub(crate) fn return_annotation(
     annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
-    annotation.as_ref().map_or(Ok(()), |annotation| {
-        return_type_at(&annotation.type_annotation, aliases, 0)
-    })
+    annotation
+        .as_ref()
+        .map_or(Ok(()), |a| return_type_at(&a.type_annotation, aliases, 0))
 }
 
 fn return_type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
@@ -154,16 +153,6 @@ fn return_type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed
     }
 }
 
-fn annotation_at(
-    annotation: &Option<oxc_allocator::Box<TSTypeAnnotation>>,
-    aliases: &HashSet<&str>,
-    depth: usize,
-) -> Allowed<()> {
-    annotation.as_ref().map_or(Ok(()), |annotation| {
-        type_at(&annotation.type_annotation, aliases, depth)
-    })
-}
-
 pub(crate) fn alias_type(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
     if let TSType::TSTypeLiteral(literal) = unwrap_parens(ty)
         && label_brand(literal)?.is_some()
@@ -171,6 +160,34 @@ pub(crate) fn alias_type(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
         return Ok(());
     }
     type_of(ty, aliases)
+}
+
+pub(crate) fn check_collection_targs(
+    targs: &Option<oxc_allocator::Box<'_, oxc_ast::ast::TSTypeParameterInstantiation<'_>>>,
+    is_set: bool,
+    aliases: &HashSet<&str>,
+    disallowed: Option<&HashSet<&str>>,
+) -> Allowed<()> {
+    let Some(targs) = targs else {
+        return Ok(());
+    };
+    if targs.params.len() != if is_set { 1 } else { 2 } {
+        return refuse(
+            targs.span,
+            if is_set {
+                "Set requires exactly one type argument"
+            } else {
+                "Map requires exactly two type arguments"
+            },
+        );
+    }
+    for p in &targs.params {
+        type_of(p, aliases)?;
+        if let Some(dis) = disallowed {
+            check_no_disallowed_alias(p, dis, 0)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn type_of(ty: &TSType, aliases: &HashSet<&str>) -> Allowed<()> {
@@ -185,6 +202,7 @@ pub(crate) fn check_no_disallowed_alias(
     if depth > MAX_NESTING {
         return too_deep(ty.span().start as usize);
     }
+    let rec = |t| check_no_disallowed_alias(t, disallowed, depth + 1);
     match ty {
         TSType::TSTypeReference(r) => {
             if let TSTypeName::IdentifierReference(id) = &r.type_name
@@ -200,32 +218,20 @@ pub(crate) fn check_no_disallowed_alias(
                 );
             }
             if let Some(args) = &r.type_arguments {
-                for p in &args.params {
-                    check_no_disallowed_alias(p, disallowed, depth + 1)?;
-                }
+                args.params.iter().try_for_each(rec)?;
             }
             Ok(())
         }
-        TSType::TSParenthesizedType(p) => {
-            check_no_disallowed_alias(&p.type_annotation, disallowed, depth + 1)
-        }
-        TSType::TSUnionType(u) => u
-            .types
-            .iter()
-            .try_for_each(|m| check_no_disallowed_alias(m, disallowed, depth + 1)),
-        TSType::TSIntersectionType(i) => i
-            .types
-            .iter()
-            .try_for_each(|m| check_no_disallowed_alias(m, disallowed, depth + 1)),
-        TSType::TSArrayType(a) => check_no_disallowed_alias(&a.element_type, disallowed, depth + 1),
-        TSType::TSTupleType(t) => t
-            .element_types
-            .iter()
-            .try_for_each(|e| check_no_disallowed_alias(e.to_ts_type(), disallowed, depth + 1)),
+        TSType::TSParenthesizedType(p) => rec(&p.type_annotation),
+        TSType::TSUnionType(u) => u.types.iter().try_for_each(rec),
+        TSType::TSIntersectionType(i) => i.types.iter().try_for_each(rec),
+        TSType::TSArrayType(a) => rec(&a.element_type),
+        TSType::TSTupleType(t) => t.element_types.iter().try_for_each(|e| rec(e.to_ts_type())),
         TSType::TSTypeLiteral(lit) => lit.members.iter().try_for_each(|m| match m {
-            TSSignature::TSPropertySignature(p) => p.type_annotation.as_ref().map_or(Ok(()), |a| {
-                check_no_disallowed_alias(&a.type_annotation, disallowed, depth + 1)
-            }),
+            TSSignature::TSPropertySignature(p) => p
+                .type_annotation
+                .as_ref()
+                .map_or(Ok(()), |a| rec(&a.type_annotation)),
             _ => Ok(()),
         }),
         _ => Ok(()),
@@ -326,25 +332,20 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
                 }
             }
             TSTypeName::IdentifierReference(name)
-                if name.name == "Map"
-                    && reference
-                        .type_arguments
-                        .as_ref()
-                        .is_some_and(|args| args.params.len() == 2) =>
+                if reference.type_arguments.as_ref().is_some_and(|args| {
+                    matches!(
+                        (name.name.as_str(), args.params.len()),
+                        ("Map", 2) | ("Set", 1)
+                    )
+                }) =>
             {
-                let params = &reference.type_arguments.as_ref().unwrap().params;
-                type_at(&params[0], aliases, depth + 1)?;
-                type_at(&params[1], aliases, depth + 1)
-            }
-            TSTypeName::IdentifierReference(name)
-                if name.name == "Set"
-                    && reference
-                        .type_arguments
-                        .as_ref()
-                        .is_some_and(|args| args.params.len() == 1) =>
-            {
-                let params = &reference.type_arguments.as_ref().unwrap().params;
-                type_at(&params[0], aliases, depth + 1)
+                reference
+                    .type_arguments
+                    .as_ref()
+                    .unwrap()
+                    .params
+                    .iter()
+                    .try_for_each(|p| type_at(p, aliases, depth + 1))
             }
             _ => refuse(
                 reference.span,
@@ -381,45 +382,36 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
             object_members(&literal.members, aliases, depth)
         }
         TSType::TSArrayType(array) => type_at(&array.element_type, aliases, depth + 1),
-        TSType::TSTupleType(tuple) => {
-            tuple
-                .element_types
-                .iter()
-                .try_for_each(|element| match element {
-                    TSTupleElement::TSOptionalType(_)
-                    | TSTupleElement::TSRestType(_)
-                    | TSTupleElement::TSNamedTupleMember(_) => refuse(
-                        element.span(),
-                        "only plain elements are allowed in a tuple type",
-                    ),
-                    plain => type_at(plain.to_ts_type(), aliases, depth + 1),
-                })
-        }
+        TSType::TSTupleType(tuple) => tuple
+            .element_types
+            .iter()
+            .try_for_each(|el| type_at(plain_tuple_elem(el)?, aliases, depth + 1)),
         TSType::TSParenthesizedType(inner) => type_at(&inner.type_annotation, aliases, depth + 1),
         other => refuse_kind(other),
     }
 }
 
 fn object_members(members: &[TSSignature], aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
-    members.iter().try_for_each(|member| match member {
-        TSSignature::TSPropertySignature(property)
-            if !property.computed && matches!(&property.key, PropertyKey::StaticIdentifier(_)) =>
+    members.iter().try_for_each(|member| {
+        if let TSSignature::TSPropertySignature(property) = member
+            && !property.computed
+            && let PropertyKey::StaticIdentifier(id) = &property.key
         {
-            if let PropertyKey::StaticIdentifier(id) = &property.key
-                && property.readonly
-                && id.name == "__label"
-            {
+            if property.readonly && id.name == "__label" {
                 return refuse(
                     property.span,
                     "a __label brand must hold one non-empty string literal",
                 );
             }
-            annotation_at(&property.type_annotation, aliases, depth + 1)
+            return property
+                .type_annotation
+                .as_ref()
+                .map_or(Ok(()), |a| type_at(&a.type_annotation, aliases, depth + 1));
         }
-        other => refuse(
-            other.span(),
+        refuse(
+            member.span(),
             "only plain properties are allowed in an object type",
-        ),
+        )
     })
 }
 

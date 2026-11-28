@@ -1,6 +1,6 @@
 //! Encapsulated symbolic execution context (`SymCtx`), schema instantiation, and JSON counterexample materializer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use tts_engine::compiler::loop_meta::LoopKindMeta;
@@ -57,10 +57,13 @@ impl FracInfo {
     }
 }
 
-pub(crate) struct SymCtx<'p> {
-    env: ProveEnv<'p>,
-    session: &'p mut Z3Session,
-    timeout_ms: u64,
+const STR_WF: u8 = 1;
+const STR_LATIN1: u8 = 2;
+const STR_URI: u8 = 4;
+const STR_B64: u8 = 8;
+
+#[derive(Default)]
+struct SymTables {
     decls: String,
     model_vars: Vec<String>,
     next_id: usize,
@@ -68,14 +71,17 @@ pub(crate) struct SymCtx<'p> {
     arr_elem_tpls: HashMap<(usize, usize), JsonTpl>,
     max_int_bounds: HashMap<String, i64>,
     num_frac_vars: HashMap<String, FracInfo>,
-    well_formed_strs: HashSet<String>,
-    latin1_strs: HashSet<String>,
-    valid_uri_strs: HashSet<String>,
-    valid_b64_strs: HashSet<String>,
-    str_wf_guards: HashMap<String, Vec<String>>,
-    str_latin1_guards: HashMap<String, Vec<String>>,
+    str_props: HashMap<String, u8>,
+    str_guards: HashMap<String, (Vec<String>, Vec<String>)>,
     loop_certs: Vec<LoopCertEntry>,
     loop_failures: Vec<LoopFailure>,
+}
+
+pub(crate) struct SymCtx<'p> {
+    env: ProveEnv<'p>,
+    session: &'p mut Z3Session,
+    timeout_ms: u64,
+    t: SymTables,
 }
 
 impl<'p> SymCtx<'p> {
@@ -84,21 +90,7 @@ impl<'p> SymCtx<'p> {
             env,
             session,
             timeout_ms,
-            decls: String::new(),
-            model_vars: Vec::new(),
-            next_id: 0,
-            arr_elem_cache: HashMap::new(),
-            arr_elem_tpls: HashMap::new(),
-            max_int_bounds: HashMap::new(),
-            num_frac_vars: HashMap::new(),
-            well_formed_strs: HashSet::new(),
-            latin1_strs: HashSet::new(),
-            valid_uri_strs: HashSet::new(),
-            valid_b64_strs: HashSet::new(),
-            str_wf_guards: HashMap::new(),
-            str_latin1_guards: HashMap::new(),
-            loop_certs: Vec::new(),
-            loop_failures: Vec::new(),
+            t: SymTables::default(),
         }
     }
 
@@ -106,9 +98,9 @@ impl<'p> SymCtx<'p> {
         if assertion == "false" {
             return Ok(CheckResult::Unsat);
         }
-        let mut q = self.decls.clone();
+        let mut q = self.t.decls.clone();
         let _ = writeln!(q, "(assert {assertion})");
-        self.session.query(timeout_ms, &q, &self.model_vars)
+        self.session.query(timeout_ms, &q, &self.t.model_vars)
     }
 
     pub(crate) fn query(&mut self, assertion: &str) -> Result<CheckResult, String> {
@@ -120,8 +112,8 @@ impl<'p> SymCtx<'p> {
         max_ms: u64,
         exprs: &[String],
     ) -> Result<Vec<String>, String> {
-        let timeout_ms = self.timeout_ms.min(max_ms);
-        self.session.batch_statuses(timeout_ms, &self.decls, exprs)
+        self.session
+            .batch_statuses(self.timeout_ms.min(max_ms), &self.t.decls, exprs)
     }
 
     pub(crate) fn check_disjuncts(&mut self, exprs: &[String]) -> Result<CheckResult, String> {
@@ -138,9 +130,8 @@ impl<'p> SymCtx<'p> {
         }
         let fast_or = format!("(or {})", owned.join(" "));
         match self.query_ms(self.timeout_ms.min(150), &fast_or)? {
-            CheckResult::Unsat => return Ok(CheckResult::Unsat),
-            CheckResult::Sat(m) => return Ok(CheckResult::Sat(m)),
             CheckResult::Unknown(_) => {}
+            decided => return Ok(decided),
         }
         let statuses = self.batch_statuses(self.timeout_ms, &owned)?;
         if statuses.len() == owned.len() && statuses.iter().all(|s| s == "unsat") {
@@ -153,39 +144,40 @@ impl<'p> SymCtx<'p> {
                 return self.query(e);
             }
         }
-        let reason = statuses
-            .into_iter()
-            .find(|s| s != "unsat")
-            .unwrap_or_else(|| "incomplete batch z3 output".to_string());
-        Ok(CheckResult::Unknown(reason))
+        Ok(CheckResult::Unknown(
+            statuses
+                .into_iter()
+                .find(|s| s != "unsat")
+                .unwrap_or_else(|| "incomplete batch z3 output".to_string()),
+        ))
     }
 
     pub(crate) fn with_dry_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let (decls_len, mvs_len, fracs_len) = (
-            self.decls.len(),
-            self.model_vars.len(),
-            self.num_frac_vars.len(),
+            self.t.decls.len(),
+            self.t.model_vars.len(),
+            self.t.num_frac_vars.len(),
         );
         let out = f(self);
-        self.decls.truncate(decls_len);
-        self.model_vars.truncate(mvs_len);
-        if self.num_frac_vars.len() > fracs_len {
-            self.num_frac_vars.retain(|k, _| !k.contains("dry_"));
+        self.t.decls.truncate(decls_len);
+        self.t.model_vars.truncate(mvs_len);
+        if self.t.num_frac_vars.len() > fracs_len {
+            self.t.num_frac_vars.retain(|k, _| !k.contains("dry_"));
         }
         out
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.t.next_id;
+        self.t.next_id += 1;
         format!("{prefix}_{id}")
     }
 
     fn fresh_const(&mut self, prefix: &str, sort: &str, record_model: bool) -> String {
         let name = self.fresh(prefix);
-        let _ = writeln!(self.decls, "(declare-const {name} {sort})");
+        let _ = writeln!(self.t.decls, "(declare-const {name} {sort})");
         if record_model {
-            self.model_vars.push(name.clone());
+            self.t.model_vars.push(name.clone());
         }
         name
     }
@@ -195,33 +187,26 @@ impl<'p> SymCtx<'p> {
     }
 
     pub(crate) fn assert_global(&mut self, expr: &str) {
-        let _ = writeln!(self.decls, "(assert {expr})");
+        let _ = writeln!(self.t.decls, "(assert {expr})");
     }
 
     pub(crate) fn fresh_int(&mut self, prefix: &str, c: IntConstraint<'_>) -> String {
         let iv = self.fresh_decl(prefix, "Int");
-        match c {
-            IntConstraint::Eq(expr, max_bound) => {
-                self.assert_global(&format!("(= {iv} {expr})"));
-                if let Some(hi) = max_bound {
-                    self.max_int_bounds.insert(iv.clone(), hi);
-                }
-            }
-            IntConstraint::Range(min, max, record_max) => {
-                let lo = smt_int_lit(min);
-                match max {
-                    Some(hi) => {
-                        self.assert_global(&format!(
-                            "(and (>= {iv} {lo}) (<= {iv} {}))",
-                            smt_int_lit(hi)
-                        ));
-                        if record_max {
-                            self.max_int_bounds.insert(iv.clone(), hi);
-                        }
-                    }
-                    None => self.assert_global(&format!("(>= {iv} {lo})")),
-                }
-            }
+        let (cond, bound) = match c {
+            IntConstraint::Eq(expr, max_bound) => (format!("(= {iv} {expr})"), max_bound),
+            IntConstraint::Range(min, Some(hi), rec) => (
+                format!(
+                    "(and (>= {iv} {}) (<= {iv} {}))",
+                    smt_int_lit(min),
+                    smt_int_lit(hi)
+                ),
+                rec.then_some(hi),
+            ),
+            IntConstraint::Range(min, None, _) => (format!("(>= {iv} {})", smt_int_lit(min)), None),
+        };
+        self.assert_global(&cond);
+        if let Some(hi) = bound {
+            self.t.max_int_bounds.insert(iv.clone(), hi);
         }
         iv
     }
@@ -229,7 +214,7 @@ impl<'p> SymCtx<'p> {
     pub(crate) fn max_int_bound_of_num(&self, expr: &str) -> Option<i64> {
         expr.strip_prefix("(num-finite (to_real ")
             .and_then(|r| r.strip_suffix("))"))
-            .and_then(|v| self.max_int_bounds.get(v))
+            .and_then(|v| self.t.max_int_bounds.get(v))
             .copied()
     }
 
@@ -242,7 +227,7 @@ impl<'p> SymCtx<'p> {
         max_excl: i64,
     ) {
         if max_excl - min_i <= 32 {
-            self.num_frac_vars.insert(
+            self.t.num_frac_vars.insert(
                 expr.to_string(),
                 FracInfo {
                     kind_ok,
@@ -255,10 +240,10 @@ impl<'p> SymCtx<'p> {
     }
 
     fn lookup_frac(&self, expr: &str) -> Option<FracInfo> {
-        if self.num_frac_vars.is_empty() {
+        if self.t.num_frac_vars.is_empty() {
             return None;
         }
-        if let Some(fi) = self.num_frac_vars.get(expr) {
+        if let Some(fi) = self.t.num_frac_vars.get(expr) {
             return Some(fi.clone());
         }
         let c = parse_const_finite(expr)?;
@@ -283,7 +268,7 @@ impl<'p> SymCtx<'p> {
     }
 
     pub(crate) fn snapshot_fracs(&self) -> FracSnapshot {
-        FracSnapshot(self.num_frac_vars.clone())
+        FracSnapshot(self.t.num_frac_vars.clone())
     }
 
     pub(crate) fn num_to_smt_str(&mut self, n: &str) -> String {
@@ -351,8 +336,7 @@ impl<'p> SymCtx<'p> {
             (_, Some(0.0)) => return x.to_string(),
             _ => {}
         }
-        let op = if is_sub { "num-sub" } else { "num-add" };
-        let out = format!("({op} {x} {y})");
+        let out = format!("({} {x} {y})", if is_sub { "num-sub" } else { "num-add" });
         if let (Some(fa), Some(fb)) = (self.lookup_frac(x), self.lookup_frac(y)) {
             let (frac_smt, min_i, max_excl) =
                 match (fa.frac_smt.as_str(), fb.frac_smt.as_str(), is_sub) {
@@ -389,26 +373,23 @@ impl<'p> SymCtx<'p> {
             return smt_real_literal(a * b);
         }
         if let Some((c, other)) = fx.map(|c| (c, y)).or_else(|| fy.map(|c| (c, x))) {
-            if c == 0.0 {
-                return format!("(ite (= (nkind {other}) 0) (num-finite 0.0) num-nan)");
-            }
-            if c == 1.0 {
-                return other.to_string();
-            }
-            if c == -1.0 {
-                return format!("(num-neg {other})");
+            match c {
+                0.0 => return format!("(ite (= (nkind {other}) 0) (num-finite 0.0) num-nan)"),
+                1.0 => return other.to_string(),
+                -1.0 => return format!("(num-neg {other})"),
+                _ => {}
             }
             if let Some(c_real) = smt_real_literal(c)
                 .strip_prefix("(num-finite ")
                 .and_then(|r| r.strip_suffix(')'))
             {
-                let inf_arm = if c > 0.0 {
+                let inf = if c > 0.0 {
                     other.to_string()
                 } else {
                     format!("(num-neg {other})")
                 };
                 let out = format!(
-                    "(ite (= (nkind {other}) 0) (mk-num 0 (* {c_real} (nval {other}))) {inf_arm})"
+                    "(ite (= (nkind {other}) 0) (mk-num 0 (* {c_real} (nval {other}))) {inf})"
                 );
                 if c.fract() == 0.0
                     && c.abs() <= 16.0
@@ -438,44 +419,46 @@ impl<'p> SymCtx<'p> {
         format!("(num-mul {x} {y})")
     }
 
+    fn has_str_prop(&self, s: &str, bit: u8) -> bool {
+        self.t.str_props.get(s).is_some_and(|&f| (f & bit) != 0)
+    }
+
     pub(crate) fn step_str_well_formed(
         &mut self,
         s: String,
         to_wf: bool,
         concrete: Option<Vec<u16>>,
     ) -> SymVal {
+        let is_wf = self.has_str_prop(&s, STR_WF);
         if !to_wf {
-            return if let Some(units) = concrete {
-                let ok = char::decode_utf16(units.iter().copied()).all(|r| r.is_ok());
-                SymVal::Bool(ok.to_string())
-            } else if self.well_formed_strs.contains(&s) {
-                SymVal::Bool("true".to_string())
+            return SymVal::Bool(if let Some(units) = concrete {
+                char::decode_utf16(units).all(|r| r.is_ok()).to_string()
+            } else if is_wf {
+                "true".to_string()
             } else {
                 let wf = self.fresh_decl("str_wf", "Bool");
                 self.assert_global(&format!("(=> (= {s} \"\") {wf})"));
-                SymVal::Bool(wf)
-            };
+                wf
+            });
         }
-        if let Some(units) = concrete {
-            let mut buf = Vec::with_capacity(units.len());
-            let mut ch_buf = [0u16; 2];
-            for item in char::decode_utf16(units.iter().copied()) {
+        let res = if let Some(units) = concrete {
+            let (mut buf, mut ch_buf) = (Vec::with_capacity(units.len()), [0u16; 2]);
+            for item in char::decode_utf16(units) {
                 match item {
                     Ok(ch) => buf.extend_from_slice(ch.encode_utf16(&mut ch_buf)),
                     Err(_) => buf.push(0xFFFD),
                 }
             }
-            let lit = smt_string_literal(&buf);
-            self.well_formed_strs.insert(lit.clone());
-            SymVal::Str(lit)
-        } else if self.well_formed_strs.contains(&s) {
-            SymVal::Str(s)
+            smt_string_literal(&buf)
+        } else if is_wf {
+            return SymVal::Str(s);
         } else {
             let sv = self.fresh_decl("str_twf", "String");
             self.assert_global(&format!("(= (str.len {sv}) (str.len {s}))"));
-            self.well_formed_strs.insert(sv.clone());
-            SymVal::Str(sv)
-        }
+            sv
+        };
+        *self.t.str_props.entry(res.clone()).or_default() |= STR_WF;
+        SymVal::Str(res)
     }
 
     pub(crate) fn mark_str_props(
@@ -486,53 +469,35 @@ impl<'p> SymCtx<'p> {
         valid_uri: bool,
         valid_b64: bool,
     ) {
-        if wf {
-            self.well_formed_strs.insert(s.to_string());
-        }
-        if latin1 {
-            self.latin1_strs.insert(s.to_string());
-        }
-        if valid_uri {
-            self.valid_uri_strs.insert(s.to_string());
-        }
-        if valid_b64 {
-            self.valid_b64_strs.insert(s.to_string());
+        let bits = (u8::from(wf) * STR_WF)
+            | (u8::from(latin1) * STR_LATIN1)
+            | (u8::from(valid_uri) * STR_URI)
+            | (u8::from(valid_b64) * STR_B64);
+        if bits != 0 {
+            *self.t.str_props.entry(s.to_string()).or_default() |= bits;
         }
     }
 
     pub(crate) fn record_str_guard(&mut self, s: &str, guard: &str, latin1: bool) {
-        self.str_wf_guards
-            .entry(s.to_string())
-            .or_default()
-            .push(guard.to_string());
+        let entry = self.t.str_guards.entry(s.to_string()).or_default();
+        entry.0.push(guard.to_string());
         if latin1 {
-            self.str_latin1_guards
-                .entry(s.to_string())
-                .or_default()
-                .push(guard.to_string());
+            entry.1.push(guard.to_string());
         }
     }
 
-    pub(crate) fn str_wf_guards(&self, s: &str) -> (bool, Vec<String>) {
-        (
-            self.well_formed_strs.contains(s),
-            self.str_wf_guards.get(s).cloned().unwrap_or_default(),
-        )
+    pub(crate) fn str_guards(&self, s: &str, latin1: bool) -> (bool, Vec<String>) {
+        let bit = if latin1 { STR_LATIN1 } else { STR_WF };
+        let gs = self
+            .t
+            .str_guards
+            .get(s)
+            .map_or_else(Vec::new, |g| if latin1 { g.1.clone() } else { g.0.clone() });
+        (self.has_str_prop(s, bit), gs)
     }
 
-    pub(crate) fn str_latin1_guards(&self, s: &str) -> (bool, Vec<String>) {
-        (
-            self.latin1_strs.contains(s),
-            self.str_latin1_guards.get(s).cloned().unwrap_or_default(),
-        )
-    }
-
-    pub(crate) fn is_valid_uri_str(&self, s: &str) -> bool {
-        self.valid_uri_strs.contains(s)
-    }
-
-    pub(crate) fn is_valid_b64_str(&self, s: &str) -> bool {
-        self.valid_b64_strs.contains(s)
+    pub(crate) fn has_str_flag(&self, s: &str, uri: bool) -> bool {
+        self.has_str_prop(s, if uri { STR_URI } else { STR_B64 })
     }
 
     pub(crate) fn record_loop(&mut self, rec: LoopRecord<'_>) {
@@ -542,7 +507,7 @@ impl<'p> SymCtx<'p> {
                 kind,
                 formula,
             } => push_unique_cert(
-                &mut self.loop_certs,
+                &mut self.t.loop_certs,
                 LoopCertEntry {
                     location: location.to_string(),
                     kind,
@@ -550,7 +515,7 @@ impl<'p> SymCtx<'p> {
                     status: ObligationStatus::Proved,
                 },
             ),
-            LoopRecord::Failure(f) => self.loop_failures.push(f),
+            LoopRecord::Failure(f) => self.t.loop_failures.push(f),
         }
     }
 
@@ -558,10 +523,10 @@ impl<'p> SymCtx<'p> {
         &self,
         dst_certs: &mut Vec<LoopCertEntry>,
     ) -> Option<LoopFailure> {
-        for lc in &self.loop_certs {
+        for lc in &self.t.loop_certs {
             push_unique_cert(dst_certs, lc.clone());
         }
-        self.loop_failures.first().cloned()
+        self.t.loop_failures.first().cloned()
     }
 
     pub(crate) fn materialize(
@@ -569,7 +534,7 @@ impl<'p> SymCtx<'p> {
         tpl: &JsonTpl,
         model: &HashMap<String, SmtVal>,
     ) -> Option<String> {
-        materialize_tpl(tpl, model, &self.arr_elem_tpls)
+        materialize_tpl(tpl, model, &self.t.arr_elem_tpls)
     }
 
     pub(crate) fn fresh_num(&mut self, prefix: &str, allow_nan: bool) -> SymVal {
@@ -661,23 +626,12 @@ impl<'p> SymCtx<'p> {
         heap: &mut SymHeap,
         record_model: bool,
     ) -> (SymVal, JsonTpl) {
-        let mut map = BTreeMap::new();
-        let mut tpl_fields = Vec::with_capacity(fields.len());
-        for (key, name, optional, (v, t)) in fields {
-            if optional {
-                let pv = self.fresh_const(prefix, "Bool", record_model);
-                map.insert(
-                    key,
-                    SymField {
-                        present: pv.clone(),
-                        val: v,
-                    },
-                );
-                tpl_fields.push((name, Some(pv), t));
-            } else {
-                map.insert(key, SymField::definite(v));
-                tpl_fields.push((name, None, t));
-            }
+        let (mut map, mut tpl_fields) = (BTreeMap::new(), Vec::with_capacity(fields.len()));
+        for (key, name, optional, (val, t)) in fields {
+            let opt_var = optional.then(|| self.fresh_const(prefix, "Bool", record_model));
+            let present = opt_var.clone().unwrap_or_else(|| "true".to_string());
+            map.insert(key, SymField { present, val });
+            tpl_fields.push((name, opt_var, t));
         }
         (
             SymVal::Obj(heap.alloc_obj(map)),
@@ -753,6 +707,9 @@ impl<'p> SymCtx<'p> {
             return self.fresh_num_tpl("st_any", allow_nan, record_model);
         };
         let next = depth + 1;
+        let mut child = |id: u32, h: &mut SymHeap| {
+            self.instantiate_schema_node(schema, id, h, allow_nan, record_model, next)
+        };
         match &node.kind {
             ShapeKind::Any | ShapeKind::Number => self.fresh_num_tpl("st", allow_nan, record_model),
             ShapeKind::String => self.fresh_str_tpl("st", record_model),
@@ -761,19 +718,7 @@ impl<'p> SymCtx<'p> {
             ShapeKind::Undefined => (SymVal::Undefined, JsonTpl::Unserializable),
             ShapeKind::Literal(lit) => literal_val_and_tpl(lit),
             ShapeKind::Tuple(items) => {
-                let built = items
-                    .iter()
-                    .map(|&it| {
-                        self.instantiate_schema_node(
-                            schema,
-                            it,
-                            heap,
-                            allow_nan,
-                            record_model,
-                            next,
-                        )
-                    })
-                    .collect();
+                let built = items.iter().map(|&it| child(it, heap)).collect();
                 Self::inst_tuple(built, heap)
             }
             ShapeKind::Array(elem_ty) => self.alloc_inst_sym_arr(
@@ -782,38 +727,24 @@ impl<'p> SymCtx<'p> {
                 heap,
                 record_model,
             ),
-            ShapeKind::Map(val_ty) => (
-                SymVal::Map(heap.alloc_map(SymMap::empty(Some(*val_ty)))),
-                JsonTpl::Unserializable,
-            ),
-            ShapeKind::Set(elem_ty) => (
-                SymVal::Set(heap.alloc_map(SymMap::empty(Some(*elem_ty)))),
-                JsonTpl::Unserializable,
-            ),
+            ShapeKind::Map(ty) | ShapeKind::Set(ty) => {
+                let id = heap.alloc_map(SymMap::empty(Some(*ty)));
+                let v = if matches!(node.kind, ShapeKind::Map(_)) {
+                    SymVal::Map(id)
+                } else {
+                    SymVal::Set(id)
+                };
+                (v, JsonTpl::Unserializable)
+            }
             ShapeKind::Object(fields) => {
                 let built = fields
                     .iter()
-                    .map(|f| {
-                        let vt = self.instantiate_schema_node(
-                            schema,
-                            f.ty,
-                            heap,
-                            allow_nan,
-                            record_model,
-                            next,
-                        );
-                        (f.key, f.name.clone(), f.optional, vt)
-                    })
+                    .map(|f| (f.key, f.name.clone(), f.optional, child(f.ty, heap)))
                     .collect();
                 self.inst_object("st_opt", built, heap, record_model)
             }
             ShapeKind::Union(members) => {
-                let built = members
-                    .iter()
-                    .map(|&m| {
-                        self.instantiate_schema_node(schema, m, heap, allow_nan, record_model, next)
-                    })
-                    .collect();
+                let built = members.iter().map(|&m| child(m, heap)).collect();
                 self.fold_union_choices("st_u", built, record_model)
             }
         }
@@ -831,6 +762,9 @@ impl<'p> SymCtx<'p> {
             return (SymVal::Null, JsonTpl::Const("null".to_string()));
         }
         let next = depth + 1;
+        let names = self.env.names;
+        let mut child =
+            |id: u32, h: &mut SymHeap| self.instantiate_msg_type(mt, id, h, record_model, next);
         match &mt.types[ty_id as usize] {
             Type::Number => self.fresh_num_tpl("msg", false, record_model),
             Type::String => self.fresh_str_tpl("msg", record_model),
@@ -839,10 +773,7 @@ impl<'p> SymCtx<'p> {
             Type::Undefined => (SymVal::Undefined, JsonTpl::Unserializable),
             Type::Literal(lit) => literal_val_and_tpl(lit),
             Type::Tuple(elems) => {
-                let built = elems
-                    .iter()
-                    .map(|&el| self.instantiate_msg_type(mt, el, heap, record_model, next))
-                    .collect();
+                let built = elems.iter().map(|&el| child(el, heap)).collect();
                 Self::inst_tuple(built, heap)
             }
             Type::Array(elem_ty) => self.alloc_inst_sym_arr(
@@ -856,18 +787,14 @@ impl<'p> SymCtx<'p> {
                     .fields
                     .iter()
                     .map(|f| {
-                        let key_name = String::from_utf16_lossy(self.env.names.units(f.key));
-                        let vt = self.instantiate_msg_type(mt, f.ty, heap, record_model, next);
-                        (f.key, key_name, f.optional, vt)
+                        let name = String::from_utf16_lossy(names.units(f.key));
+                        (f.key, name, f.optional, child(f.ty, heap))
                     })
                     .collect();
                 self.inst_object("msg_opt", built, heap, record_model)
             }
             Type::Union(members) => {
-                let built = members
-                    .iter()
-                    .map(|m| self.instantiate_msg_type(mt, m.ty, heap, record_model, next))
-                    .collect();
+                let built = members.iter().map(|m| child(m.ty, heap)).collect();
                 self.fold_union_choices("msg_u", built, record_model)
             }
         }
@@ -888,7 +815,7 @@ impl<'p> SymCtx<'p> {
             None => self.fresh("arr_i"),
         };
         let key = (arr_id, idx_key);
-        if let Some((existing, elem_heap)) = self.arr_elem_cache.get(&key) {
+        if let Some((existing, elem_heap)) = self.t.arr_elem_cache.get(&key) {
             return import_elem_heap(existing, elem_heap, heap);
         }
         let concrete_idx = key.1.parse::<usize>().ok();
@@ -911,10 +838,10 @@ impl<'p> SymCtx<'p> {
             ElemOrigin::Filled(_) => unreachable!(),
         };
         if let Some(ci) = concrete_idx {
-            self.arr_elem_tpls.insert((arr_id, ci), tpl);
+            self.t.arr_elem_tpls.insert((arr_id, ci), tpl);
         }
         let imported = import_elem_heap(&val, &elem_heap, heap);
-        self.arr_elem_cache.insert(key, (val, elem_heap));
+        self.t.arr_elem_cache.insert(key, (val, elem_heap));
         imported
     }
 
@@ -929,8 +856,13 @@ impl<'p> SymCtx<'p> {
         for i in 0..count {
             let idx_s = i.to_string();
             let _ = self.symbolic_array_elem(src_aid, origin, Some(&idx_s), &mut scratch);
-            if let Some(entry) = self.arr_elem_cache.get(&(src_aid, idx_s.clone())).cloned() {
-                self.arr_elem_cache.insert((dst_aid, idx_s), entry);
+            if let Some(entry) = self
+                .t
+                .arr_elem_cache
+                .get(&(src_aid, idx_s.clone()))
+                .cloned()
+            {
+                self.t.arr_elem_cache.insert((dst_aid, idx_s), entry);
             }
         }
     }
@@ -998,16 +930,10 @@ fn import_elem_heap(val: &SymVal, elem_heap: &SymHeap, dst: &mut SymHeap) -> Sym
                 pushed: pushed.iter().map(rb).collect(),
             },
         }));
-    dst.maps.extend(elem_heap.maps.iter().map(|map| {
-        SymMap {
-            entries: map
-                .entries
-                .iter()
-                .map(|(k, v)| (k.clone(), rb(v)))
-                .collect(),
-            deleted: map.deleted.clone(),
-            val_schema: map.val_schema,
-        }
+    dst.maps.extend(elem_heap.maps.iter().map(|m| SymMap {
+        entries: m.entries.iter().map(|(k, v)| (k.clone(), rb(v))).collect(),
+        deleted: m.deleted.clone(),
+        val_schema: m.val_schema,
     }));
     rb(val)
 }
@@ -1070,22 +996,25 @@ fn materialize_tpl(
             r.is_finite()
                 .then(|| tts_engine::engine::number::format_f64(r))
         }
-        JsonTpl::ArrayExact(items) => {
-            let parts = items
+        JsonTpl::ArrayExact(items) => Some(format!(
+            "[{}]",
+            items
                 .iter()
                 .map(|it| materialize_tpl(it, model, arr_elems))
-                .collect::<Option<Vec<_>>>()?;
-            Some(format!("[{}]", parts.join(",")))
-        }
+                .collect::<Option<Vec<_>>>()?
+                .join(",")
+        )),
         JsonTpl::ArraySym { arr_id, len_var } => {
             let len = match model.get(len_var) {
                 Some(SmtVal::Int(i)) if *i >= 0 => (*i as usize).min(24),
                 _ => 0,
             };
             let parts = (0..len)
-                .map(|i| match arr_elems.get(&(*arr_id, i)) {
-                    Some(et) => materialize_tpl(et, model, arr_elems),
-                    None => Some("0".to_string()),
+                .map(|i| {
+                    arr_elems.get(&(*arr_id, i)).map_or_else(
+                        || Some("0".to_string()),
+                        |et| materialize_tpl(et, model, arr_elems),
+                    )
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(format!("[{}]", parts.join(",")))
@@ -1093,11 +1022,13 @@ fn materialize_tpl(
         JsonTpl::Object(fields) => {
             let mut kvs = Vec::new();
             for (k, opt_var, ft) in fields {
-                if opt_var.as_ref().is_some_and(|pv| !model_bool(model, pv)) {
-                    continue;
+                if opt_var.as_ref().is_none_or(|pv| model_bool(model, pv)) {
+                    kvs.push(format!(
+                        "{}:{}",
+                        quote_str(k),
+                        materialize_tpl(ft, model, arr_elems)?
+                    ));
                 }
-                let fv = materialize_tpl(ft, model, arr_elems)?;
-                kvs.push(format!("{}:{fv}", quote_str(k)));
             }
             Some(format!("{{{}}}", kvs.join(",")))
         }
@@ -1105,13 +1036,14 @@ fn materialize_tpl(
             cond_var,
             then_tpl,
             else_tpl,
-        } => {
-            let chosen = if model_bool(model, cond_var) {
+        } => materialize_tpl(
+            if model_bool(model, cond_var) {
                 then_tpl
             } else {
                 else_tpl
-            };
-            materialize_tpl(chosen, model, arr_elems)
-        }
+            },
+            model,
+            arr_elems,
+        ),
     }
 }

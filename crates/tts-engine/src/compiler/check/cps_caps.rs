@@ -1,14 +1,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
-    FormalParameter, Function, PropertyKey, TSInterfaceDeclaration, TSLiteral,
-    TSMethodSignatureKind, TSSignature, TSTupleElement, TSType, TSTypeName,
+    Function, PropertyKey, TSInterfaceDeclaration, TSLiteral, TSMethodSignatureKind, TSSignature,
+    TSType, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
 
 use super::super::diag::{
     AliasEntry, AliasTarget, Allowed, MAX_NESTING, ResolvedNode, SynthEnvelope, SynthField,
-    label_brand, refuse, too_deep,
+    label_brand, plain_tuple_elem, refuse, too_deep,
 };
 use super::allow;
 use super::message;
@@ -21,41 +21,30 @@ pub(crate) enum CapOp {
     Timer,
 }
 
+const CAP_TABLE: [(CapOp, &str, &str, usize); 4] = [
+    (CapOp::Ask, "ask", "box", 3),
+    (CapOp::Peer, "peer", "peer", 2),
+    (CapOp::Http, "http", "http", 1),
+    (CapOp::Timer, "timer", "timer", 1),
+];
+
 impl CapOp {
+    fn row(self) -> &'static (CapOp, &'static str, &'static str, usize) {
+        &CAP_TABLE[self as usize]
+    }
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        match name {
-            "ask" => Some(Self::Ask),
-            "peer" => Some(Self::Peer),
-            "http" => Some(Self::Http),
-            "timer" => Some(Self::Timer),
-            _ => None,
-        }
+        CAP_TABLE
+            .iter()
+            .find_map(|&(op, n, _, _)| (n == name).then_some(op))
     }
-
     pub(crate) fn envelope_from(self) -> &'static str {
-        match self {
-            Self::Ask => "box",
-            Self::Peer => "peer",
-            Self::Http => "http",
-            Self::Timer => "timer",
-        }
+        self.row().2
     }
-
     pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Peer => "peer",
-            Self::Http => "http",
-            Self::Timer => "timer",
-        }
+        self.row().1
     }
-
     pub(crate) fn arity(self) -> usize {
-        match self {
-            Self::Ask => 3,
-            Self::Peer => 2,
-            Self::Http | Self::Timer => 1,
-        }
+        self.row().3
     }
 }
 
@@ -143,6 +132,14 @@ impl<'a> CapMarker<'a, '_> {
         }
     }
 
+    fn name_has_cap(&self, mod_id: usize, name: &str, depth: usize) -> bool {
+        matches!(
+            self.aliases[mod_id].get(name),
+            Some(AliasEntry::Defined { module: nm, target: nt })
+                if self.target_has_cap(*nm, *nt, depth + 1)
+        )
+    }
+
     fn target_has_cap(&self, mod_id: usize, target: AliasTarget<'a>, depth: usize) -> bool {
         if depth > 32 {
             return false;
@@ -155,9 +152,7 @@ impl<'a> CapMarker<'a, '_> {
                     || iface.extends.iter().any(|h| {
                         h.type_arguments.is_none()
                             && matches!(&h.type_name, TSTypeName::IdentifierReference(pid)
-                                if matches!(self.aliases[mod_id].get(pid.name.as_str()),
-                                    Some(AliasEntry::Defined { module: pm, target: pt })
-                                    if self.target_has_cap(*pm, *pt, depth + 1)))
+                                if self.name_has_cap(mod_id, pid.name.as_str(), depth))
                     })
             }
             AliasTarget::Type(t) => self.ty_has_cap(mod_id, t, depth + 1),
@@ -188,11 +183,7 @@ impl<'a> CapMarker<'a, '_> {
             TSType::TSTypeReference(r) => match &r.type_name {
                 TSTypeName::IdentifierReference(id) if id.name == "Promise" => true,
                 TSTypeName::IdentifierReference(id) if r.type_arguments.is_none() => {
-                    matches!(
-                        self.aliases[mod_id].get(id.name.as_str()),
-                        Some(AliasEntry::Defined { module: nm, target: nt })
-                            if self.target_has_cap(*nm, *nt, depth + 1)
-                    )
+                    self.name_has_cap(mod_id, id.name.as_str(), depth)
                 }
                 _ => false,
             },
@@ -223,17 +214,13 @@ pub(crate) fn collect_caps_aliases<'a>(
 }
 
 pub(crate) fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
-    let mut inner = ty;
-    while let TSType::TSParenthesizedType(p) = inner {
-        inner = &p.type_annotation;
-    }
-    let TSType::TSTypeReference(r) = inner else {
+    let TSType::TSTypeReference(r) = super::super::diag::unwrap_parens(ty) else {
         return None;
     };
-    let TSTypeName::IdentifierReference(id) = &r.type_name else {
+    let (TSTypeName::IdentifierReference(id), Some(args)) = (&r.type_name, &r.type_arguments)
+    else {
         return None;
     };
-    let args = r.type_arguments.as_ref()?;
     (id.name == "Promise" && args.params.len() == 1).then(|| &args.params[0])
 }
 
@@ -264,19 +251,9 @@ impl<'a> CapChecker<'a, '_> {
         err_span: Span,
         err_msg: &str,
     ) -> Allowed<(Span, Vec<FlatProp<'a>>)> {
-        match item {
-            (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit))) => Ok((
-                lit.span,
-                message::object_props(lit)?
-                    .into_iter()
-                    .map(|(k, o, t)| (m, k, o, t))
-                    .collect(),
-            )),
-            (m, ResolvedNode::Interface(iface)) => Ok((
-                iface.body.span,
-                message::flatten_interface_props(m, iface, self.aliases, 0)?,
-            )),
-            _ => refuse(err_span, err_msg.to_string()),
+        match message::node_props(item.0, item.1, self.aliases, 0)? {
+            Some(props) => Ok((item.1.span(), props)),
+            None => refuse(err_span, err_msg.to_string()),
         }
     }
 
@@ -294,30 +271,21 @@ impl<'a> CapChecker<'a, '_> {
 
     fn is_number_or_lit(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<bool> {
         let list = self.flat(mod_id, ty)?;
-        if list.is_empty() {
-            return Ok(false);
-        }
-        for m in list {
-            let ok = match m {
-                (_, ResolvedNode::Type(TSType::TSNumberKeyword(_))) => true,
+        for m in &list {
+            match m {
+                (_, ResolvedNode::Type(TSType::TSNumberKeyword(_))) => {}
                 (_, ResolvedNode::Type(TSType::TSLiteralType(lit)))
                     if matches!(
                         &lit.literal,
                         TSLiteral::NumericLiteral(_) | TSLiteral::UnaryExpression(_)
-                    ) =>
-                {
-                    matches!(
+                    ) && matches!(
                         message::literal_of(&lit.literal)?,
                         tts_kernel::message::Literal::Number(_)
-                    )
-                }
-                _ => false,
-            };
-            if !ok {
-                return Ok(false);
+                    ) => {}
+                _ => return Ok(false),
             }
         }
-        Ok(true)
+        Ok(!list.is_empty())
     }
 
     fn walk_flat(
@@ -352,53 +320,35 @@ impl<'a> CapChecker<'a, '_> {
                         | TSType::TSUndefinedKeyword(_),
                     ),
                 ) => {}
-                (_, ResolvedNode::Type(TSType::TSLiteralType(lit))) => {
-                    if crossing_only {
-                        let _ = message::literal_of(&lit.literal)?;
-                    }
+                (_, ResolvedNode::Type(TSType::TSLiteralType(lit))) if crossing_only => {
+                    let _ = message::literal_of(&lit.literal)?;
                 }
                 (m, ResolvedNode::Type(TSType::TSArrayType(arr))) => {
                     self.walk_flat(m, &arr.element_type, crossing_only, visited, depth + 1)?;
                 }
                 (m, ResolvedNode::Type(TSType::TSTupleType(tup))) => {
                     for el in &tup.element_types {
-                        match el {
-                            TSTupleElement::TSOptionalType(_)
-                            | TSTupleElement::TSRestType(_)
-                            | TSTupleElement::TSNamedTupleMember(_) => {
-                                if crossing_only {
-                                    return refuse(
-                                        el.span(),
-                                        "only plain elements are allowed in a tuple type",
-                                    );
-                                }
-                            }
-                            plain => {
-                                self.walk_flat(
-                                    m,
-                                    plain.to_ts_type(),
-                                    crossing_only,
-                                    visited,
-                                    depth + 1,
-                                )?;
-                            }
+                        match plain_tuple_elem(el) {
+                            Ok(t) => self.walk_flat(m, t, crossing_only, visited, depth + 1)?,
+                            Err(e) if crossing_only => return Err(e),
+                            Err(_) => {}
                         }
                     }
                 }
-                (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit))) => {
-                    if crossing_only || label_brand(lit)?.is_none() {
-                        for (_, _, fty) in message::object_props(lit)? {
-                            self.walk_flat(m, fty, crossing_only, visited, depth + 1)?;
-                        }
+                (m, ResolvedNode::Type(TSType::TSTypeLiteral(lit)))
+                    if crossing_only || label_brand(lit)?.is_none() =>
+                {
+                    for (_, _, fty) in message::object_props(lit)? {
+                        self.walk_flat(m, fty, crossing_only, visited, depth + 1)?;
                     }
                 }
-                (m, ResolvedNode::Interface(iface)) => {
-                    if visited.insert((m, iface as *const TSInterfaceDeclaration<'a> as usize)) {
-                        for (pm, _, _, fty) in
-                            message::flatten_interface_props(m, iface, self.aliases, depth + 1)?
-                        {
-                            self.walk_flat(pm, fty, crossing_only, visited, depth + 1)?;
-                        }
+                (m, ResolvedNode::Interface(iface))
+                    if visited.insert((m, iface as *const TSInterfaceDeclaration<'a> as usize)) =>
+                {
+                    for (pm, _, _, fty) in
+                        message::flatten_interface_props(m, iface, self.aliases, depth + 1)?
+                    {
+                        self.walk_flat(pm, fty, crossing_only, visited, depth + 1)?;
                     }
                 }
                 (m, ResolvedNode::Type(TSType::TSTypeReference(r))) => {
@@ -449,14 +399,7 @@ impl<'a> CapChecker<'a, '_> {
         seen_keys: &mut HashSet<&'a str>,
         info: &mut CapsInfo<'a>,
     ) -> Allowed<()> {
-        let (op_name, span, optional, sig_mod, params, ret_ty): (
-            &'a str,
-            Span,
-            bool,
-            usize,
-            &'a [FormalParameter<'a>],
-            &'a TSType<'a>,
-        ) = match member {
+        let (op_name, span, optional, sig_mod, params, ret_ty) = match member {
             TSSignature::TSMethodSignature(m) => {
                 if m.computed
                     || m.kind != TSMethodSignatureKind::Method
@@ -475,7 +418,7 @@ impl<'a> CapChecker<'a, '_> {
                     m.span,
                     m.optional,
                     caps_mod,
-                    &m.params.items,
+                    m.params.items.as_slice(),
                     &ret.type_annotation,
                 )
             }
@@ -512,7 +455,7 @@ impl<'a> CapChecker<'a, '_> {
                     p.span,
                     p.optional,
                     *fm,
-                    &f.params.items,
+                    f.params.items.as_slice(),
                     &f.return_type.type_annotation,
                 )
             }

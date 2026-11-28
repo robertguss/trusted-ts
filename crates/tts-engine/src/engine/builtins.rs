@@ -1,6 +1,6 @@
 //! Pure ECMA-262 / Node 24 built-in dispatch, search, case, and math (`contract.md` §2.3, §3.3, §3.6).
 
-use super::alloc::{is_ecma_ws, push_u16_checked, require_tag};
+use super::alloc::{find_u16_subslice, is_ecma_ws, push_u16_checked, require_tag};
 use super::machine::Machine;
 use tts_kernel::End;
 use tts_kernel::bytecode::{Builtin, Program};
@@ -19,33 +19,18 @@ fn is_cased(c: char) -> bool {
 
 fn is_case_ignorable(c: char) -> bool {
     matches!(
-        c,
-        '\'' | '\u{00AD}'
-            | '\u{2019}'
-            | '\u{200C}'
-            | '\u{200D}'
-            | '.'
-            | ':'
-            | '\u{00B7}'
-            | '\u{0387}'
-    ) || matches!(
         c as u32,
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x0591..=0x05BD
-            | 0x05BF
-            | 0x05C1..=0x05C2
-            | 0x05C4..=0x05C5
-            | 0x05C7
-            | 0x0610..=0x061A
-            | 0x064B..=0x065F
-            | 0x0670
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
+        0x0027 | 0x002E | 0x003A | 0x00AD | 0x00B7 | 0x0387 | 0x200C | 0x200D | 0x2019
+            | 0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF
+            | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A
+            | 0x064B..=0x065F | 0x0670 | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F
     )
+}
+
+fn has_cased<'a>(mut iter: impl Iterator<Item = &'a CodeItem>) -> bool {
+    iter.find(|it| !matches!(it, CodeItem::Char(c) if is_case_ignorable(*c)))
+        .is_some_and(|it| matches!(it, CodeItem::Char(c) if is_cased(*c)))
 }
 
 fn js_math_round(x: f64) -> f64 {
@@ -96,6 +81,14 @@ fn decode_items(units: &[u16]) -> Vec<CodeItem> {
 }
 
 impl Machine {
+    fn seq_len(&self, val: Value) -> Result<usize, End> {
+        match val.tag() {
+            Tag::Arr => Ok(self.region.array_len(val)),
+            Tag::Str => Ok(self.region.units(val).len()),
+            _ => Err(End::Error),
+        }
+    }
+
     fn same_value_zero(&self, a: Value, b: Value, fuel: &mut i64) -> bool {
         if let (Some(x), Some(y)) = (a.as_number(), b.as_number())
             && x.is_nan()
@@ -127,36 +120,26 @@ impl Machine {
                 Ok(self.region.pop_array(recv))
             }
             Builtin::At => {
-                let len = match recv.tag() {
-                    Tag::Arr => self.region.array_len(recv),
-                    Tag::Str => self.region.units(recv).len(),
-                    _ => return Err(End::Error),
-                };
+                let len = self.seq_len(recv)?;
                 match self.indexed_pos(program, args[0], len, true)? {
                     None => Ok(Value::UNDEFINED),
                     Some(k) if recv.tag() == Tag::Arr => Ok(self.region.item(recv, k)),
                     Some(k) => self.region.slice_string(&mut self.meter, recv, k, 1),
                 }
             }
-            Builtin::Slice => match recv.tag() {
-                Tag::Str => {
-                    let len = self.region.units(recv).len();
-                    let from = self.relative_index(program, arg(0), 0, len)?;
-                    let to = self.relative_index(program, arg(1), len, len)?;
-                    let count = to.saturating_sub(from);
+            Builtin::Slice => {
+                let len = self.seq_len(recv)?;
+                let from = self.relative_index(program, arg(0), 0, len)?;
+                let to = self.relative_index(program, arg(1), len, len)?;
+                let count = to.saturating_sub(from);
+                if recv.tag() == Tag::Str {
                     *fuel -= count as i64 / 8;
                     self.region.slice_string(&mut self.meter, recv, from, count)
-                }
-                Tag::Arr => {
-                    let len = self.region.array_len(recv);
-                    let from = self.relative_index(program, arg(0), 0, len)?;
-                    let to = self.relative_index(program, arg(1), len, len)?;
-                    let count = to.saturating_sub(from);
+                } else {
                     *fuel -= count as i64;
                     self.alloc_array_from(count, |reg, i| reg.item(recv, from + i))
                 }
-                _ => Err(End::Error),
-            },
+            }
             Builtin::IndexOf | Builtin::Includes => {
                 let inc = builtin == Builtin::Includes;
                 let miss = if inc {
@@ -164,11 +147,11 @@ impl Machine {
                 } else {
                     Value::number(-1.0)
                 };
-                let hit = |pos: usize| {
+                let hit = |p: usize| {
                     if inc {
                         Value::TRUE
                     } else {
-                        Value::number(pos as f64)
+                        Value::number(p as f64)
                     }
                 };
                 match recv.tag() {
@@ -183,13 +166,15 @@ impl Machine {
                         if start + needle.len() > hay.len() {
                             return Ok(miss);
                         }
-                        for pos in start..=hay.len() - needle.len() {
-                            *fuel -= 1 + (needle.len() as i64 / 32);
-                            if &hay[pos..pos + needle.len()] == needle {
-                                return Ok(hit(pos));
-                            }
-                        }
-                        Ok(miss)
+                        Ok(find_u16_subslice(
+                            hay,
+                            needle,
+                            start,
+                            hay.len() - needle.len(),
+                            false,
+                            fuel,
+                        )
+                        .map_or(miss, hit))
                     }
                     Tag::Arr => {
                         let len = self.region.array_len(recv);
@@ -235,55 +220,45 @@ impl Machine {
                     if needle.len() > hay.len() {
                         return Ok(Value::number(-1.0));
                     }
-                    for pos in (0..=start.min(hay.len() - needle.len())).rev() {
-                        *fuel -= 1 + (needle.len() as i64 / 32);
-                        if &hay[pos..pos + needle.len()] == needle {
-                            return Ok(Value::number(pos as f64));
-                        }
-                    }
-                    Ok(Value::number(-1.0))
+                    let pos = find_u16_subslice(
+                        hay,
+                        needle,
+                        0,
+                        start.min(hay.len() - needle.len()),
+                        true,
+                        fuel,
+                    );
+                    Ok(Value::number(pos.map_or(-1.0, |p| p as f64)))
                 }
                 Tag::Arr => {
                     let len = self.region.array_len(recv);
                     let k = match arg(1) {
-                        None => {
-                            if len == 0 {
-                                return Ok(Value::number(-1.0));
-                            }
-                            len - 1
-                        }
-                        Some(v) if v == Value::UNDEFINED => {
-                            if len == 0 {
-                                return Ok(Value::number(-1.0));
-                            }
-                            0
-                        }
+                        None => len.checked_sub(1),
+                        Some(v) if v == Value::UNDEFINED => (len > 0).then_some(0),
                         Some(v) => {
                             let n = self.require_num(program, v, 8)?;
                             if len == 0 || n == f64::NEG_INFINITY {
-                                return Ok(Value::number(-1.0));
-                            }
-                            if n == f64::INFINITY {
-                                len - 1
+                                None
+                            } else if n == f64::INFINITY {
+                                Some(len - 1)
                             } else if n.is_nan() || n == 0.0 {
-                                0
+                                Some(0)
                             } else {
                                 let t = n.trunc();
                                 if t >= 0.0 {
-                                    (t as usize).min(len - 1)
-                                } else if -t > len as f64 {
-                                    return Ok(Value::number(-1.0));
+                                    Some((t as usize).min(len - 1))
                                 } else {
-                                    (len as i64 + (t as i64)) as usize
+                                    (-t <= len as f64).then_some((len as i64 + (t as i64)) as usize)
                                 }
                             }
                         }
                     };
-                    for idx in (0..=k).rev() {
-                        *fuel -= 1;
-                        let item = self.region.item(recv, idx);
-                        if self.equal(item, args[0], fuel) {
-                            return Ok(Value::number(idx as f64));
+                    if let Some(k) = k {
+                        for idx in (0..=k).rev() {
+                            *fuel -= 1;
+                            if self.equal(self.region.item(recv, idx), args[0], fuel) {
+                                return Ok(Value::number(idx as f64));
+                            }
                         }
                     }
                     Ok(Value::number(-1.0))
@@ -327,39 +302,37 @@ impl Machine {
                 require_tag(recv, Tag::Str)?;
                 let n = self.require_num(program, args[0], 8)?;
                 let units = self.region.units(recv);
-                let code = if n.is_nan() || n == 0.0 {
-                    units.first().map_or(f64::NAN, |&u| f64::from(u))
-                } else if !n.is_finite() {
-                    f64::NAN
+                let idx = if n.is_nan() || n == 0.0 {
+                    Some(0)
+                } else if n.is_finite() && n.trunc() >= 0.0 && n.trunc() < units.len() as f64 {
+                    Some(n.trunc() as usize)
                 } else {
-                    let t = n.trunc();
-                    if t < 0.0 || t >= units.len() as f64 {
-                        f64::NAN
-                    } else {
-                        f64::from(units[t as usize])
-                    }
+                    None
                 };
-                Ok(Value::number(code))
+                Ok(Value::number(
+                    idx.and_then(|i| units.get(i))
+                        .map_or(f64::NAN, |&u| f64::from(u)),
+                ))
             }
             Builtin::Trim | Builtin::TrimStart | Builtin::TrimEnd => {
                 require_tag(recv, Tag::Str)?;
                 let units = self.region.units(recv);
                 *fuel -= units.len() as i64 / 16;
-                let start = if matches!(builtin, Builtin::Trim | Builtin::TrimStart) {
+                let start = if builtin == Builtin::TrimEnd {
+                    0
+                } else {
                     units
                         .iter()
                         .position(|&u| !is_ecma_ws(u))
                         .unwrap_or(units.len())
-                } else {
-                    0
                 };
-                let end = if matches!(builtin, Builtin::Trim | Builtin::TrimEnd) {
+                let end = if builtin == Builtin::TrimStart {
+                    units.len()
+                } else {
                     units[start..]
                         .iter()
                         .rposition(|&u| !is_ecma_ws(u))
                         .map_or(start, |p| start + p + 1)
-                } else {
-                    units.len()
                 };
                 self.region
                     .slice_string(&mut self.meter, recv, start, end - start)
@@ -372,8 +345,7 @@ impl Machine {
                     *fuel -= units.len() as i64 / 8;
                     decode_items(units)
                 };
-                let mut out = Vec::with_capacity(items.len());
-                let mut buf = [0u16; 2];
+                let (mut out, mut buf) = (Vec::with_capacity(items.len()), [0u16; 2]);
                 for (idx, item) in items.iter().enumerate() {
                     match *item {
                         CodeItem::Surrogate(u) => push_u16_checked(&mut out, &[u], max_alloc)?,
@@ -383,20 +355,10 @@ impl Machine {
                             }
                         }
                         CodeItem::Char('\u{03A3}') => {
-                            let has_cased = |mut iter: Box<dyn Iterator<Item = &CodeItem>>| {
-                                iter.find(
-                                    |it| !matches!(it, CodeItem::Char(c) if is_case_ignorable(*c)),
-                                )
-                                .is_some_and(|it| matches!(it, CodeItem::Char(c) if is_cased(*c)))
-                            };
-                            let prev_cased = has_cased(Box::new(items[..idx].iter().rev()));
-                            let next_cased = has_cased(Box::new(items[idx + 1..].iter()));
-                            let mapped = if prev_cased && !next_cased {
-                                '\u{03C2}'
-                            } else {
-                                '\u{03C3}'
-                            };
-                            push_u16_checked(&mut out, &[mapped as u16], max_alloc)?;
+                            let fin = has_cased(items[..idx].iter().rev())
+                                && !has_cased(items[idx + 1..].iter());
+                            let mapped = if fin { 0x03C2 } else { 0x03C3 };
+                            push_u16_checked(&mut out, &[mapped], max_alloc)?;
                         }
                         CodeItem::Char(ch) => {
                             for c in ch.to_lowercase() {
@@ -482,43 +444,9 @@ impl Machine {
                 }
             }
             Builtin::HasKey => self.builtin_has_key(program, names, recv, args[0], fuel),
-            Builtin::ArrIsArray => Ok(Self::builtin_arr_is_array(args[0])),
+            Builtin::ArrIsArray => Ok(Value::boolean(args[0].tag() == Tag::Arr)),
             Builtin::ObjHasOwn => self.builtin_obj_has_own(program, names, args[0], args[1], fuel),
             Builtin::StrFromCharCode => self.builtin_str_from_char_code(program, args[0]),
-            Builtin::Pow
-            | Builtin::BitAnd
-            | Builtin::BitOr
-            | Builtin::BitXor
-            | Builtin::BitNot
-            | Builtin::Shl
-            | Builtin::Shr
-            | Builtin::Ushr
-            | Builtin::ArrReverse
-            | Builtin::ArrShift
-            | Builtin::ArrUnshift
-            | Builtin::ArrToSorted
-            | Builtin::ArrSort
-            | Builtin::ObjOmit
-            | Builtin::MapClear
-            | Builtin::ArrWith
-            | Builtin::ArrFill
-            | Builtin::MathSqrt
-            | Builtin::MathSign
-            | Builtin::MathImul
-            | Builtin::ObjIs
-            | Builtin::StrCodePointAt
-            | Builtin::StrFromCodePoint
-            | Builtin::MathClz32
-            | Builtin::SetNew
-            | Builtin::SetAdd
-            | Builtin::SetValues
-            | Builtin::ArrToSpliced
-            | Builtin::ArrSplice
-            | Builtin::StrIsWellFormed
-            | Builtin::StrToWellFormed
-            | Builtin::MathFround => {
-                self.builtin_s15(program, names, builtin, recv, args, argc, fuel)
-            }
             Builtin::EncodeUriComponent
             | Builtin::DecodeUriComponent
             | Builtin::Btoa
@@ -553,8 +481,7 @@ impl Machine {
                     Builtin::MathCeil => preserve_neg_zero(x.ceil(), x),
                     Builtin::MathRound => js_math_round(x),
                     Builtin::MathTrunc => preserve_neg_zero(x.trunc(), x),
-                    Builtin::MathAbs => x.abs(),
-                    _ => unreachable!(),
+                    _ => x.abs(),
                 };
                 Ok(Value::number(out))
             }
@@ -580,18 +507,17 @@ impl Machine {
                 };
                 Ok(Value::number(out))
             }
-            Builtin::NumIsFinite => Ok(Value::boolean(
-                args[0].as_number().is_some_and(f64::is_finite),
-            )),
-            Builtin::NumIsNaN => Ok(Value::boolean(args[0].as_number().is_some_and(f64::is_nan))),
-            Builtin::NumIsInteger => Ok(Value::boolean(
-                args[0]
-                    .as_number()
-                    .is_some_and(|n| n.is_finite() && n.trunc() == n),
-            )),
-            Builtin::NumIsSafeInteger => Ok(Value::boolean(args[0].as_number().is_some_and(|n| {
-                n.is_finite() && n.trunc() == n && n.abs() <= 9_007_199_254_740_991.0
-            }))),
+            Builtin::NumIsFinite
+            | Builtin::NumIsNaN
+            | Builtin::NumIsInteger
+            | Builtin::NumIsSafeInteger => Ok(Value::boolean(args[0].as_number().is_some_and(
+                |n| match builtin {
+                    Builtin::NumIsFinite => n.is_finite(),
+                    Builtin::NumIsNaN => n.is_nan(),
+                    Builtin::NumIsInteger => n.is_finite() && n.trunc() == n,
+                    _ => n.is_finite() && n.trunc() == n && n.abs() <= 9_007_199_254_740_991.0,
+                },
+            ))),
             Builtin::ParseInt => self.builtin_parse_int(program, args[0], arg(1), fuel),
             Builtin::ParseFloat => self.builtin_parse_float(program, args[0], fuel),
             Builtin::JsonStringify => self.builtin_json_stringify(program, names, args[0], fuel),
@@ -599,13 +525,11 @@ impl Machine {
             Builtin::MapGet | Builtin::MapSet => {
                 require_tag(recv, Tag::Map)?;
                 self.require_str_arg(program, args[0], 8)?;
-                match builtin {
-                    Builtin::MapGet => Ok(self.region.map_get(recv, args[0], fuel)),
-                    Builtin::MapSet => {
-                        self.region
-                            .map_set(&mut self.meter, recv, args[0], args[1], fuel)
-                    }
-                    _ => unreachable!(),
+                if builtin == Builtin::MapGet {
+                    Ok(self.region.map_get(recv, args[0], fuel))
+                } else {
+                    self.region
+                        .map_set(&mut self.meter, recv, args[0], args[1], fuel)
                 }
             }
             Builtin::MapHas | Builtin::MapDelete => {
@@ -614,12 +538,11 @@ impl Machine {
                 }
                 self.require_str_arg(program, args[0], 8)?;
                 let mv = recv.as_map_view();
-                let res = match builtin {
-                    Builtin::MapHas => self.region.map_has(mv, args[0], fuel),
-                    Builtin::MapDelete => self.region.map_delete(mv, args[0], fuel),
-                    _ => unreachable!(),
-                };
-                Ok(Value::boolean(res))
+                Ok(Value::boolean(if builtin == Builtin::MapHas {
+                    self.region.map_has(mv, args[0], fuel)
+                } else {
+                    self.region.map_delete(mv, args[0], fuel)
+                }))
             }
             Builtin::MapEntries => match recv.tag() {
                 Tag::Arr => Ok(recv),
@@ -628,6 +551,7 @@ impl Machine {
                 Tag::Undefined | Tag::Null => Err(End::Error),
                 _ => Err(self.unsupported(program, 8)),
             },
+            _ => self.builtin_s15(program, names, builtin, recv, args, argc, fuel),
         }
     }
 }
