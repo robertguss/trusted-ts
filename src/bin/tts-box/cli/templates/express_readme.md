@@ -1,0 +1,31 @@
+# trusted-ts (express template)
+
+Generated files:
+- `policy.ts`: strict TypeScript gatekeeper actor (`start`, `invariant`, `handle`)
+- `policy.test.ts`: strict TypeScript unit tests (`test_*`)
+- `manifest.json`: capability and HTTP listener manifest (`grant.net: false`)
+- `box/adapter.mjs`: zero-socket node:stream IncomingMessage/ServerResponse bridge
+- `box/app/server.ts`: native TypeScript framework routes
+- `README.md`: verification, box install, and runtime commands
+
+## Verify
+
+```sh
+tts check {{DIR}}/policy.ts {{DIR}}/policy.test.ts
+tts test --compare-node {{DIR}}/policy.test.ts
+tts prove {{DIR}}/policy.ts
+```
+
+## Pin & Install Box (Linux)
+
+```sh
+tts-box add {{DIR}}/box express marked --adapter={{DIR}}/box/adapter.mjs
+tts-box install {{DIR}}/box {{DIR}}/box/installed
+```
+
+## Run
+
+```sh
+tts-box dev {{DIR}}/manifest.json
+tts-box serve {{DIR}}/manifest.json
+```

@@ -1,0 +1,28 @@
+{
+  "processes": [
+    {
+      "name": "actor",
+      "program": "actor.ts",
+      "description": "Bounded note-taking MCP tool"
+    }
+  ],
+  "listen": [
+    {
+      "name": "mcp",
+      "bind": "127.0.0.1:8080",
+      "mode": "mcp",
+      "path": "/mcp",
+      "auth": {
+        "type": "bearer",
+        "env": "MCP_TOKEN",
+        "stripHeader": true
+      }
+    },
+    {
+      "name": "admin",
+      "bind": "127.0.0.1:9090",
+      "mode": "admin"
+    }
+  ],
+  "boxes": []
+}

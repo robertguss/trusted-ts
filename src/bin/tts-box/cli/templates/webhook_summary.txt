@@ -1,0 +1,12 @@
+Created webhook project in {{DIR}}:
+  {{DIR}}/actor.ts
+  {{DIR}}/actor.test.ts
+  {{DIR}}/manifest.json
+  {{DIR}}/README.md
+
+Next steps:
+  tts check {{DIR}}/actor.ts {{DIR}}/actor.test.ts
+  tts test {{DIR}}/actor.test.ts
+  tts sim --seeds=1..20 {{DIR}}/manifest.json
+  tts prove {{DIR}}/manifest.json
+  WEBHOOK_SECRET=change-me tts-box serve --db={{DIR}}/state.db {{DIR}}/manifest.json

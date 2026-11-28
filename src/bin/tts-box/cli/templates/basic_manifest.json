@@ -1,0 +1,10 @@
+{
+  "processes": [
+    {
+      "name": "actor",
+      "program": "actor.ts",
+      "description": "Bounded counter actor"
+    }
+  ],
+  "boxes": []
+}
