@@ -59,14 +59,10 @@ fn open_regular_nofollow(
     role: &str,
     forbid_world_read: bool,
 ) -> Result<File, String> {
+    let not_reg = || tls_err(scope, role, path, "must be a regular non-symlink file");
     let meta = fs::symlink_metadata(path).map_err(|e| tls_err(scope, role, path, e))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(tls_err(
-            scope,
-            role,
-            path,
-            "must be a regular non-symlink file",
-        ));
+        return Err(not_reg());
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -75,23 +71,15 @@ fn open_regular_nofollow(
     let file = opts.open(path).map_err(|e| tls_err(scope, role, path, e))?;
     let fmeta = file.metadata().map_err(|e| tls_err(scope, role, path, e))?;
     if !fmeta.file_type().is_file() {
-        return Err(tls_err(
-            scope,
-            role,
-            path,
-            "must be a regular non-symlink file",
-        ));
+        return Err(not_reg());
     }
     #[cfg(unix)]
-    if forbid_world_read {
-        let mode = fmeta.mode();
-        if mode & 0o004 != 0 {
-            return Err(format!(
-                "{scope}: TLS private key {} must not be world-readable (mode {:04o})",
-                path.display(),
-                mode & 0o7777
-            ));
-        }
+    if forbid_world_read && (fmeta.mode() & 0o004 != 0) {
+        return Err(format!(
+            "{scope}: TLS private key {} must not be world-readable (mode {:04o})",
+            path.display(),
+            fmeta.mode() & 0o7777
+        ));
     }
     #[cfg(not(unix))]
     let _ = forbid_world_read;
@@ -101,15 +89,13 @@ fn open_regular_nofollow(
 fn load_ca_roots(ca_path: &Path, scope: &str, role: &str) -> Result<rustls::RootCertStore, String> {
     let ca_file = open_regular_nofollow(ca_path, scope, role, false)?;
     let mut roots = rustls::RootCertStore::empty();
-    let mut parsed_any = false;
     for item in CertificateDer::pem_reader_iter(ca_file) {
         let cert = item.map_err(|e| tls_err(scope, role, ca_path, describe_pem_error(&e)))?;
         roots
             .add(cert)
             .map_err(|e| tls_err(scope, role, ca_path, format!("invalid CA certificate: {e}")))?;
-        parsed_any = true;
     }
-    if !parsed_any || roots.is_empty() {
+    if roots.is_empty() {
         return Err(tls_err(scope, role, ca_path, "no CA certificates found"));
     }
     Ok(roots)
@@ -122,11 +108,9 @@ fn load_cert_and_key(
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
     let cert_file = open_regular_nofollow(cert_path, scope, "cert", false)?;
     let key_file = open_regular_nofollow(key_path, scope, "key", true)?;
-
-    let mut certs = Vec::new();
-    for item in CertificateDer::pem_reader_iter(cert_file) {
-        certs.push(item.map_err(|e| tls_err(scope, "cert", cert_path, describe_pem_error(&e)))?);
-    }
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(cert_file)
+        .collect::<Result<_, _>>()
+        .map_err(|e| tls_err(scope, "cert", cert_path, describe_pem_error(&e)))?;
     if certs.is_empty() {
         return Err(tls_err(
             scope,
@@ -138,6 +122,14 @@ fn load_cert_and_key(
     let key = PrivateKeyDer::from_pem_reader(key_file)
         .map_err(|e| tls_err(scope, "key", key_path, describe_pem_error(&e)))?;
     Ok((certs, key))
+}
+
+fn pair_err(scope: &str, cert: &Path, key: &Path, e: impl std::fmt::Display) -> String {
+    format!(
+        "{scope}: TLS cert {} / key {}: {e}",
+        cert.display(),
+        key.display()
+    )
 }
 
 pub(crate) fn load_server_config(
@@ -163,13 +155,9 @@ pub(crate) fn load_server_config(
         }
         None => builder.with_no_client_auth(),
     };
-    let cfg = want_cert.with_single_cert(certs, key).map_err(|e| {
-        format!(
-            "{scope}: TLS cert {} / key {}: {e}",
-            spec.cert.display(),
-            spec.key.display()
-        )
-    })?;
+    let cfg = want_cert
+        .with_single_cert(certs, key)
+        .map_err(|e| pair_err(&scope, &spec.cert, &spec.key, e))?;
     Ok(Arc::new(cfg))
 }
 
@@ -190,13 +178,9 @@ pub(crate) fn load_client_config(
     let cfg = match &spec.identity {
         Some((cert_path, key_path)) => {
             let (certs, key) = load_cert_and_key(cert_path, key_path, &scope)?;
-            builder.with_client_auth_cert(certs, key).map_err(|e| {
-                format!(
-                    "{scope}: TLS cert {} / key {}: {e}",
-                    cert_path.display(),
-                    key_path.display()
-                )
-            })?
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| pair_err(&scope, cert_path, key_path, e))?
         }
         None => builder.with_no_client_auth(),
     };

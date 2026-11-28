@@ -13,13 +13,9 @@ pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 impl Arch {
     pub const fn native() -> Arch {
         #[cfg(target_arch = "x86_64")]
-        {
-            Arch::X86_64
-        }
+        return Arch::X86_64;
         #[cfg(target_arch = "aarch64")]
-        {
-            Arch::Aarch64
-        }
+        return Arch::Aarch64;
     }
 
     pub const fn audit_arch(self) -> u32 {
@@ -43,6 +39,28 @@ pub struct Syscalls {
     pub socket: i32,
     pub listen: i32,
     pub setsockopt: i32,
+}
+
+const fn syscalls(
+    plain: &'static [i32],
+    transfer: &'static [i32],
+    never: &'static [i32],
+    g: [i32; 9],
+) -> Syscalls {
+    Syscalls {
+        plain,
+        transfer,
+        never,
+        clone: g[0],
+        fcntl: g[1],
+        ioctl: g[2],
+        prctl: g[3],
+        prlimit64: g[4],
+        socketpair: g[5],
+        socket: g[6],
+        listen: g[7],
+        setsockopt: g[8],
+    }
 }
 
 const PLAIN_X86_64: [i32; 118] = [
@@ -83,35 +101,19 @@ pub const NEVER_AARCH64: [i32; 88] = [
     1079, 1071,
 ];
 
-pub const X86_64_SYSCALLS: Syscalls = Syscalls {
-    plain: &PLAIN_X86_64,
-    transfer: &TRANSFER_X86_64,
-    never: &NEVER_X86_64,
-    clone: 56,
-    fcntl: 72,
-    ioctl: 16,
-    prctl: 157,
-    prlimit64: 302,
-    socketpair: 53,
-    socket: 41,
-    listen: 50,
-    setsockopt: 54,
-};
+pub const X86_64_SYSCALLS: Syscalls = syscalls(
+    &PLAIN_X86_64,
+    &TRANSFER_X86_64,
+    &NEVER_X86_64,
+    [56, 72, 16, 157, 302, 53, 41, 50, 54],
+);
 
-pub const AARCH64_SYSCALLS: Syscalls = Syscalls {
-    plain: &PLAIN_AARCH64,
-    transfer: &TRANSFER_AARCH64,
-    never: &NEVER_AARCH64,
-    clone: 220,
-    fcntl: 25,
-    ioctl: 29,
-    prctl: 167,
-    prlimit64: 261,
-    socketpair: 199,
-    socket: 198,
-    listen: 201,
-    setsockopt: 208,
-};
+pub const AARCH64_SYSCALLS: Syscalls = syscalls(
+    &PLAIN_AARCH64,
+    &TRANSFER_AARCH64,
+    &NEVER_AARCH64,
+    [220, 25, 29, 167, 261, 199, 198, 201, 208],
+);
 
 pub const fn syscalls_of(arch: Arch) -> &'static Syscalls {
     match arch {

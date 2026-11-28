@@ -45,106 +45,84 @@ pub(super) enum ParseOutcome {
     Ready(ParsedRequest),
 }
 
-enum ChunkErr {
-    BadRequest,
-    TooLarge,
-}
-
 fn decode_chunked_body(
     buf: &[u8],
     headers_end: usize,
     max_line: usize,
     max_body_bytes: Option<usize>,
-) -> Result<Option<(Vec<u8>, usize)>, ChunkErr> {
-    let next_crlf = |at: usize| -> Result<Option<usize>, ChunkErr> {
+) -> Result<Option<(Vec<u8>, usize)>, bool> {
+    let next_crlf = |at: usize| -> Result<Option<usize>, bool> {
         let Some(rel) = buf[at..].windows(2).position(|w| w == b"\r\n") else {
             return if buf.len() > max_line {
-                Err(ChunkErr::TooLarge)
+                Err(true)
             } else {
                 Ok(None)
             };
         };
         if at + rel + 2 > max_line {
-            return Err(ChunkErr::TooLarge);
+            Err(true)
+        } else {
+            Ok(Some(rel))
         }
-        Ok(Some(rel))
     };
-    let mut cursor = headers_end;
-    let mut decoded: Vec<u8> = Vec::new();
+    let (mut cursor, mut decoded) = (headers_end, Vec::new());
     loop {
         let Some(rel_crlf) = next_crlf(cursor)? else {
             return Ok(None);
         };
-        let Ok(line_str) = std::str::from_utf8(&buf[cursor..cursor + rel_crlf]) else {
-            return Err(ChunkErr::BadRequest);
-        };
-        let (size_part, ext_part) = match line_str.split_once(';') {
-            Some((s, e)) => (s, Some(e)),
-            None => (line_str, None),
-        };
-        if ext_part.is_some_and(|ext| !is_header_value(ext)) {
-            return Err(ChunkErr::BadRequest);
-        }
+        let line_str = std::str::from_utf8(&buf[cursor..cursor + rel_crlf]).map_err(|_| false)?;
+        let (size_part, ext_part) = line_str
+            .split_once(';')
+            .map_or((line_str, None), |(s, e)| (s, Some(e)));
         let size_hex = size_part.trim_end_matches([' ', '\t']);
-        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ChunkErr::BadRequest);
+        if ext_part.is_some_and(|e| !is_header_value(e))
+            || size_hex.is_empty()
+            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(false);
         }
-        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
-            return Err(ChunkErr::BadRequest);
-        };
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| false)?;
         cursor += rel_crlf + 2;
-
         if size == 0 {
             loop {
                 let Some(line_end) = next_crlf(cursor)? else {
                     return Ok(None);
                 };
                 if line_end == 0 {
-                    cursor += 2;
-                    break;
+                    return Ok(Some((decoded, cursor + 2)));
                 }
-                let Ok(tline) = std::str::from_utf8(&buf[cursor..cursor + line_end]) else {
-                    return Err(ChunkErr::BadRequest);
-                };
-                let Some((tname, tval)) = tline.split_once(':') else {
-                    return Err(ChunkErr::BadRequest);
-                };
+                let (tname, tval) = std::str::from_utf8(&buf[cursor..cursor + line_end])
+                    .ok()
+                    .and_then(|t| t.split_once(':'))
+                    .ok_or(false)?;
                 if !is_header_token(tname) || !is_header_value(tval.trim_matches([' ', '\t'])) {
-                    return Err(ChunkErr::BadRequest);
+                    return Err(false);
                 }
                 cursor += line_end + 2;
             }
-            break;
         }
-
-        let Some(body_len) = decoded.len().checked_add(size) else {
-            return Err(ChunkErr::TooLarge);
-        };
-        if max_body_bytes.is_some_and(|max_body| body_len > max_body)
+        let body_len = decoded.len().checked_add(size).ok_or(true)?;
+        if max_body_bytes.is_some_and(|m| body_len > m)
             || headers_end
                 .checked_add(body_len)
                 .is_none_or(|n| n > max_line)
         {
-            return Err(ChunkErr::TooLarge);
+            return Err(true);
         }
-        let Some(chunk_wire_end) = cursor
+        let end = cursor
             .checked_add(size)
             .and_then(|n| n.checked_add(2))
             .filter(|&n| n <= max_line)
-        else {
-            return Err(ChunkErr::TooLarge);
-        };
-        if buf.len() < chunk_wire_end {
+            .ok_or(true)?;
+        if buf.len() < end {
             return Ok(None);
         }
-        if &buf[cursor + size..chunk_wire_end] != b"\r\n" {
-            return Err(ChunkErr::BadRequest);
+        if &buf[cursor + size..end] != b"\r\n" {
+            return Err(false);
         }
         decoded.extend_from_slice(&buf[cursor..cursor + size]);
-        cursor = chunk_wire_end;
+        cursor = end;
     }
-
-    Ok(Some((decoded, cursor)))
 }
 
 pub(super) fn parse_http_request_for_peer(
@@ -229,8 +207,8 @@ pub(super) fn parse_http_request_for_peer(
         match decode_chunked_body(buf, headers_end, max_line, max_body_bytes) {
             Ok(Some((b, c))) => (b, c, connection_allows_keep_alive(version, &headers, false)),
             Ok(None) => return ParseOutcome::NeedMore,
-            Err(ChunkErr::BadRequest) => return ParseOutcome::BadRequest,
-            Err(ChunkErr::TooLarge) => return ParseOutcome::TooLarge,
+            Err(true) => return ParseOutcome::TooLarge,
+            Err(false) => return ParseOutcome::BadRequest,
         }
     } else {
         let want_body = content_length.unwrap_or(0);

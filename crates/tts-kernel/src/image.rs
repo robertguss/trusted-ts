@@ -57,9 +57,8 @@ impl Image {
         let words = object_words(entries.len());
         let (at, to) = self.grow(words, words);
         write_object(to, entries.len());
-        for (slot, (key, value)) in to[2..].as_chunks_mut::<2>().0.iter_mut().zip(entries) {
-            slot[0] = key;
-            slot[1] = value.bits();
+        for (slot, (k, v)) in to[2..].as_chunks_mut::<2>().0.iter_mut().zip(entries) {
+            *slot = [k, v.bits()];
         }
         Value::reference(Tag::Obj, at)
     }
@@ -74,23 +73,17 @@ impl Image {
             .iter()
             .map(|&(k, _)| hash_units(self.units(k)))
             .collect();
-        let size = entries.len();
-        let room = size.max(4);
+        let (size, room) = (entries.len(), entries.len().max(4));
         let cap = (room * 2).next_power_of_two().max(8);
-        let storage_words = (1 + 2 * room) + (1 + cap);
-        let (at, to) = self.grow(MAP_WORDS + storage_words, storage_words);
-        let entries_buf = at + MAP_WORDS;
-        let buckets_raw = entries_buf + 1 + 2 * room;
+        let storage = 2 + 2 * room + cap;
+        let (at, to) = self.grow(MAP_WORDS + storage, storage);
+        let (b_off, mask) = (MAP_WORDS + 1 + 2 * room, cap - 1);
         to[0] = header(MAP, size);
-        to[1] = pair(entries_buf, room);
-        to[2] = pair(buckets_raw, size);
+        to[1] = pair(at + MAP_WORDS, room);
+        to[2] = pair(at + b_off, size);
         to[MAP_WORDS] = header(BUF, 2 * room);
-        for i in 0..2 * room {
-            to[MAP_WORDS + 1 + i] = Value::UNDEFINED.bits();
-        }
-        let b_off = MAP_WORDS + 1 + 2 * room;
+        to[MAP_WORDS + 1..b_off].fill(Value::UNDEFINED.bits());
         to[b_off] = header(STR, 4 * cap);
-        let mask = cap - 1;
         for (idx, (&(k, v), &h)) in entries.iter().zip(&hashes).enumerate() {
             to[MAP_WORDS + 1 + 2 * idx] = k.bits();
             to[MAP_WORDS + 2 + 2 * idx] = v.bits();
@@ -104,23 +97,20 @@ impl Image {
     }
 
     pub fn set(&mut self, keys: &[Value]) -> Value {
-        let entries: Vec<(Value, Value)> = keys.iter().map(|&k| (k, Value::UNDEFINED)).collect();
-        let m = self.map(&entries);
-        Value::reference(Tag::Set, m.index())
+        let entries: Vec<_> = keys.iter().map(|&k| (k, Value::UNDEFINED)).collect();
+        Value::reference(Tag::Set, self.map(&entries).index())
     }
 
     pub fn seal(&mut self, root: Value) {
         self.root = root;
         self.words.shrink_to_fit();
     }
-
     pub fn root(&self) -> Value {
         self.root
     }
 
     pub fn units(&self, text: Value) -> &[u16] {
-        let at = text.index();
-        let len = high(self.words[at]);
+        let (at, len) = (text.index(), high(self.words[text.index()]));
         // SAFETY: `Image::string` allocated `str_words(len)` initialized `u64` words starting at
         // `at` (which is 8-byte >= 2-byte aligned), so `len` `u16` code units are valid from `at + 1`.
         unsafe { std::slice::from_raw_parts(self.words[at + 1..].as_ptr().cast::<u16>(), len) }
@@ -129,34 +119,28 @@ impl Image {
     pub fn array_len(&self, array: Value) -> usize {
         high(self.words[array.index()])
     }
-
     pub fn array_item(&self, array: Value, index: usize) -> Value {
         Value::from_bits(self.words[array.index() + 3 + index])
     }
-
     pub fn object_len(&self, object: Value) -> usize {
         high(self.words[object.index()])
     }
-
     pub fn object_entry(&self, object: Value, index: usize) -> (u64, Value) {
         let at = object.index() + 2 + 2 * index;
         (self.words[at], Value::from_bits(self.words[at + 1]))
     }
 
     pub fn map_entries(&self, map: Value) -> Vec<(Value, Value)> {
-        let at = map.index();
-        let size = high(self.words[at]);
-        if size == 0 {
-            return Vec::new();
-        }
-        let entries_buf = low(self.words[at + 1]);
-        let mut out = Vec::with_capacity(size);
-        for idx in 0..size {
-            let k = Value::from_bits(self.words[entries_buf + 1 + 2 * idx]);
-            let v = Value::from_bits(self.words[entries_buf + 2 + 2 * idx]);
-            out.push((k, v));
-        }
-        out
+        let (at, size) = (map.index(), high(self.words[map.index()]));
+        let eb = low(self.words[at + 1]);
+        (0..size)
+            .map(|i| {
+                (
+                    Value::from_bits(self.words[eb + 1 + 2 * i]),
+                    Value::from_bits(self.words[eb + 2 + 2 * i]),
+                )
+            })
+            .collect()
     }
 }
 

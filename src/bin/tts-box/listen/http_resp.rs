@@ -6,10 +6,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
+use tts_kernel::crypto::{decode_base64_strict, encode_base64};
+
 use super::super::json::{Json, Kind, quoted};
 use super::super::net::http_util::{is_header_token, is_header_value, single_header_ci};
 use super::super::net::tls_load::LoadedTls;
-use super::auth::{InboundAuth, decode_base64_strict, encode_base64};
+use super::auth::InboundAuth;
 use super::cidr::{CidrNet, resolve_client_ip};
 use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
 use super::rate_limit::{RateLimitSpec, RateLimiter};
@@ -247,7 +249,7 @@ pub(super) fn is_valid_request_id(val: &str) -> bool {
     (1..=64).contains(&val.len())
         && val
             .bytes()
-            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub(super) fn extract_request_id(headers: &[(String, String)]) -> Option<&str> {
@@ -259,13 +261,9 @@ pub(crate) fn is_valid_traceparent(val: &str) -> bool {
     if b.len() != 55 || &b[0..3] != b"00-" || b[35] != b'-' || b[52] != b'-' {
         return false;
     }
-    let (trace_id, parent_id, flags) = (&b[3..35], &b[36..52], &b[53..55]);
-    let is_lower_hex = |s: &[u8]| s.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
-    is_lower_hex(trace_id)
-        && trace_id.iter().any(|&c| c != b'0')
-        && is_lower_hex(parent_id)
-        && parent_id.iter().any(|&c| c != b'0')
-        && is_lower_hex(flags)
+    let hex = |s: &[u8]| s.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    let nz = |s: &[u8]| hex(s) && s.iter().any(|&c| c != b'0');
+    nz(&b[3..35]) && nz(&b[36..52]) && hex(&b[53..55])
 }
 
 pub(super) fn extract_traceparent(headers: &[(String, String)]) -> Option<&str> {
@@ -274,37 +272,36 @@ pub(super) fn extract_traceparent(headers: &[(String, String)]) -> Option<&str> 
 
 pub(super) fn peek_request_line(buf: &[u8]) -> Option<(String, String)> {
     let end = buf.windows(2).position(|w| w == b"\r\n")?;
-    let line = std::str::from_utf8(&buf[..end]).ok()?;
-    let mut parts = line.split(' ');
+    let mut parts = std::str::from_utf8(&buf[..end]).ok()?.split(' ');
     let (m, p) = (parts.next()?, parts.next()?);
-    if m.is_empty()
-        || p.is_empty()
-        || m.bytes().any(|b| b <= b' ' || b >= 0x7f)
-        || p.bytes().any(|b| b <= b' ' || b >= 0x7f)
-    {
-        return None;
-    }
-    Some((m.to_string(), p.to_string()))
+    let bad = |s: &str| s.is_empty() || s.bytes().any(|b| b <= b' ' || b >= 0x7f);
+    (!bad(m) && !bad(p)).then(|| (m.to_string(), p.to_string()))
+}
+
+fn peek_raw_headers(buf: &[u8], require_end: bool) -> Option<Vec<(String, String)>> {
+    let end = match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => pos,
+        None if require_end => return None,
+        None => buf.len(),
+    };
+    Some(
+        std::str::from_utf8(&buf[..end])
+            .ok()?
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| {
+                (
+                    k.trim().to_string(),
+                    v.trim_matches([' ', '\t']).to_string(),
+                )
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn peek_raw_request_id(buf: &[u8]) -> Option<String> {
-    let hdr_pos = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&buf[..hdr_pos]).ok()?;
-    let mut found: Option<&str> = None;
-    for line in head.split("\r\n").skip(1) {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        if k.eq_ignore_ascii_case("x-request-id") {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(v.trim_matches([' ', '\t']));
-        }
-    }
-    found
-        .filter(|val| is_valid_request_id(val))
-        .map(str::to_string)
+    extract_request_id(&peek_raw_headers(buf, true)?).map(str::to_string)
 }
 
 pub(super) fn peek_effective_ip(
@@ -315,25 +312,7 @@ pub(super) fn peek_effective_ip(
     let Some(proxies) = trusted_proxies else {
         return peer_ip;
     };
-    let end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(buf.len());
-    let Ok(head) = std::str::from_utf8(&buf[..end]) else {
-        return peer_ip;
-    };
-    let hdrs: Vec<(String, String)> = head
-        .split("\r\n")
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| {
-            (
-                k.trim().to_string(),
-                v.trim_matches([' ', '\t']).to_string(),
-            )
-        })
-        .collect();
-    resolve_client_ip(peer_ip, &hdrs, Some(proxies))
+    peek_raw_headers(buf, false).map_or(peer_ip, |h| resolve_client_ip(peer_ip, &h, Some(proxies)))
 }
 
 pub(super) fn build_http_response(
@@ -345,36 +324,26 @@ pub(super) fn build_http_response(
     is_head: bool,
     hsts: Option<&str>,
 ) -> Vec<u8> {
-    let omit_body = is_head || (100..200).contains(&status) || status == 204 || status == 304;
-    let content_len = if (100..200).contains(&status) || status == 204 {
-        0
-    } else {
-        body.len()
-    };
+    use std::io::Write as _;
+    let no_cl = (100..200).contains(&status) || status == 204;
+    let omit_body = is_head || no_cl || status == 304;
+    let content_len = if no_cl { 0 } else { body.len() };
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut out = Vec::with_capacity(192 + body.len());
-    out.extend_from_slice(format!("HTTP/1.1 {status} {}\r\n", reason_phrase(status)).as_bytes());
+    let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason_phrase(status));
     for &(k, v) in extra_headers {
-        if k.eq_ignore_ascii_case("x-request-id")
-            || (hsts.is_some() && k.eq_ignore_ascii_case("strict-transport-security"))
+        if !k.eq_ignore_ascii_case("x-request-id")
+            && !(hsts.is_some() && k.eq_ignore_ascii_case("strict-transport-security"))
         {
-            continue;
+            let _ = write!(out, "{k}: {v}\r\n");
         }
-        out.extend_from_slice(k.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v.as_bytes());
-        out.extend_from_slice(b"\r\n");
     }
     if let Some(hsts_val) = hsts {
-        out.extend_from_slice(b"Strict-Transport-Security: ");
-        out.extend_from_slice(hsts_val.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        let _ = write!(out, "Strict-Transport-Security: {hsts_val}\r\n");
     }
-    out.extend_from_slice(
-        format!(
-            "X-Request-Id: {request_id}\r\nContent-Length: {content_len}\r\nConnection: {conn_hdr}\r\n\r\n"
-        )
-        .as_bytes(),
+    let _ = write!(
+        out,
+        "X-Request-Id: {request_id}\r\nContent-Length: {content_len}\r\nConnection: {conn_hdr}\r\n\r\n"
     );
     if !omit_body {
         out.extend_from_slice(body);
@@ -401,15 +370,8 @@ pub(super) fn plain_response_cors(
     hsts: Option<&str>,
 ) -> Vec<u8> {
     let extra = cors_headers(&[], cors_origin);
-    build_http_response(
-        status,
-        request_id,
-        &extra,
-        &[],
-        keep_alive && !status_forces_close(status),
-        false,
-        hsts,
-    )
+    let ka = keep_alive && !status_forces_close(status);
+    build_http_response(status, request_id, &extra, &[], ka, false, hsts)
 }
 
 pub(super) fn rate_limited_response(
@@ -421,13 +383,11 @@ pub(super) fn rate_limited_response(
     hsts: Option<&str>,
 ) -> Vec<u8> {
     let retry = retry_after_secs.max(1).to_string();
-    let extra = cors_headers(
-        &[
-            ("Content-Type", "application/json"),
-            ("Retry-After", retry.as_str()),
-        ],
-        cors_origin,
-    );
+    let base = [
+        ("Content-Type", "application/json"),
+        ("Retry-After", retry.as_str()),
+    ];
+    let extra = cors_headers(&base, cors_origin);
     build_http_response(
         429,
         request_id,
@@ -440,19 +400,21 @@ pub(super) fn rate_limited_response(
 }
 
 fn is_forbidden_response_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("connection")
+    ["content-length", "transfer-encoding", "connection"]
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
 }
 
 type ParsedActorReply = (u16, Vec<(String, String)>, Vec<u8>);
 
 fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedActorReply> {
     let json = Json::parse(value_raw, depth)?;
+    const KEYS: [&str; 5] = ["status", "headers", "body", "json", "bodyBase64"];
     if !matches!(json.kind, Kind::Object(_))
-        || json.entries().iter().any(|(k, _)| {
-            !["status", "headers", "body", "json", "bodyBase64"].contains(&k.as_str())
-        })
+        || json
+            .entries()
+            .iter()
+            .any(|(k, _)| !KEYS.contains(&k.as_str()))
     {
         return None;
     }
@@ -461,22 +423,17 @@ fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedActorReply> 
         .and_then(Json::whole)
         .and_then(|n| u16::try_from(n).ok())
         .filter(|&s| (100..=599).contains(&s))?;
-
     let mut headers = Vec::new();
     if let Some(hdrs) = json.get("headers") {
         for tuple in hdrs.items()? {
             let [k, v] = tuple.items()? else { return None };
-            let (k_str, v_str) = (k.text()?, v.text()?);
-            if !is_header_token(k_str)
-                || !is_header_value(v_str)
-                || is_forbidden_response_header(k_str)
-            {
+            let (ks, vs) = (k.text()?, v.text()?);
+            if !is_header_token(ks) || !is_header_value(vs) || is_forbidden_response_header(ks) {
                 return None;
             }
-            headers.push((k_str.to_string(), v_str.to_string()));
+            headers.push((ks.to_string(), vs.to_string()));
         }
     }
-
     let (body_bytes, add_json_ct) =
         match (json.get("body"), json.get("json"), json.get("bodyBase64")) {
             (Some(b), None, None) => (b.text()?.as_bytes().to_vec(), false),
@@ -504,7 +461,7 @@ pub(super) fn encode_actor_reply(
     cors_origin: Option<&str>,
     hsts: Option<&str>,
 ) -> (u16, bool, Vec<u8>) {
-    let Some((status, mut headers, body_bytes)) = parse_actor_reply(value_raw, depth) else {
+    let Some((status, mut headers, body)) = parse_actor_reply(value_raw, depth) else {
         return (
             502,
             false,
@@ -512,21 +469,16 @@ pub(super) fn encode_actor_reply(
         );
     };
     append_cors_headers(&mut headers, cors_origin);
-    let keep_alive = allow_keep_alive && !status_forces_close(status);
-    let hdr_refs: Vec<(&str, &str)> = headers
+    let ka = allow_keep_alive && !status_forces_close(status);
+    let refs: Vec<(&str, &str)> = headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let wire = build_http_response(
+    (
         status,
-        request_id,
-        &hdr_refs,
-        &body_bytes,
-        keep_alive,
-        is_head,
-        hsts,
-    );
-    (status, keep_alive, wire)
+        ka,
+        build_http_response(status, request_id, &refs, &body, ka, is_head, hsts),
+    )
 }
 
 pub(crate) fn compact_validated_json(raw: &str) -> String {

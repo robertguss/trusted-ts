@@ -71,43 +71,43 @@ impl Grant {
             .and_then(|text| text.parse().ok())
             .filter(|pid| *pid > 1)
             .ok_or_else(|| format!("{}: not a parent pid", parent.to_string_lossy()))?;
-        let mut grant = Grant {
+        let mut g = Grant {
             parent,
             folder: absolute(folder)?,
             ..Grant::default()
         };
         for flag in flags {
-            let bytes = flag.as_bytes();
-            let value = |prefix: &[u8]| bytes.strip_prefix(prefix).map(OsStr::from_bytes);
-            if let Some(path) = value(b"--read=") {
-                grant.read.push(absolute(path)?);
-            } else if let Some(path) = value(b"--write=") {
-                grant.write.push(absolute(path)?);
-            } else if let Some(name) = value(b"--env=") {
-                grant.env.push(name.to_os_string());
-            } else if let Some(port) = value(b"--connect-tcp=") {
-                tcp_port(&mut grant.connect_tcp, flag, port)?;
-            } else if let Some(port) = value(b"--bind-tcp=") {
-                tcp_port(&mut grant.bind_tcp, flag, port)?;
-            } else if let Some(wanted) = value(b"--memory=") {
-                limit(&mut grant.memory, flag, wanted)?;
-            } else if let Some(wanted) = value(b"--tasks=") {
-                limit(&mut grant.tasks, flag, wanted)?;
-            } else if let Some(wanted) = value(b"--cpu-weight=") {
-                limit(&mut grant.cpu_weight, flag, wanted)?;
-                if grant.cpu_weight.is_some_and(|w| w > 10_000) {
+            let b = flag.as_bytes();
+            let v = |pre: &[u8]| b.strip_prefix(pre).map(OsStr::from_bytes);
+            if let Some(p) = v(b"--read=") {
+                g.read.push(absolute(p)?);
+            } else if let Some(p) = v(b"--write=") {
+                g.write.push(absolute(p)?);
+            } else if let Some(n) = v(b"--env=") {
+                g.env.push(n.to_os_string());
+            } else if let Some(p) = v(b"--connect-tcp=") {
+                tcp_port(&mut g.connect_tcp, flag, p)?;
+            } else if let Some(p) = v(b"--bind-tcp=") {
+                tcp_port(&mut g.bind_tcp, flag, p)?;
+            } else if let Some(w) = v(b"--memory=") {
+                limit(&mut g.memory, flag, w)?;
+            } else if let Some(w) = v(b"--tasks=") {
+                limit(&mut g.tasks, flag, w)?;
+            } else if let Some(w) = v(b"--cpu-weight=") {
+                limit(&mut g.cpu_weight, flag, w)?;
+                if g.cpu_weight.is_some_and(|x| x > 10_000) {
                     return Err(format!("{}: must be at most 10000", flag.to_string_lossy()));
                 }
-            } else if let Some(wanted) = value(b"--address-space=") {
-                limit(&mut grant.address_space, flag, wanted)?;
-            } else if let Some(wanted) = value(b"--descriptors=") {
-                limit(&mut grant.descriptors, flag, wanted)?;
-            } else if bytes == b"--net" {
-                grant.net = true;
-            } else if bytes == b"--listen" {
-                grant.listen = true;
-            } else if bytes == b"--install" {
-                grant.install = true;
+            } else if let Some(w) = v(b"--address-space=") {
+                limit(&mut g.address_space, flag, w)?;
+            } else if let Some(w) = v(b"--descriptors=") {
+                limit(&mut g.descriptors, flag, w)?;
+            } else if b == b"--net" {
+                g.net = true;
+            } else if b == b"--listen" {
+                g.listen = true;
+            } else if b == b"--install" {
+                g.install = true;
             } else {
                 return Err(format!(
                     "{}: not a flag of tts-box run",
@@ -115,22 +115,20 @@ impl Grant {
                 ));
             }
         }
-        if grant.net && grant.install {
+        if g.net && g.install {
             return Err("--install cannot be used with --net".to_string());
         }
-        if (!grant.connect_tcp.is_empty() || !grant.bind_tcp.is_empty())
-            && (grant.net || grant.install)
-        {
+        if (!g.connect_tcp.is_empty() || !g.bind_tcp.is_empty()) && (g.net || g.install) {
             return Err(
                 "--connect-tcp and --bind-tcp cannot be used with --net or --install".to_string(),
             );
         }
-        if grant.listen && !grant.net && grant.bind_tcp.is_empty() {
+        if g.listen && !g.net && g.bind_tcp.is_empty() {
             return Err("--listen needs --net or --bind-tcp".to_string());
         }
-        if (grant.tasks.is_some() || grant.cpu_weight.is_some()) && grant.memory.is_none() {
+        if (g.tasks.is_some() || g.cpu_weight.is_some()) && g.memory.is_none() {
             return Err("--tasks and --cpu-weight need --memory".to_string());
         }
-        Ok(grant)
+        Ok(g)
     }
 }

@@ -1,12 +1,12 @@
 use std::env;
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, id};
 
+use tts_kernel::crypto::sha256_hex;
+
 use super::super::json::Json;
-use super::super::listen::auth::sha256_pair;
 use super::super::sandbox::path::{beside, flag};
 use super::lockfile::{
     Failed, check, io, node, optional_adapter, optional_app, parsed, refused, shipped,
@@ -32,15 +32,6 @@ pub(super) fn npm(node: &Path) -> Result<PathBuf, Failed> {
             OLDEST.0, OLDEST.1
         ))),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = sha256_pair(bytes, &[]);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
 }
 
 pub(super) fn stamp(

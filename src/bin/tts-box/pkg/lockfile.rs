@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::super::json::{DEPTH, Json, Kind};
-use super::super::sandbox::path::{links, real, settled};
+use super::super::sandbox::path::{guard_settled, real};
 
 const UNWANTED: [&str; 4] = [
     "devDependencies",
@@ -79,17 +79,15 @@ pub(super) fn shipped(node: &Path) -> PathBuf {
 
 pub fn programs() -> Result<Vec<PathBuf>, String> {
     let here = here()?;
-    let named = named()?;
-    let mut found = vec![named, shipped(&node()?)];
+    let mut found = vec![named()?, shipped(&node()?)];
     for name in ["PATH", "LD_LIBRARY_PATH"] {
-        let folders = env::var_os(name);
-        let folders = folders.iter().flat_map(env::split_paths);
-        found.extend(folders.map(|folder| here.join(folder)));
+        if let Some(val) = env::var_os(name) {
+            found.extend(env::split_paths(&val).map(|f| here.join(f)));
+        }
     }
     let mut kept = Vec::new();
     for path in found {
-        links(&path, &mut kept);
-        kept.push(settled(&path));
+        guard_settled(&path, &mut kept);
     }
     Ok(kept)
 }
@@ -155,10 +153,7 @@ pub(super) fn check(
     let Some(Kind::Object(packages)) = lock.get("packages").map(|p| &p.kind) else {
         return Err("package-lock.json names no packages".to_string());
     };
-    let non_root: Vec<_> = packages
-        .iter()
-        .filter(|(name, _)| !name.is_empty())
-        .collect();
+    let non_root: Vec<_> = packages.iter().filter(|(n, _)| !n.is_empty()).collect();
     if non_root.is_empty() {
         return Err("package-lock.json names no packages".to_string());
     }
@@ -167,9 +162,10 @@ pub(super) fn check(
         if integrity.len() <= 7 || !integrity.starts_with("sha512-") {
             return Err(format!("package-lock.json: {name} has no sha512 integrity"));
         }
-        let Some(resolved) = entry.get("resolved").and_then(Json::text) else {
-            return Err(format!("package-lock.json: {name} has no resolved URL"));
-        };
+        let resolved = entry
+            .get("resolved")
+            .and_then(Json::text)
+            .ok_or_else(|| format!("package-lock.json: {name} has no resolved URL"))?;
         if !valid_resolved(resolved, source) {
             return Err(format!(
                 "package-lock.json: {name} has unapproved resolved URL {resolved}"
@@ -179,21 +175,33 @@ pub(super) fn check(
     Ok(())
 }
 
-pub(super) fn read_regular(path: &Path) -> Result<Vec<u8>, Failed> {
-    let meta = fs::symlink_metadata(path).map_err(io(path))?;
-    if !meta.file_type().is_file() {
-        return Err(refused(path, "not a regular file"));
+fn open_nofollow(path: &Path, want_dir: bool) -> Result<fs::File, Failed> {
+    let check = |ft: fs::FileType| if want_dir { ft.is_dir() } else { ft.is_file() };
+    let msg = if want_dir {
+        "not a directory"
+    } else {
+        "not a regular file"
+    };
+    if !check(fs::symlink_metadata(path).map_err(io(path))?.file_type()) {
+        return Err(refused(path, msg));
     }
-    let mut file = OpenOptions::new()
+    let flags = libc::O_NOFOLLOW | if want_dir { libc::O_DIRECTORY } else { 0 };
+    let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(flags)
         .open(path)
         .map_err(io(path))?;
-    if !file.metadata().map_err(io(path))?.file_type().is_file() {
-        return Err(refused(path, "not a regular file"));
+    if !check(file.metadata().map_err(io(path))?.file_type()) {
+        return Err(refused(path, msg));
     }
+    Ok(file)
+}
+
+pub(super) fn read_regular(path: &Path) -> Result<Vec<u8>, Failed> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io(path))?;
+    open_nofollow(path, false)?
+        .read_to_end(&mut bytes)
+        .map_err(io(path))?;
     Ok(bytes)
 }
 
@@ -201,75 +209,58 @@ pub(super) fn optional_adapter(source: &Path) -> Result<Option<Vec<u8>>, Failed>
     let path = source.join("adapter.mjs");
     match fs::symlink_metadata(&path) {
         Ok(_) => read_regular(&path).map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(refused(&path, error)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(refused(&path, e)),
     }
-}
-
-fn check_real_dir(path: &Path) -> Result<(), Failed> {
-    let meta = fs::symlink_metadata(path).map_err(io(path))?;
-    if !meta.file_type().is_dir() {
-        return Err(refused(path, "not a directory"));
-    }
-    let dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)
-        .map_err(io(path))?;
-    if !dir.metadata().map_err(io(path))?.file_type().is_dir() {
-        return Err(refused(path, "not a directory"));
-    }
-    Ok(())
 }
 
 fn walk_app(
     dir: &Path,
     rel: &str,
     depth: usize,
-    total_bytes: &mut usize,
+    total: &mut usize,
     out: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), Failed> {
-    check_real_dir(dir)?;
+    open_nofollow(dir, true)?;
     for entry in fs::read_dir(dir).map_err(io(dir))? {
         let entry = entry.map_err(io(dir))?;
         let path = entry.path();
-        let Ok(name) = entry.file_name().into_string() else {
-            return Err(refused(&path, "file name is not valid UTF-8"));
-        };
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| refused(&path, "file name is not valid UTF-8"))?;
         if name.starts_with('.') {
             return Err(refused(&path, "hidden dot-entry not allowed in app/"));
         }
         if name == "node_modules" {
             return Err(refused(&path, "node_modules not allowed in app/"));
         }
-        let next_depth = depth + 1;
-        if next_depth > MAX_APP_DEPTH {
+        if depth + 1 > MAX_APP_DEPTH {
             return Err(refused(&path, "app/ nesting depth exceeds 8"));
         }
         let meta = fs::symlink_metadata(&path).map_err(io(&path))?;
-        let ft = meta.file_type();
-        let rel_path = format!("{rel}/{name}");
+        let (ft, rel_path) = (meta.file_type(), format!("{rel}/{name}"));
         if ft.is_dir() {
-            walk_app(&path, &rel_path, next_depth, total_bytes, out)?;
+            walk_app(&path, &rel_path, depth + 1, total, out)?;
         } else if ft.is_file() {
-            let ext_ok = path
+            if !path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| APP_EXTS.contains(&e));
-            if !ext_ok {
+                .is_some_and(|e| APP_EXTS.contains(&e))
+            {
                 return Err(refused(&path, "disallowed file extension in app/"));
             }
             if out.len() >= MAX_APP_FILES {
                 return Err(refused(&path, "app/ contains more than 64 files"));
             }
-            if meta.len() > (MAX_APP_BYTES - *total_bytes) as u64 {
+            if meta.len() > (MAX_APP_BYTES - *total) as u64 {
                 return Err(refused(&path, "app/ exceeds 4 MiB"));
             }
             let bytes = read_regular(&path)?;
-            if bytes.len() > MAX_APP_BYTES - *total_bytes {
+            if bytes.len() > MAX_APP_BYTES - *total {
                 return Err(refused(&path, "app/ exceeds 4 MiB"));
             }
-            *total_bytes += bytes.len();
+            *total += bytes.len();
             out.push((rel_path, bytes));
         } else {
             return Err(refused(&path, "not a regular file or directory in app/"));

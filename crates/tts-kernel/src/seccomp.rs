@@ -1,4 +1,4 @@
-use libc::{c_long, sock_filter};
+use libc::*;
 
 use super::seccomp_arch::{AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, Arch, NEVER_X86_64, syscalls_of};
 
@@ -12,107 +12,53 @@ pub enum SocketMode {
     Full,
 }
 
-struct Test {
-    argument: u32,
-    mask: u32,
-    values: &'static [u32],
+struct Test<'a>(u32, u32, &'a [u32]);
+
+const fn one_of(arg: u32, vals: &[u32]) -> Test<'_> {
+    Test(arg, u32::MAX, vals)
 }
 
-const fn one_of(argument: u32, values: &'static [u32]) -> Test {
-    Test {
-        argument,
-        mask: u32::MAX,
-        values,
+pub const THREAD: u32 = (CLONE_THREAD | CLONE_FILES) as u32;
+pub const THREAD_OPTIONAL: u32 = (CLONE_VM
+    | CLONE_FS
+    | CLONE_SIGHAND
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED) as u32;
+
+const fn u32s<const N: usize>(xs: [i32; N]) -> [u32; N] {
+    let (mut out, mut i) = ([0u32; N], 0);
+    while i < N {
+        out[i] = xs[i] as u32;
+        i += 1;
     }
+    out
 }
-
-pub const THREAD: u32 = (libc::CLONE_THREAD | libc::CLONE_FILES) as u32;
-pub const THREAD_OPTIONAL: u32 = (libc::CLONE_VM
-    | libc::CLONE_FS
-    | libc::CLONE_SIGHAND
-    | libc::CLONE_SYSVSEM
-    | libc::CLONE_SETTLS
-    | libc::CLONE_PARENT_SETTID
-    | libc::CLONE_CHILD_CLEARTID
-    | libc::CLONE_DETACHED) as u32;
-
-const TEST_CLONE: [Test; 1] = [Test {
-    argument: 0,
-    mask: !THREAD_OPTIONAL,
-    values: &[THREAD],
-}];
-
-const TEST_FCNTL: [Test; 1] = [one_of(
-    1,
-    &[
-        libc::F_DUPFD as u32,
-        libc::F_GETFD as u32,
-        libc::F_SETFD as u32,
-        libc::F_GETFL as u32,
-        libc::F_SETFL as u32,
-        libc::F_DUPFD_CLOEXEC as u32,
-        libc::F_GETPIPE_SZ as u32,
-    ],
-)];
-
-const TEST_IOCTL: [Test; 1] = [one_of(
-    1,
-    &[
-        libc::TCGETS as u32,
-        libc::FIONBIO as u32,
-        libc::FIOCLEX as u32,
-        libc::FIONCLEX as u32,
-        libc::FIONREAD as u32,
-        libc::TIOCGWINSZ as u32,
-    ],
-)];
-
-const TEST_PRCTL: [Test; 1] = [one_of(
-    0,
-    &[libc::PR_SET_NAME as u32, libc::PR_GET_NAME as u32],
-)];
-
-const TEST_PRLIMIT64: [Test; 1] = [one_of(0, &[0])];
-
-const TEST_SOCKETPAIR: [Test; 2] = [
-    one_of(0, &[libc::AF_UNIX as u32]),
-    Test {
-        argument: 1,
-        mask: 0xf,
-        values: &[libc::SOCK_STREAM as u32, libc::SOCK_SEQPACKET as u32],
-    },
+const FCNTL_CMDS: [u32; 7] = u32s([
+    F_DUPFD,
+    F_GETFD,
+    F_SETFD,
+    F_GETFL,
+    F_SETFL,
+    F_DUPFD_CLOEXEC,
+    F_GETPIPE_SZ,
+]);
+const IOCTL_REQS: [u32; 6] = [
+    TCGETS as u32,
+    FIONBIO as u32,
+    FIOCLEX as u32,
+    FIONCLEX as u32,
+    FIONREAD as u32,
+    TIOCGWINSZ as u32,
 ];
-
-const TEST_SOCKET_TCP: [Test; 3] = [
-    one_of(0, &[libc::AF_INET as u32, libc::AF_INET6 as u32]),
-    Test {
-        argument: 1,
-        mask: 0xf,
-        values: &[libc::SOCK_STREAM as u32],
-    },
-    one_of(2, &[0, libc::IPPROTO_TCP as u32]),
-];
-
-const TEST_SOCKET_FULL: [Test; 3] = [
-    one_of(0, &[libc::AF_INET as u32, libc::AF_INET6 as u32]),
-    Test {
-        argument: 1,
-        mask: 0xf,
-        values: &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32],
-    },
-    one_of(2, &[0, libc::IPPROTO_TCP as u32, libc::IPPROTO_UDP as u32]),
-];
-
-const BUFFERS: [i32; 4] = [
-    libc::SO_SNDBUF,
-    libc::SO_RCVBUF,
-    libc::SO_SNDBUFFORCE,
-    libc::SO_RCVBUFFORCE,
-];
+const PRCTL_OPS: [u32; 2] = u32s([PR_SET_NAME, PR_GET_NAME]);
+const SOCK_DOMS: [u32; 2] = u32s([AF_INET, AF_INET6]);
+const BUFFERS: [i32; 4] = [SO_SNDBUF, SO_RCVBUF, SO_SNDBUFFORCE, SO_RCVBUFFORCE];
 
 pub const NEVER: [c_long; 96] = {
-    let mut out = [0 as c_long; 96];
-    let mut i = 0;
+    let (mut out, mut i) = ([0 as c_long; 96], 0);
     while i < 96 {
         out[i] = NEVER_X86_64[i] as c_long;
         i += 1;
@@ -120,39 +66,33 @@ pub const NEVER: [c_long; 96] = {
     out
 };
 
-pub const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+pub const ALLOW: u32 = SECCOMP_RET_ALLOW;
 pub const X86_64: u32 = AUDIT_ARCH_X86_64;
 pub const AARCH64: u32 = AUDIT_ARCH_AARCH64;
 
 pub const fn refuse(errno: i32) -> u32 {
-    libc::SECCOMP_RET_ERRNO | errno as u32
+    SECCOMP_RET_ERRNO | errno as u32
 }
-
-const fn step(code: u32, k: u32) -> sock_filter {
+const fn insn(code: u32, jt: u8, jf: u8, k: u32) -> sock_filter {
     sock_filter {
         code: code as u16,
-        jt: 0,
-        jf: 0,
+        jt,
+        jf,
         k,
     }
 }
-
+const fn step(code: u32, k: u32) -> sock_filter {
+    insn(code, 0, 0, k)
+}
 const fn load(offset: u32) -> sock_filter {
-    step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset)
+    step(BPF_LD | BPF_W | BPF_ABS, offset)
 }
-
 const fn give(verdict: u32) -> sock_filter {
-    step(libc::BPF_RET | libc::BPF_K, verdict)
+    step(BPF_RET | BPF_K, verdict)
 }
-
 const fn equal(value: u32, hit: usize, miss: usize) -> sock_filter {
     assert!(hit <= u8::MAX as usize && miss <= u8::MAX as usize);
-    sock_filter {
-        code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-        jt: hit as u8,
-        jf: miss as u8,
-        k: value,
-    }
+    insn(BPF_JMP | BPF_JEQ | BPF_K, hit as u8, miss as u8, value)
 }
 
 struct Cursor<'a> {
@@ -161,32 +101,42 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    const fn push(&mut self, insn: sock_filter) {
-        self.out[self.len] = insn;
+    const fn push(&mut self, i: sock_filter) {
+        self.out[self.len] = i;
         self.len += 1;
     }
 
-    const fn call_block(&mut self, call: i32, tests: &[Test]) {
-        let mut block_len = 1;
-        let mut t = 0;
+    const fn push_all(&mut self, insns: &[sock_filter]) {
+        let mut i = 0;
+        while i < insns.len() {
+            self.push(insns[i]);
+            i += 1;
+        }
+    }
+
+    const fn call_block(&mut self, call: i32, tests: &[Test<'_>]) {
+        let (mut block_len, mut t) = (1, 0);
         while t < tests.len() {
-            block_len += 5 + tests[t].values.len();
+            block_len += 5 + tests[t].2.len();
             t += 1;
         }
         self.push(equal(call as u32, 0, block_len));
         let mut t = 0;
         while t < tests.len() {
-            let test = &tests[t];
-            self.push(load(16 + 8 * test.argument + 4));
-            self.push(equal(0, 0, test.values.len() + 2));
-            self.push(load(16 + 8 * test.argument));
-            self.push(step(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, test.mask));
+            let Test(arg, mask, vals) = tests[t];
+            let (off, n) = (16 + 8 * arg, vals.len());
+            self.push_all(&[
+                load(off + 4),
+                equal(0, 0, n + 2),
+                load(off),
+                step(BPF_ALU | BPF_AND | BPF_K, mask),
+            ]);
             let mut at = 0;
-            while at < test.values.len() {
-                self.push(equal(test.values[at], test.values.len() - at, 0));
+            while at < n {
+                self.push(equal(vals[at], n - at, 0));
                 at += 1;
             }
-            self.push(give(refuse(libc::EPERM)));
+            self.push(give(refuse(EPERM)));
             t += 1;
         }
         self.push(give(ALLOW));
@@ -200,57 +150,74 @@ pub const fn write_program_for(
     out: &mut [sock_filter; MAX_INSNS],
 ) -> usize {
     let sys = syscalls_of(arch);
-    let mut cursor = Cursor { out, len: 0 };
-    cursor.push(load(4));
-    cursor.push(equal(arch.audit_arch(), 1, 0));
-    cursor.push(give(refuse(libc::ENOSYS)));
-    cursor.push(load(0));
-
-    let mut i = 0;
-    while i < sys.plain.len() {
-        cursor.call_block(sys.plain[i], &[]);
-        i += 1;
+    let mut c = Cursor { out, len: 0 };
+    c.push_all(&[
+        load(4),
+        equal(arch.audit_arch(), 1, 0),
+        give(refuse(ENOSYS)),
+        load(0),
+    ]);
+    let (lists, mut li) = ([sys.plain, sys.transfer], 0);
+    while li < 2 {
+        let mut i = 0;
+        while i < lists[li].len() {
+            c.call_block(lists[li][i], &[]);
+            i += 1;
+        }
+        li += 1;
     }
-    let mut i = 0;
-    while i < sys.transfer.len() {
-        cursor.call_block(sys.transfer[i], &[]);
-        i += 1;
-    }
-    cursor.call_block(sys.clone, &TEST_CLONE);
-    cursor.call_block(sys.fcntl, &TEST_FCNTL);
-    cursor.call_block(sys.ioctl, &TEST_IOCTL);
-    cursor.call_block(sys.prctl, &TEST_PRCTL);
-    cursor.call_block(sys.prlimit64, &TEST_PRLIMIT64);
-    cursor.call_block(sys.socketpair, &TEST_SOCKETPAIR);
-
+    c.call_block(sys.clone, &[Test(0, !THREAD_OPTIONAL, &[THREAD])]);
+    c.call_block(sys.fcntl, &[one_of(1, &FCNTL_CMDS)]);
+    c.call_block(sys.ioctl, &[one_of(1, &IOCTL_REQS)]);
+    c.call_block(sys.prctl, &[one_of(0, &PRCTL_OPS)]);
+    c.call_block(sys.prlimit64, &[one_of(0, &[0])]);
+    c.call_block(
+        sys.socketpair,
+        &[
+            one_of(0, &[AF_UNIX as u32]),
+            Test(1, 0xf, &u32s([SOCK_STREAM, SOCK_SEQPACKET])),
+        ],
+    );
     match mode {
         SocketMode::Off => {}
-        SocketMode::TcpOnly => cursor.call_block(sys.socket, &TEST_SOCKET_TCP),
-        SocketMode::Full => cursor.call_block(sys.socket, &TEST_SOCKET_FULL),
+        SocketMode::TcpOnly => c.call_block(
+            sys.socket,
+            &[
+                one_of(0, &SOCK_DOMS),
+                Test(1, 0xf, &[SOCK_STREAM as u32]),
+                one_of(2, &u32s([0, IPPROTO_TCP])),
+            ],
+        ),
+        SocketMode::Full => c.call_block(
+            sys.socket,
+            &[
+                one_of(0, &SOCK_DOMS),
+                Test(1, 0xf, &u32s([SOCK_STREAM, SOCK_DGRAM])),
+                one_of(2, &u32s([0, IPPROTO_TCP, IPPROTO_UDP])),
+            ],
+        ),
     }
     if listen {
-        cursor.call_block(sys.listen, &[]);
+        c.call_block(sys.listen, &[]);
     }
-
-    let sockopt_len = 9 + BUFFERS.len();
-    cursor.push(equal(sys.setsockopt as u32, 0, sockopt_len));
-    cursor.push(load(16 + 8 + 4));
-    cursor.push(equal(0, 0, BUFFERS.len() + 6));
-    cursor.push(load(16 + 16 + 4));
-    cursor.push(equal(0, 0, BUFFERS.len() + 4));
-    cursor.push(load(16 + 8));
-    cursor.push(equal(libc::SOL_SOCKET as u32, 0, BUFFERS.len() + 1));
-    cursor.push(load(16 + 16));
+    let bl = BUFFERS.len();
+    c.push_all(&[
+        equal(sys.setsockopt as u32, 0, 9 + bl),
+        load(28),
+        equal(0, 0, bl + 6),
+        load(36),
+        equal(0, 0, bl + 4),
+        load(24),
+        equal(SOL_SOCKET as u32, 0, bl + 1),
+        load(32),
+    ]);
     let mut at = 0;
-    while at < BUFFERS.len() {
-        cursor.push(equal(BUFFERS[at] as u32, BUFFERS.len() - at, 0));
+    while at < bl {
+        c.push(equal(BUFFERS[at] as u32, bl - at, 0));
         at += 1;
     }
-    cursor.push(give(ALLOW));
-    cursor.push(give(refuse(libc::EPERM)));
-
-    cursor.push(give(refuse(libc::ENOSYS)));
-    cursor.len
+    c.push_all(&[give(ALLOW), give(refuse(EPERM)), give(refuse(ENOSYS))]);
+    c.len
 }
 
 pub const fn write_program(
@@ -296,27 +263,20 @@ fn word_at(data: &SeccompData, offset: u32) -> Option<u32> {
 }
 
 pub fn evaluate(code: &[sock_filter], data: &SeccompData) -> u32 {
-    let mut acc: u32 = 0;
-    let mut target: usize = 0;
-    let mut i: usize = 0;
+    let (mut acc, mut target, mut i) = (0u32, 0usize, 0usize);
     while i < code.len() {
         let insn = code[i];
         if i == target {
             target = i + 1;
             match u32::from(insn.code) {
-                c if c == (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) => {
-                    acc = word_at(data, insn.k).expect("valid seccomp_data word offset");
+                c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                    acc = word_at(data, insn.k).expect("offset")
                 }
-                c if c == (libc::BPF_ALU | libc::BPF_AND | libc::BPF_K) => {
-                    acc &= insn.k;
+                c if c == (BPF_ALU | BPF_AND | BPF_K) => acc &= insn.k,
+                c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
+                    target += usize::from(if acc == insn.k { insn.jt } else { insn.jf })
                 }
-                c if c == (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) => {
-                    let skip = if acc == insn.k { insn.jt } else { insn.jf };
-                    target += usize::from(skip);
-                }
-                c if c == (libc::BPF_RET | libc::BPF_K) => {
-                    return insn.k;
-                }
+                c if c == (BPF_RET | BPF_K) => return insn.k,
                 _ => panic!("unsupported BPF opcode"),
             }
         }
@@ -327,94 +287,43 @@ pub fn evaluate(code: &[sock_filter], data: &SeccompData) -> u32 {
 
 pub fn spec_verdict_for(arch: Arch, mode: SocketMode, listen: bool, data: &SeccompData) -> u32 {
     if data.arch != arch.audit_arch() {
-        return refuse(libc::ENOSYS);
+        return refuse(ENOSYS);
     }
-    let sys = syscalls_of(arch);
-    let nr = data.nr;
+    let (sys, nr) = (syscalls_of(arch), data.nr);
     if sys.plain.contains(&nr) || sys.transfer.contains(&nr) || (listen && nr == sys.listen) {
         return ALLOW;
     }
-    let u32_arg = |at: usize| u32::try_from(data.args[at]).ok();
-    let verdict = |ok: bool| if ok { ALLOW } else { refuse(libc::EPERM) };
-    if nr == sys.clone {
-        verdict(u32_arg(0).is_some_and(|flags| (flags & !THREAD_OPTIONAL) == THREAD))
+    let arg = |at: usize| u32::try_from(data.args[at]).ok();
+    let ok = if nr == sys.clone {
+        arg(0).is_some_and(|f| (f & !THREAD_OPTIONAL) == THREAD)
     } else if nr == sys.fcntl {
-        verdict(u32_arg(1).is_some_and(|cmd| {
-            matches!(
-                cmd as i32,
-                libc::F_DUPFD
-                    | libc::F_GETFD
-                    | libc::F_SETFD
-                    | libc::F_GETFL
-                    | libc::F_SETFL
-                    | libc::F_DUPFD_CLOEXEC
-                    | libc::F_GETPIPE_SZ
-            )
-        }))
+        arg(1).is_some_and(|c| FCNTL_CMDS.contains(&c))
     } else if nr == sys.ioctl {
-        verdict(u32_arg(1).is_some_and(|req| {
-            matches!(
-                u64::from(req),
-                libc::TCGETS
-                    | libc::FIONBIO
-                    | libc::FIOCLEX
-                    | libc::FIONCLEX
-                    | libc::FIONREAD
-                    | libc::TIOCGWINSZ
-            )
-        }))
+        arg(1).is_some_and(|r| IOCTL_REQS.contains(&r))
     } else if nr == sys.prctl {
-        verdict(
-            u32_arg(0)
-                .is_some_and(|opt| matches!(opt as i32, libc::PR_SET_NAME | libc::PR_GET_NAME)),
-        )
+        arg(0).is_some_and(|o| PRCTL_OPS.contains(&o))
     } else if nr == sys.prlimit64 {
-        verdict(data.args[0] == 0)
+        data.args[0] == 0
     } else if nr == sys.socketpair {
-        verdict(
-            data.args[0] == libc::AF_UNIX as u64
-                && u32_arg(1).is_some_and(|kind| {
-                    matches!(
-                        (kind & 0xf) as i32,
-                        libc::SOCK_STREAM | libc::SOCK_SEQPACKET
-                    )
-                }),
-        )
-    } else if nr == sys.socket && mode == SocketMode::TcpOnly {
-        verdict(
-            u32_arg(0)
-                .is_some_and(|domain| matches!(domain as i32, libc::AF_INET | libc::AF_INET6))
-                && u32_arg(1).is_some_and(|kind| (kind & 0xf) as i32 == libc::SOCK_STREAM)
-                && u32_arg(2).is_some_and(|proto| matches!(proto as i32, 0 | libc::IPPROTO_TCP)),
-        )
-    } else if nr == sys.socket && mode == SocketMode::Full {
-        verdict(
-            u32_arg(0)
-                .is_some_and(|domain| matches!(domain as i32, libc::AF_INET | libc::AF_INET6))
-                && u32_arg(1).is_some_and(|kind| {
-                    matches!((kind & 0xf) as i32, libc::SOCK_STREAM | libc::SOCK_DGRAM)
-                })
-                && u32_arg(2).is_some_and(|proto| {
-                    matches!(proto as i32, 0 | libc::IPPROTO_TCP | libc::IPPROTO_UDP)
-                }),
-        )
+        data.args[0] == AF_UNIX as u64
+            && arg(1).is_some_and(|k| matches!((k & 0xf) as i32, SOCK_STREAM | SOCK_SEQPACKET))
+    } else if nr == sys.socket && mode != SocketMode::Off {
+        let full = mode == SocketMode::Full;
+        arg(0).is_some_and(|d| SOCK_DOMS.contains(&d))
+            && arg(1).is_some_and(|k| {
+                (k & 0xf) as i32 == SOCK_STREAM || (full && (k & 0xf) as i32 == SOCK_DGRAM)
+            })
+            && arg(2).is_some_and(|p| {
+                matches!(p as i32, 0 | IPPROTO_TCP) || (full && p as i32 == IPPROTO_UDP)
+            })
     } else if nr == sys.setsockopt {
-        verdict(match (u32_arg(1), u32_arg(2)) {
-            (Some(level), Some(opt)) => {
-                level as i32 != libc::SOL_SOCKET
-                    || !matches!(
-                        opt as i32,
-                        libc::SO_SNDBUF
-                            | libc::SO_RCVBUF
-                            | libc::SO_SNDBUFFORCE
-                            | libc::SO_RCVBUFFORCE
-                    )
-            }
-            _ => false,
-        })
+        arg(1)
+            .zip(arg(2))
+            .is_some_and(|(l, o)| l as i32 != SOL_SOCKET || !BUFFERS.contains(&(o as i32)))
     } else {
-        refuse(libc::ENOSYS)
-    }
+        return refuse(ENOSYS);
+    };
+    if ok { ALLOW } else { refuse(EPERM) }
 }
 
 pub fn spec_verdict(mode: SocketMode, listen: bool, data: &SeccompData) -> u32 {
@@ -555,162 +464,76 @@ mod proofs {
         step, write_program_for,
     };
 
-    const fn compiled(
-        arch: Arch,
-        mode: SocketMode,
-        listen: bool,
-    ) -> ([sock_filter; MAX_INSNS], usize) {
-        let mut buf = [step(0, 0); MAX_INSNS];
-        let len = write_program_for(arch, mode, listen, &mut buf);
-        (buf, len)
+    type Progs = [([sock_filter; MAX_INSNS], usize); 5];
+    const MODES: [(SocketMode, bool); 5] = [
+        (SocketMode::Off, false),
+        (SocketMode::TcpOnly, false),
+        (SocketMode::TcpOnly, true),
+        (SocketMode::Full, false),
+        (SocketMode::Full, true),
+    ];
+
+    const fn compiled_all(arch: Arch) -> Progs {
+        let (mut out, mut i) = ([([step(0, 0); MAX_INSNS], 0); 5], 0);
+        while i < 5 {
+            out[i].1 = write_program_for(arch, MODES[i].0, MODES[i].1, &mut out[i].0);
+            i += 1;
+        }
+        out
+    }
+    const X64: Progs = compiled_all(Arch::X86_64);
+    const ARM: Progs = compiled_all(Arch::Aarch64);
+
+    fn any_data(nr: i32) -> SeccompData {
+        SeccompData {
+            nr,
+            arch: kani::any(),
+            instruction_pointer: kani::any(),
+            args: kani::any(),
+        }
+    }
+    fn check_all_modes(arch: Arch, progs: &Progs) {
+        let data = any_data(kani::any());
+        for i in 0..5 {
+            let (mode, listen) = MODES[i];
+            assert_eq!(
+                evaluate(&progs[i].0[..progs[i].1], &data),
+                spec_verdict_for(arch, mode, listen, &data)
+            );
+        }
     }
 
-    const X64_OFF: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::X86_64, SocketMode::Off, false);
-    const X64_TCP: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::X86_64, SocketMode::TcpOnly, false);
-    const X64_TCP_LISTEN: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::X86_64, SocketMode::TcpOnly, true);
-    const X64_NET: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::X86_64, SocketMode::Full, false);
-    const X64_LISTEN: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::X86_64, SocketMode::Full, true);
-
-    const ARM_OFF: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::Aarch64, SocketMode::Off, false);
-    const ARM_TCP: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::Aarch64, SocketMode::TcpOnly, false);
-    const ARM_TCP_LISTEN: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::Aarch64, SocketMode::TcpOnly, true);
-    const ARM_NET: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::Aarch64, SocketMode::Full, false);
-    const ARM_LISTEN: ([sock_filter; MAX_INSNS], usize) =
-        compiled(Arch::Aarch64, SocketMode::Full, true);
+    fn check_never(never: &[i32], progs: &Progs) {
+        let idx: usize = kani::any();
+        kani::assume(idx < never.len());
+        let data = any_data(never[idx]);
+        for i in 0..5 {
+            assert_eq!(
+                evaluate(&progs[i].0[..progs[i].1], &data),
+                refuse(libc::ENOSYS)
+            );
+        }
+    }
 
     #[kani::proof]
     #[kani::unwind(400)]
     fn cbpf_matches_64bit_spec_in_every_mode_x86_64() {
-        let data = SeccompData {
-            nr: kani::any(),
-            arch: kani::any(),
-            instruction_pointer: kani::any(),
-            args: kani::any(),
-        };
-        assert_eq!(
-            evaluate(&X64_OFF.0[..X64_OFF.1], &data),
-            spec_verdict_for(Arch::X86_64, SocketMode::Off, false, &data)
-        );
-        assert_eq!(
-            evaluate(&X64_TCP.0[..X64_TCP.1], &data),
-            spec_verdict_for(Arch::X86_64, SocketMode::TcpOnly, false, &data)
-        );
-        assert_eq!(
-            evaluate(&X64_TCP_LISTEN.0[..X64_TCP_LISTEN.1], &data),
-            spec_verdict_for(Arch::X86_64, SocketMode::TcpOnly, true, &data)
-        );
-        assert_eq!(
-            evaluate(&X64_NET.0[..X64_NET.1], &data),
-            spec_verdict_for(Arch::X86_64, SocketMode::Full, false, &data)
-        );
-        assert_eq!(
-            evaluate(&X64_LISTEN.0[..X64_LISTEN.1], &data),
-            spec_verdict_for(Arch::X86_64, SocketMode::Full, true, &data)
-        );
+        check_all_modes(Arch::X86_64, &X64);
     }
 
     #[kani::proof]
     #[kani::unwind(400)]
     fn cbpf_matches_64bit_spec_in_every_mode_aarch64() {
-        let data = SeccompData {
-            nr: kani::any(),
-            arch: kani::any(),
-            instruction_pointer: kani::any(),
-            args: kani::any(),
-        };
-        assert_eq!(
-            evaluate(&ARM_OFF.0[..ARM_OFF.1], &data),
-            spec_verdict_for(Arch::Aarch64, SocketMode::Off, false, &data)
-        );
-        assert_eq!(
-            evaluate(&ARM_TCP.0[..ARM_TCP.1], &data),
-            spec_verdict_for(Arch::Aarch64, SocketMode::TcpOnly, false, &data)
-        );
-        assert_eq!(
-            evaluate(&ARM_TCP_LISTEN.0[..ARM_TCP_LISTEN.1], &data),
-            spec_verdict_for(Arch::Aarch64, SocketMode::TcpOnly, true, &data)
-        );
-        assert_eq!(
-            evaluate(&ARM_NET.0[..ARM_NET.1], &data),
-            spec_verdict_for(Arch::Aarch64, SocketMode::Full, false, &data)
-        );
-        assert_eq!(
-            evaluate(&ARM_LISTEN.0[..ARM_LISTEN.1], &data),
-            spec_verdict_for(Arch::Aarch64, SocketMode::Full, true, &data)
-        );
+        check_all_modes(Arch::Aarch64, &ARM);
     }
 
     #[kani::proof]
     #[kani::unwind(400)]
     fn never_list_is_always_refused_with_enosys() {
-        let use_arm: bool = kani::any();
-        if use_arm {
-            let idx: usize = kani::any();
-            kani::assume(idx < NEVER_AARCH64.len());
-            let data = SeccompData {
-                nr: NEVER_AARCH64[idx],
-                arch: kani::any(),
-                instruction_pointer: kani::any(),
-                args: kani::any(),
-            };
-            assert_eq!(
-                evaluate(&ARM_OFF.0[..ARM_OFF.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&ARM_TCP.0[..ARM_TCP.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&ARM_TCP_LISTEN.0[..ARM_TCP_LISTEN.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&ARM_NET.0[..ARM_NET.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&ARM_LISTEN.0[..ARM_LISTEN.1], &data),
-                refuse(libc::ENOSYS)
-            );
+        if kani::any() {
+            check_never(&NEVER_AARCH64, &ARM);
         } else {
-            let idx: usize = kani::any();
-            kani::assume(idx < NEVER_X86_64.len());
-            let data = SeccompData {
-                nr: NEVER_X86_64[idx],
-                arch: kani::any(),
-                instruction_pointer: kani::any(),
-                args: kani::any(),
-            };
-            assert_eq!(
-                evaluate(&X64_OFF.0[..X64_OFF.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&X64_TCP.0[..X64_TCP.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&X64_TCP_LISTEN.0[..X64_TCP_LISTEN.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&X64_NET.0[..X64_NET.1], &data),
-                refuse(libc::ENOSYS)
-            );
-            assert_eq!(
-                evaluate(&X64_LISTEN.0[..X64_LISTEN.1], &data),
-                refuse(libc::ENOSYS)
-            );
+            check_never(&NEVER_X86_64, &X64);
         }
     }
 }

@@ -1,33 +1,40 @@
-//! Kani bounded model-checking proofs for `Map`, `Array`, multi-chunk `Object`, and exception-handler bytecode verifier invariants (`contract/contract.md` §3, §3.6).
+//! Kani bounded model-checking proofs for `Map`, `Array`, multi-chunk `Object`, exception-handler bytecode verifier, `regex_nfa`, and `crypto` invariants (`contract/contract.md` §3, §3.6; `contract/boxes.md` §5, §6.7).
+
+use std::mem::ManuallyDrop;
 
 use super::bytecode::{Builtin, Function, Handler, Op, Program};
+use super::crypto::{
+    ct_eq, decode_base64_strict, encode_base64, hmac_sha256_with, sha256_pair_with,
+};
 use super::map::{MAP, hash_units};
 use super::object::{header, pair, str_words, write_str};
+use super::regex_nfa::{self, Inst};
 use super::region::Region;
 use super::value::{NAN, Tag, Value};
 use super::{End, Meter};
 
-const PROTO_KEYS: [&[u16]; 4] = [
-    // "__proto__"
+const PROTO_KEYS: [&[u16]; 3] = [
     &[95, 95, 112, 114, 111, 116, 111, 95, 95],
-    // "constructor"
     &[99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114],
-    // "toString"
     &[116, 111, 83, 116, 114, 105, 110, 103],
-    // "valueOf"
-    &[118, 97, 108, 117, 101, 79, 102],
 ];
 
-fn alloc_str(region: &mut Region, meter: &mut Meter, units: &[u16]) -> Result<Value, End> {
-    let words = str_words(units.len());
-    let at = region.alloc(meter, words)?;
-    write_str(region.words_mut(at, words), units);
-    Ok(Value::reference(Tag::Str, at))
+fn mk_region<const N: usize>(
+    b: &mut [u64; N],
+    c: usize,
+    a: usize,
+) -> (ManuallyDrop<Region>, Meter, i64) {
+    (Region::kani_from_slice(b), Meter::new(c, a), 10_000)
 }
 
-/// Compact symbolic scalar `Value` covering `undefined`, `null`, `boolean`, canonical `NaN`, `-0.0`,
-/// and IEEE-754 numbers without int-to-float SAT bit-blasting.
-fn arbitrary_scalar_value() -> Value {
+fn alloc_str(r: &mut Region, m: &mut Meter, units: &[u16]) -> Value {
+    let w = str_words(units.len());
+    let at = r.alloc(m, w).unwrap();
+    write_str(r.words_mut(at, w), units);
+    Value::reference(Tag::Str, at)
+}
+
+fn any_scalar() -> Value {
     match kani::any::<u8>() % 6 {
         0 => Value::UNDEFINED,
         1 => Value::NULL,
@@ -38,153 +45,92 @@ fn arbitrary_scalar_value() -> Value {
     }
 }
 
+fn vf(code: Vec<Op>, params: u32, slots: u32, frame: u32, handlers: Vec<Handler>) -> bool {
+    let f = Function {
+        name: String::new(),
+        code,
+        params,
+        slots,
+        frame,
+        file: 0,
+        spans: Vec::new(),
+        handlers,
+    };
+    Program::default().verify_function_stack(&f)
+}
+
+fn any_handler() -> Handler {
+    Handler {
+        start: kani::any(),
+        end: kani::any(),
+        target: kani::any(),
+        stack_depth: kani::any(),
+    }
+}
+
 #[kani::proof]
 #[kani::unwind(19)]
 fn kani_map_insert_get_delete_order_preserved() {
     let mut backing = [0u64; 60];
-    let mut region = Region::kani_from_slice(&mut backing);
-    let mut meter = Meter::new(backing.len() * 8, backing.len() * 8);
-    let mut fuel: i64 = 10_000;
-
-    let Ok(map) = region.new_map(&mut meter) else {
-        unreachable!("empty map fits in 60-word region");
-    };
-
-    // Prototype-reserved keys ("__proto__", "constructor", "toString") alongside short key "a".
-    let short_a: [u16; 1] = [97];
-    let Ok(k_a) = alloc_str(&mut region, &mut meter, &short_a) else {
-        return;
-    };
-    let Ok(k_proto) = alloc_str(&mut region, &mut meter, PROTO_KEYS[0]) else {
-        return;
-    };
-    let Ok(k_tostr) = alloc_str(&mut region, &mut meter, PROTO_KEYS[2]) else {
-        return;
-    };
-    let Ok(k_ctor) = alloc_str(&mut region, &mut meter, PROTO_KEYS[1]) else {
-        return;
-    };
-
-    let v1 = arbitrary_scalar_value();
-    let v2 = arbitrary_scalar_value();
-    let v3 = Value::boolean(false);
-    let v2_updated = arbitrary_scalar_value();
-    let v1_reinserted = arbitrary_scalar_value();
-
-    // Insert ["a", "__proto__", "toString"]; uninserted "constructor" must never resolve via prototype chain.
-    assert!(region.map_set(&mut meter, map, k_a, v1, &mut fuel).is_ok());
-    assert!(
-        region
-            .map_set(&mut meter, map, k_proto, v2, &mut fuel)
-            .is_ok()
+    let (mut r, mut m, mut f) = mk_region(&mut backing, 480, 480);
+    let map = r.new_map(&mut m).unwrap();
+    let (ka, kp, kt, kc) = (
+        alloc_str(&mut r, &mut m, &[97]),
+        alloc_str(&mut r, &mut m, PROTO_KEYS[0]),
+        alloc_str(&mut r, &mut m, PROTO_KEYS[2]),
+        alloc_str(&mut r, &mut m, PROTO_KEYS[1]),
     );
-    assert!(
-        region
-            .map_set(&mut meter, map, k_tostr, v3, &mut fuel)
-            .is_ok()
-    );
-    assert_eq!(region.map_size(map), 3);
-    assert_eq!(region.map_get(map, k_a, &mut fuel), v1);
-    assert_eq!(region.map_get(map, k_proto, &mut fuel), v2);
-    assert_eq!(region.map_get(map, k_tostr, &mut fuel), v3);
-    assert_eq!(region.map_get(map, k_ctor, &mut fuel), Value::UNDEFINED);
-
-    // Updating `__proto__` in place preserves original insertion order.
-    assert!(
-        region
-            .map_set(&mut meter, map, k_proto, v2_updated, &mut fuel)
-            .is_ok()
-    );
-    assert_eq!(region.map_size(map), 3);
-
-    // Delete head (`k_a`); second delete returns false, and re-inserting `k_a` appends at tail!
-    assert!(region.map_delete(map, k_a, &mut fuel));
-    assert!(!region.map_delete(map, k_a, &mut fuel));
-    assert_eq!(region.map_size(map), 2);
-    assert_eq!(region.map_get(map, k_a, &mut fuel), Value::UNDEFINED);
-
-    assert!(
-        region
-            .map_set(&mut meter, map, k_a, v1_reinserted, &mut fuel)
-            .is_ok()
-    );
-    assert_eq!(region.map_size(map), 3);
-    assert_eq!(region.map_get(map, k_a, &mut fuel), v1_reinserted);
-
-    // Insertion order after delete + re-insert must be ["__proto__", "toString", "a"].
-    let Ok(entries) = region.map_entries_array(&mut meter, map, &mut fuel) else {
-        unreachable!("entries array fits in 60-word region");
-    };
-    assert_eq!(region.array_len(entries), 3);
-    let p0 = region.item(entries, 0);
-    let p1 = region.item(entries, 1);
-    let p2 = region.item(entries, 2);
-    assert_eq!(
-        (region.item(p0, 0), region.item(p0, 1)),
-        (k_proto, v2_updated)
-    );
-    assert_eq!((region.item(p1, 0), region.item(p1, 1)), (k_tostr, v3));
-    assert_eq!(
-        (region.item(p2, 0), region.item(p2, 1)),
-        (k_a, v1_reinserted)
-    );
+    let [v1, v2, v2u, v1r] = [(); 4].map(|_| any_scalar());
+    let v3 = Value::FALSE;
+    for (k, v) in [(ka, v1), (kp, v2), (kt, v3)] {
+        assert!(r.map_set(&mut m, map, k, v, &mut f).is_ok());
+    }
+    assert_eq!(r.map_size(map), 3);
+    for (k, v) in [(ka, v1), (kp, v2), (kt, v3), (kc, Value::UNDEFINED)] {
+        assert_eq!(r.map_get(map, k, &mut f), v);
+    }
+    assert!(r.map_set(&mut m, map, kp, v2u, &mut f).is_ok() && r.map_size(map) == 3);
+    assert!(r.map_delete(map, ka, &mut f) && !r.map_delete(map, ka, &mut f));
+    assert!(r.map_size(map) == 2 && r.map_get(map, ka, &mut f) == Value::UNDEFINED);
+    assert!(r.map_set(&mut m, map, ka, v1r, &mut f).is_ok());
+    assert!(r.map_size(map) == 3 && r.map_get(map, ka, &mut f) == v1r);
+    let entries = r.map_entries_array(&mut m, map, &mut f).unwrap();
+    assert_eq!(r.array_len(entries), 3);
+    for (i, exp) in [(kp, v2u), (kt, v3), (ka, v1r)].into_iter().enumerate() {
+        let p = r.item(entries, i);
+        assert_eq!((r.item(p, 0), r.item(p, 1)), exp);
+    }
 }
 
-fn run_map_resize_case(cap_words: usize, expect_grow: bool) {
+fn run_map_resize(cap_words: usize, grow: bool) {
     let mut backing = [0u64; 34];
     let cap_bytes = cap_words * 8;
-    let mut region = Region::kani_from_slice(&mut backing);
-    let mut meter = Meter::new(cap_bytes, backing.len() * 8);
-    let mut fuel: i64 = 10_000;
-
-    let Ok(map) = region.new_map(&mut meter) else {
-        unreachable!("empty map fits in 16-word cap");
-    };
-
-    // `[48]` and `[56]` collide at last bucket `7` in grown `cap = 8` table (`7 -> wraps to 0`).
+    let (mut r, mut m, mut f) = mk_region(&mut backing, cap_bytes, 272);
+    let map = r.new_map(&mut m).unwrap();
     let (u0, u1) = ([48u16], [56u16]);
-    let (Ok(k0), Ok(k1)) = (
-        alloc_str(&mut region, &mut meter, &u0),
-        alloc_str(&mut region, &mut meter, &u1),
-    ) else {
-        unreachable!("two 1-unit strings fit in 16-word cap");
-    };
-
-    let v0 = arbitrary_scalar_value();
-    let v1 = arbitrary_scalar_value();
-
-    // Seed full `room = 1`, `cap = 2` valid map (`4 * cap == 8 >= 8`, 13 words total) so `map_set` grows `1 -> 4`, `cap: 2 -> 8`.
-    let Ok((entries_buf, buckets_raw)) = region.alloc_map_storage(&mut meter, 1, 2) else {
-        unreachable!("initial (1, 2) storage fits in 16-word cap");
-    };
+    let (k0, k1) = (
+        alloc_str(&mut r, &mut m, &u0),
+        alloc_str(&mut r, &mut m, &u1),
+    );
+    let (v0, v1) = (any_scalar(), any_scalar());
+    let (eb, br) = r.alloc_map_storage(&mut m, 1, 2).unwrap();
     let at = map.index();
-    region.set(at, header(MAP, 1));
-    region.set(at + 1, pair(entries_buf, 1));
-    region.set(at + 2, pair(buckets_raw, 1));
-    region.set_map_entry(map, 0, k0, v0);
+    r.set(at, header(MAP, 1));
+    r.set(at + 1, pair(eb, 1));
+    r.set(at + 2, pair(br, 1));
+    r.set_map_entry(map, 0, k0, v0);
     let h0 = hash_units(&u0);
-    region.set_map_bucket(map, (h0 as usize) & 1, pair(1, h0 as usize));
-
-    let second = region.map_set(&mut meter, map, k1, v1, &mut fuel);
-    assert!(meter.used() <= cap_bytes);
-    assert!(region.heap_bytes() <= meter.used());
-    assert!(region.heap_words() <= backing.len());
-    if expect_grow {
-        assert!(second.is_ok());
-        assert_eq!(region.map_room(map), 4);
-        assert_eq!(region.map_cap(map), 8);
-        assert_eq!(region.map_size(map), 2);
-        assert_eq!(region.map_entry(map, 0), (k0, v0));
-        assert_eq!(region.map_entry(map, 1), (k1, v1));
-        assert_eq!(region.map_get(map, k0, &mut fuel), v0);
-        assert_eq!(region.map_get(map, k1, &mut fuel), v1);
+    r.set_map_bucket(map, (h0 as usize) & 1, pair(1, h0 as usize));
+    let res = r.map_set(&mut m, map, k1, v1, &mut f);
+    assert!(m.used() <= cap_bytes && r.heap_bytes() <= m.used() && r.heap_words() <= 34);
+    let dims = (r.map_room(map), r.map_cap(map), r.map_size(map));
+    if grow {
+        assert!(res.is_ok() && dims == (4, 8, 2));
+        assert!(r.map_entry(map, 0) == (k0, v0) && r.map_entry(map, 1) == (k1, v1));
+        assert!(r.map_get(map, k0, &mut f) == v0 && r.map_get(map, k1, &mut f) == v1);
     } else {
-        assert_eq!(second, Err(End::Memory));
-        assert_eq!(region.map_room(map), 1);
-        assert_eq!(region.map_cap(map), 2);
-        assert_eq!(region.map_size(map), 1);
-        assert_eq!(region.map_entry(map, 0), (k0, v0));
-        assert_eq!(region.map_get(map, k0, &mut fuel), v0);
+        assert!(res == Err(End::Memory) && dims == (1, 2, 1));
+        assert!(r.map_entry(map, 0) == (k0, v0) && r.map_get(map, k0, &mut f) == v0);
     }
 }
 
@@ -192,230 +138,99 @@ fn run_map_resize_case(cap_words: usize, expect_grow: bool) {
 #[kani::solver(cadical)]
 #[kani::unwind(9)]
 fn kani_map_resize_preserves_entries() {
-    if kani::any() {
-        run_map_resize_case(34, true);
-    } else {
-        run_map_resize_case(16, false);
-    }
+    run_map_resize(34, true);
+    run_map_resize(16, false);
 }
 
 #[kani::proof]
 #[kani::unwind(7)]
 fn kani_array_push_bounds_and_len() {
     let mut backing = [0u64; 24];
-    let cap_words = match kani::any::<u8>() & 3 {
-        0 => 4usize,
-        1 => 10usize,
-        2 => 16usize,
-        _ => 24usize,
-    };
-    let alloc_words = match kani::any::<u8>() & 3 {
-        0 => 5usize,
-        1 => 7usize,
-        2 => 9usize,
-        _ => 24usize,
-    };
-    let cap_bytes = cap_words * 8;
-    let alloc_bytes = alloc_words * 8;
-
-    let mut region = Region::kani_from_slice(&mut backing);
-    let mut meter = Meter::new(cap_bytes, alloc_bytes);
-    let mut fuel: i64 = 10_000;
-
-    let Ok(arr) = region.new_array(&mut meter, 0) else {
-        assert!(meter.used() <= cap_bytes);
+    let cap = [32usize, 80, 128, 192][(kani::any::<u8>() & 3) as usize];
+    let alloc = [40usize, 56, 72, 192][(kani::any::<u8>() & 3) as usize];
+    let (mut r, mut m, mut f) = mk_region(&mut backing, cap, alloc);
+    let Ok(arr) = r.new_array(&mut m, 0) else {
+        assert!(m.used() <= cap);
         return;
     };
-
-    let items = [
-        arbitrary_scalar_value(),
-        Value::boolean(true),
-        Value::NULL,
-        arbitrary_scalar_value(),
-        arbitrary_scalar_value(),
-    ];
-
-    // Push 5 elements across `0 -> 4` (push 0) and `4 -> 8` (push 4) backing-buffer reallocations.
-    let mut step = 0usize;
-    while step < 5 {
-        match region.push(&mut meter, arr, items[step], &mut fuel) {
-            Ok(new_len) => {
-                assert_eq!(new_len, step + 1);
-                assert_eq!(region.array_len(arr), step + 1);
+    let [a, b, c] = [(); 3].map(|_| any_scalar());
+    let items = [a, Value::TRUE, Value::NULL, b, c];
+    let mut pushed = 0usize;
+    while pushed < 5 {
+        match r.push(&mut m, arr, items[pushed], &mut f) {
+            Ok(n) => {
+                pushed += 1;
+                assert!(n == pushed && r.array_len(arr) == pushed);
             }
-            Err(err) => {
-                assert_eq!(err, End::Memory);
-                assert_eq!(region.array_len(arr), step);
-                assert!(region.heap_words() <= backing.len());
-                assert!(region.heap_bytes() <= meter.used());
-                assert!(meter.used() <= cap_bytes);
-                let mut chk = 0usize;
-                while chk < step {
-                    assert_eq!(region.item(arr, chk), items[chk]);
-                    chk += 1;
-                }
-                return;
+            Err(e) => {
+                assert!(e == End::Memory && r.array_len(arr) == pushed);
+                break;
             }
         }
-        step += 1;
     }
-
-    assert_eq!(region.array_len(arr), 5);
-    assert!(region.heap_words() <= backing.len());
-    assert!(region.heap_bytes() <= meter.used());
-    assert!(meter.used() <= cap_bytes);
-    let mut idx = 0usize;
-    while idx < 5 {
-        assert_eq!(region.item(arr, idx), items[idx]);
-        idx += 1;
+    assert!(r.heap_words() <= 24 && r.heap_bytes() <= m.used() && m.used() <= cap);
+    for (idx, &item) in items[..pushed].iter().enumerate() {
+        assert_eq!(r.item(arr, idx), item);
     }
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(7)]
 fn kani_object_chunk_set_get_consistency() {
     let mut backing = [0u64; 28];
-    let mut region = Region::kani_from_slice(&mut backing);
-    let mut meter = Meter::new(backing.len() * 8, backing.len() * 8);
-    let mut fuel: i64 = 10_000;
-
+    let (mut r, mut m, mut f) = mk_region(&mut backing, 224, 224);
     let keys: [u32; 6] = [0, 1, 2, u32::MAX - 2, u32::MAX - 1, u32::MAX];
-    let missing_key: u32 = kani::any();
-    kani::assume(missing_key > 2 && missing_key < u32::MAX - 2);
-    let mut vals = [
-        arbitrary_scalar_value(),
-        arbitrary_scalar_value(),
-        Value::boolean(true),
-        arbitrary_scalar_value(),
-        Value::NULL,
-        arbitrary_scalar_value(),
-    ];
-
-    let Ok(obj) = region.new_object(&mut meter, &keys[..2]) else {
-        unreachable!("2-key object fits in 28-word region");
-    };
-    region.set_field(obj, 0, vals[0]);
-    region.set_field(obj, 1, vals[1]);
-
-    // `keys[2..5]` fill overflow chunk #2 (`CHUNK = 3`), and `keys[5]` allocates overflow chunk #3!
-    assert!(
-        region
-            .put(&mut meter, obj, keys[2], vals[2], &mut fuel)
-            .is_ok()
-    );
-    assert!(
-        region
-            .put(&mut meter, obj, keys[3], vals[3], &mut fuel)
-            .is_ok()
-    );
-    assert!(
-        region
-            .put(&mut meter, obj, keys[4], vals[4], &mut fuel)
-            .is_ok()
-    );
-    assert!(
-        region
-            .put(&mut meter, obj, keys[5], vals[5], &mut fuel)
-            .is_ok()
-    );
-
-    let heap_before_overwrite = region.heap_words();
-    let up_c1 = arbitrary_scalar_value();
-    let up_c2 = arbitrary_scalar_value();
-    let up_c3 = arbitrary_scalar_value();
-    vals[1] = up_c1;
-    vals[3] = up_c2;
-    vals[5] = up_c3;
-
-    // Overwrite one property in root chunk #1, overflow chunk #2, and overflow chunk #3 in place.
-    assert!(
-        region
-            .put(&mut meter, obj, keys[1], up_c1, &mut fuel)
-            .is_ok()
-    );
-    assert!(
-        region
-            .put(&mut meter, obj, keys[3], up_c2, &mut fuel)
-            .is_ok()
-    );
-    assert!(
-        region
-            .put(&mut meter, obj, keys[5], up_c3, &mut fuel)
-            .is_ok()
-    );
-    assert_eq!(region.heap_words(), heap_before_overwrite);
-    assert!(region.heap_words() <= backing.len());
-
-    assert_eq!(region.field(obj, keys[0], &mut fuel), vals[0]);
-    assert_eq!(region.field(obj, keys[1], &mut fuel), vals[1]);
-    assert_eq!(region.field(obj, keys[2], &mut fuel), vals[2]);
-    assert_eq!(region.field(obj, keys[3], &mut fuel), vals[3]);
-    assert_eq!(region.field(obj, keys[4], &mut fuel), vals[4]);
-    assert_eq!(region.field(obj, keys[5], &mut fuel), vals[5]);
-    assert_eq!(region.field(obj, missing_key, &mut fuel), Value::UNDEFINED);
+    let missing: u32 = kani::any();
+    kani::assume(missing > 2 && missing < u32::MAX - 2);
+    let [a, b, c, d] = [(); 4].map(|_| any_scalar());
+    let mut vals = [a, b, Value::TRUE, c, Value::NULL, d];
+    let obj = r.new_object(&mut m, &keys[..2]).unwrap();
+    r.set_field(obj, 0, vals[0]);
+    r.set_field(obj, 1, vals[1]);
+    for i in 2..6 {
+        assert!(r.put(&mut m, obj, keys[i], vals[i], &mut f).is_ok());
+    }
+    let heap_before = r.heap_words();
+    for i in [1usize, 3, 5] {
+        vals[i] = any_scalar();
+        assert!(r.put(&mut m, obj, keys[i], vals[i], &mut f).is_ok());
+    }
+    assert!(r.heap_words() == heap_before && r.heap_words() <= 28);
+    for i in 0..6 {
+        assert_eq!(r.field(obj, keys[i], &mut f), vals[i]);
+    }
+    assert_eq!(r.field(obj, missing, &mut f), Value::UNDEFINED);
 }
 
 #[kani::proof]
 #[kani::solver(cadical)]
 #[kani::unwind(4)]
 fn kani_verifier_handler_table_bounds_and_underflow() {
-    let params: u32 = kani::any();
-    let slots: u32 = kani::any();
-    let frame: u32 = kani::any();
-    let handler = Handler {
-        start: kani::any(),
-        end: kani::any(),
-        target: kani::any(),
-        stack_depth: kani::any(),
-    };
-
-    let func = Function {
-        name: String::new(),
-        code: vec![Op::Undefined, Op::Throw, Op::Return],
-        params,
-        slots,
-        frame,
-        file: 0,
-        spans: Vec::new(),
-        handlers: vec![handler],
-    };
-    let prog = Program::default();
-    let n = func.code.len();
-    let ok = prog.verify_function_stack(&func);
-
-    if ok {
-        assert!(params <= slots);
-        assert!(slots.checked_add(2).is_some_and(|min_f| min_f <= frame));
-        let max_depth = frame - (slots + 2);
-        assert!((handler.start as usize) < (handler.end as usize));
-        assert!((handler.end as usize) <= n);
-        assert!((handler.target as usize) < n);
-        assert!(
-            handler
-                .stack_depth
-                .checked_add(1)
-                .is_some_and(|d| d <= max_depth)
+    let (p, s, fr, h) = (kani::any(), kani::any(), kani::any(), any_handler());
+    if vf(
+        vec![Op::Undefined, Op::Throw, Op::Return],
+        p,
+        s,
+        fr,
+        vec![h],
+    ) {
+        assert!(p <= s && s.checked_add(2).is_some_and(|m| m <= fr));
+        let (st, en, tg, d) = (
+            h.start as usize,
+            h.end as usize,
+            h.target as usize,
+            fr - s - 2,
         );
-        // pc=0 is reachable at h=0; pc=1 is reachable at h=1.
-        if handler.start == 0 {
-            assert_eq!(handler.stack_depth, 0);
-        }
-        if handler.start == 1 && handler.end >= 2 {
-            assert!(handler.stack_depth <= 1);
-        }
-        // Any handler covering a reachable PC (0 or 1) propagates catch_h >= 1,
-        // which conflicts with entry height 0 at pc=0.
-        if handler.start <= 1 {
-            assert_ne!(handler.target, 0);
-        }
-    } else if params <= slots
-        && slots.checked_add(3).is_some_and(|min_f| min_f <= frame)
-        && handler.start == 0
-        && handler.end == 2
-        && handler.target == 2
-        && handler.stack_depth == 0
+        assert!(
+            st < en && en <= 3 && tg < 3 && h.stack_depth.checked_add(1).is_some_and(|x| x <= d)
+        );
+        assert!((st != 0 || h.stack_depth == 0) && (!(st == 1 && en >= 2) || h.stack_depth <= 1));
+        assert!(st > 1 || tg != 0);
+    } else if p <= s
+        && s.checked_add(3).is_some_and(|m| m <= fr)
+        && (h.start, h.end, h.target, h.stack_depth) == (0, 2, 2, 0)
     {
-        unreachable!("valid try/throw/catch handler table must pass verify_function_stack");
+        unreachable!("valid try/throw/catch handler table must pass");
     }
 }
 
@@ -423,49 +238,26 @@ fn kani_verifier_handler_table_bounds_and_underflow() {
 #[kani::solver(cadical)]
 #[kani::unwind(6)]
 fn kani_verifier_rejects_catch_overflow_and_bad_throw() {
-    let slots: u32 = kani::any();
-    let extra_depth: u32 = kani::any();
-    kani::assume(slots <= 8 && extra_depth <= 4);
-    let frame = slots + 2 + extra_depth;
-    let prog = Program::default();
-
+    let (s, e): (u32, u32) = (kani::any(), kani::any());
+    kani::assume(s <= 8 && e <= 4);
+    let fr = s + 2 + e;
     if kani::any() {
-        // 1. Catch-body overflow: catch target (pc=2) starts at stack_depth(0) + 1 = 1,
-        //    then `Op::Undefined` pushes to height 2 — valid iff `max_depth >= 2` (`extra_depth >= 2`)!
-        let catch_fn = Function {
-            name: String::new(),
-            code: vec![Op::Undefined, Op::Throw, Op::Undefined, Op::Pop, Op::Return],
-            params: 0,
-            slots,
-            frame,
-            file: 0,
-            spans: Vec::new(),
-            handlers: vec![Handler {
-                start: 0,
-                end: 2,
-                target: 2,
-                stack_depth: 0,
-            }],
+        let h = Handler {
+            start: 0,
+            end: 2,
+            target: 2,
+            stack_depth: 0,
         };
-        assert_eq!(prog.verify_function_stack(&catch_fn), extra_depth >= 2);
+        let c = vec![Op::Undefined, Op::Throw, Op::Undefined, Op::Pop, Op::Return];
+        assert_eq!(vf(c, 0, s, fr, vec![h]), e >= 2);
     } else {
-        // 2. Op::Throw on empty stack (`h == 0`) is always rejected regardless of handler table.
-        let bad_throw = Function {
-            name: String::new(),
-            code: vec![Op::Throw, Op::Return],
-            params: 0,
-            slots,
-            frame,
-            file: 0,
-            spans: Vec::new(),
-            handlers: vec![Handler {
-                start: kani::any(),
-                end: kani::any(),
-                target: kani::any(),
-                stack_depth: kani::any(),
-            }],
-        };
-        assert!(!prog.verify_function_stack(&bad_throw));
+        assert!(!vf(
+            vec![Op::Throw, Op::Return],
+            0,
+            s,
+            fr,
+            vec![any_handler()]
+        ));
     }
 }
 
@@ -473,44 +265,143 @@ fn kani_verifier_rejects_catch_overflow_and_bad_throw() {
 #[kani::solver(cadical)]
 #[kani::unwind(7)]
 fn kani_verifier_slice20_builtins_and_set_view() {
-    let builtin = match kani::any::<u8>() & 7 {
-        0 => Builtin::SetNew,
-        1 => Builtin::SetAdd,
-        2 => Builtin::SetValues,
-        3 => Builtin::ArrToSpliced,
-        4 => Builtin::ArrSplice,
-        5 => Builtin::StrIsWellFormed,
-        6 => Builtin::StrToWellFormed,
-        _ => Builtin::MathFround,
+    use Builtin::*;
+    let b = match kani::any::<u8>() & 7 {
+        0 => SetNew,
+        1 => SetAdd,
+        2 => SetValues,
+        3 => ArrToSpliced,
+        4 => ArrSplice,
+        5 => StrIsWellFormed,
+        6 => StrToWellFormed,
+        _ => MathFround,
     };
-    let argc: u8 = kani::any();
-    let max_depth: u32 = kani::any();
-    kani::assume(max_depth <= 4);
-    let func = Function {
-        name: String::new(),
-        code: vec![
-            Op::Undefined,
-            Op::Undefined,
-            Op::Undefined,
-            Op::Builtin(builtin, argc),
-            Op::Return,
-        ],
-        params: 0,
-        slots: 0,
-        frame: 2 + max_depth,
-        file: 0,
-        spans: Vec::new(),
-        handlers: Vec::new(),
-    };
-    let prog = Program::default();
-    let expected = argc <= 2 && max_depth >= 3;
-    assert_eq!(prog.verify_function_stack(&func), expected);
+    let (argc, d): (u8, u32) = (kani::any(), kani::any());
+    kani::assume(d <= 4);
+    let c = vec![
+        Op::Undefined,
+        Op::Undefined,
+        Op::Undefined,
+        Op::Builtin(b, argc),
+        Op::Return,
+    ];
+    assert_eq!(vf(c, 0, 0, 2 + d, Vec::new()), argc <= 2 && d >= 3);
+    let i = kani::any::<u32>() as usize;
+    let s = Value::reference(Tag::Set, i);
+    let m = Value::reference(Tag::Map, i);
+    assert!(s != Value::reference(Tag::Obj, i) && s != m && s.as_map_view() == m);
+}
 
-    let idx: u32 = kani::any();
-    let set_val = Value::reference(Tag::Set, idx as usize);
-    let obj_val = Value::reference(Tag::Obj, idx as usize);
-    let map_val = Value::reference(Tag::Map, idx as usize);
-    assert_ne!(set_val, obj_val);
-    assert_ne!(set_val, map_val);
-    assert_eq!(set_val.as_map_view(), map_val);
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(3)]
+fn kani_regex_nfa_compile_bounded_and_valid() {
+    const ALPH: &[u8] = b"a.^$|()[]-*?\\d";
+    let mut pat = [0u16; 2];
+    for slot in &mut pat {
+        let idx: usize = kani::any();
+        kani::assume(idx < ALPH.len());
+        *slot = u16::from(ALPH[idx]);
+    }
+    let flags = kani::any::<u8>() & 0x0f;
+    if let Ok((insts, len, classes, caps, _)) =
+        regex_nfa::compile_units_raw::<8, 2>(&pat, flags, None)
+    {
+        assert!(len < 8 && caps <= regex_nfa::MAX_CAPTURES);
+        let idx: usize = kani::any();
+        if idx < len {
+            match insts[idx] {
+                Inst::Jump(t) => {
+                    assert!((t as usize) < len);
+                }
+                Inst::Split(a, b) => {
+                    assert!((a as usize) < len && (b as usize) < len);
+                }
+                Inst::Class(c) => {
+                    assert!((c as usize) < classes);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(7)]
+fn kani_crypto_sha256_hmac_ct_eq_properties() {
+    fn eq32(a: [u8; 32], b: [u8; 32]) -> bool {
+        for o in 0..4 {
+            for m in 0..4 {
+                let i = o * 8 + m * 2;
+                if a[i] != b[i] || a[i + 1] != b[i + 1] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    fn mix(st: &mut [u32; 8], blk: &[u8; 64]) {
+        let m = |s: u32, a: usize, b: usize| {
+            s.rotate_left(5) ^ u32::from_be_bytes([blk[a], blk[a + 1], blk[b], blk[b + 1]])
+        };
+        (st[0], st[1], st[2]) = (m(st[0], 0, 14), m(st[1], 16, 30), m(st[2], 32, 46));
+        (st[3], st[4], st[5]) = (m(st[3], 48, 62), m(st[4], 54, 56), m(st[5], 58, 60));
+    }
+    let mut buf = [0x5au8; 68];
+    (buf[0], buf[64]) = (kani::any(), kani::any());
+    let (a, b): ([u8; 4], [u8; 4]) = (kani::any(), kani::any());
+    let al = (kani::any::<u8>() % 5) as usize;
+    let bl = (kani::any::<u8>() % 5) as usize;
+    let mut same = al == bl;
+    for i in 0..4 {
+        same &= !(i < al && i < bl && a[i] != b[i]);
+    }
+    assert_eq!(ct_eq(&a[..al], &b[..bl]), same);
+    for (s, t) in [(28, 56), (33, 65)] {
+        let lhs = sha256_pair_with(&buf[..s], &buf[s..t], mix);
+        assert!(eq32(lhs, sha256_pair_with(&buf[..t], &[], mix)));
+    }
+    let dk = sha256_pair_with(&buf[..65], &[], mix);
+    let lhs = hmac_sha256_with(&buf[..65], &buf[..1], mix);
+    assert!(eq32(lhs, hmac_sha256_with(&dk, &buf[..1], mix)));
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(7)]
+fn kani_base64_strict_roundtrip() {
+    fn rt(x: &[u8]) {
+        assert!(decode_base64_strict(&encode_base64(x)).as_deref() == Some(x));
+    }
+    fn mal(ascii: &[u8]) {
+        // SAFETY: Every byte in `ascii` was masked with `0x7f` (valid ASCII/UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(ascii) };
+        if let Some(dec) = decode_base64_strict(s) {
+            assert_eq!(encode_base64(&dec), s);
+        }
+    }
+    let (raw, k): ([u8; 6], u8) = (kani::any(), kani::any::<u8>() % 12);
+    match k {
+        0 => rt(&raw[..0]),
+        1 => rt(&raw[..1]),
+        2 => rt(&raw[..2]),
+        3 => rt(&raw[..3]),
+        4 => rt(&raw[..4]),
+        5 => rt(&raw[..5]),
+        6 => rt(&raw[..6]),
+        _ => {
+            let mut ascii: [u8; 4] = kani::any();
+            for b in &mut ascii {
+                *b &= 0x7f;
+            }
+            match k - 7 {
+                0 => mal(&ascii[..0]),
+                1 => mal(&ascii[..1]),
+                2 => mal(&ascii[..2]),
+                3 => mal(&ascii[..3]),
+                _ => mal(&ascii[..4]),
+            }
+        }
+    }
 }

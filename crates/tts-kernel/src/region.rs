@@ -67,38 +67,32 @@ fn map(bytes: usize) -> Option<usize> {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-pub fn reserved() -> bool {
+fn lock_arena() -> std::sync::MutexGuard<'static, Arena> {
     ARENA
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .bytes
-        > 0
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+pub fn reserved() -> bool {
+    lock_arena().bytes > 0
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn take(bytes: usize) -> Option<usize> {
-    let mut arena = ARENA
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let at = arena.blocks.take(bytes);
-    at.map(|at| arena.base + at).or_else(|| {
-        USED_UP.call_once(|| {
-            eprintln!(
-                "tts: the reserved address range is used up, so further regions are mapped one by one, which can stall every process"
-            );
-        });
+    let mut a = lock_arena();
+    a.blocks.take(bytes).map(|at| a.base + at).or_else(|| {
+        USED_UP.call_once(|| eprintln!("tts: the reserved address range is used up, so further regions are mapped one by one, which can stall every process"));
         map(bytes)
     })
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn give(address: usize, bytes: usize) {
-    let mut arena = ARENA
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if (arena.base..arena.base + arena.bytes).contains(&address) {
-        let at = address - arena.base;
-        arena.blocks.give(at, bytes);
+    let mut a = lock_arena();
+    if (a.base..a.base + a.bytes).contains(&address) {
+        let at = address - a.base;
+        a.blocks.give(at, bytes);
     } else {
         // SAFETY: `address` and `bytes` came from a standalone `map(bytes)` allocation outside
         // `ARENA` and are unmapped exactly once when the owning `Region`/`Release` drops.
@@ -615,22 +609,18 @@ impl Releases {
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
-
     pub fn bytes(&self) -> usize {
         self.bytes
     }
-
     pub fn push(&mut self, region: Region) {
         if let Some(release) = Release::of(region) {
             self.push_release(release);
         }
     }
-
     pub fn push_release(&mut self, release: Release) {
         self.bytes += release.bytes();
         self.queue.push_back(release);
     }
-
     pub fn step(&mut self) {
         let mut budget = PIECE;
         while let Some(front) = self.queue.front_mut() {
@@ -665,36 +655,21 @@ mod proofs {
 
     #[kani::proof]
     fn heap_and_stack_never_alias() {
-        let mut backing = [0u64; 16];
-        let words: usize = kani::any();
+        let (mut backing, words): ([u64; 16], usize) = ([0; 16], kani::any());
         kani::assume((1..=MAX_BYTES / 8).contains(&words));
-
-        let mut region = ManuallyDrop::new(Region {
+        let mut r = ManuallyDrop::new(Region {
             base: backing.as_mut_ptr(),
             words,
             heap: 0,
             stack: 0,
             deepest: 0,
         });
-
-        let h1: usize = kani::any();
-        let s1: usize = kani::any();
-        let h2: usize = kani::any();
-        let s2: usize = kani::any();
-
-        let _ = region.bump(h1);
-        assert!(region.heap + region.stack <= region.words);
-        let _ = region.reserve_stack(s1);
-        assert!(region.heap + region.stack <= region.words);
-        let _ = region.bump(h2);
-        assert!(region.heap + region.stack <= region.words);
-        let _ = region.reserve_stack(s2);
-        assert!(region.heap + region.stack <= region.words);
-
-        if region.heap > 0 && region.stack > 0 {
-            let highest_heap = region.heap - 1;
-            let lowest_stack = region.words - region.stack;
-            assert!(highest_heap < lowest_stack);
+        for _ in 0..2 {
+            let _ = r.bump(kani::any());
+            assert!(r.heap + r.stack <= r.words);
+            let _ = r.reserve_stack(kani::any());
+            assert!(r.heap + r.stack <= r.words);
         }
+        assert!(r.heap == 0 || r.stack == 0 || r.heap - 1 < r.words - r.stack);
     }
 }

@@ -52,24 +52,19 @@ impl CircuitBreaker {
     pub(crate) fn allow(&mut self, now: Instant) -> bool {
         match self.state {
             State::Closed { .. } => true,
-            State::Open { opened_at } => {
-                if now.saturating_duration_since(opened_at) >= self.spec.reset_timeout {
-                    self.state = State::HalfOpen { in_flight: 1 };
-                    true
-                } else {
-                    false
-                }
+            State::Open { opened_at }
+                if now.saturating_duration_since(opened_at) >= self.spec.reset_timeout =>
+            {
+                self.state = State::HalfOpen { in_flight: 1 };
+                true
             }
-            State::HalfOpen { in_flight } => {
-                if in_flight < self.spec.half_open_max_calls {
-                    self.state = State::HalfOpen {
-                        in_flight: in_flight + 1,
-                    };
-                    true
-                } else {
-                    false
-                }
+            State::HalfOpen { in_flight } if in_flight < self.spec.half_open_max_calls => {
+                self.state = State::HalfOpen {
+                    in_flight: in_flight + 1,
+                };
+                true
             }
+            State::Open { .. } | State::HalfOpen { .. } => false,
         }
     }
 
@@ -80,8 +75,29 @@ impl CircuitBreaker {
     ) -> Option<CircuitTransition> {
         match outcome {
             CircuitOutcome::Failure => self.on_failure(now),
-            CircuitOutcome::Success => self.on_success(),
-            CircuitOutcome::Neutral => self.on_neutral(),
+            CircuitOutcome::Success => match self.state {
+                State::Closed { .. } => {
+                    self.state = State::Closed {
+                        consecutive_failures: 0,
+                    };
+                    None
+                }
+                State::HalfOpen { .. } => {
+                    self.state = State::Closed {
+                        consecutive_failures: 0,
+                    };
+                    Some(CircuitTransition::Closed)
+                }
+                State::Open { .. } => None,
+            },
+            CircuitOutcome::Neutral => {
+                if let State::HalfOpen { in_flight } = self.state {
+                    self.state = State::HalfOpen {
+                        in_flight: in_flight.saturating_sub(1),
+                    };
+                }
+                None
+            }
         }
     }
 
@@ -89,51 +105,18 @@ impl CircuitBreaker {
         match self.state {
             State::Closed {
                 consecutive_failures,
-            } => {
-                let next = consecutive_failures + 1;
-                if next >= self.spec.failure_threshold {
-                    self.state = State::Open { opened_at: now };
-                    Some(CircuitTransition::Opened)
-                } else {
-                    self.state = State::Closed {
-                        consecutive_failures: next,
-                    };
-                    None
-                }
+            } if consecutive_failures + 1 < self.spec.failure_threshold => {
+                self.state = State::Closed {
+                    consecutive_failures: consecutive_failures + 1,
+                };
+                None
             }
-            State::HalfOpen { .. } => {
+            State::Closed { .. } | State::HalfOpen { .. } => {
                 self.state = State::Open { opened_at: now };
                 Some(CircuitTransition::Opened)
             }
             State::Open { .. } => None,
         }
-    }
-
-    fn on_success(&mut self) -> Option<CircuitTransition> {
-        match self.state {
-            State::Closed { .. } => {
-                self.state = State::Closed {
-                    consecutive_failures: 0,
-                };
-                None
-            }
-            State::HalfOpen { .. } => {
-                self.state = State::Closed {
-                    consecutive_failures: 0,
-                };
-                Some(CircuitTransition::Closed)
-            }
-            State::Open { .. } => None,
-        }
-    }
-
-    fn on_neutral(&mut self) -> Option<CircuitTransition> {
-        if let State::HalfOpen { in_flight } = self.state {
-            self.state = State::HalfOpen {
-                in_flight: in_flight.saturating_sub(1),
-            };
-        }
-        None
     }
 }
 

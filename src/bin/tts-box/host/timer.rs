@@ -56,13 +56,18 @@ impl TimerWheel {
 
     pub fn pop_expired(&mut self, now: Instant) -> Vec<PendingTimer> {
         let mut fired = Vec::new();
-        while let Some(&(due, id)) = self.order.first() {
-            if due > now {
+        while self.order.first().is_some_and(|&(due, _)| due <= now) {
+            let Some((_, id)) = self.order.pop_first() else {
                 break;
-            }
-            self.order.pop_first();
+            };
             if let Some(entry) = self.by_id.remove(&id) {
-                self.decrement(entry.actor);
+                match self.per_actor.get_mut(&entry.actor) {
+                    Some(c) if *c > 1 => *c -= 1,
+                    Some(_) => {
+                        self.per_actor.remove(&entry.actor);
+                    }
+                    None => {}
+                }
                 fired.push(entry);
             }
         }
@@ -70,25 +75,13 @@ impl TimerWheel {
     }
 
     pub fn cancel_actor(&mut self, actor: ActorId) {
-        let ids: Vec<(Instant, u64)> = self
-            .by_id
-            .iter()
-            .filter_map(|(&id, entry)| (entry.actor == actor).then_some((entry.due, id)))
-            .collect();
-        for (due, id) in ids {
-            self.order.remove(&(due, id));
-            self.by_id.remove(&id);
-        }
-        self.per_actor.remove(&actor);
-    }
-
-    fn decrement(&mut self, actor: ActorId) {
-        if let Some(count) = self.per_actor.get_mut(&actor) {
-            if *count <= 1 {
-                self.per_actor.remove(&actor);
-            } else {
-                *count -= 1;
+        self.by_id.retain(|&id, entry| {
+            let drop = entry.actor == actor;
+            if drop {
+                self.order.remove(&(entry.due, id));
             }
-        }
+            !drop
+        });
+        self.per_actor.remove(&actor);
     }
 }

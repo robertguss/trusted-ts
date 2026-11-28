@@ -1,14 +1,11 @@
 //! Host-edge IPv4/IPv6 CIDR parsing and peer IP allowlist matching (`contract/boxes.md` §5, §6.7).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
     }
 }
 
@@ -20,62 +17,49 @@ pub(crate) enum CidrNet {
 
 impl CidrNet {
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
-        let Some((ip_str, prefix_str)) = raw.split_once('/') else {
-            return Err(format!("invalid CIDR {raw:?}: missing '/<prefix>'"));
-        };
-        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        let (ip_str, p_str) = raw
+            .split_once('/')
+            .ok_or_else(|| format!("invalid CIDR {raw:?}: missing '/<prefix>'"))?;
+        if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("invalid CIDR {raw:?}: invalid prefix length"));
         }
-        let prefix: u8 = prefix_str
+        let prefix: u8 = p_str
             .parse()
             .map_err(|_| format!("invalid CIDR {raw:?}: prefix out of range"))?;
-        if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
-            if prefix > 32 {
-                return Err(format!("invalid IPv4 CIDR {raw:?}: prefix exceeds 32"));
-            }
-            return Ok(Self::V4 {
+        match ip_str.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) if prefix <= 32 => Ok(Self::V4 {
                 net: u32::from_be_bytes(v4.octets()),
                 prefix,
-            });
-        }
-        if let Ok(v6) = ip_str.parse::<Ipv6Addr>() {
-            if prefix > 128 {
-                return Err(format!("invalid IPv6 CIDR {raw:?}: prefix exceeds 128"));
-            }
-            return Ok(Self::V6 {
+            }),
+            Ok(IpAddr::V4(_)) => Err(format!("invalid IPv4 CIDR {raw:?}: prefix exceeds 32")),
+            Ok(IpAddr::V6(v6)) if prefix <= 128 => Ok(Self::V6 {
                 net: u128::from_be_bytes(v6.octets()),
                 prefix,
-            });
+            }),
+            Ok(IpAddr::V6(_)) => Err(format!("invalid IPv6 CIDR {raw:?}: prefix exceeds 128")),
+            Err(_) => Err(format!("invalid CIDR {raw:?}: invalid IP address")),
         }
-        Err(format!("invalid CIDR {raw:?}: invalid IP address"))
     }
 
     pub(crate) fn contains(self, peer: IpAddr) -> bool {
         match (self, normalize_ip(peer)) {
             (Self::V4 { net, prefix }, IpAddr::V4(v4)) => {
-                if prefix == 0 {
-                    true
-                } else {
-                    let shift = 32 - u32::from(prefix);
-                    (u32::from_be_bytes(v4.octets()) >> shift) == (net >> shift)
-                }
+                prefix == 0
+                    || (u32::from_be_bytes(v4.octets()) >> (32 - prefix)) == (net >> (32 - prefix))
             }
             (Self::V6 { net, prefix }, IpAddr::V6(v6)) => {
-                if prefix == 0 {
-                    true
-                } else {
-                    let shift = 128 - u32::from(prefix);
-                    (u128::from_be_bytes(v6.octets()) >> shift) == (net >> shift)
-                }
+                prefix == 0
+                    || (u128::from_be_bytes(v6.octets()) >> (128 - prefix))
+                        == (net >> (128 - prefix))
             }
-            (Self::V4 { .. }, IpAddr::V6(_)) | (Self::V6 { .. }, IpAddr::V4(_)) => false,
+            _ => false,
         }
     }
 }
 
 pub(crate) fn cidr_list_allows(cidrs: &[CidrNet], peer: IpAddr) -> bool {
-    let normalized = normalize_ip(peer);
-    cidrs.iter().any(|cidr| cidr.contains(normalized))
+    let norm = normalize_ip(peer);
+    cidrs.iter().any(|cidr| cidr.contains(norm))
 }
 
 pub(crate) fn resolve_client_ip(
@@ -84,19 +68,19 @@ pub(crate) fn resolve_client_ip(
     trusted_proxies: Option<&[CidrNet]>,
 ) -> IpAddr {
     let norm_peer = normalize_ip(socket_peer);
-    let Some(proxies) = trusted_proxies else {
+    let Some(proxies) = trusted_proxies.filter(|p| cidr_list_allows(p, norm_peer)) else {
         return norm_peer;
     };
-    if !cidr_list_allows(proxies, norm_peer) {
-        return norm_peer;
-    }
-    for (k, v) in headers.iter().rev() {
-        if !k.eq_ignore_ascii_case("x-forwarded-for") {
-            continue;
-        }
+    for (_, v) in headers
+        .iter()
+        .rev()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))
+    {
         for hop in v.rsplit(',') {
-            let trimmed = hop.trim_matches(|c: char| c.is_ascii_whitespace());
-            let Ok(ip) = trimmed.parse::<IpAddr>() else {
+            let Ok(ip) = hop
+                .trim_matches(|c: char| c.is_ascii_whitespace())
+                .parse::<IpAddr>()
+            else {
                 return norm_peer;
             };
             let norm_hop = normalize_ip(ip);

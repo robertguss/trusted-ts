@@ -35,8 +35,11 @@ pub fn abi() -> i64 {
 }
 
 pub fn always() -> Vec<PathBuf> {
-    let paths = SYSTEM.iter().map(PathBuf::from);
-    paths.filter(|path| path.exists()).collect()
+    SYSTEM
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect()
 }
 
 fn checked(result: i32, what: &str) -> Result<(), String> {
@@ -47,12 +50,11 @@ fn checked(result: i32, what: &str) -> Result<(), String> {
 }
 
 fn capabilities() -> Result<[u32; 6], String> {
-    let header: [u32; 2] = [0x2008_0522, 0];
-    let mut data = [0u32; 6];
+    let (header, mut data) = ([0x2008_0522u32, 0], [0u32; 6]);
     // SAFETY: `header` (`_LINUX_CAPABILITY_VERSION_3`, pid 0) and `data` (`2 * 3` `u32` words for
     // v3 capability sets) are valid stack buffers matching `capget(2)` layout.
-    let read = unsafe { libc::syscall(libc::SYS_capget, &header, &mut data) };
-    checked(read as i32, "capabilities cannot be read")?;
+    let rc = unsafe { libc::syscall(libc::SYS_capget, &header, &mut data) } as i32;
+    checked(rc, "capabilities cannot be read")?;
     Ok(data)
 }
 
@@ -64,10 +66,8 @@ fn refuse_privilege() -> Result<(), String> {
     if capabilities()? != [0; 6] {
         return Err("refusing to run with a capability".to_string());
     }
-    if (0..3).any(|descriptor| {
-        // SAFETY: `isatty` safely probes standard descriptors `0..=2` and returns `0` on non-TTYs.
-        unsafe { libc::isatty(descriptor) == 1 }
-    }) {
+    // SAFETY: `isatty` safely probes standard descriptors `0..=2` and returns `0` on non-TTYs.
+    if (0..3).any(|d| unsafe { libc::isatty(d) == 1 }) {
         return Err("refusing to run with a terminal on a standard descriptor".to_string());
     }
     Ok(())
@@ -76,16 +76,14 @@ fn refuse_privilege() -> Result<(), String> {
 fn detach(grant: &Grant) -> Result<(), String> {
     // SAFETY: `SYS_close_range(3, u32::MAX, 0)` closes all inherited descriptors `>= 3` before any
     // Rust `OwnedFd`/`File` above fd 2 exists in this single-threaded launcher process.
-    let closed = unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) };
-    checked(closed as i32, "descriptors cannot be closed")?;
+    let rc = unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) } as i32;
+    checked(rc, "descriptors cannot be closed")?;
     // SAFETY: `setsid()` takes no pointers and starts a new session for the current process.
-    let sid = unsafe { libc::setsid() };
-    checked(sid, "a new session cannot be started")?;
-    env::set_current_dir(&grant.folder)
-        .map_err(|error| format!("{}: {error}", grant.folder.display()))?;
+    checked(unsafe { libc::setsid() }, "a new session cannot be started")?;
+    env::set_current_dir(&grant.folder).map_err(|e| format!("{}: {e}", grant.folder.display()))?;
     // SAFETY: `PR_SET_PDEATHSIG` takes an integer signal number (`SIGKILL`) and no pointers.
-    let tied = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    checked(tied, "the parent's death cannot be watched")?;
+    let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    checked(rc, "the parent's death cannot be watched")?;
     // SAFETY: `getppid()` is an infallible scalar query of the parent PID.
     if unsafe { libc::getppid() } != grant.parent {
         return Err(format!("process {} is not the parent", grant.parent));
@@ -96,15 +94,15 @@ fn detach(grant: &Grant) -> Result<(), String> {
         "core dumps cannot be turned off",
     )?;
     // SAFETY: `setpriority` takes scalar arguments targeting the current process (`who = 0`).
-    let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
-    checked(lowered, "the priority cannot be lowered")?;
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+    checked(rc, "the priority cannot be lowered")?;
     fs::write("/proc/self/oom_score_adj", "1000")
-        .map_err(|error| format!("the out-of-memory mark cannot be set: {error}"))?;
+        .map_err(|e| format!("the out-of-memory mark cannot be set: {e}"))?;
     fs::write("/proc/self/coredump_filter", "0")
-        .map_err(|error| format!("the core-dump filter cannot be set: {error}"))?;
+        .map_err(|e| format!("the core-dump filter cannot be set: {e}"))?;
     // SAFETY: `PR_SET_NO_NEW_PRIVS` takes scalar integer arguments (`1, 0, 0, 0`).
-    let fixed = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    checked(fixed, "new privileges cannot be turned off")
+    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    checked(rc, "new privileges cannot be turned off")
 }
 
 fn limit(
@@ -112,30 +110,30 @@ fn limit(
     wanted: Option<u64>,
     what: &str,
 ) -> Result<(), String> {
-    let Some(wanted) = wanted else {
-        return Ok(());
-    };
+    let Some(w) = wanted else { return Ok(()) };
     let both = libc::rlimit64 {
-        rlim_cur: wanted,
-        rlim_max: wanted,
+        rlim_cur: w,
+        rlim_max: w,
     };
     // SAFETY: `both` is a valid `rlimit64` on the stack, `pid = 0` targets self, and `old_limit` is null.
-    let set = unsafe { libc::prlimit64(0, resource, &both, std::ptr::null_mut()) };
-    checked(set, what)
+    let rc = unsafe { libc::prlimit64(0, resource, &both, std::ptr::null_mut()) };
+    checked(rc, what)
 }
 
 fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, String> {
-    let opened = PathFd::new(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let fitting = if path.is_dir() {
-        access
-    } else {
-        access & AccessFs::from_file(REQUIRED)
-    };
-    Ok(PathBeneath::new(opened, fitting))
+    let opened = PathFd::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(PathBeneath::new(
+        opened,
+        if path.is_dir() {
+            access
+        } else {
+            access & AccessFs::from_file(REQUIRED)
+        },
+    ))
 }
 
 fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Result<(), String> {
-    let failed = |error: landlock::RulesetError| format!("Landlock: {error}");
+    let failed = |e: landlock::RulesetError| format!("Landlock: {e}");
     let read = AccessFs::from_read(REQUIRED);
     let write = read
         | make_bitflags!(AccessFs::{
@@ -144,7 +142,7 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(REQUIRED))
-        .and_then(|ruleset| ruleset.scope(Scope::from_all(REQUIRED)))
+        .and_then(|r| r.scope(Scope::from_all(REQUIRED)))
         .map_err(failed)?;
     if !grant.net {
         ruleset = ruleset
@@ -158,16 +156,16 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
             .map_err(failed)?;
     } else if !grant.net {
         let mut net_ports: BTreeMap<u16, BitFlags<AccessNet>> = BTreeMap::new();
-        for &port in &grant.connect_tcp {
-            *net_ports.entry(port).or_default() |= AccessNet::ConnectTcp;
+        for (ports, flag) in [
+            (&grant.connect_tcp, AccessNet::ConnectTcp),
+            (&grant.bind_tcp, AccessNet::BindTcp),
+        ] {
+            for &p in ports {
+                *net_ports.entry(p).or_default() |= flag;
+            }
         }
-        for &port in &grant.bind_tcp {
-            *net_ports.entry(port).or_default() |= AccessNet::BindTcp;
-        }
-        for (port, access) in net_ports {
-            created = created
-                .add_rule(NetPort::new(port, access))
-                .map_err(failed)?;
+        for (p, access) in net_ports {
+            created = created.add_rule(NetPort::new(p, access)).map_err(failed)?;
         }
     }
     let fixed = always();
@@ -182,14 +180,13 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
                 .chain(&grant.read)
                 .map(PathBuf::as_path),
         );
-    for path in readable {
-        created = created.add_rule(rule(path, read)?).map_err(failed)?;
+    for (path, access) in readable
+        .map(|p| (p, read))
+        .chain(grant.write.iter().map(|p| (p.as_path(), write)))
+    {
+        created = created.add_rule(rule(path, access)?).map_err(failed)?;
     }
-    for path in &grant.write {
-        created = created.add_rule(rule(path, write)?).map_err(failed)?;
-    }
-    let status = created.restrict_self().map_err(failed)?;
-    if status.ruleset != RulesetStatus::FullyEnforced {
+    if created.restrict_self().map_err(failed)?.ruleset != RulesetStatus::FullyEnforced {
         return Err("Landlock: the kernel did not enforce every rule".to_string());
     }
     Ok(())
@@ -199,15 +196,15 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
     refuse_privilege()?;
     let program = program
         .canonicalize()
-        .map_err(|error| format!("{}: {error}", program.display()))?;
-    let kept: Vec<(&OsString, OsString)> = grant
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    let kept: Vec<_> = grant
         .env
         .iter()
-        .filter_map(|name| env::var_os(name).map(|value| (name, value)))
+        .filter_map(|n| env::var_os(n).map(|v| (n, v)))
         .collect();
     let group = grant
         .memory
-        .map(|memory| group::held(memory, grant.tasks, grant.cpu_weight))
+        .map(|m| group::held(m, grant.tasks, grant.cpu_weight))
         .transpose()?;
     detach(grant)?;
     confine(grant, &program, &group)?;
@@ -218,14 +215,18 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
     } else {
         SocketMode::Off
     };
-    let listen = grant.listen || !grant.bind_tcp.is_empty();
-    filter::install(mode, listen)?;
+    filter::install(mode, grant.listen || !grant.bind_tcp.is_empty())?;
     let mut command = Command::new(&program);
     command.args(arguments).env_clear().envs(kept);
-    let space = "the address-space limit cannot be set";
-    limit(libc::RLIMIT_AS, grant.address_space, space)?;
-    let open = "the limit on open descriptors cannot be set";
-    limit(libc::RLIMIT_NOFILE, grant.descriptors, open)?;
-    let error = command.exec();
-    Err(format!("{}: {error}", program.display()))
+    limit(
+        libc::RLIMIT_AS,
+        grant.address_space,
+        "the address-space limit cannot be set",
+    )?;
+    limit(
+        libc::RLIMIT_NOFILE,
+        grant.descriptors,
+        "the limit on open descriptors cannot be set",
+    )?;
+    Err(format!("{}: {}", program.display(), command.exec()))
 }

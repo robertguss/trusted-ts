@@ -54,44 +54,37 @@ pub(crate) fn format_utc_iso8601(epoch_ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
 }
 
-fn now_iso8601() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    format_utc_iso8601(ms)
-}
-
 fn emit_stderr_line(line: &str) {
-    let mut err = stderr().lock();
-    let _ = writeln!(err, "{line}");
+    let _ = writeln!(stderr().lock(), "{line}");
 }
 
-fn traceparent_field(traceparent: Option<&str>) -> String {
-    traceparent.map_or_else(String::new, |tp| {
-        format!(r#","traceparent":{}"#, quoted(tp))
-    })
+fn traceparent_field(tp: Option<&str>) -> String {
+    tp.map_or_else(String::new, |t| format!(r#","traceparent":{}"#, quoted(t)))
 }
 
 fn format_event(ts: &str, level: &str, event: &str, fields: &str) -> String {
-    if fields.is_empty() {
-        format!(
-            r#"{{"ts":{},"level":"{level}","event":"{event}"}}"#,
-            quoted(ts)
-        )
-    } else {
-        format!(
-            r#"{{"ts":{},"level":"{level}","event":"{event}",{fields}}}"#,
-            quoted(ts)
-        )
-    }
+    let sep = if fields.is_empty() { "" } else { "," };
+    format!(
+        r#"{{"ts":{},"level":"{level}","event":"{event}"{sep}{fields}}}"#,
+        quoted(ts)
+    )
 }
 
 fn emit_event(format: LogFormat, level: &str, event: &str, fields: impl FnOnce() -> String) {
     if format == LogFormat::Json {
-        emit_stderr_line(&format_event(&now_iso8601(), level, event, &fields()));
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        emit_stderr_line(&format_event(
+            &format_utc_iso8601(ms),
+            level,
+            event,
+            &fields(),
+        ));
     }
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "structured JSON HTTP event formatter formats scalar telemetry fields without intermediary heap struct"
@@ -108,17 +101,17 @@ fn format_http_event_json(
     req_id: &str,
     traceparent: Option<&str>,
 ) -> String {
-    let tp = traceparent_field(traceparent);
     format_event(
         ts,
         level,
         event,
         &format!(
-            r#""listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}{tp}"#,
+            r#""listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}{}"#,
             quoted(listener),
             quoted(method),
             quoted(path),
             quoted(req_id),
+            traceparent_field(traceparent),
         ),
     )
 }
@@ -159,54 +152,48 @@ impl Logger {
         req_id: &str,
         traceparent: Option<&str>,
     ) {
-        match self.format {
-            LogFormat::Json => {
-                let level = if status >= 500 {
-                    "error"
-                } else if status >= 400 {
-                    "warn"
-                } else {
-                    "info"
-                };
-                emit_stderr_line(&format_http_event_json(
-                    &now_iso8601(),
-                    level,
-                    event,
-                    listener,
-                    method,
-                    path,
-                    status,
-                    duration_ms,
-                    req_id,
-                    traceparent,
-                ));
-            }
-            LogFormat::Plain if self.log_http_plain => emit_stderr_line(&format!(
+        if self.format == LogFormat::Json {
+            let level = match status {
+                500.. => "error",
+                400.. => "warn",
+                _ => "info",
+            };
+            emit_event(self.format, level, event, || {
+                format!(
+                    r#""listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}{}"#,
+                    quoted(listener),
+                    quoted(method),
+                    quoted(path),
+                    quoted(req_id),
+                    traceparent_field(traceparent),
+                )
+            });
+        } else if self.log_http_plain {
+            emit_stderr_line(&format!(
                 "listen {listener} {method} {path} -> {status} {duration_ms}ms"
-            )),
-            LogFormat::Plain => {}
+            ));
         }
     }
 }
 
 pub(crate) fn log_circuit(format: LogFormat, opened: bool, origin: &str) {
-    let (level, event) = if opened {
+    let (lvl, ev) = if opened {
         ("warn", "circuit_open")
     } else {
         ("info", "circuit_closed")
     };
-    emit_event(format, level, event, || {
+    emit_event(format, lvl, ev, || {
         format!(r#""origin":{}"#, quoted(origin))
     });
 }
 
-pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str, traceparent: Option<&str>) {
+pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str, tp: Option<&str>) {
     emit_event(format, "info", "mcp_call", || {
         format!(
             r#""tool":{},"requestId":{}{}"#,
             quoted(tool),
             quoted(req_id),
-            traceparent_field(traceparent)
+            traceparent_field(tp)
         )
     });
 }
@@ -228,11 +215,12 @@ pub(crate) fn log_reload(format: LogFormat, listeners: usize) {
 }
 
 pub(crate) fn log_reload_error(format: LogFormat, detail: &str) {
-    match format {
-        LogFormat::Json => emit_event(format, "error", "reload_error", || {
+    if format == LogFormat::Json {
+        emit_event(format, "error", "reload_error", || {
             format!(r#""detail":{}"#, quoted(detail))
-        }),
-        LogFormat::Plain => emit_stderr_line(&format!("tts-box: reload error: {detail}")),
+        });
+    } else {
+        emit_stderr_line(&format!("tts-box: reload error: {detail}"));
     }
 }
 
@@ -242,16 +230,10 @@ pub(crate) fn log_box_restart(format: LogFormat, box_name: &str) {
     });
 }
 
-pub(crate) fn log_wal_compact(
-    format: LogFormat,
-    compacted_turns: u64,
-    compacted_snapshots: u64,
-    retained_turns: u64,
-    retained_snapshots: u64,
-) {
+pub(crate) fn log_wal_compact(format: LogFormat, ct: u64, cs: u64, rt: u64, rs: u64) {
     emit_event(format, "info", "wal_compact", || {
         format!(
-            r#""compactedTurns":{compacted_turns},"compactedSnapshots":{compacted_snapshots},"retainedTurns":{retained_turns},"retainedSnapshots":{retained_snapshots}"#
+            r#""compactedTurns":{ct},"compactedSnapshots":{cs},"retainedTurns":{rt},"retainedSnapshots":{rs}"#
         )
     });
 }

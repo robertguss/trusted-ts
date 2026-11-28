@@ -69,13 +69,13 @@ pub(crate) fn parse_origin_url(
     origin: &str,
     allow_private: bool,
 ) -> Result<(bool, String, u16, String), String> {
-    let (https, rest) = if let Some(rest) = origin.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = origin.strip_prefix("http://") {
+    let (https, rest) = if let Some(r) = origin.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = origin.strip_prefix("http://") {
         if !allow_private {
             return Err("http:// origin requires allowPrivate: true".to_string());
         }
-        (false, rest)
+        (false, r)
     } else {
         return Err("origin must start with https:// (or http:// with allowPrivate)".to_string());
     };
@@ -87,64 +87,60 @@ pub(crate) fn parse_origin_url(
         return Err(format!("invalid origin URL {origin}"));
     }
     let default_port = if https { 443 } else { 80 };
-    let (bare_host, bracketed_host, port) = if let Some(v6_rest) = rest.strip_prefix('[') {
-        let Some((v6_str, after)) = v6_rest.split_once(']') else {
-            return Err(format!("invalid IPv6 host in origin {origin}"));
-        };
-        if v6_str.parse::<Ipv6Addr>().is_err() {
-            return Err(format!("invalid IPv6 address in origin {origin}"));
-        }
+    let (bare, bracketed, port) = if let Some(v6_rest) = rest.strip_prefix('[') {
+        let (v6, after) = v6_rest
+            .split_once(']')
+            .ok_or_else(|| format!("invalid IPv6 host in origin {origin}"))?;
+        v6.parse::<Ipv6Addr>()
+            .map_err(|_| format!("invalid IPv6 address in origin {origin}"))?;
         let port = if after.is_empty() {
             default_port
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            parse_port(port_str).ok_or_else(|| format!("invalid port in origin {origin}"))?
+        } else if let Some(p) = after.strip_prefix(':') {
+            parse_port(p).ok_or_else(|| format!("invalid port in origin {origin}"))?
         } else {
             return Err(format!("invalid authority in origin {origin}"));
         };
-        (v6_str.to_string(), format!("[{v6_str}]"), port)
-    } else if let Some((h, port_str)) = rest.rsplit_once(':') {
-        let port =
-            parse_port(port_str).ok_or_else(|| format!("invalid port in origin {origin}"))?;
-        if h.is_empty() || h.contains(':') || h.contains('[') || h.contains(']') {
+        (v6.to_string(), format!("[{v6}]"), port)
+    } else if let Some((h, p)) = rest.rsplit_once(':') {
+        let port = parse_port(p).ok_or_else(|| format!("invalid port in origin {origin}"))?;
+        if h.is_empty() || h.contains([':', '[', ']']) {
             return Err(format!("invalid host in origin {origin}"));
         }
         (h.to_string(), h.to_string(), port)
     } else {
-        if rest.contains('[') || rest.contains(']') {
+        if rest.contains(['[', ']']) {
             return Err(format!("invalid host in origin {origin}"));
         }
         (rest.to_string(), rest.to_string(), default_port)
     };
-    if bare_host.contains('*') || ServerName::try_from(bare_host.clone()).is_err() {
+    if bare.contains('*') || ServerName::try_from(bare.clone()).is_err() {
         return Err(format!("invalid host name in origin {origin}"));
     }
-    let host_header = if port == default_port {
-        bracketed_host
+    let host_hdr = if port == default_port {
+        bracketed
     } else {
-        format!("{bracketed_host}:{port}")
+        format!("{bracketed}:{port}")
     };
-    Ok((https, bare_host, port, host_header))
+    Ok((https, bare, port, host_hdr))
 }
 
 pub(crate) fn validate_allowed_origin(orig: &str, place: &str) -> Result<(), String> {
     if orig.contains('*') {
         return Err(format!("{place}: wildcard origin {orig:?} is not allowed"));
     }
-    parse_origin_url(orig, true).map_err(|reason| format!("{place}: {reason}"))?;
-    Ok(())
+    parse_origin_url(orig, true)
+        .map(|_| ())
+        .map_err(|r| format!("{place}: {r}"))
 }
 
 pub(crate) fn valid_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.starts_with("//") {
-        return false;
-    }
-    if path.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'#')
-        || path.chars().any(char::is_whitespace)
-    {
-        return false;
-    }
-    let route = path.split('?').next().unwrap_or(path);
-    !route[1..].split('/').any(|seg| seg == "." || seg == "..")
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'#')
+        && !path.chars().any(char::is_whitespace)
+        && !path.split('?').next().unwrap_or(path)[1..]
+            .split('/')
+            .any(|s| s == "." || s == "..")
 }
 
 pub(crate) fn load_default_roots() -> Result<rustls::RootCertStore, String> {

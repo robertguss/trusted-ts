@@ -27,24 +27,19 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn parse_osv_url(url: &str) -> Result<(bool, String, u16, String, String, bool), String> {
-    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        ("http", r)
-    } else {
-        return Err(format!(
-            "invalid OSV URL {url}: must start with https:// or http://"
-        ));
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
+    let (scheme, rest) = url
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| url.strip_prefix("http://").map(|r| ("http", r)))
+        .ok_or_else(|| format!("invalid OSV URL {url}: must start with https:// or http://"))?;
+    let (authority, path) = rest
+        .find('/')
+        .map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
     if authority.is_empty() || !valid_path(path) {
         return Err(format!("invalid OSV URL {url}"));
     }
-    let origin = format!("{scheme}://{authority}");
-    let (https, host, port, host_header) = parse_origin_url(&origin, true)?;
+    let (https, host, port, host_header) =
+        parse_origin_url(&format!("{scheme}://{authority}"), true)?;
     let loopback = is_loopback_host(&host);
     if !https && !loopback {
         return Err(format!(
@@ -70,20 +65,13 @@ fn set_once<'a, T: From<&'a str>>(
 }
 
 fn parse_args(arguments: &[OsString], usage: &str) -> Result<(PathBuf, AuditMode), String> {
-    let mut source: Option<PathBuf> = None;
-    let mut offline = false;
-    let mut osv_file: Option<PathBuf> = None;
-    let mut osv_url: Option<String> = None;
-
+    let (mut source, mut offline, mut osv_file, mut osv_url) = (None, false, None, None);
     for arg in arguments {
-        let s = arg
-            .to_str()
-            .ok_or_else(|| "argument is not valid UTF-8".to_string())?;
+        let s = arg.to_str().ok_or("argument is not valid UTF-8")?;
         if s == "--offline" {
-            if offline {
-                return Err("--offline given twice".to_string());
+            if std::mem::replace(&mut offline, true) {
+                return Err("--offline given twice".into());
             }
-            offline = true;
         } else if let Some(val) = s.strip_prefix("--osv-file=") {
             set_once(
                 &mut osv_file,
@@ -96,25 +84,20 @@ fn parse_args(arguments: &[OsString], usage: &str) -> Result<(PathBuf, AuditMode
         } else if s.starts_with('-') {
             return Err(format!("unknown flag {s}"));
         } else if source.replace(PathBuf::from(s)).is_some() {
-            return Err(usage.to_string());
+            return Err(usage.into());
         }
     }
-
-    let Some(source) = source else {
-        return Err(usage.to_string());
-    };
-    if offline && (osv_file.is_some() || osv_url.is_some()) {
-        return Err("--offline cannot be combined with --osv-file or --osv-url".to_string());
-    }
-    if osv_file.is_some() && osv_url.is_some() {
-        return Err("--osv-file and --osv-url cannot both be given".to_string());
-    }
-    let mode = if offline {
-        AuditMode::Offline
-    } else if let Some(f) = osv_file {
-        AuditMode::OsvFile(f)
-    } else {
-        AuditMode::Online(osv_url)
+    let source = source.ok_or_else(|| usage.to_string())?;
+    let mode = match (offline, osv_file, osv_url) {
+        (true, None, None) => AuditMode::Offline,
+        (true, _, _) => {
+            return Err("--offline cannot be combined with --osv-file or --osv-url".into());
+        }
+        (false, Some(_), Some(_)) => {
+            return Err("--osv-file and --osv-url cannot both be given".into());
+        }
+        (false, Some(f), None) => AuditMode::OsvFile(f),
+        (false, None, u) => AuditMode::Online(u),
     };
     Ok((source, mode))
 }
@@ -148,14 +131,15 @@ fn parse_vulns_array(
             .and_then(Json::text)
             .map(clean_one_line)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| "OSV vuln entry missing string id".to_string())?;
+            .ok_or("OSV vuln entry missing string id")?;
         let summary = item
             .get("summary")
             .and_then(Json::text)
             .or_else(|| {
                 item.get("details")
-                    .and_then(Json::text)
-                    .and_then(|d| d.lines().find(|l| !l.trim().is_empty()))
+                    .and_then(Json::text)?
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
             })
             .map_or_else(String::new, clean_one_line);
         out.push((pkg.to_string(), ver.to_string(), id, summary));
@@ -168,15 +152,14 @@ fn extract_advisories(
     queries: &[(String, String)],
     allow_keyed_fixture: bool,
 ) -> Result<Vec<Advisory>, String> {
-    let Kind::Object(top_entries) = &osv.kind else {
+    let Kind::Object(top) = &osv.kind else {
         return Err("OSV response must be a JSON object".to_string());
     };
     let mut advisories = Vec::new();
-
     if let Some(results_val) = osv.get("results") {
-        let Some(results) = results_val.items() else {
-            return Err("OSV response results must be an array".to_string());
-        };
+        let results = results_val
+            .items()
+            .ok_or("OSV response results must be an array")?;
         if !allow_keyed_fixture && results.len() != queries.len() {
             return Err(format!(
                 "OSV response results length {} does not match queries length {}",
@@ -184,62 +167,62 @@ fn extract_advisories(
                 queries.len()
             ));
         }
-        let mut by_key: BTreeMap<(String, String), &Json<'_>> = BTreeMap::new();
+        let mut by_key = BTreeMap::new();
         let mut all_keyed = !results.is_empty();
         for r in results {
             if !matches!(r.kind, Kind::Object(_)) {
-                return Err("OSV result item must be an object".to_string());
+                return Err("OSV result item must be an object".into());
             }
-            if let Some(pname) = r
-                .get("package")
-                .and_then(|p| p.get("name"))
-                .and_then(Json::text)
-                && let Some(pver) = r.get("version").and_then(Json::text)
-            {
-                by_key.insert((pname.to_string(), pver.to_string()), r);
+            if let (Some(p), Some(v)) = (
+                r.get("package")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Json::text),
+                r.get("version").and_then(Json::text),
+            ) {
+                by_key.insert((p, v), r);
             } else {
                 all_keyed = false;
             }
         }
-        let mut push_result_vulns = |name: &str, ver: &str, r: &Json<'_>| -> Result<(), String> {
-            if let Some(vulns_val) = r.get("vulns") {
-                let vulns = vulns_val
-                    .items()
-                    .ok_or_else(|| "OSV vulns field must be an array".to_string())?;
-                parse_vulns_array(vulns, name, ver, &mut advisories)?;
+        let mut push = |name: &str, ver: &str, r: &Json<'_>| -> Result<(), String> {
+            match r.get("vulns") {
+                Some(v) => parse_vulns_array(
+                    v.items().ok_or("OSV vulns field must be an array")?,
+                    name,
+                    ver,
+                    &mut advisories,
+                ),
+                None => Ok(()),
             }
-            Ok(())
         };
         if all_keyed {
-            for (name, ver) in queries {
-                if let Some(&r) = by_key.get(&(name.clone(), ver.clone())) {
-                    push_result_vulns(name, ver, r)?;
+            for (n, v) in queries {
+                if let Some(&r) = by_key.get(&(n.as_str(), v.as_str())) {
+                    push(n, v, r)?;
                 }
             }
         } else {
             if results.len() > queries.len() {
-                return Err("OSV results exceed package query count".to_string());
+                return Err("OSV results exceed package query count".into());
             }
-            for ((name, ver), r) in queries.iter().zip(results.iter()) {
-                push_result_vulns(name, ver, r)?;
+            for ((n, v), r) in queries.iter().zip(results) {
+                push(n, v, r)?;
             }
         }
     } else if allow_keyed_fixture
-        && !top_entries.is_empty()
-        && top_entries
+        && !top.is_empty()
+        && top
             .iter()
             .all(|(k, v)| k.contains('@') && v.items().is_some())
     {
-        for (name, ver) in queries {
-            let key = format!("{name}@{ver}");
-            if let Some(arr) = osv.get(&key).and_then(Json::items) {
-                parse_vulns_array(arr, name, ver, &mut advisories)?;
+        for (n, v) in queries {
+            if let Some(arr) = osv.get(&format!("{n}@{v}")).and_then(Json::items) {
+                parse_vulns_array(arr, n, v, &mut advisories)?;
             }
         }
     } else {
         return Err("OSV response missing results array".to_string());
     }
-
     advisories.sort();
     advisories.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
     Ok(advisories)
@@ -258,28 +241,30 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
     if !meta.is_dir() {
         return Err(format!("{}: not a folder", source.display()));
     }
-    let pkg_path = source.join("package.json");
-    let lock_path = source.join("package-lock.json");
-    let pkg_bytes = unwrap_failed(read_regular(&pkg_path))?;
-    let lock_bytes = unwrap_failed(read_regular(&lock_path))?;
+    let (pkg_path, lock_path) = (
+        source.join("package.json"),
+        source.join("package-lock.json"),
+    );
+    let (pkg_bytes, lock_bytes) = (
+        unwrap_failed(read_regular(&pkg_path))?,
+        unwrap_failed(read_regular(&lock_path))?,
+    );
     let adapter = unwrap_failed(optional_adapter(&source))?;
     let _ = unwrap_failed(optional_app(&source, adapter.is_some()))?;
-    let pkg_json = unwrap_failed(parsed(&pkg_path, &pkg_bytes))?;
-    let lock_json = unwrap_failed(parsed(&lock_path, &lock_bytes))?;
+    let (pkg_json, lock_json) = (
+        unwrap_failed(parsed(&pkg_path, &pkg_bytes))?,
+        unwrap_failed(parsed(&lock_path, &lock_bytes))?,
+    );
     check(&pkg_json, &lock_json, &source, adapter.is_some())?;
-
     let Some(Kind::Object(packages)) = lock_json.get("packages").map(|p| &p.kind) else {
         return Err("package-lock.json names no packages".to_string());
     };
-    let mut total_packages = 0usize;
-    let mut queries_set: BTreeSet<(String, String)> = BTreeSet::new();
-    for (key, entry) in packages {
-        if key.is_empty() {
-            continue;
-        }
-        total_packages += 1;
+    let mut queries = BTreeSet::new();
+    let mut total = 0usize;
+    for (key, entry) in packages.iter().filter(|(k, _)| !k.is_empty()) {
+        total += 1;
         let resolved = entry.get("resolved").and_then(Json::text).unwrap_or("");
-        let derived_name = entry
+        let name = entry
             .get("name")
             .and_then(Json::text)
             .filter(|s| !s.is_empty())
@@ -292,9 +277,9 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
             .get("version")
             .and_then(Json::text)
             .filter(|s| !s.is_empty());
-        match (derived_name, ver) {
+        match (name, ver) {
             (Some(n), Some(v)) => {
-                queries_set.insert((n.to_string(), v.to_string()));
+                queries.insert((n.to_string(), v.to_string()));
             }
             _ if !resolved.starts_with("file:") => {
                 return Err(format!(
@@ -304,27 +289,26 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
             _ => {}
         }
     }
-    let queries: Vec<(String, String)> = queries_set.into_iter().collect();
-
+    let queries: Vec<_> = queries.into_iter().collect();
     match mode {
-        AuditMode::Offline => Ok((total_packages, Vec::new(), true)),
+        AuditMode::Offline => Ok((total, Vec::new(), true)),
         AuditMode::OsvFile(path) => {
             let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| format!("{}: not valid UTF-8", path.display()))?;
-            let osv_json = Json::parse(text, DEPTH)
+            let osv = Json::parse(text, DEPTH)
                 .ok_or_else(|| format!("{}: not valid JSON", path.display()))?;
-            let advs = extract_advisories(&osv_json, &queries, true)
+            let advs = extract_advisories(&osv, &queries, true)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((total_packages, advs, false))
+            Ok((total, advs, false))
         }
         AuditMode::Online(url_opt) => {
-            let target_url = url_opt.as_deref().unwrap_or(DEFAULT_OSV_URL);
-            let (https, host, port, host_header, path, allow_private) = parse_osv_url(target_url)?;
+            let url = url_opt.as_deref().unwrap_or(DEFAULT_OSV_URL);
+            let (https, host, port, host_header, path, allow_private) = parse_osv_url(url)?;
             if queries.is_empty() && url_opt.is_none() {
-                return Ok((total_packages, Vec::new(), false));
+                return Ok((total, Vec::new(), false));
             }
-            let items: Vec<String> = queries
+            let items: Vec<_> = queries
                 .iter()
                 .map(|(n, v)| {
                     format!(
@@ -334,12 +318,7 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                     )
                 })
                 .collect();
-            let req_body = format!(r#"{{"queries":[{}]}}"#, items.join(",")).into_bytes();
-            let tls = if https {
-                Some(http::tls_config()?)
-            } else {
-                None
-            };
+            let tls = https.then(http::tls_config).transpose()?;
             let spec = HttpSpec {
                 origin_idx: 0,
                 https,
@@ -350,32 +329,32 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                 keep_alive: None,
                 tls_gen: 0,
                 retry: None,
-                method: "POST".to_string(),
+                method: "POST".into(),
                 path,
                 headers: Vec::new(),
                 secret_headers: Vec::new(),
-                body: Some(req_body),
+                body: Some(format!(r#"{{"queries":[{}]}}"#, items.join(",")).into_bytes()),
                 default_json_ct: true,
                 deadline: Instant::now() + Duration::from_secs(15),
                 max_body: 16 * 1024 * 1024,
             };
-            let pool = HttpPool::new();
-            match http::execute(spec, tls.as_ref(), &pool).result {
+            match http::execute(spec, tls.as_ref(), &HttpPool::new()).result {
                 HttpResult::Ok {
                     status: 200, body, ..
                 } => {
-                    let osv_json = Json::parse(&body, DEPTH)
-                        .ok_or_else(|| format!("{target_url}: malformed OSV JSON response"))?;
-                    let advs = extract_advisories(&osv_json, &queries, false)
-                        .map_err(|e| format!("{target_url}: {e}"))?;
-                    Ok((total_packages, advs, false))
+                    let osv = Json::parse(&body, DEPTH)
+                        .ok_or_else(|| format!("{url}: malformed OSV JSON response"))?;
+                    Ok((
+                        total,
+                        extract_advisories(&osv, &queries, false)
+                            .map_err(|e| format!("{url}: {e}"))?,
+                        false,
+                    ))
                 }
-                HttpResult::Ok { status, .. } => Err(format!(
-                    "OSV query to {target_url} failed with HTTP {status}"
-                )),
-                HttpResult::Err(reason) => {
-                    Err(format!("OSV query to {target_url} failed: {reason}"))
+                HttpResult::Ok { status, .. } => {
+                    Err(format!("OSV query to {url} failed with HTTP {status}"))
                 }
+                HttpResult::Err(r) => Err(format!("OSV query to {url} failed: {r}")),
             }
         }
     }
@@ -392,18 +371,11 @@ pub(crate) fn cli(arguments: &[OsString], usage: &str) -> i32 {
                 r#"{{"packages":{packages},"advisories":{},"offline":{offline}}}"#,
                 advisories.len()
             );
-            if advisories.is_empty() {
-                0
-            } else {
-                for (name, ver, id, summary) in advisories {
-                    if summary.is_empty() {
-                        eprintln!("tts-box audit: {name}@{ver}: {id}");
-                    } else {
-                        eprintln!("tts-box audit: {name}@{ver}: {id} {summary}");
-                    }
-                }
-                1
+            for (name, ver, id, summary) in &advisories {
+                let tail = if summary.is_empty() { "" } else { " " };
+                eprintln!("tts-box audit: {name}@{ver}: {id}{tail}{summary}");
             }
+            i32::from(!advisories.is_empty())
         }
     }
 }

@@ -94,6 +94,23 @@ pub(super) enum Mode {
     },
 }
 
+fn open_log(var: &str, append: bool) -> Option<(PathBuf, fs::File)> {
+    let path = PathBuf::from(env::var_os(var)?);
+    let mut opts = OpenOptions::new();
+    opts.create(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.write(true).truncate(true);
+    }
+    Some((path.clone(), opts.open(path).ok()?))
+}
+
+fn write_log_line(file: &mut fs::File, line: &str) {
+    let _ = writeln!(file, "{line}");
+    let _ = file.flush();
+}
+
 pub(super) struct ConformLog {
     file: fs::File,
     next_ask: u64,
@@ -101,13 +118,7 @@ pub(super) struct ConformLog {
 
 impl ConformLog {
     pub(super) fn from_env() -> Option<Self> {
-        let path = env::var_os("TTS_CONFORM_SUPERVISION_LOG")?;
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .ok()?;
+        let (_, file) = open_log("TTS_CONFORM_SUPERVISION_LOG", false)?;
         Some(ConformLog { file, next_ask: 1 })
     }
 
@@ -118,8 +129,7 @@ impl ConformLog {
     }
 
     pub(super) fn write(&mut self, line: &str) {
-        let _ = writeln!(self.file, "{line}");
-        let _ = self.file.flush();
+        write_log_line(&mut self.file, line);
     }
 }
 
@@ -131,24 +141,17 @@ pub(super) struct DurabilityConformLog {
 impl DurabilityConformLog {
     pub(super) fn from_env() -> Option<Self> {
         let path = env::var_os("TTS_CONFORM_DURABILITY_LOG")?;
-        let epoch = fs::read_to_string(&path)
-            .map(|text| {
-                text.lines()
-                    .filter(|l| l.contains(r#""key":"sigkill""#))
-                    .count()
-            })
-            .unwrap_or(0);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok()?;
+        let epoch = fs::read_to_string(&path).map_or(0, |t| {
+            t.lines()
+                .filter(|l| l.contains(r#""key":"sigkill""#))
+                .count()
+        });
+        let (_, file) = open_log("TTS_CONFORM_DURABILITY_LOG", true)?;
         Some(DurabilityConformLog { file, epoch })
     }
 
     pub(super) fn write(&mut self, line: &str) {
-        let _ = writeln!(self.file, "{line}");
-        let _ = self.file.flush();
+        write_log_line(&mut self.file, line);
     }
 }
 
@@ -212,32 +215,24 @@ struct StagedReload {
 }
 
 impl Host {
-    pub(super) fn emit_reply(&mut self, caller: u64, value_raw: &str) {
+    fn emit_mode(&mut self, caller: u64, line_body: &str, mcp_body: &str, is_err: bool) {
         match &mut self.mode {
-            Mode::Line => write_stdout_line(&format!(r#"{{"id":{caller},"reply":{value_raw}}}"#)),
+            Mode::Line => write_stdout_line(&format!(r#"{{"id":{caller},{line_body}}}"#)),
             Mode::Serve => {}
             Mode::Mcp { calls, .. } => {
                 if let Some(rpc_id) = calls.remove(&caller) {
-                    write_stdout_line(&mcp_tool_result_json(&rpc_id, value_raw, false));
+                    write_stdout_line(&mcp_tool_result_json(&rpc_id, mcp_body, is_err));
                 }
             }
         }
     }
 
+    pub(super) fn emit_reply(&mut self, caller: u64, value_raw: &str) {
+        self.emit_mode(caller, &format!(r#""reply":{value_raw}"#), value_raw, false);
+    }
+
     pub(super) fn emit_error_detail(&mut self, caller: u64, error_fields: &str) {
-        match &mut self.mode {
-            Mode::Line => write_stdout_line(&format!(r#"{{"id":{caller},{error_fields}}}"#)),
-            Mode::Serve => {}
-            Mode::Mcp { calls, .. } => {
-                if let Some(rpc_id) = calls.remove(&caller) {
-                    write_stdout_line(&mcp_tool_result_json(
-                        &rpc_id,
-                        &format!("{{{error_fields}}}"),
-                        true,
-                    ));
-                }
-            }
-        }
+        self.emit_mode(caller, error_fields, &format!("{{{error_fields}}}"), true);
     }
 
     pub(super) fn fail(&mut self, caller: u64, code: &str) {
@@ -247,8 +242,12 @@ impl Host {
     pub(super) fn finish(&mut self, status: i32) -> ! {
         self.listen.close_all();
         listen::log::log_shutdown(self.log_format, status);
-        let boxes = self.boxes.iter_mut().filter_map(|held| held.child.as_mut());
-        for child in boxes.chain([&mut self.engine]) {
+        for child in self
+            .boxes
+            .iter_mut()
+            .filter_map(|h| h.child.as_mut())
+            .chain([&mut self.engine])
+        {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -272,13 +271,14 @@ impl Host {
         cap: Option<u64>,
         seq: u64,
     ) {
-        let snap_line = format!(
-            r#"{{"id":{},"op":"snapshot","name":{}}}"#,
-            self.next,
+        let id = self.next;
+        self.next += 1;
+        let line = format!(
+            r#"{{"id":{id},"op":"snapshot","name":{}}}"#,
             quoted(&process)
         );
         self.chains.insert(
-            self.next,
+            id,
             EngineOp::Snapshot {
                 process,
                 kind,
@@ -286,8 +286,7 @@ impl Host {
                 seq,
             },
         );
-        self.next += 1;
-        self.input.push(&snap_line);
+        self.input.push(&line);
     }
 
     pub(super) fn has_pending_snapshots(&self) -> bool {
@@ -297,16 +296,9 @@ impl Host {
     }
 
     pub(super) fn has_pending_snapshot_for(&self, process: &str, target_seq: u64) -> bool {
-        self.chains.values().any(|op| {
-            matches!(
-                op,
-                EngineOp::Snapshot {
-                    process: p,
-                    seq,
-                    ..
-                } if p == process && *seq >= target_seq
-            )
-        })
+        self.chains
+            .values()
+            .any(|op| matches!(op, EngineOp::Snapshot { process: p, seq, .. } if p == process && *seq >= target_seq))
     }
 
     fn stage_reload(&self) -> Result<StagedReload, String> {
@@ -314,12 +306,13 @@ impl Host {
         let mut http = Vec::new();
         for (idx, origin) in self.manifest.http.iter().enumerate() {
             if let Some(loaded) = &origin.tls {
-                let cfg = load_client_config(&loaded.spec, &origin.name)?;
-                http.push((idx, cfg));
+                http.push((idx, load_client_config(&loaded.spec, &origin.name)?));
             }
         }
-        let names = self.listen.listener_names();
-        let net_policies = config::reload_listen_network_policies(&self.manifest_path, &names)?;
+        let net_policies = config::reload_listen_network_policies(
+            &self.manifest_path,
+            &self.listen.listener_names(),
+        )?;
         Ok(StagedReload {
             listen,
             http,
@@ -336,9 +329,7 @@ impl Host {
                 let count = staged.net_policies.len() + staged.http.len();
                 self.listen.commit_tls_reload(staged.listen);
                 self.listen.commit_net_policies(staged.net_policies);
-                for (idx, cfg) in staged.http {
-                    self.http_tls.insert(idx, cfg);
-                }
+                self.http_tls.extend(staged.http);
                 self.http_pool.clear_all();
                 self.reloads_total += 1;
                 listen::log::log_reload(self.log_format, count);
@@ -353,45 +344,52 @@ impl Host {
 
 #[cfg(target_os = "linux")]
 fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
-    let mut command = match manifest.bound {
+    let mut cmd = match manifest.bound {
+        Bound::Group {
+            memory,
+            tasks,
+            cpu_weight,
+        } => group::scope(memory, tasks, cpu_weight, own),
+        Bound::Space(_) => Command::new(own),
+    };
+    cmd.args(["run", &id().to_string()])
+        .arg(&manifest.boxes[index].folder);
+    match manifest.bound {
         Bound::Group {
             memory,
             tasks,
             cpu_weight,
         } => {
-            let mut cmd = group::scope(memory, tasks, cpu_weight, own);
-            cmd.arg("run")
-                .arg(id().to_string())
-                .arg(&manifest.boxes[index].folder)
-                .arg(format!("--memory={memory}"))
-                .arg(format!("--tasks={tasks}"))
-                .arg(format!("--cpu-weight={cpu_weight}"));
-            cmd
+            cmd.args([
+                format!("--memory={memory}"),
+                format!("--tasks={tasks}"),
+                format!("--cpu-weight={cpu_weight}"),
+            ]);
         }
         Bound::Space(space) => {
-            let mut cmd = Command::new(own);
-            cmd.arg("run")
-                .arg(id().to_string())
-                .arg(&manifest.boxes[index].folder)
-                .arg(format!("--address-space={space}"));
-            cmd
+            cmd.arg(format!("--address-space={space}"));
         }
-    };
-    command.arg(format!("--descriptors={}", manifest.descriptors));
-    command
+    }
+    cmd.arg(format!("--descriptors={}", manifest.descriptors));
+    cmd
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
-    let mut command = launcher(own, manifest, 0);
-    command.arg("--").arg(node).args(["-e", "0"]);
-    let tried = command.stdin(Stdio::null()).output();
-    let tried = tried.map_err(|error| format!("systemd-run: {error}"))?;
+    let tried = launcher(own, manifest, 0)
+        .arg("--")
+        .arg(node)
+        .args(["-e", "0"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("systemd-run: {e}"))?;
     if tried.status.success() {
         return Ok(());
     }
-    let said = group::said(tried.status, &[&tried.stderr]);
-    Err(format!("no box starts in a memory group: {said}"))
+    Err(format!(
+        "no box starts in a memory group: {}",
+        group::said(tried.status, &[&tried.stderr])
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -402,24 +400,30 @@ pub(super) fn spawn_box(
     index: usize,
 ) -> io::Result<(Child, Writer, Lines, OwnedFd)> {
     let held = &manifest.boxes[index];
-    let mut command = launcher(own, manifest, index);
-    command.args(&held.flags).arg("--").arg(node);
-    command.arg(held.folder.join("entry.mjs"));
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    let Some(stdin_pipe) = child.stdin.take() else {
-        return Err(io::Error::other("missing box stdin pipe"));
-    };
-    let Some(stdout_pipe) = child.stdout.take() else {
-        return Err(io::Error::other("missing box stdout pipe"));
-    };
-    let Some(stderr_pipe) = child.stderr.take() else {
-        return Err(io::Error::other("missing box stderr pipe"));
-    };
-    let input: OwnedFd = stdin_pipe.into();
-    let output: OwnedFd = stdout_pipe.into();
-    let error: OwnedFd = stderr_pipe.into();
+    let mut child = launcher(own, manifest, index)
+        .args(&held.flags)
+        .arg("--")
+        .arg(node)
+        .arg(held.folder.join("entry.mjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let input: OwnedFd = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing box stdin pipe"))?
+        .into();
+    let output: OwnedFd = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing box stdout pipe"))?
+        .into();
+    let error: OwnedFd = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing box stderr pipe"))?
+        .into();
     for fd in [&input, &output, &error] {
         unblock(fd);
     }
