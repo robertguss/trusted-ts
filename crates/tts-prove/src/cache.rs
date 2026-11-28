@@ -44,8 +44,8 @@ impl Default for ProveOptions {
     }
 }
 
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 9;
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v9";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 10;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v10";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],
@@ -241,13 +241,15 @@ pub(crate) fn compute_actor_cache_key(
             let _ = write!(
                 material,
                 "mode:manifest:pool={}:cap={:?}:timer={}\nactor_boxes:{}\nactor_http:{}\n\
-                 actor_peers:{}\nactor_allow:{}\nactor_reply:{}\n",
+                 actor_peers:{}\nactor_kv:{}\nactor_crypto:{}\nactor_allow:{}\nactor_reply:{}\n",
                 actor.is_pool,
                 actor.cap,
                 actor.timer,
                 actor.boxes.join(","),
                 actor.http.join(","),
                 actor.peers.join(","),
+                actor.kv.join(","),
+                actor.crypto.join(","),
                 actor.allow_labels.join(","),
                 actor.reply_labels.join(",")
             );
@@ -265,6 +267,26 @@ pub(crate) fn compute_actor_cache_key(
                     "http:{n}:{}:{}",
                     ht.origin,
                     ht.allow_labels.join(",")
+                );
+            }
+            for (n, kv) in &manifest.kv {
+                let _ = writeln!(
+                    material,
+                    "kv:{n}:{}:{}:{}:{}",
+                    kv.max_keys,
+                    kv.max_value_bytes,
+                    kv.max_total_bytes,
+                    kv.allow_labels.join(",")
+                );
+            }
+            for (n, cr) in &manifest.crypto {
+                let _ = writeln!(
+                    material,
+                    "crypto:{n}:{}:{}:{}:{}",
+                    cr.alg,
+                    cr.env,
+                    cr.prev_env.as_deref().unwrap_or(""),
+                    cr.allow_labels.join(",")
                 );
             }
             for p in &manifest.actors {

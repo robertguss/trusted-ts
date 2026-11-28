@@ -484,11 +484,11 @@ impl<'a> Emitter<'a, '_, '_> {
 
         let k_tag = self.intern("tag");
         match cap_op {
-            CapOp::Http => {
-                let k_http = self.intern("http");
+            CapOp::Http | CapOp::Kv | CapOp::Crypto => {
+                let k_outer = self.intern(cap_op.as_str());
                 let req_obj_slot = self.scratch_slot();
                 let empty_sh = self.intern_shape(Vec::new());
-                let outer_sh = self.intern_shape(vec![k_http]);
+                let outer_sh = self.intern_shape(vec![k_outer]);
                 self.emit_ops(&[
                     Op::Object(empty_sh),
                     Op::Load(arg_slots[0]),
@@ -501,12 +501,12 @@ impl<'a> Emitter<'a, '_, '_> {
                     Op::Object(outer_sh),
                 ]);
             }
-            _ => {
+            CapOp::Ask | CapOp::Peer | CapOp::Timer => {
                 let (fields, outer): (&[&str], &str) = match cap_op {
                     CapOp::Ask => (&["box", "fn", "args"], "ask"),
                     CapOp::Peer => (&["to", "msg"], "peer"),
                     CapOp::Timer => (&["afterMs"], "timer"),
-                    CapOp::Http => unreachable!(),
+                    _ => unreachable!(),
                 };
                 self.emit_tagged_cap_effect(&arg_slots, tag_slot, k_tag, fields, outer);
             }

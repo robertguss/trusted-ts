@@ -639,6 +639,14 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 to_name: find_obj_prop(&prop.value, "to").and_then(extract_direct_peer_target),
                 taint: inner.get_field("msg"),
             }),
+            "kv" => Some(CrossingEffect::HostKv {
+                store_name: find_obj_prop(&prop.value, "store").and_then(str_lit),
+                taint: inner,
+            }),
+            "crypto" => Some(CrossingEffect::HostCrypto {
+                key_name: find_obj_prop(&prop.value, "key").and_then(str_lit),
+                taint: inner,
+            }),
             _ => None,
         }
     }
@@ -1116,6 +1124,14 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             }),
             "http" => Some(CrossingEffect::HostHttp {
                 origin_name: a0.and_then(|e| find_obj_prop(e, "origin").and_then(str_lit)),
+                taint: arg_taints.first().cloned().unwrap_or_default(),
+            }),
+            "kv" => Some(CrossingEffect::HostKv {
+                store_name: a0.and_then(|e| find_obj_prop(e, "store").and_then(str_lit)),
+                taint: arg_taints.first().cloned().unwrap_or_default(),
+            }),
+            "crypto" => Some(CrossingEffect::HostCrypto {
+                key_name: a0.and_then(|e| find_obj_prop(e, "key").and_then(str_lit)),
                 taint: arg_taints.first().cloned().unwrap_or_default(),
             }),
             "timer" => Some(CrossingEffect::HostTimer),

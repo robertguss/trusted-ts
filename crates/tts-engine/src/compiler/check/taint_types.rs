@@ -129,6 +129,14 @@ pub enum CrossingEffect {
         to_name: Option<String>,
         taint: TaintVal,
     },
+    HostKv {
+        store_name: Option<String>,
+        taint: TaintVal,
+    },
+    HostCrypto {
+        key_name: Option<String>,
+        taint: TaintVal,
+    },
     HostTimer,
 }
 
@@ -151,6 +159,14 @@ impl CrossingEffect {
             },
             Self::HostPeer { to_name, taint } => Self::HostPeer {
                 to_name: to_name.clone(),
+                taint: s(taint),
+            },
+            Self::HostKv { store_name, taint } => Self::HostKv {
+                store_name: store_name.clone(),
+                taint: s(taint),
+            },
+            Self::HostCrypto { key_name, taint } => Self::HostCrypto {
+                key_name: key_name.clone(),
                 taint: s(taint),
             },
             Self::HostTimer => Self::HostTimer,

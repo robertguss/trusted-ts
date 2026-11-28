@@ -19,13 +19,17 @@ pub(crate) enum CapOp {
     Peer,
     Http,
     Timer,
+    Kv,
+    Crypto,
 }
 
-const CAP_TABLE: [(CapOp, &str, &str, usize); 4] = [
+const CAP_TABLE: [(CapOp, &str, &str, usize); 6] = [
     (CapOp::Ask, "ask", "box", 3),
     (CapOp::Peer, "peer", "peer", 2),
     (CapOp::Http, "http", "http", 1),
     (CapOp::Timer, "timer", "timer", 1),
+    (CapOp::Kv, "kv", "kv", 1),
+    (CapOp::Crypto, "crypto", "crypto", 1),
 ];
 
 impl CapOp {
@@ -547,27 +551,41 @@ impl<'a> CapChecker<'a, '_> {
                     self.names,
                 )?;
             }
-            CapOp::Http => {
-                const HTTP_KEYS: &[&str] = &[
-                    "origin", "method", "path", "headers", "body", "json", "parse",
-                ];
+            CapOp::Http | CapOp::Kv | CapOp::Crypto => {
+                let (req_keys, allowed_keys): (&[&str], &[&str]) = match cap_op {
+                    CapOp::Http => (
+                        &["origin", "method", "path"],
+                        &[
+                            "origin", "method", "path", "headers", "body", "json", "parse",
+                        ],
+                    ),
+                    CapOp::Kv => (
+                        &["store", "op"],
+                        &["store", "op", "key", "value", "prefix", "limit"],
+                    ),
+                    CapOp::Crypto => (
+                        &["op"],
+                        &["op", "data", "a", "b", "key", "signature", "encoding"],
+                    ),
+                    _ => unreachable!(),
+                };
                 if param_tys.len() != 1 {
-                    return refuse(span, "Caps.http must take (req)");
+                    return refuse(span, format!("Caps.{op_name} must take (req)"));
                 }
                 let req_list = self.flat(sig_mod, param_tys[0])?;
                 if req_list.is_empty() {
                     return refuse(
                         param_tys[0].span(),
-                        "Caps.http req parameter must be an object type",
+                        format!("Caps.{op_name} req parameter must be an object type"),
                     );
                 }
                 for &item in &req_list {
                     let (_, props) = self.node_props(
                         item,
                         param_tys[0].span(),
-                        "Caps.http req parameter must be an object type",
+                        &format!("Caps.{op_name} req parameter must be an object type"),
                     )?;
-                    for req_key in ["origin", "method", "path"] {
+                    for &req_key in req_keys {
                         let ok = props
                             .iter()
                             .find(|&&(_, k, opt, _)| k == req_key && !opt)
@@ -577,16 +595,17 @@ impl<'a> CapChecker<'a, '_> {
                         if !ok {
                             return refuse(
                                 param_tys[0].span(),
-                                format!("Caps.http req requires string field {req_key}"),
+                                format!("Caps.{op_name} req requires string field {req_key}"),
                             );
                         }
                     }
-                    if let Some(&(_, k, _, _)) =
-                        props.iter().find(|&&(_, k, _, _)| !HTTP_KEYS.contains(&k))
+                    if let Some(&(_, k, _, _)) = props
+                        .iter()
+                        .find(|&&(_, k, _, _)| !allowed_keys.contains(&k))
                     {
                         return refuse(
                             param_tys[0].span(),
-                            format!("Caps.http req field {k} is not allowed"),
+                            format!("Caps.{op_name} req field {k} is not allowed"),
                         );
                     }
                 }
