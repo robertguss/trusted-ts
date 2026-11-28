@@ -81,6 +81,7 @@ impl ChildGuard {
         Self(Some(child))
     }
 
+    #[cfg(target_os = "linux")]
     fn pid(&self) -> u32 {
         self.0.as_ref().expect("active child").id()
     }
