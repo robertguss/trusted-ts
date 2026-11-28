@@ -4,6 +4,25 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.24.0] - 2026-11-28
+
+**Slice 24 — Engine Contract v20 & Box Contract v23: Durable `Caps.kv` WAL Stores & Edge-Isolated `Caps.crypto` (Pre-1.0)**
+
+`41` VM opcodes preserved (`0` new opcodes, `0` new `Builtin` variants, `0` new Cargo dependencies, `0` `.config/architecture.toml` cap edits, `0` `crates/tts-engine/src/runtime/` edits).
+
+### Added
+
+- **Engine Contract v20 `Caps.kv` & `Caps.crypto` capabilities, `__label` crossing taint, `tts sim`, and `tts prove` v10 (`#85`)**:
+  - Extended `crates/tts-engine/src/compiler/{check/cps_caps.rs, emit/cps.rs}` with `CapOp::Kv` (`store`, `op`, `key`, `value`, `prefix`, `limit`; required string `store` & `op`) and `CapOp::Crypto` (`op`, `data`, `a`, `b`, `key`, `signature`, `encoding`; required string `op`), lowering to `{ kv: { ...req, tag } }` / `{ crypto: { ...req, tag } }` and accepting `from: "kv"` / `from: "crypto"` answer envelopes with byte-for-byte `contract/node-driver.mjs` parity and compile-time exit-2 refusals on unknown or missing fields.
+  - Added `CrossingEffect::HostKv` and `CrossingEffect::HostCrypto` across `meta_taint.rs` and `tts-prove/src/taint.rs`, enforcing manifest `kv[].allowLabels` (`kv:<store|*>`) and `crypto[].allowLabels` (`crypto:<key|*>`) non-interference.
+  - Extended `crates/tts-engine/src/sim/{manifest_spec,runner,synth}.rs` to validate `kv[]`, `crypto[]`, and per-process/pool allowlists and drive `kv`/`crypto` continuation envelopes in `tts sim`; deduplicated `tts-prove/src/cert.rs` onto `tts_kernel::crypto::sha256_hex`, added `KV` and `Crypto` columns to Proof & Capability Certificates, and bumped proof cache format to `tts-prove-cache-v10`.
+- **Box Contract v23 durable SQLite `wal_kv` stores, edge-isolated `Caps.crypto` HMAC rotation, secret scrubbing & 26-family `/metrics` (`#86`)**:
+  - Added top-level `kv[]` (`0..=64` stores with `name`, `maxKeys` `1..=1_000_000` default `10_000`, `maxValueBytes` `1..=1_048_576` default `65_536`, `maxTotalBytes` `1..=1_073_741_824` default `16_777_216`, optional `allowLabels`) and `crypto[]` (`0..=64` HMAC-SHA256 grants with `name`, `alg: "hmac-sha256"`, `env`, optional distinct `prevEnv`, optional `allowLabels`) plus per-process and per-pool `kv: [...]` & `crypto: [...]` allowlists across `src/bin/tts-box/{config,router,cli/doctor}.rs`.
+  - Implemented durable SQLite `wal_kv` (`CREATE TABLE IF NOT EXISTS wal_kv (store TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (store, k))`) with atomic quota enforcement (`get`/`put`/`delete`/`list`, UTF-8 byte accounting, lexicographic `prefix` scanning, exact errors `denied`/`key_too_long`/`value_too_large`/`quota_exceeded`/`bad_request`), matching in-memory `BTreeMap` fallback when `--db` is omitted, pending-workflow recovery, and `wal backup`/`compact`/`verify`/`replay` compatibility (`src/bin/tts-box/{wal.rs, host/kv_crypto.rs, cli/wal_verify.rs}`).
+  - Implemented host-edge `sha256`, `ctEqual`, `hmacSign`, and constant-time non-short-circuiting dual-secret (`env` + `prevEnv`, `hex`/`base64`) `hmacVerify` over `tts_kernel::crypto` (`src/bin/tts-box/host/kv_crypto.rs`), scrubbing all `crypto[].env` and `crypto[].prevEnv` variables from both `tts run` and box child environments and redacting secrets from `Debug`, `doctor`, and `--log-format=json` logs.
+  - Expanded read-only `GET /metrics` from `23` to **`26`** typed Prometheus metric families (`tts_box_kv_ops_total` counter, `tts_box_kv_bytes` gauge, `tts_box_crypto_ops_total` counter).
+- **Reproducible `v0.24.0` benchmarks, verbatim contract sync & CI gates**: Synced `contract/{contract.md, boxes.md, fits.mjs, node-driver.mjs}` verbatim with `trusted-ts-checks` (`29ecdde9318a3db5d6c146a87da62e2f3add2924`, **`45/45`** `slices/24/conformance.mjs`), published `docs/benchmarks-v0.24.0.md`, and wired `slice24_engine_v20` and `slice24_box_v23_kv_crypto` into `.github/workflows/ci.yml` (`48,690 / 50,500` core token-lines, `1,810` headroom, `91.91%` line coverage, `deslop-please: ok`, Verus `143`, Lean 4 `0 sorryAx`, Kani `18/18`, `@tsmodel` `6/6`).
+
 ## [0.23.0] - 2026-11-28
 
 **Slice 23 — Architecture Slimming, `tts-kernel::crypto`, Kani `18/18` & `v0.22.0` Differential/Red-Team Hardening (Pre-1.0)**

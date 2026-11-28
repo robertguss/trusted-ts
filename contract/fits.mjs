@@ -5,8 +5,10 @@ const WORD = /[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*/uy;
 const NUMBER = /(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
 const SPACE = /(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/y;
 const SIMPLE = new Set(["number", "string", "boolean", "null", "undefined"]);
-const CAPS_OPS = new Set(["ask", "peer", "http", "timer"]);
+const CAPS_OPS = new Set(["ask", "peer", "http", "timer", "kv", "crypto"]);
 const HTTP_REQ_KEYS = new Set(["origin", "method", "path", "headers", "body", "json", "parse"]);
+const KV_REQ_KEYS = new Set(["store", "op", "key", "value", "prefix", "limit"]);
+const CRYPTO_REQ_KEYS = new Set(["op", "data", "a", "b", "key", "signature", "encoding"]);
 
 function scanTemplate(source, start) {
   let i = start + 1;
@@ -597,6 +599,46 @@ export function programSignature(source, filePath) {
         if (sig.params.length !== 1 || !isNumberOrLit(sig.params[0].type)) {
           throw new Error("Caps.timer must take (afterMs: number)");
         }
+      } else if (entry.name === "kv") {
+        if (sig.params.length !== 1) throw new Error("Caps.kv must take (req)");
+        const reqList = members(sig.params[0].type, new Set(), []);
+        if (reqList.length === 0 || !reqList.every((m) => m.kind === "object")) {
+          throw new Error("Caps.kv req parameter must be an object type");
+        }
+        for (const reqObj of reqList) {
+          if (reqObj.fault !== undefined) throw new Error(reqObj.fault);
+          for (const reqName of ["store", "op"]) {
+            const k = reqObj.keys.find((x) => x.name === reqName && !x.optional);
+            if (!k || !isStringOrLit(k.type)) {
+              throw new Error(`Caps.kv req requires string field ${reqName}`);
+            }
+          }
+          for (const k of reqObj.keys) {
+            if (!KV_REQ_KEYS.has(k.name)) {
+              throw new Error(`Caps.kv req field ${k.name} is not allowed`);
+            }
+          }
+        }
+        validateCrossingArg(sig.params[0].type, "kv");
+      } else if (entry.name === "crypto") {
+        if (sig.params.length !== 1) throw new Error("Caps.crypto must take (req)");
+        const reqList = members(sig.params[0].type, new Set(), []);
+        if (reqList.length === 0 || !reqList.every((m) => m.kind === "object")) {
+          throw new Error("Caps.crypto req parameter must be an object type");
+        }
+        for (const reqObj of reqList) {
+          if (reqObj.fault !== undefined) throw new Error(reqObj.fault);
+          const opKey = reqObj.keys.find((x) => x.name === "op" && !x.optional);
+          if (!opKey || !isStringOrLit(opKey.type)) {
+            throw new Error("Caps.crypto req requires string field op");
+          }
+          for (const k of reqObj.keys) {
+            if (!CRYPTO_REQ_KEYS.has(k.name)) {
+              throw new Error(`Caps.crypto req field ${k.name} is not allowed`);
+            }
+          }
+        }
+        validateCrossingArg(sig.params[0].type, "crypto");
       }
 
       const retList = members(sig.returnType, new Set(), []);
