@@ -58,6 +58,12 @@ pub(super) struct Ask {
     pub(super) deadline: Instant,
 }
 
+pub(super) struct LiveStream {
+    pub(super) conn_id: u64,
+    pub(super) deadline: Instant,
+    pub(super) closed: bool,
+}
+
 pub(super) struct PendingHttp {
     pub(super) frame: FrameId,
     pub(super) origin: usize,
@@ -73,6 +79,7 @@ pub(super) struct Held {
     pub(super) error: Option<OwnedFd>,
     pub(super) stderr: supervise::StderrRing,
     pub(super) open: BTreeMap<u64, Ask>,
+    pub(super) streams: BTreeMap<u64, LiveStream>,
     pub(super) alive: bool,
     pub(super) supervisor: Supervisor,
 }
@@ -476,6 +483,7 @@ pub(super) fn boxed(
         error: Some(error),
         stderr: supervise::StderrRing::default(),
         open: BTreeMap::new(),
+        streams: BTreeMap::new(),
         alive: true,
         supervisor: Supervisor::new(manifest.boxes[index].restart),
     })

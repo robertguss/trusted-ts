@@ -282,6 +282,12 @@ impl Host {
         let body = json.as_ref().and_then(body);
         let body = body.map(|body| if deep { large() } else { body });
         let asked = json.as_ref().and_then(|json| json.get("id")?.whole());
+        if let (Some(id), Some(json)) = (asked, json.as_ref())
+            && !deep
+            && self.handle_stream_line(index, id, json)
+        {
+            return;
+        }
         let open = &mut self.boxes[index].open;
         match (body, asked.and_then(|id| open.remove(&id))) {
             (Some(body), Some(ask)) => {
@@ -375,6 +381,7 @@ impl Host {
             }
             AdminRoute::Metrics => {
                 let (reqs, auth_err, ip_den, rate_lim) = self.listen.request_counters();
+                let (sse_active, sse_events) = self.listen.sse_metrics();
                 let cb_open = self
                     .http_breakers
                     .iter()
@@ -435,6 +442,8 @@ impl Host {
                         ("kv_ops_total", true, self.kv_ops_total),
                         ("kv_bytes", false, self.kv_bytes),
                         ("crypto_ops_total", true, self.crypto_ops_total),
+                        ("sse_streams_active", false, sse_active),
+                        ("sse_events_total", true, sse_events),
                         ("actors_live", false, live_actors as u64),
                         ("actors_ended", false, ended_actors as u64),
                         ("box_restarts_total", true, self.box_restarts_total),
@@ -629,10 +638,12 @@ impl Host {
             self.listen.push_pollfds(&mut fds);
 
             let now = Instant::now();
-            let box_deadlines = self
-                .boxes
-                .iter()
-                .flat_map(|held| held.open.values().map(|ask| ask.deadline));
+            let box_deadlines = self.boxes.iter().flat_map(|held| {
+                held.open
+                    .values()
+                    .map(|ask| ask.deadline)
+                    .chain(held.streams.values().map(|s| s.deadline))
+            });
             let restart_deadlines = self
                 .boxes
                 .iter()
