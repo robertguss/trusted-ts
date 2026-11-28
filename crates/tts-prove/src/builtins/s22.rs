@@ -3,8 +3,9 @@
 use tts_engine::engine::builtins_s22::{
     atob, btoa, decode_uri_component, encode_uri_component, regex_replace_units, regex_split_spans,
 };
-use tts_engine::engine::regex::CompiledRegex;
+use tts_engine::engine::regex::{CompiledRegex, find_at};
 use tts_kernel::bytecode::Builtin;
+use tts_kernel::regex_nfa::Inst;
 
 use super::helpers::{arg_or_undef, fresh_str, resolve_concrete_smt_str};
 use crate::domain::SymCtx;
@@ -136,6 +137,40 @@ fn step_web_codec(
     q.push_val(st, f_idx, out);
 }
 
+fn regex_char_bounds(re: &CompiledRegex) -> (bool, bool) {
+    if !re.anchored_full {
+        return (false, false);
+    }
+    let sh_b = |sh: u8| match sh {
+        b'd' | b'w' => (true, true),
+        b's' => (true, false),
+        _ => (false, false),
+    };
+    re.insts.iter().fold((true, true), |(ns, l1), &inst| {
+        let (a, b) = match inst {
+            Inst::Char(c) => (!(0xD800..=0xDFFF).contains(&c), c <= 0xFF),
+            Inst::Any => (false, false),
+            Inst::Sh(sh) => sh_b(sh),
+            Inst::Class(cid) => {
+                let cls = &re.classes[cid as usize];
+                if cls.negated {
+                    (false, false)
+                } else {
+                    let r = cls.ranges.iter().fold((true, true), |(x, y), &(lo, hi)| {
+                        (x && !(hi >= 0xD800 && lo <= 0xDFFF), y && hi <= 0xFF)
+                    });
+                    cls.shorthands.iter().fold(r, |(x, y), &sh| {
+                        let (p, q) = sh_b(sh);
+                        (x && p, y && q)
+                    })
+                }
+            }
+            _ => (true, true),
+        };
+        (ns && a, l1 && b)
+    })
+}
+
 fn compile_sym_regex(spec_smt: &str, conds: &[String]) -> Option<CompiledRegex> {
     let units = resolve_concrete_smt_str(spec_smt, conds)?;
     CompiledRegex::compile_spec(&units).ok()
@@ -161,13 +196,14 @@ fn step_regex_test(
         if let Some(re) = compile_sym_regex(&spec, &st0.conds) {
             if let Some(hay) = resolve_concrete_smt_str(&s, &st0.conds) {
                 let mut fuel = 1_000_000i64;
-                let hit = re.find_at(&hay, 0, &mut fuel).is_some();
+                let hit = find_at(&re, &hay, 0, &mut fuel).is_some();
                 q.push_val(st0, f_idx, SymVal::Bool(hit.to_string()));
                 continue;
             }
             let b = ctx.fresh_decl("re_test", "Bool");
-            if re.implies_well_formed() {
-                ctx.record_str_guard(&s, &b, re.implies_latin1());
+            let (wf, l1) = regex_char_bounds(&re);
+            if wf {
+                ctx.record_str_guard(&s, &b, l1);
             }
             q.push_val(st0, f_idx, SymVal::Bool(b));
         } else {
@@ -197,7 +233,7 @@ fn step_regex_match(
         if let (Some(re), Some(hay)) = (&re_opt, resolve_concrete_smt_str(&s, &st0.conds)) {
             let mut fuel = 1_000_000i64;
             if !re.is_global() {
-                match re.find_at(&hay, 0, &mut fuel) {
+                match find_at(re, &hay, 0, &mut fuel) {
                     None => q.push_val(st0, f_idx, SymVal::Null),
                     Some(m) => {
                         let mut items = Vec::with_capacity(1 + re.num_captures() as usize);
@@ -216,7 +252,7 @@ fn step_regex_match(
                 let mut items = Vec::new();
                 let mut pos = 0usize;
                 while pos <= hay.len() {
-                    let Some(m) = re.find_at(&hay, pos, &mut fuel) else {
+                    let Some(m) = find_at(re, &hay, pos, &mut fuel) else {
                         break;
                     };
                     items.push(SymVal::Str(smt_string_literal(&hay[m.start..m.end])));

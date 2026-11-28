@@ -79,8 +79,8 @@ jobs:
           node -e 'const {spawn}=require("node:child_process");const p=spawn("target/release/tts-box",["host","--db=/tmp/ci-init-demo/wal.db","/tmp/ci-init-demo/manifest.json"],{stdio:["pipe","pipe","inherit"]});let n=0,b="";p.stdout.on("data",c=>{b+=c;const ls=b.split("\n");b=ls.pop();for(const l of ls)if(l){if(++n===2)p.stdin.end();else p.stdin.write("{\"id\":2,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"status\"}}\n");}});p.on("exit",code=>process.exit(code??1));p.stdin.write("{\"id\":1,\"op\":\"send\",\"to\":\"actor\",\"msg\":{\"op\":\"inc\"}}\n");'
           target/release/tts-box wal verify --json /tmp/ci-init-demo/manifest.json /tmp/ci-init-demo/wal.db | jq -e '.ok == true and .integrity == "ok" and .turns == 2'
           rm -rf /tmp/ci-init-demo
-      - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts examples/payments-webhook/actor.ts examples/payments-webhook/actor.test.ts examples/tenant-mcp-hub/router.ts examples/tenant-mcp-hub/tenant.ts examples/tenant-mcp-hub/hub.test.ts examples/edge-tls-gateway/gateway.ts examples/edge-tls-gateway/gateway.test.ts
-      - run: target/release/tts test --jobs=4 --compare-node examples/payments-webhook/actor.test.ts examples/tenant-mcp-hub/hub.test.ts examples/edge-tls-gateway/gateway.test.ts
+      - run: target/release/tts check corpus/*.ts examples/ops-desk/desk.ts examples/ops-desk/board.ts examples/webhook-relay/relay.ts examples/payments-webhook/actor.ts examples/payments-webhook/actor.test.ts examples/tenant-mcp-hub/router.ts examples/tenant-mcp-hub/tenant.ts examples/tenant-mcp-hub/hub.test.ts examples/edge-tls-gateway/gateway.ts examples/edge-tls-gateway/gateway.test.ts examples/hono-api/policy.ts examples/hono-api/policy.test.ts examples/express-app/policy.ts examples/express-app/policy.test.ts
+      - run: target/release/tts test --jobs=4 --compare-node examples/payments-webhook/actor.test.ts examples/tenant-mcp-hub/hub.test.ts examples/edge-tls-gateway/gateway.test.ts examples/hono-api/policy.test.ts examples/express-app/policy.test.ts
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
       - run: target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
       - run: target/release/tts sim --seeds=1..100 examples/webhook-relay/manifest.json
@@ -198,3 +198,5 @@ jobs:
       - run: cargo test --test slice20_box_v20
       - run: cargo test --test slice21_route_policy_and_reload
       - run: cargo test --test slice21_schedule
+      - run: cargo test --test slice22_engine_v19
+      - run: cargo test --test slice22_frameworks_and_box_v22

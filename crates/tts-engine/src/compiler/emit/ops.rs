@@ -309,62 +309,44 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit(Op::Builtin(b, 2));
                 Ok(())
             }
-            "match" => {
-                Self::check_argc(call_span, "match", arguments.len(), 1, 1)?;
-                let arg0 = arguments[0].as_expression().expect("checked expression");
-                let Some((spec, _, _)) = self.resolve_regex(arg0)? else {
-                    return refuse(
-                        arg0.span(),
-                        "match requires a regular expression literal or const regex binding",
-                    );
-                };
-                self.emit(Op::Receiver);
-                self.emit_text_units(spec);
-                self.emit(Op::Builtin(Builtin::RegexMatch, 1));
-                Ok(())
-            }
-            "replace" => {
-                Self::check_argc(call_span, "replace", arguments.len(), 2, 2)?;
-                let arg0 = arguments[0].as_expression().expect("checked expression");
-                if let Some((spec, _, _)) = self.resolve_regex(arg0)? {
-                    self.emit(Op::Receiver);
-                    self.emit_text_units(spec);
-                    self.argument(&arguments[1])?;
-                    self.emit(Op::Builtin(Builtin::RegexReplace, 2));
-                    return Ok(());
-                }
-                self.emit_checked_builtin(
-                    call_span,
-                    "replace",
-                    Op::Receiver,
-                    Builtin::Replace,
-                    (2, 2),
-                    arguments,
-                )
-            }
-            "split" => {
+            "match" | "replace" | "split" => {
                 if let Some(arg0) = arguments.first().and_then(|a| a.as_expression())
                     && let Some((spec, _, _)) = self.resolve_regex(arg0)?
                 {
-                    if arguments.len() != 1 {
+                    let (b, argc) = match method_name {
+                        "match" => (Builtin::RegexMatch, 1),
+                        "replace" => (Builtin::RegexReplace, 2),
+                        _ => (Builtin::RegexSplit, 1),
+                    };
+                    if arguments.len() != usize::from(argc) {
                         return refuse(
                             call_span,
-                            "split with a regular expression takes 1 argument",
+                            format!(
+                                "{method_name} with a regular expression takes {argc} argument(s)"
+                            ),
                         );
                     }
                     self.emit(Op::Receiver);
                     self.emit_text_units(spec);
-                    self.emit(Op::Builtin(Builtin::RegexSplit, 1));
+                    if argc == 2 {
+                        self.argument(&arguments[1])?;
+                    }
+                    self.emit(Op::Builtin(b, argc));
                     return Ok(());
                 }
-                self.emit_checked_builtin(
-                    call_span,
-                    "split",
-                    Op::Receiver,
-                    Builtin::Split,
-                    (1, 2),
-                    arguments,
-                )
+                if method_name == "match" {
+                    Self::check_argc(call_span, "match", arguments.len(), 1, 1)?;
+                    return refuse(
+                        arguments[0].span(),
+                        "match requires a regular expression literal or const regex binding",
+                    );
+                }
+                let (b, range) = if method_name == "replace" {
+                    (Builtin::Replace, (2, 2))
+                } else {
+                    (Builtin::Split, (1, 2))
+                };
+                self.emit_checked_builtin(call_span, method_name, Op::Receiver, b, range, arguments)
             }
             _ => {
                 let Some((builtin, min_args, max_args)) = method_builtin(method_name) else {

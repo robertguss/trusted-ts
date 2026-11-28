@@ -84,76 +84,34 @@ impl Default for MessageType {
 impl MessageType {
     pub fn is_well_formed(&self) -> bool {
         let n = self.types.len();
-        if (self.root as usize) >= n {
-            return false;
-        }
-        for ty in &self.types {
-            match ty {
-                Type::Number
-                | Type::String
-                | Type::Boolean
-                | Type::Null
-                | Type::Undefined
-                | Type::Literal(_) => {}
-                Type::Array(elem) => {
-                    if (*elem as usize) >= n {
-                        return false;
-                    }
+        (self.root as usize) < n
+            && self.types.iter().all(|ty| match ty {
+                Type::Array(e) => (*e as usize) < n,
+                Type::Tuple(es) => es.iter().all(|&e| (e as usize) < n),
+                Type::Object(o) => {
+                    o.by_key.len() == o.fields.len()
+                        && o.fields.iter().filter(|f| !f.optional).count() == o.required
+                        && o.fields.iter().all(|f| (f.ty as usize) < n)
+                        && o.by_key.windows(2).all(|w| w[0].0 < w[1].0)
+                        && o.by_key
+                            .iter()
+                            .all(|&(k, i)| o.fields.get(i as usize).is_some_and(|f| f.key == k))
                 }
-                Type::Tuple(elems) => {
-                    if elems.iter().any(|&e| (e as usize) >= n) {
+                Type::Union(ms) => ms.iter().all(|m| {
+                    let Some(t) = self.types.get(m.ty as usize) else {
                         return false;
-                    }
-                }
-                Type::Object(obj) => {
-                    if obj.by_key.len() != obj.fields.len() {
-                        return false;
-                    }
-                    let req = obj.fields.iter().filter(|f| !f.optional).count();
-                    if req != obj.required {
-                        return false;
-                    }
-                    if obj.fields.iter().any(|f| (f.ty as usize) >= n) {
-                        return false;
-                    }
-                    if obj.by_key.windows(2).any(|w| w[0].0 >= w[1].0) {
-                        return false;
-                    }
-                    for &(key, idx) in obj.by_key.iter() {
-                        let Some(field) = obj.fields.get(idx as usize) else {
-                            return false;
-                        };
-                        if field.key != key {
-                            return false;
-                        }
-                    }
-                }
-                Type::Union(members) => {
-                    for member in members.iter() {
-                        let Some(target) = self.types.get(member.ty as usize) else {
-                            return false;
-                        };
-                        if matches!(target, Type::Union(_)) {
-                            return false;
-                        }
-                        if member.tags.windows(2).any(|w| w[0].field >= w[1].field) {
-                            return false;
-                        }
-                        if let Type::Object(obj) = target {
-                            if member
+                    };
+                    !matches!(t, Type::Union(_))
+                        && m.tags.windows(2).all(|w| w[0].field < w[1].field)
+                        && match t {
+                            Type::Object(o) => m
                                 .tags
                                 .iter()
-                                .any(|t| (t.field as usize) >= obj.fields.len())
-                            {
-                                return false;
-                            }
-                        } else if !member.tags.is_empty() {
-                            return false;
+                                .all(|tag| (tag.field as usize) < o.fields.len()),
+                            _ => m.tags.is_empty(),
                         }
-                    }
-                }
-            }
-        }
-        true
+                }),
+                _ => true,
+            })
     }
 }

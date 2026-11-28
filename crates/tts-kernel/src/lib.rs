@@ -25,6 +25,8 @@ pub mod map;
 pub mod message;
 pub mod names;
 pub mod object;
+#[cfg(not(verus_keep_ghost))]
+pub mod regex_nfa;
 pub mod region;
 #[cfg(target_os = "linux")]
 pub mod seccomp;
