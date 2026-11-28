@@ -201,28 +201,22 @@ pub fn smt_real_literal(n: f64) -> String {
 
 fn decimal_to_smt_real(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
-    let (mant, exp_val): (&str, i32) = match lower.split_once('e') {
-        Some((m, e)) => (m, e.parse().unwrap_or(0)),
-        None => (lower.as_str(), 0),
-    };
-    let (int_part, frac_part) = match mant.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mant, ""),
-    };
+    let (mant, exp_val): (&str, i32) = lower
+        .split_once('e')
+        .map_or((lower.as_str(), 0), |(m, e)| (m, e.parse().unwrap_or(0)));
+    let (int_part, frac_part) = mant.split_once('.').unwrap_or((mant, ""));
     let digits = format!("{int_part}{frac_part}");
-    let digits_trimmed = digits.trim_start_matches('0');
-    if digits_trimmed.is_empty() {
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
         return "0.0".to_string();
     }
     let total_exp = exp_val - (frac_part.len() as i32);
-    if total_exp == 0 {
-        format!("{digits_trimmed}.0")
-    } else if total_exp > 0 {
-        let zeros = "0".repeat(total_exp as usize);
-        format!("{digits_trimmed}{zeros}.0")
-    } else {
-        let den_zeros = "0".repeat((-total_exp) as usize);
-        format!("(/ {digits_trimmed}.0 1{den_zeros}.0)")
+    match total_exp.cmp(&0) {
+        std::cmp::Ordering::Equal => format!("{trimmed}.0"),
+        std::cmp::Ordering::Greater => format!("{trimmed}{}.0", "0".repeat(total_exp as usize)),
+        std::cmp::Ordering::Less => {
+            format!("(/ {trimmed}.0 1{}.0)", "0".repeat((-total_exp) as usize))
+        }
     }
 }
 

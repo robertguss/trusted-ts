@@ -28,8 +28,7 @@ use self::cache::{
 use self::cert::render_certificate;
 use self::sarif::render_sarif;
 use self::smt::find_z3;
-use self::symexec::{ActorProofReport, ObligationStatus};
-use self::taint::ActorTaintAudit;
+use self::symexec::ObligationStatus;
 use self::z3_session::Z3Session;
 use tts_engine::compiler::bundle::display_path_from;
 use tts_engine::compiler::typecheck_files;
@@ -136,10 +135,8 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
 
-    let mut module_digests_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut taint_audits: Vec<ActorTaintAudit> = Vec::new();
-    let mut proof_reports: Vec<ActorProofReport> = Vec::new();
-    let mut actor_files: Vec<(String, bool)> = Vec::new();
+    let (mut module_digests_map, mut taint_audits, mut proof_reports, mut actor_files) =
+        (BTreeMap::new(), Vec::new(), Vec::new(), Vec::new());
 
     let manifest_opt = if is_json_target {
         let spec = load_manifest_spec(target)?;
@@ -153,10 +150,12 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
             return Err("type-checking failed".to_string());
         }
         let out = prove_manifest_actors(&spec, &z3_bin, &z3_version, opts)?;
-        module_digests_map = out.module_digests;
-        actor_files = out.actor_files;
-        taint_audits = out.taint_audits;
-        proof_reports = out.proof_reports;
+        (module_digests_map, actor_files, taint_audits, proof_reports) = (
+            out.module_digests,
+            out.actor_files,
+            out.taint_audits,
+            out.proof_reports,
+        );
         Some(spec)
     } else {
         if !typecheck_files(&[target.to_path_buf()]) {
@@ -184,13 +183,12 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         None
     };
 
-    let taint_ok = taint_audits.iter().all(|a| a.violations.is_empty());
-    let proofs_ok = proof_reports.iter().all(|r| {
-        r.obligations
-            .iter()
-            .all(|o| o.status == ObligationStatus::Proved)
-    });
-    let all_passed = taint_ok && proofs_ok;
+    let all_passed = taint_audits.iter().all(|a| a.violations.is_empty())
+        && proof_reports.iter().all(|r| {
+            r.obligations
+                .iter()
+                .all(|o| o.status == ObligationStatus::Proved)
+        });
 
     if let Some(sarif_file) = &opts.sarif_path {
         let anchor_dir = manifest_opt

@@ -6,8 +6,9 @@ use tts_engine::engine::number::{js_pow, units_of};
 use tts_kernel::bytecode::{Builtin, Op};
 
 use super::helpers::{
-    alloc_or_update_arr, arg_or_undef, check_arr_no_composite, clamp_slice_bounds,
-    for_each_slice_bounds, fresh_int_eq, resolve_concrete_smt_str,
+    alloc_or_update_arr, arg_or_undef, check_arr_no_composite, clamp_slice_bounds, exact_arg_arr,
+    for_each_num_arg, for_each_slice_bounds, fork_err_cond, fresh_int_eq, int_num,
+    resolve_concrete_smt_str,
 };
 use crate::domain::SymCtx;
 use crate::smt::{const_f64, smt_not, smt_real_literal, smt_string_literal};
@@ -54,19 +55,15 @@ pub(super) fn step_s15_builtin(
         Builtin::ObjOmit => match recv {
             SymVal::Null | SymVal::Undefined => q.catchable_error(st),
             SymVal::Obj(oid) => {
-                let Some(SymVal::Arr(aid)) = args.first().cloned() else {
-                    q.unsupported(st);
-                    return None;
-                };
-                let SymArr::Exact(ref kvals) = st.heap.arrays[aid] else {
+                let Some(kvals) = exact_arg_arr(&st, args, 0) else {
                     q.unsupported(st);
                     return None;
                 };
                 let mut omitted = HashSet::new();
                 for kv in kvals {
                     if let SymVal::Str(s) = kv
-                        && let Some(u) = resolve_concrete_smt_str(s, &st.conds)
-                        && let Some(id) = q.env.names.find(&u)
+                        && let Some(id) = resolve_concrete_smt_str(&s, &st.conds)
+                            .and_then(|u| q.env.names.find(&u))
                     {
                         omitted.insert(id);
                     }
@@ -106,366 +103,315 @@ pub(super) fn step_s15_builtin(
             }
         }
         Builtin::StrCodePointAt => step_str_code_point_at(ctx, st, f_idx, recv, args, q),
-        _ => {
-            let (st, recv) = step_s15_num(ctx, st, f_idx, builtin, recv, args, q)?;
-            return step_s15_arr(ctx, st, f_idx, builtin, recv, args, q);
-        }
-    }
-    None
-}
-
-fn int_num(iv: String) -> SymVal {
-    SymVal::Num(format!("(num-finite (to_real {iv}))"))
-}
-
-fn step_s15_num(
-    ctx: &mut SymCtx<'_>,
-    mut st: PathState,
-    f_idx: usize,
-    builtin: Builtin,
-    recv: SymVal,
-    args: &[SymVal],
-    q: &mut StepQueues<'_, '_, '_>,
-) -> Option<(PathState, SymVal)> {
-    if !matches!(
-        builtin,
         Builtin::BitNot
-            | Builtin::Pow
-            | Builtin::MathImul
-            | Builtin::BitAnd
-            | Builtin::BitOr
-            | Builtin::BitXor
-            | Builtin::Shl
-            | Builtin::Shr
-            | Builtin::Ushr
-            | Builtin::MathSqrt
-            | Builtin::MathSign
-            | Builtin::MathClz32
-            | Builtin::StrFromCodePoint
-    ) {
-        return Some((st, recv));
-    }
-    let SymVal::Num(n) = recv else {
-        q.unsupported(st);
-        return None;
-    };
-    match builtin {
-        Builtin::BitNot => {
-            let out = if let Some(f) = const_f64(&n) {
-                SymVal::Num(smt_real_literal(f64::from(!to_i32(f))))
-            } else {
-                let iv = ctx.fresh_decl("bnot_i", "Int");
-                ctx.assert_global(&format!(
-                    "(and (>= {iv} (- 2147483648)) (<= {iv} 2147483647) \
-                     (=> (not (= (nkind {n}) 0)) (= {iv} (- 1))) \
-                     (=> (and (num-is-int {n}) (>= (nval {n}) (- 2147483648.0)) (<= (nval {n}) 2147483647.0)) \
-                         (= (to_real {iv}) (- (- 1.0) (nval {n})))))"
-                ));
-                int_num(iv)
-            };
-            q.push_val(st, f_idx, out);
-        }
-        Builtin::Pow
+        | Builtin::Pow
         | Builtin::MathImul
         | Builtin::BitAnd
         | Builtin::BitOr
         | Builtin::BitXor
         | Builtin::Shl
         | Builtin::Shr
-        | Builtin::Ushr => {
-            let arg0 = arg_or_undef(args, 0);
-            for (st0, b_v) in branch_choices(&st, &arg0) {
-                let SymVal::Num(b) = b_v else {
-                    q.unsupported(st0);
-                    continue;
-                };
-                let out = if let (Some(af), Some(bf)) = (const_f64(&n), const_f64(&b)) {
-                    let v = match builtin {
-                        Builtin::Pow => js_pow(af, bf),
-                        Builtin::MathImul => f64::from(to_i32(af).wrapping_mul(to_i32(bf))),
-                        Builtin::BitAnd => f64::from(to_i32(af) & to_i32(bf)),
-                        Builtin::BitOr => f64::from(to_i32(af) | to_i32(bf)),
-                        Builtin::BitXor => f64::from(to_i32(af) ^ to_i32(bf)),
-                        Builtin::Shl => f64::from(to_i32(af).wrapping_shl(to_u32(bf) & 0x1F)),
-                        Builtin::Shr => f64::from(to_i32(af).wrapping_shr(to_u32(bf) & 0x1F)),
-                        Builtin::Ushr => f64::from(to_u32(af).wrapping_shr(to_u32(bf) & 0x1F)),
-                        _ => unreachable!(),
+        | Builtin::Ushr
+        | Builtin::MathSqrt
+        | Builtin::MathSign
+        | Builtin::MathClz32
+        | Builtin::StrFromCodePoint => {
+            let SymVal::Num(n) = recv else {
+                q.unsupported(st);
+                return None;
+            };
+            match builtin {
+                Builtin::BitNot => {
+                    let out = if let Some(f) = const_f64(&n) {
+                        SymVal::Num(smt_real_literal(f64::from(!to_i32(f))))
+                    } else {
+                        let iv = ctx.fresh_decl("bnot_i", "Int");
+                        ctx.assert_global(&format!(
+                            "(and (>= {iv} (- 2147483648)) (<= {iv} 2147483647) \
+                             (=> (not (= (nkind {n}) 0)) (= {iv} (- 1))) \
+                             (=> (and (num-is-int {n}) (>= (nval {n}) (- 2147483648.0)) (<= (nval {n}) 2147483647.0)) \
+                                 (= (to_real {iv}) (- (- 1.0) (nval {n})))))"
+                        ));
+                        int_num(iv)
                     };
-                    SymVal::Num(smt_real_literal(v))
-                } else if builtin == Builtin::Pow {
-                    match b.as_str() {
-                        "(num-finite 0.0)" | "(num-finite (- 0.0))" => {
-                            SymVal::Num("(num-finite 1.0)".to_string())
+                    q.push_val(st, f_idx, out);
+                }
+                Builtin::MathSqrt | Builtin::MathSign => {
+                    let out = if let Some(f) = const_f64(&n) {
+                        let v = if builtin == Builtin::MathSqrt {
+                            if f == 0.0 { f } else { f.sqrt() }
+                        } else if f.is_nan() || f == 0.0 {
+                            f
+                        } else {
+                            f.signum()
+                        };
+                        SymVal::Num(smt_real_literal(v))
+                    } else if builtin == Builtin::MathSign {
+                        SymVal::Num(format!(
+                            "(ite (= (nkind {n}) 2) num-nan \
+                             (ite (or (= (nkind {n}) 1) (and (= (nkind {n}) 0) (> (nval {n}) 0.0))) (num-finite 1.0) \
+                             (ite (or (= (nkind {n}) (- 1)) (and (= (nkind {n}) 0) (< (nval {n}) 0.0))) (num-finite (- 1.0)) \
+                             (num-finite 0.0))))"
+                        ))
+                    } else {
+                        let rv = ctx.fresh_decl("sqrt_v", "Real");
+                        ctx.assert_global(&format!(
+                            "(and (>= {rv} 0.0) \
+                             (=> (and (= (nkind {n}) 0) (> (nval {n}) 0.0)) \
+                                 (and (> {rv} 0.0) (<= {rv} (+ (* 0.5 (nval {n})) 0.5)) \
+                                      (= (= {rv} 1.0) (= (nval {n}) 1.0)) \
+                                      (=> (< (nval {n}) 1.0) (and (> {rv} (nval {n})) (< {rv} 1.0))) \
+                                      (=> (> (nval {n}) 1.0) (and (> {rv} 1.0) (< {rv} (nval {n})))))))"
+                        ));
+                        SymVal::Num(format!(
+                            "(ite (or (= (nkind {n}) 2) (= (nkind {n}) (- 1)) (and (= (nkind {n}) 0) (< (nval {n}) 0.0))) num-nan \
+                             (ite (= (nkind {n}) 1) num-pinf \
+                             (ite (= (nval {n}) 0.0) (num-finite 0.0) (mk-num 0 {rv}))))"
+                        ))
+                    };
+                    q.push_val(st, f_idx, out);
+                }
+                Builtin::MathClz32 => {
+                    let out = if let Some(f) = const_f64(&n) {
+                        SymVal::Num(smt_real_literal(f64::from(to_u32(f).leading_zeros())))
+                    } else {
+                        let iv = ctx.fresh_int("clz_i", IntConstraint::Range(0, Some(32), true));
+                        ctx.assert_global(&format!(
+                            "(=> (or (not (= (nkind {n}) 0)) (and (> (nval {n}) (- 1.0)) (< (nval {n}) 1.0))) (= {iv} 32))"
+                        ));
+                        int_num(iv)
+                    };
+                    q.push_val(st, f_idx, out);
+                }
+                Builtin::StrFromCodePoint => {
+                    if let Some(f) = const_f64(&n) {
+                        if !f.is_finite()
+                            || f.trunc() != f
+                            || f < 0.0
+                            || f > f64::from(0x10_FFFFu32)
+                        {
+                            q.catchable_error(st);
+                        } else {
+                            let u = f as u32;
+                            let mut buf = [0u16; 2];
+                            let units = if u <= 0xFFFF {
+                                buf[0] = u as u16;
+                                &buf[..1]
+                            } else {
+                                char::from_u32(u).unwrap().encode_utf16(&mut buf)
+                            };
+                            q.push_val(st, f_idx, SymVal::Str(smt_string_literal(units)));
                         }
-                        "(num-finite 1.0)" => SymVal::Num(n.clone()),
-                        "(num-finite 2.0)" => SymVal::Num(ctx.sym_arith(Op::Mul, &n, &n)),
-                        "(num-finite 3.0)" => {
-                            let sq = ctx.sym_arith(Op::Mul, &n, &n);
-                            SymVal::Num(ctx.sym_arith(Op::Mul, &sq, &n))
-                        }
-                        _ => ctx.fresh_num("pow", true),
+                        return None;
                     }
-                } else if builtin == Builtin::MathImul
-                    && (const_f64(&n).is_some_and(|c| to_i32(c) == 0)
-                        || const_f64(&b).is_some_and(|c| to_i32(c) == 0))
-                {
-                    SymVal::Num("(num-finite 0.0)".to_string())
-                } else {
-                    let iv = if builtin == Builtin::Ushr {
-                        let max_u =
-                            const_f64(&b).map_or(u32::MAX, |bf| u32::MAX >> (to_u32(bf) & 0x1F));
-                        ctx.fresh_int(
-                            "bit_i",
-                            IntConstraint::Range(0, Some(i64::from(max_u)), true),
-                        )
-                    } else if builtin == Builtin::BitAnd
-                        && let Some(mask) = const_f64(&n)
-                            .map(to_i32)
-                            .filter(|&m| m >= 0)
-                            .or_else(|| const_f64(&b).map(to_i32).filter(|&m| m >= 0))
+                    let valid = format!(
+                        "(and {} (>= (nval {n}) 0.0) (<= (nval {n}) 1114111.0))",
+                        ctx.is_int_smt(&n, false)
+                    );
+                    if let Some(ok_st) = fork_err_cond(st, smt_not(&valid), true, q) {
+                        let cv = ctx.fresh_decl("sfcp_s", "String");
+                        ctx.assert_global(&format!(
+                            "(and (>= (str.len {cv}) 1) (<= (str.len {cv}) 2))"
+                        ));
+                        q.push_val(ok_st, f_idx, SymVal::Str(cv));
+                    }
+                }
+                _ => for_each_num_arg(&st, args, 0, q, |st0, b, q| {
+                    let out = if let (Some(af), Some(bf)) = (const_f64(&n), const_f64(&b)) {
+                        let v = match builtin {
+                            Builtin::Pow => js_pow(af, bf),
+                            Builtin::MathImul => f64::from(to_i32(af).wrapping_mul(to_i32(bf))),
+                            Builtin::BitAnd => f64::from(to_i32(af) & to_i32(bf)),
+                            Builtin::BitOr => f64::from(to_i32(af) | to_i32(bf)),
+                            Builtin::BitXor => f64::from(to_i32(af) ^ to_i32(bf)),
+                            Builtin::Shl => f64::from(to_i32(af).wrapping_shl(to_u32(bf) & 0x1F)),
+                            Builtin::Shr => f64::from(to_i32(af).wrapping_shr(to_u32(bf) & 0x1F)),
+                            Builtin::Ushr => f64::from(to_u32(af).wrapping_shr(to_u32(bf) & 0x1F)),
+                            _ => unreachable!(),
+                        };
+                        SymVal::Num(smt_real_literal(v))
+                    } else if builtin == Builtin::Pow {
+                        match b.as_str() {
+                            "(num-finite 0.0)" | "(num-finite (- 0.0))" => {
+                                SymVal::Num("(num-finite 1.0)".to_string())
+                            }
+                            "(num-finite 1.0)" => SymVal::Num(n.clone()),
+                            "(num-finite 2.0)" => SymVal::Num(ctx.sym_arith(Op::Mul, &n, &n)),
+                            "(num-finite 3.0)" => {
+                                let sq = ctx.sym_arith(Op::Mul, &n, &n);
+                                SymVal::Num(ctx.sym_arith(Op::Mul, &sq, &n))
+                            }
+                            _ => ctx.fresh_num("pow", true),
+                        }
+                    } else if builtin == Builtin::MathImul
+                        && (const_f64(&n).is_some_and(|c| to_i32(c) == 0)
+                            || const_f64(&b).is_some_and(|c| to_i32(c) == 0))
                     {
-                        ctx.fresh_int(
-                            "bit_i",
-                            IntConstraint::Range(0, Some(i64::from(mask)), true),
-                        )
+                        SymVal::Num("(num-finite 0.0)".to_string())
                     } else {
-                        let iv = ctx.fresh_int(
-                            "bit_i",
-                            IntConstraint::Range(
-                                i64::from(i32::MIN),
-                                Some(i64::from(i32::MAX)),
-                                false,
-                            ),
-                        );
-                        if builtin == Builtin::MathImul {
-                            ctx.assert_global(&format!(
-                                "(=> (or (not (= (nkind {n}) 0)) (= (nval {n}) 0.0) (not (= (nkind {b}) 0)) (= (nval {b}) 0.0)) (= {iv} 0))"
-                            ));
-                        }
-                        iv
+                        let iv = if builtin == Builtin::Ushr {
+                            let max_u = const_f64(&b)
+                                .map_or(u32::MAX, |bf| u32::MAX >> (to_u32(bf) & 0x1F));
+                            ctx.fresh_int(
+                                "bit_i",
+                                IntConstraint::Range(0, Some(i64::from(max_u)), true),
+                            )
+                        } else if builtin == Builtin::BitAnd
+                            && let Some(mask) = const_f64(&n)
+                                .map(to_i32)
+                                .filter(|&m| m >= 0)
+                                .or_else(|| const_f64(&b).map(to_i32).filter(|&m| m >= 0))
+                        {
+                            ctx.fresh_int(
+                                "bit_i",
+                                IntConstraint::Range(0, Some(i64::from(mask)), true),
+                            )
+                        } else {
+                            let iv = ctx.fresh_int(
+                                "bit_i",
+                                IntConstraint::Range(
+                                    i64::from(i32::MIN),
+                                    Some(i64::from(i32::MAX)),
+                                    false,
+                                ),
+                            );
+                            if builtin == Builtin::MathImul {
+                                ctx.assert_global(&format!(
+                                    "(=> (or (not (= (nkind {n}) 0)) (= (nval {n}) 0.0) (not (= (nkind {b}) 0)) (= (nval {b}) 0.0)) (= {iv} 0))"
+                                ));
+                            }
+                            iv
+                        };
+                        int_num(iv)
                     };
-                    int_num(iv)
-                };
-                q.push_val(st0, f_idx, out);
+                    q.push_val(st0, f_idx, out);
+                }),
             }
         }
-        Builtin::MathSqrt | Builtin::MathSign => {
-            let out = if let Some(f) = const_f64(&n) {
-                let v = if builtin == Builtin::MathSqrt {
-                    if f == 0.0 {
-                        f
-                    } else if f < 0.0 {
-                        f64::NAN
-                    } else {
-                        f.sqrt()
-                    }
-                } else if f.is_nan() || f == 0.0 {
-                    f
-                } else if f > 0.0 {
-                    1.0
-                } else {
-                    -1.0
-                };
-                SymVal::Num(smt_real_literal(v))
-            } else if builtin == Builtin::MathSign {
-                SymVal::Num(format!(
-                    "(ite (= (nkind {n}) 2) num-nan \
-                     (ite (or (= (nkind {n}) 1) (and (= (nkind {n}) 0) (> (nval {n}) 0.0))) (num-finite 1.0) \
-                     (ite (or (= (nkind {n}) (- 1)) (and (= (nkind {n}) 0) (< (nval {n}) 0.0))) (num-finite (- 1.0)) \
-                     (num-finite 0.0))))"
-                ))
-            } else {
-                let rv = ctx.fresh_decl("sqrt_v", "Real");
-                ctx.assert_global(&format!(
-                    "(and (>= {rv} 0.0) \
-                     (=> (and (= (nkind {n}) 0) (> (nval {n}) 0.0)) \
-                         (and (> {rv} 0.0) (<= {rv} (+ (* 0.5 (nval {n})) 0.5)) \
-                              (= (= {rv} 1.0) (= (nval {n}) 1.0)) \
-                              (=> (< (nval {n}) 1.0) (and (> {rv} (nval {n})) (< {rv} 1.0))) \
-                              (=> (> (nval {n}) 1.0) (and (> {rv} 1.0) (< {rv} (nval {n})))))))"
-                ));
-                SymVal::Num(format!(
-                    "(ite (or (= (nkind {n}) 2) (= (nkind {n}) (- 1)) (and (= (nkind {n}) 0) (< (nval {n}) 0.0))) num-nan \
-                     (ite (= (nkind {n}) 1) num-pinf \
-                     (ite (= (nval {n}) 0.0) (num-finite 0.0) (mk-num 0 {rv}))))"
-                ))
-            };
-            q.push_val(st, f_idx, out);
-        }
-        Builtin::MathClz32 => {
-            let out = if let Some(f) = const_f64(&n) {
-                SymVal::Num(smt_real_literal(f64::from(to_u32(f).leading_zeros())))
-            } else {
-                let iv = ctx.fresh_int("clz_i", IntConstraint::Range(0, Some(32), true));
-                ctx.assert_global(&format!(
-                    "(=> (or (not (= (nkind {n}) 0)) (and (> (nval {n}) (- 1.0)) (< (nval {n}) 1.0))) (= {iv} 32))"
-                ));
-                int_num(iv)
-            };
-            q.push_val(st, f_idx, out);
-        }
-        Builtin::StrFromCodePoint => {
-            if let Some(f) = const_f64(&n) {
-                if !f.is_finite() || f.trunc() != f || f < 0.0 || f > f64::from(0x10_FFFFu32) {
-                    q.catchable_error(st);
-                } else {
-                    let u = f as u32;
-                    let mut buf = [0u16; 2];
-                    let units = if u <= 0xFFFF {
-                        buf[0] = u as u16;
-                        &buf[..1]
-                    } else {
-                        char::from_u32(u).unwrap().encode_utf16(&mut buf)
-                    };
-                    q.push_val(st, f_idx, SymVal::Str(smt_string_literal(units)));
-                }
-                return None;
-            }
-            let valid = format!(
-                "(and {} (>= (nval {n}) 0.0) (<= (nval {n}) 1114111.0))",
-                ctx.is_int_smt(&n, false)
-            );
-            if let Some(err_st) = st.forked_with(smt_not(&valid)) {
-                q.catchable_error(err_st);
-            }
-            if st.push_cond(valid) {
-                let cv = ctx.fresh_decl("sfcp_s", "String");
-                ctx.assert_global(&format!(
-                    "(and (>= (str.len {cv}) 1) (<= (str.len {cv}) 2))"
-                ));
-                q.push_val(st, f_idx, SymVal::Str(cv));
-            }
-        }
-        _ => unreachable!(),
-    }
-    None
-}
-
-fn step_s15_arr(
-    ctx: &mut SymCtx<'_>,
-    mut st: PathState,
-    f_idx: usize,
-    builtin: Builtin,
-    recv: SymVal,
-    args: &[SymVal],
-    q: &mut StepQueues<'_, '_, '_>,
-) -> Option<(PathState, SymVal)> {
-    if !matches!(
-        builtin,
         Builtin::ArrReverse
-            | Builtin::ArrToReversed
-            | Builtin::ArrShift
-            | Builtin::ArrUnshift
-            | Builtin::ArrToSorted
-            | Builtin::ArrSort
-            | Builtin::ArrWith
-            | Builtin::ArrFill
-    ) {
-        return Some((st, recv));
-    }
-    let SymVal::Arr(aid) = recv else {
-        q.catchable_error(st);
-        return None;
-    };
-    match builtin {
-        Builtin::ArrReverse | Builtin::ArrToReversed => {
-            let next = match st.heap.arrays[aid].clone() {
-                SymArr::Exact(mut items) => {
-                    items.reverse();
-                    SymArr::Exact(items)
-                }
-                ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::symbolic(
-                    fresh_int_eq(ctx, "rev_len", &sym.sym_len_smt()),
-                    origin.clone(),
-                ),
-            };
-            let out_id =
-                alloc_or_update_arr(&mut st.heap, aid, builtin == Builtin::ArrReverse, next);
-            q.push_val(st, f_idx, SymVal::Arr(out_id));
-        }
-        Builtin::ArrShift => match st.heap.arrays[aid].clone() {
-            SymArr::Exact(mut items) => {
-                let out = if items.is_empty() {
-                    SymVal::Undefined
-                } else {
-                    items.remove(0)
-                };
-                st.heap.arrays[aid] = SymArr::Exact(items);
-                q.push_val(st, f_idx, out);
-            }
-            ref sym @ SymArr::Symbolic {
-                ref origin,
-                ref writes,
-                ref pushed,
-                ..
-            } => {
-                let sl = sym.sym_len_smt();
-                if let Some(mut st_empty) = st.forked_with(format!("(= {sl} 0)")) {
-                    st_empty.heap.arrays[aid] = SymArr::Exact(Vec::new());
-                    q.push_val(st_empty, f_idx, SymVal::Undefined);
-                }
-                if st.push_cond(format!("(> {sl} 0)")) {
-                    let idx_opt = (writes.is_empty() && pushed.is_empty()).then_some("0");
-                    let first = ctx.symbolic_array_elem(aid, origin, idx_opt, &mut st.heap);
-                    let lv = fresh_int_eq(ctx, "shf_len", &format!("(- {sl} 1)"));
-                    st.heap.arrays[aid] = SymArr::symbolic(lv, origin.clone());
-                    q.push_val(st, f_idx, first);
-                }
-            }
-        },
-        Builtin::ArrUnshift => {
-            let val = arg_or_undef(args, 0);
-            let new_len = match st.heap.arrays[aid].clone() {
-                SymArr::Exact(mut items) => {
-                    items.insert(0, val);
-                    let n = smt_real_literal(items.len() as f64);
-                    st.heap.arrays[aid] = SymArr::Exact(items);
-                    n
-                }
-                ref sym @ SymArr::Symbolic { ref origin, .. } => {
-                    let lv = fresh_int_eq(ctx, "ush_len", &format!("(+ {} 1)", sym.sym_len_smt()));
-                    st.heap.arrays[aid] = SymArr::Symbolic {
-                        len_var: lv.clone(),
-                        origin: origin.clone(),
-                        writes: vec![("0".to_string(), val)],
-                        pushed: Vec::new(),
-                    };
-                    format!("(num-finite (to_real {lv}))")
-                }
-            };
-            q.push_val(st, f_idx, SymVal::Num(new_len));
-        }
-        Builtin::ArrToSorted | Builtin::ArrSort => {
-            if !check_arr_no_composite(&st, aid, q) {
+        | Builtin::ArrToReversed
+        | Builtin::ArrShift
+        | Builtin::ArrUnshift
+        | Builtin::ArrToSorted
+        | Builtin::ArrSort
+        | Builtin::ArrWith
+        | Builtin::ArrFill => {
+            let SymVal::Arr(aid) = recv else {
+                q.catchable_error(st);
                 return None;
-            }
-            let sorted = match st.heap.arrays[aid].clone() {
-                SymArr::Exact(items) if items.len() <= 1 => SymArr::Exact(items),
-                ref arr @ SymArr::Exact(ref items) => {
-                    let keyed: Option<Vec<(Option<Vec<u16>>, SymVal)>> = items
-                        .iter()
-                        .map(|it| concrete_sort_key(it, &st.conds).map(|k| (k, it.clone())))
-                        .collect();
-                    if let Some(mut ks) = keyed {
-                        ks.sort_by(|(ka, _), (kb, _)| (ka.is_none(), ka).cmp(&(kb.is_none(), kb)));
-                        SymArr::Exact(ks.into_iter().map(|(_, v)| v).collect())
-                    } else {
-                        let lv = fresh_int_eq(ctx, "srt_len", &items.len().to_string());
-                        SymArr::symbolic(lv, arr.inferred_origin())
-                    }
-                }
-                ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::symbolic(
-                    fresh_int_eq(ctx, "srt_len", &sym.sym_len_smt()),
-                    origin.clone(),
-                ),
             };
-            let out_id =
-                alloc_or_update_arr(&mut st.heap, aid, builtin == Builtin::ArrSort, sorted);
-            q.push_val(st, f_idx, SymVal::Arr(out_id));
+            match builtin {
+                Builtin::ArrReverse | Builtin::ArrToReversed => {
+                    let next = match st.heap.arrays[aid].clone() {
+                        SymArr::Exact(mut items) => {
+                            items.reverse();
+                            SymArr::Exact(items)
+                        }
+                        ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::symbolic(
+                            fresh_int_eq(ctx, "rev_len", &sym.sym_len_smt()),
+                            origin.clone(),
+                        ),
+                    };
+                    let out = alloc_or_update_arr(
+                        &mut st.heap,
+                        aid,
+                        builtin == Builtin::ArrReverse,
+                        next,
+                    );
+                    q.push_val(st, f_idx, SymVal::Arr(out));
+                }
+                Builtin::ArrShift => match st.heap.arrays[aid].clone() {
+                    SymArr::Exact(mut items) => {
+                        let out = if items.is_empty() {
+                            SymVal::Undefined
+                        } else {
+                            items.remove(0)
+                        };
+                        st.heap.arrays[aid] = SymArr::Exact(items);
+                        q.push_val(st, f_idx, out);
+                    }
+                    ref sym @ SymArr::Symbolic {
+                        ref origin,
+                        ref writes,
+                        ref pushed,
+                        ..
+                    } => {
+                        let sl = sym.sym_len_smt();
+                        if let Some(mut st_empty) = st.forked_with(format!("(= {sl} 0)")) {
+                            st_empty.heap.arrays[aid] = SymArr::Exact(Vec::new());
+                            q.push_val(st_empty, f_idx, SymVal::Undefined);
+                        }
+                        if st.push_cond(format!("(> {sl} 0)")) {
+                            let idx_opt = (writes.is_empty() && pushed.is_empty()).then_some("0");
+                            let first = ctx.symbolic_array_elem(aid, origin, idx_opt, &mut st.heap);
+                            let lv = fresh_int_eq(ctx, "shf_len", &format!("(- {sl} 1)"));
+                            st.heap.arrays[aid] = SymArr::symbolic(lv, origin.clone());
+                            q.push_val(st, f_idx, first);
+                        }
+                    }
+                },
+                Builtin::ArrUnshift => {
+                    let val = arg_or_undef(args, 0);
+                    let new_len = match st.heap.arrays[aid].clone() {
+                        SymArr::Exact(mut items) => {
+                            items.insert(0, val);
+                            let n = smt_real_literal(items.len() as f64);
+                            st.heap.arrays[aid] = SymArr::Exact(items);
+                            n
+                        }
+                        ref sym @ SymArr::Symbolic { ref origin, .. } => {
+                            let lv = fresh_int_eq(
+                                ctx,
+                                "ush_len",
+                                &format!("(+ {} 1)", sym.sym_len_smt()),
+                            );
+                            st.heap.arrays[aid] = SymArr::Symbolic {
+                                len_var: lv.clone(),
+                                origin: origin.clone(),
+                                writes: vec![("0".to_string(), val)],
+                                pushed: Vec::new(),
+                            };
+                            format!("(num-finite (to_real {lv}))")
+                        }
+                    };
+                    q.push_val(st, f_idx, SymVal::Num(new_len));
+                }
+                Builtin::ArrToSorted | Builtin::ArrSort => {
+                    if !check_arr_no_composite(&st, aid, q) {
+                        return None;
+                    }
+                    let sorted = match st.heap.arrays[aid].clone() {
+                        SymArr::Exact(items) if items.len() <= 1 => SymArr::Exact(items),
+                        ref arr @ SymArr::Exact(ref items) => {
+                            let keyed: Option<Vec<_>> = items
+                                .iter()
+                                .map(|it| concrete_sort_key(it, &st.conds).map(|k| (k, it.clone())))
+                                .collect();
+                            if let Some(mut ks) = keyed {
+                                ks.sort_by(|(ka, _), (kb, _)| {
+                                    (ka.is_none(), ka).cmp(&(kb.is_none(), kb))
+                                });
+                                SymArr::Exact(ks.into_iter().map(|(_, v)| v).collect())
+                            } else {
+                                let lv = fresh_int_eq(ctx, "srt_len", &items.len().to_string());
+                                SymArr::symbolic(lv, arr.inferred_origin())
+                            }
+                        }
+                        ref sym @ SymArr::Symbolic { ref origin, .. } => SymArr::symbolic(
+                            fresh_int_eq(ctx, "srt_len", &sym.sym_len_smt()),
+                            origin.clone(),
+                        ),
+                    };
+                    let out =
+                        alloc_or_update_arr(&mut st.heap, aid, builtin == Builtin::ArrSort, sorted);
+                    q.push_val(st, f_idx, SymVal::Arr(out));
+                }
+                Builtin::ArrWith => step_arr_with(ctx, st, f_idx, aid, args, q),
+                Builtin::ArrFill => step_arr_fill(ctx, st, f_idx, aid, args, q),
+                _ => unreachable!(),
+            }
         }
-        Builtin::ArrWith => step_arr_with(ctx, st, f_idx, aid, args, q),
-        Builtin::ArrFill => step_arr_fill(ctx, st, f_idx, aid, args, q),
-        _ => unreachable!(),
+        _ => return Some((st, recv)),
     }
     None
 }
@@ -556,10 +502,7 @@ fn step_arr_fill(
     q: &mut StepQueues<'_, '_, '_>,
 ) {
     let val = arg_or_undef(args, 0);
-    let Some(SymVal::Arr(baid)) = args.get(1).cloned() else {
-        return q.unsupported(st);
-    };
-    let SymArr::Exact(b_items) = st.heap.arrays[baid].clone() else {
+    let Some(b_items) = exact_arg_arr(&st, args, 1) else {
         return q.unsupported(st);
     };
     let (s_raw, e_raw) = (arg_or_undef(&b_items, 0), arg_or_undef(&b_items, 1));
@@ -653,16 +596,16 @@ fn step_arr_with(
         };
         let src_arr = st0.heap.arrays[aid].clone();
         if let (Some(f), SymArr::Exact(mut items)) = (const_f64(&n), src_arr.clone()) {
-            if f.is_infinite() {
-                q.catchable_error(st0);
-                continue;
-            }
             let t = if f.is_nan() { 0.0 } else { f.trunc() };
-            let k_opt = if t >= 0.0 {
-                (t < items.len() as f64).then_some(t as usize)
-            } else {
-                (-t <= items.len() as f64).then(|| items.len() - (-t as usize))
-            };
+            let k_opt = (!f.is_infinite())
+                .then(|| {
+                    if t >= 0.0 {
+                        (t < items.len() as f64).then_some(t as usize)
+                    } else {
+                        (-t <= items.len() as f64).then(|| items.len() - (-t as usize))
+                    }
+                })
+                .flatten();
             if let Some(k) = k_opt {
                 items[k] = val.clone();
                 let out = st0.heap.alloc_arr(SymArr::Exact(items));
@@ -689,10 +632,7 @@ fn step_arr_with(
         ctx.assert_global(&format!(
             "(and (= {oob} {oob_cond}) (=> (not {oob}) {k_rel}))"
         ));
-        if let Some(err_st) = st0.forked_with(oob.clone()) {
-            q.catchable_error(err_st);
-        }
-        if st0.push_cond(smt_not(&oob)) {
+        if let Some(mut ok_st) = fork_err_cond(st0, oob, true, q) {
             let next_arr = match src_arr {
                 SymArr::Exact(items) => SymArr::Exact(
                     items
@@ -724,8 +664,8 @@ fn step_arr_with(
                     }
                 }
             };
-            let out = st0.heap.alloc_arr(next_arr);
-            q.push_val(st0, f_idx, SymVal::Arr(out));
+            let out = ok_st.heap.alloc_arr(next_arr);
+            q.push_val(ok_st, f_idx, SymVal::Arr(out));
         }
     }
 }

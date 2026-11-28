@@ -140,20 +140,13 @@ pub fn find_at(
 }
 
 fn fold(u: u16) -> u16 {
-    if (0x41..=0x5A).contains(&u) {
-        u + 32
-    } else {
-        u
-    }
+    u8::try_from(u).map_or(u, |b| u16::from(b.to_ascii_lowercase()))
 }
 fn is_lt(u: u16) -> bool {
     matches!(u, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 fn is_word(u: u16) -> bool {
-    (0x30..=0x39).contains(&u)
-        || (0x41..=0x5A).contains(&u)
-        || (0x61..=0x7A).contains(&u)
-        || u == 0x5F
+    u8::try_from(u).is_ok_and(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn match_cls(re: &CompiledRegex, cid: usize, u: u16) -> bool {
@@ -165,7 +158,7 @@ fn match_cls(re: &CompiledRegex, cid: usize, u: u16) -> bool {
     cls.negated
         ^ (hit(u)
             || ((re.flags & FLAG_I) != 0
-                && ((0x41..=0x5A).contains(&u) || (0x61..=0x7A).contains(&u))
+                && u8::try_from(u).is_ok_and(|b| b.is_ascii_alphabetic())
                 && hit(u ^ 0x20)))
 }
 
@@ -173,9 +166,7 @@ fn match_sh(sh: u8, u: u16) -> bool {
     let base = match sh | 0x20 {
         b'd' => (0x30..=0x39).contains(&u),
         b'w' => is_word(u),
-        _ => {
-            matches!(u, 0x09..=0x0D | 0x20 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF)
-        }
+        _ => super::alloc::is_ecma_ws(u),
     };
     base ^ sh.is_ascii_uppercase()
 }

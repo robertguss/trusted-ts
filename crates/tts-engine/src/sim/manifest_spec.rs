@@ -141,15 +141,9 @@ fn is_exact_origin_spec(origin: &str) -> bool {
 }
 
 fn validate_cors_spec(cors: &JsonVal, listener: &str) -> Result<(), String> {
-    const KEYS: &[&str] = &[
-        "allowedOrigins",
-        "allowedMethods",
-        "allowedHeaders",
-        "maxAgeSeconds",
-    ];
-    const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+    const METHODS: &str = "GET HEAD POST PUT PATCH DELETE OPTIONS";
     cors.check_spec(
-        KEYS,
+        "allowedOrigins allowedMethods allowedHeaders maxAgeSeconds",
         &format!("listen {listener}: cors"),
         &[("maxAgeSeconds", false, 0..=86_400)],
         &[],
@@ -167,7 +161,7 @@ fn validate_cors_spec(cors: &JsonVal, listener: &str) -> Result<(), String> {
     }
     cors.check_opt("allowedMethods", |mv| {
         let ms = string_list(Some(mv), "cors.allowedMethods")?;
-        if ms.is_empty() || !ms.iter().all(|m| METHODS.contains(&m.as_str())) {
+        if ms.is_empty() || !ms.iter().all(|m| METHODS.split(' ').any(|x| x == m)) {
             return Err(format!("listen {listener}: invalid cors.allowedMethods"));
         }
         Ok(())
@@ -184,14 +178,8 @@ fn validate_cors_spec(cors: &JsonVal, listener: &str) -> Result<(), String> {
 }
 
 fn validate_retry_spec(val: &JsonVal, name: &str) -> Result<(), String> {
-    const KEYS: &[&str] = &[
-        "maxAttempts",
-        "initialBackoffMs",
-        "maxBackoffMs",
-        "retryStatuses",
-    ];
     val.check_spec(
-        KEYS,
+        "maxAttempts initialBackoffMs maxBackoffMs retryStatuses",
         &format!("http {name}: retry"),
         &[
             ("maxAttempts", true, 2..=5),
@@ -228,7 +216,7 @@ fn validate_retry_spec(val: &JsonVal, name: &str) -> Result<(), String> {
 
 fn validate_circuit_breaker_spec(val: &JsonVal, name: &str) -> Result<(), String> {
     val.check_spec(
-        &["failureThreshold", "resetTimeoutMs", "halfOpenMaxCalls"],
+        "failureThreshold resetTimeoutMs halfOpenMaxCalls",
         &format!("http {name}: circuitBreaker"),
         &[
             ("failureThreshold", true, 1..=100),
@@ -266,7 +254,7 @@ fn parse_field_ok(obj: &JsonVal) -> bool {
 
 fn validate_rate_limit_spec(rl: &JsonVal, listener: &str) -> Result<(), String> {
     rl.check_spec(
-        &["requestsPerSecond", "burst", "key", "maxKeys"],
+        "requestsPerSecond burst key maxKeys",
         &format!("listen {listener}: rateLimit"),
         &[
             ("requestsPerSecond", true, 1..=u64::MAX),
@@ -304,10 +292,7 @@ fn validate_routes_spec(
         .ok_or_else(|| format!("listen {listener}: invalid routes"))?;
     let mut seen = HashSet::with_capacity(arr.len());
     for r in arr {
-        r.check_keys(
-            &["prefix", "to", "parse", "auth", "rateLimit"],
-            "listen route",
-        )?;
+        r.check_keys("prefix to parse auth rateLimit", "listen route")?;
         let (pfx, to) = (r.req_str("prefix", "prefix")?, r.req_str("to", "to")?);
         let bad_ch = |b: u8| b <= b' ' || b == 0x7f || b == b'?' || b == b'#';
         if !pfx.starts_with('/')
@@ -340,7 +325,7 @@ fn validate_schedule_spec(
     );
     for item in arr {
         item.check_spec(
-            &["name", "to", "everyMs", "startImmediately"],
+            "name to everyMs startImmediately",
             "schedule entry",
             &[("everyMs", true, 50..=86_400_000)],
             &["startImmediately"],
@@ -370,7 +355,7 @@ fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<()
         return Ok(());
     }
     val.check_spec(
-        &["maxAgeSeconds", "includeSubDomains"],
+        "maxAgeSeconds includeSubDomains",
         &format!("listen {listener}: hsts"),
         &[("maxAgeSeconds", true, 0..=63_072_000)],
         &["includeSubDomains"],
@@ -379,19 +364,11 @@ fn validate_hsts_spec(val: &JsonVal, has_tls: bool, listener: &str) -> Result<()
 }
 
 fn validate_auth_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
-    const BEARER: &[&str] = &["type", "env", "prevEnv", "header", "prefix", "stripHeader"];
-    const HMAC: &[&str] = &[
-        "type",
-        "header",
-        "env",
-        "prevEnv",
-        "prefix",
-        "encoding",
-        "stripHeader",
-    ];
     let allowed = match val.get("type").and_then(JsonVal::as_str) {
-        Some("bearer") => BEARER,
-        Some("hmac-sha256") if val.get("header").is_some() => HMAC,
+        Some("bearer") => "type env prevEnv header prefix stripHeader",
+        Some("hmac-sha256") if val.get("header").is_some() => {
+            "type header env prevEnv prefix encoding stripHeader"
+        }
         _ => return Err(format!("listen {listener}: invalid auth type or header")),
     };
     val.check_keys(allowed, &format!("listen {listener}: auth"))?;
@@ -449,14 +426,10 @@ fn parse_actor_entry(
     if let Some(ho) = actor_http.iter().find(|ho| !http.contains_key(*ho)) {
         return Err(format!("{role} {name} names unknown http origin {ho}"));
     }
-    let timer = p
-        .get("timer")
-        .map(|v| {
-            v.as_bool()
-                .ok_or_else(|| format!("{role} timer must be boolean"))
-        })
-        .transpose()?
-        .unwrap_or(false);
+    let timer = p.get("timer").map_or(Ok(false), |v| {
+        v.as_bool()
+            .ok_or_else(|| format!("{role} timer must be boolean"))
+    })?;
     Ok(ActorSpec {
         kind,
         program,
@@ -485,7 +458,7 @@ fn parse_http_grant(h: &JsonVal, base: &Path) -> Result<HttpGrantSpec, String> {
             return Ok(());
         }
         v.check_spec(
-            &["maxIdle", "idleTimeoutMs"],
+            "maxIdle idleTimeoutMs",
             &format!("http {name}: keepAlive"),
             &[
                 ("maxIdle", false, 1..=32),
@@ -508,7 +481,7 @@ fn parse_http_grant(h: &JsonVal, base: &Path) -> Result<HttpGrantSpec, String> {
                 ));
             }
             let place = format!("http {name}: tls");
-            tv.check_keys(&["ca", "cert", "key"], &place)?;
+            tv.check_keys("ca cert key", &place)?;
             let (ca, cert, key) = (
                 tv.opt_path("ca", base, &place)?,
                 tv.opt_path("cert", base, &place)?,
@@ -535,20 +508,11 @@ fn parse_listen_grant(
     line_limit: u64,
     procs: &HashSet<String>,
 ) -> Result<ListenGrantSpec, String> {
-    const ADMIN_BAN: &[&str] = &[
-        "to",
-        "routes",
-        "parse",
-        "path",
-        "allowedOrigins",
-        "cors",
-        "rateLimit",
-        "maxBodyBytes",
-    ];
+    const ADMIN_BAN: &str = "to routes parse path allowedOrigins cors rateLimit maxBodyBytes";
     let name = l.req_str("name", "listen missing name")?;
     let bind = l.req_str("bind", "listen missing bind")?;
     let to = match l.get("mode").and_then(JsonVal::as_str).unwrap_or("http") {
-        "http" if !l.has_any(&["path", "allowedOrigins"]) && parse_field_ok(l) => {
+        "http" if !l.has_any("path allowedOrigins") && parse_field_ok(l) => {
             let top_to = l
                 .get("to")
                 .map(|v| {
@@ -566,7 +530,7 @@ fn parse_listen_grant(
                 .or(route_to)
                 .ok_or_else(|| format!("listen {name} missing to or routes"))?
         }
-        "mcp" if !l.has_any(&["to", "routes", "parse", "cors"]) => String::new(),
+        "mcp" if !l.has_any("to routes parse cors") => String::new(),
         "admin" if !l.has_any(ADMIN_BAN) => String::new(),
         _ => return Err("invalid listen mode or listener field".to_string()),
     };
@@ -583,14 +547,14 @@ fn parse_listen_grant(
         .get("tls")
         .map(|tv| -> Result<ListenTlsSpec, String> {
             let place = format!("listen {name}: tls");
-            tv.check_keys(&["cert", "key", "clientCa"], &place)?;
+            tv.check_keys("cert key clientCa", &place)?;
+            let req = |k| {
+                tv.opt_path(k, base, &place)?
+                    .ok_or_else(|| format!("{place}.{k} is required"))
+            };
             Ok(ListenTlsSpec {
-                cert: tv
-                    .opt_path("cert", base, &place)?
-                    .ok_or_else(|| format!("{place}.cert is required"))?,
-                key: tv
-                    .opt_path("key", base, &place)?
-                    .ok_or_else(|| format!("{place}.key is required"))?,
+                cert: req("cert")?,
+                key: req("key")?,
                 client_ca: tv.opt_path("clientCa", base, &place)?,
             })
         })
@@ -605,17 +569,7 @@ fn parse_listen_grant(
 }
 
 pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
-    const LIMIT_KEYS: &[&str] = &[
-        "deadline",
-        "waiting",
-        "snapshotEvery",
-        "compactEvery",
-        "memory",
-        "tasks",
-        "cpuWeight",
-        "addressSpace",
-        "descriptors",
-    ];
+    const LIMIT_KEYS: &str = "deadline waiting snapshotEvery compactEvery memory tasks cpuWeight addressSpace descriptors";
     let raw_bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let content = std::str::from_utf8(&raw_bytes)
         .map_err(|_| format!("{}: manifest is not valid UTF-8", path.display()))?;
@@ -627,7 +581,6 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         ));
     }
     let base = path.parent().unwrap_or_else(|| Path::new("."));
-
     let flags = string_list(root.get("flags"), "flags")?;
     let mut config = Config::default();
     for flag in &flags {
@@ -650,16 +603,14 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         format!("{}: boxes must be an array", path.display())
     })? {
         let name = b.req_str("name", "a box is missing name")?;
-        let lockfile = b
-            .get("lockfile")
-            .and_then(JsonVal::as_str)
-            .unwrap_or("")
-            .to_string();
-        let allow_labels = label_list(b.get("allowLabels"), &format!("box {name} allowLabels"))?;
         let spec = BoxGrantSpec {
+            lockfile: b
+                .get("lockfile")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string(),
+            allow_labels: label_list(b.get("allowLabels"), &format!("box {name} allowLabels"))?,
             name: name.clone(),
-            lockfile,
-            allow_labels,
         };
         if boxes.insert(name, spec).is_some() {
             return Err("duplicate box name in manifest".to_string());

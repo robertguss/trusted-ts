@@ -4,7 +4,8 @@ use std::fmt::{self, Debug, Write};
 
 use oxc_ast::ast::{
     Declaration, Function, PropertyKey, Statement, TSInterfaceDeclaration, TSLiteral, TSSignature,
-    TSType, TSTypeAliasDeclaration, TSTypeLiteral, VariableDeclaration, VariableDeclarationKind,
+    TSTupleElement, TSType, TSTypeAliasDeclaration, TSTypeLiteral, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -65,11 +66,13 @@ fn next_char(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
 pub(crate) fn nesting(source: &str) -> Allowed<()> {
     let bytes = source.as_bytes();
-    let mut i = 0;
-    let mut brackets = 0usize;
-    let mut steps = 0usize;
+    let (mut i, mut brackets, mut steps) = (0usize, 0usize, 0usize);
     while i < bytes.len() {
         match bytes[i] {
             b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => i += 1,
@@ -89,10 +92,9 @@ pub(crate) fn nesting(source: &str) -> Allowed<()> {
                     i = next_char(bytes, i);
                 }
             }
-            b'\'' | b'"' => {
-                let quote = bytes[i];
+            quote @ (b'\'' | b'"' | b'`') => {
                 i += 1;
-                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                while i < bytes.len() && (quote == b'`' || !matches!(bytes[i], b'\n' | b'\r')) {
                     if bytes[i] == b'\\' {
                         i += 1;
                         if i < bytes.len() {
@@ -100,24 +102,7 @@ pub(crate) fn nesting(source: &str) -> Allowed<()> {
                         }
                         continue;
                     }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i = next_char(bytes, i);
-                }
-            }
-            b'`' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                        if i < bytes.len() {
-                            i = next_char(bytes, i);
-                        }
-                        continue;
-                    }
-                    if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                    if quote == b'`' && bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
                         brackets += 1;
                         steps += 1;
                         if brackets > MAX_NESTING || steps > MAX_STEPS {
@@ -126,7 +111,7 @@ pub(crate) fn nesting(source: &str) -> Allowed<()> {
                         i += 2;
                         break;
                     }
-                    if bytes[i] == b'`' {
+                    if bytes[i] == quote {
                         i += 1;
                         break;
                     }
@@ -152,27 +137,19 @@ pub(crate) fn nesting(source: &str) -> Allowed<()> {
                 steps = 0;
                 i += 1;
             }
-            b if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80 => {
+            b => {
                 steps += 1;
                 if steps > MAX_STEPS {
                     return too_deep(i);
                 }
-                i = next_char(bytes, i);
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'$'
-                        || bytes[i] >= 0x80)
-                {
+                if is_ident_byte(b) {
                     i = next_char(bytes, i);
+                    while i < bytes.len() && is_ident_byte(bytes[i]) {
+                        i = next_char(bytes, i);
+                    }
+                } else {
+                    i += 1;
                 }
-            }
-            _ => {
-                steps += 1;
-                if steps > MAX_STEPS {
-                    return too_deep(i);
-                }
-                i += 1;
             }
         }
     }
@@ -201,6 +178,17 @@ pub(crate) fn unwrap_parens<'a>(mut ty: &'a TSType<'a>) -> &'a TSType<'a> {
         ty = &paren.type_annotation;
     }
     ty
+}
+
+pub(crate) fn plain_tuple_elem<'a>(el: &'a TSTupleElement<'a>) -> Allowed<&'a TSType<'a>> {
+    match el {
+        TSTupleElement::TSOptionalType(_)
+        | TSTupleElement::TSRestType(_)
+        | TSTupleElement::TSNamedTupleMember(_) => {
+            refuse(el.span(), "only plain elements are allowed in a tuple type")
+        }
+        plain => Ok(plain.to_ts_type()),
+    }
 }
 
 pub(crate) fn label_brand<'a>(literal: &'a TSTypeLiteral<'a>) -> Allowed<Option<&'a str>> {
@@ -289,13 +277,16 @@ pub(crate) struct SynthEnvelope<'a> {
     pub fields: Vec<(&'a str, bool, SynthField<'a>)>,
 }
 
-pub(crate) fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, bool)> {
+fn top_decl<'a>(statement: &'a Statement<'a>) -> Option<(&'a Declaration<'a>, bool)> {
     match statement {
-        Statement::FunctionDeclaration(function) => Some((function, false)),
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::FunctionDeclaration(function) => Some((function, true)),
-            _ => None,
-        },
+        Statement::ExportDeclaration(e) => Some((&e.declaration, true)),
+        _ => statement.as_declaration().map(|d| (d, false)),
+    }
+}
+
+pub(crate) fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Function<'a>, bool)> {
+    match top_decl(statement)? {
+        (Declaration::FunctionDeclaration(f), exp) => Some((f, exp)),
         _ => None,
     }
 }
@@ -303,12 +294,8 @@ pub(crate) fn top_function<'a>(statement: &'a Statement<'a>) -> Option<(&'a Func
 pub(crate) fn top_type_alias<'a>(
     statement: &'a Statement<'a>,
 ) -> Option<(&'a TSTypeAliasDeclaration<'a>, bool)> {
-    match statement {
-        Statement::TSTypeAliasDeclaration(alias) => Some((alias, false)),
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::TSTypeAliasDeclaration(alias) => Some((alias, true)),
-            _ => None,
-        },
+    match top_decl(statement)? {
+        (Declaration::TSTypeAliasDeclaration(a), exp) => Some((a, exp)),
         _ => None,
     }
 }
@@ -316,12 +303,8 @@ pub(crate) fn top_type_alias<'a>(
 pub(crate) fn top_interface<'a>(
     statement: &'a Statement<'a>,
 ) -> Option<(&'a TSInterfaceDeclaration<'a>, bool)> {
-    match statement {
-        Statement::TSInterfaceDeclaration(iface) => Some((iface, false)),
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::TSInterfaceDeclaration(iface) => Some((iface, true)),
-            _ => None,
-        },
+    match top_decl(statement)? {
+        (Declaration::TSInterfaceDeclaration(i), exp) => Some((i, exp)),
         _ => None,
     }
 }
@@ -329,20 +312,12 @@ pub(crate) fn top_interface<'a>(
 pub(crate) fn top_var_decl<'a>(
     statement: &'a Statement<'a>,
 ) -> Option<(&'a VariableDeclaration<'a>, bool)> {
-    match statement {
-        Statement::VariableDeclaration(v)
+    match top_decl(statement)? {
+        (Declaration::VariableDeclaration(v), exp)
             if !v.declare && v.kind == VariableDeclarationKind::Const =>
         {
-            Some((v, false))
+            Some((v, exp))
         }
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::VariableDeclaration(v)
-                if !v.declare && v.kind == VariableDeclarationKind::Const =>
-            {
-                Some((v, true))
-            }
-            _ => None,
-        },
         _ => None,
     }
 }

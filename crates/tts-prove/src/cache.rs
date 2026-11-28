@@ -135,23 +135,22 @@ fn json_obligation_status(status: ObligationStatus) -> &'static str {
 
 fn json_actor_status(taint_ok: bool, report: &ActorProofReport) -> &'static str {
     if !taint_ok {
-        return "TAINT_REFUSED";
-    }
-    if report
+        "TAINT_REFUSED"
+    } else if report
         .obligations
         .iter()
         .any(|o| o.status == ObligationStatus::Falsified)
     {
-        return "FALSIFIED";
-    }
-    if report
+        "FALSIFIED"
+    } else if report
         .obligations
         .iter()
         .any(|o| o.status != ObligationStatus::Proved)
     {
-        return "UNKNOWN";
+        "UNKNOWN"
+    } else {
+        "VERIFIED"
     }
-    "VERIFIED"
 }
 
 fn push_json_array<T>(out: &mut String, items: &[T], mut f: impl FnMut(&mut String, &T)) {
@@ -182,10 +181,14 @@ pub(crate) fn format_prove_json(
         ",\"unwind\":{unwind},\"cached\":{cached_total},\"actors\":"
     );
     push_json_array(&mut out, entries, |out, entry| {
-        let status = json_actor_status(entry.taint_ok, entry.report);
         out_kv_str(out, "{", "name", entry.name);
         out_kv_str(out, ",", "file", &entry.file);
-        out_kv_str(out, ",", "status", status);
+        out_kv_str(
+            out,
+            ",",
+            "status",
+            json_actor_status(entry.taint_ok, entry.report),
+        );
         let _ = write!(out, ",\"cached\":{},\"obligations\":", entry.cached);
         push_json_array(out, &entry.report.obligations, |out, ob| {
             out_kv_str(out, "{", "name", ob.name);
@@ -248,18 +251,18 @@ pub(crate) fn compute_actor_cache_key(
                 actor.allow_labels.join(","),
                 actor.reply_labels.join(",")
             );
-            for (bname, bx) in &manifest.boxes {
+            for (n, bx) in &manifest.boxes {
                 let _ = writeln!(
                     material,
-                    "box:{bname}:{}:{}",
+                    "box:{n}:{}:{}",
                     bx.lockfile,
                     bx.allow_labels.join(",")
                 );
             }
-            for (hname, ht) in &manifest.http {
+            for (n, ht) in &manifest.http {
                 let _ = writeln!(
                     material,
-                    "http:{hname}:{}:{}",
+                    "http:{n}:{}:{}",
                     ht.origin,
                     ht.allow_labels.join(",")
                 );
@@ -508,26 +511,22 @@ pub(crate) fn prove_manifest_actors(
         let batches: Vec<Vec<WorkerItem>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
-                    let z3_path = z3_bin.to_path_buf();
-                    let next_ref = &next_idx;
+                    let (z3_path, next_ref) = (z3_bin.to_path_buf(), &next_idx);
                     scope.spawn(move || {
-                        let mut sess = Z3Session::new(z3_path);
-                        let mut local = Vec::new();
+                        let (mut sess, mut local) = (Z3Session::new(z3_path), Vec::new());
                         loop {
                             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                             if idx >= actor_count {
                                 break;
                             }
-                            local.push((
-                                idx,
-                                prove_manifest_actor(
-                                    &spec.actors[idx],
-                                    spec,
-                                    z3_version,
-                                    opts,
-                                    &mut sess,
-                                ),
-                            ));
+                            let res = prove_manifest_actor(
+                                &spec.actors[idx],
+                                spec,
+                                z3_version,
+                                opts,
+                                &mut sess,
+                            );
+                            local.push((idx, res));
                         }
                         local
                     })
@@ -541,14 +540,10 @@ pub(crate) fn prove_manifest_actors(
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
-        let mut ordered: Vec<Option<Result<ActorOutcome, String>>> =
-            (0..actor_count).map(|_| None).collect();
-        for (idx, res) in batches.into_iter().flatten() {
-            ordered[idx] = Some(res);
-        }
-        ordered
-            .into_iter()
-            .map(|slot| slot.ok_or_else(|| "missing worker result".to_string())?)
+        let mut flat: Vec<WorkerItem> = batches.into_iter().flatten().collect();
+        flat.sort_by_key(|(idx, _)| *idx);
+        flat.into_iter()
+            .map(|(_, r)| r)
             .collect::<Result<Vec<_>, _>>()?
     };
 

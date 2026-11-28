@@ -12,10 +12,6 @@ use tts_kernel::object::array_words;
 use tts_kernel::value::{Tag, Value};
 
 impl Machine {
-    pub(super) fn builtin_arr_is_array(val: Value) -> Value {
-        Value::boolean(val.tag() == Tag::Arr)
-    }
-
     pub(super) fn builtin_obj_has_own(
         &self,
         program: &Program,
@@ -212,10 +208,11 @@ impl Machine {
                 for i in 0..len {
                     *fuel -= 1;
                     let pair = self.region.item(entries_val, i);
-                    if pair.tag() != Tag::Arr {
-                        return Err(self.unsupported(program, 10));
-                    }
-                    let plen = self.region.array_len(pair);
+                    let plen = if pair.tag() == Tag::Arr {
+                        self.region.array_len(pair)
+                    } else {
+                        0
+                    };
                     if plen == 0 {
                         return Err(self.unsupported(program, 10));
                     }

@@ -60,9 +60,6 @@ fn prune_step(
             }
         }
     }
-    if flat_exprs.is_empty() && drop_set.is_empty() {
-        return (preds, true);
-    }
     if !flat_exprs.is_empty() {
         match ctx.batch_statuses(1500, &flat_exprs) {
             Ok(statuses) if statuses.len() == flat_exprs.len() => {
@@ -96,18 +93,20 @@ impl<'p, R> LoopRunner<'_, 'p, R>
 where
     R: FnMut(ProveEnv<'p>, &mut SymCtx<'p>, Vec<PathState>, RunMode<'_>, usize) -> ExecSummary,
 {
-    fn run_body(
+    fn run_range(
         &mut self,
         state: PathState,
-        lm: &LoopMeta,
+        fn_id: u32,
+        head_pc: u32,
+        exit_pc: u32,
         dry_limit: Option<usize>,
         unwind: usize,
     ) -> ExecSummary {
         let mode = RunMode::LoopBody {
             target_depth: state.frames.len(),
-            fn_id: lm.fn_id,
-            head_pc: lm.head_pc,
-            exit_pc: lm.exit_pc,
+            fn_id,
+            head_pc,
+            exit_pc,
             dry_limit,
         };
         (self.run_fn)(self.env, self.ctx, vec![state], mode, unwind)
@@ -121,9 +120,11 @@ where
         keep_conds: bool,
         unwind: usize,
     ) -> ExecSummary {
-        let args = &state.frames.last().unwrap().slots[..live_slots as usize];
         let init = PathState {
-            frames: vec![make_custom_frame(func, args)],
+            frames: vec![make_custom_frame(
+                func,
+                &state.frames.last().unwrap().slots[..live_slots as usize],
+            )],
             heap: state.heap.clone(),
             conds: if keep_conds {
                 state.conds.clone()
@@ -206,9 +207,8 @@ where
     let code = &r.env.program.functions[lm.fn_id as usize].code;
     let f_idx = entry.frames.len() - 1;
     let is_cps = r.env.meta.await_sites.iter().any(|s| s.fn_id == lm.fn_id);
-    let mut slots: BTreeMap<u32, BTreeSet<ValTag>> = BTreeMap::new();
-    let mut const_bits = BTreeSet::new();
-    let mut loop_consts = Vec::new();
+    let (mut slots, mut const_bits, mut loop_consts) =
+        (BTreeMap::new(), BTreeSet::new(), Vec::new());
 
     for pc in lm.head_pc..lm.exit_pc {
         if r.env
@@ -247,7 +247,14 @@ where
                 dry.frames[f_idx].slots[s as usize] = ctx.fresh_num("dry", true);
             }
         }
-        LoopRunner { env, ctx, run_fn }.run_body(dry, lm, Some(32), 2)
+        LoopRunner { env, ctx, run_fn }.run_range(
+            dry,
+            lm.fn_id,
+            lm.head_pc,
+            lm.exit_pc,
+            Some(32),
+            2,
+        )
     });
 
     let (mut obj_fields, mut arrays, mut maps) =
@@ -304,13 +311,13 @@ fn havoc_sym_field(
     opt_prefix: &str,
     heap: &mut SymHeap,
 ) -> SymField {
-    let hv = havoc_value(ctx, &orig.val, None, heap);
+    let val = havoc_value(ctx, &orig.val, None, heap);
     let present = if orig.present == "true" {
         "true".to_string()
     } else {
         ctx.fresh_decl(opt_prefix, "Bool")
     };
-    SymField { present, val: hv }
+    SymField { present, val }
 }
 
 fn havoc_value(
@@ -332,8 +339,7 @@ fn havoc_value(
                     return SymVal::Arr(heap.alloc_arr(ha));
                 }
                 SymVal::Map(mid) | SymVal::Set(mid) => {
-                    let vs = heap.maps[mid].val_schema.or(Some(0));
-                    let id = heap.alloc_map(SymMap::empty(vs));
+                    let id = heap.alloc_map(SymMap::empty(heap.maps[mid].val_schema.or(Some(0))));
                     return if matches!(leaf, SymVal::Map(_)) {
                         SymVal::Map(id)
                     } else {
@@ -486,17 +492,11 @@ where
         });
     }
 
-    let guard_pc = lm.guard_jump_pc?;
-    if guard_pc < lm.head_pc + 2 {
-        return None;
-    }
+    let guard_pc = lm.guard_jump_pc.filter(|&g| g >= lm.head_pc + 2)?;
     let code = &r.env.program.functions[lm.fn_id as usize].code;
     let Op::Load(counter_slot) = code[lm.head_pc as usize] else {
         return None;
     };
-    if !mod_set.slots.contains_key(&counter_slot) {
-        return None;
-    }
     let is_le = match code[(guard_pc - 1) as usize] {
         Op::Lt => false,
         Op::Le => true,
@@ -505,30 +505,32 @@ where
     let SymVal::Num(init_smt) = &entry.frames[f_idx].slots[counter_slot as usize] else {
         return None;
     };
-    let init_f = parse_const_finite(init_smt)?;
-    if init_f.fract() != 0.0 {
-        return None;
-    }
-    const MUT_BUILTINS: [Builtin; 12] = [
-        Builtin::Pop,
-        Builtin::ArrReverse,
-        Builtin::ArrShift,
-        Builtin::ArrUnshift,
-        Builtin::ArrSort,
-        Builtin::ArrFill,
-        Builtin::ArrSplice,
-        Builtin::ObjAssign,
-        Builtin::MapSet,
-        Builtin::SetAdd,
-        Builtin::MapDelete,
-        Builtin::MapClear,
-    ];
+    let init_f = parse_const_finite(init_smt)
+        .filter(|f| f.fract() == 0.0 && mod_set.slots.contains_key(&counter_slot))?;
     let slice = &code[(lm.head_pc + 1) as usize..(guard_pc - 1) as usize];
     if slice.iter().any(|op| match op {
         Op::Load(s) => mod_set.slots.contains_key(s),
         Op::Get(k) => mod_set.obj_fields.iter().any(|(_, mk)| mk == k),
-        Op::Builtin(b, _) => MUT_BUILTINS.contains(b),
-        Op::Store(_) | Op::Call(_) | Op::Set(_) | Op::SetIndex | Op::Push => true,
+        Op::Builtin(
+            Builtin::Pop
+            | Builtin::ArrReverse
+            | Builtin::ArrShift
+            | Builtin::ArrUnshift
+            | Builtin::ArrSort
+            | Builtin::ArrFill
+            | Builtin::ArrSplice
+            | Builtin::ObjAssign
+            | Builtin::MapSet
+            | Builtin::SetAdd
+            | Builtin::MapDelete
+            | Builtin::MapClear,
+            _,
+        )
+        | Op::Store(_)
+        | Op::Call(_)
+        | Op::Set(_)
+        | Op::SetIndex
+        | Op::Push => true,
         _ => false,
     }) {
         return None;
@@ -536,28 +538,23 @@ where
 
     let mut sub_code = slice.to_vec();
     sub_code.push(Op::Return);
-    let base_fn = &r.env.program.functions[lm.fn_id as usize];
     let sub_fn = Function {
         name: "__bound".to_string(),
         spans: vec![(0, 0); sub_code.len()],
         code: sub_code,
         params: lm.live_slots,
         handlers: Vec::new(),
-        ..*base_fn
+        ..r.env.program.functions[lm.fn_id as usize]
     };
     let sub_out = r.run_custom(&sub_fn, entry, lm.live_slots, true, 4);
-    if !sub_out.faults.is_empty() || sub_out.returns.len() != 1 {
+    let [(_, _, SymVal::Num(bound_smt))] = sub_out.returns.as_slice() else {
+        return None;
+    };
+    if !sub_out.faults.is_empty() {
         return None;
     }
-    let SymVal::Num(bound_smt) = &sub_out.returns[0].2 else {
-        return None;
-    };
 
-    let thresh = if is_le {
-        (unwind as f64) - 1.0
-    } else {
-        unwind as f64
-    };
+    let thresh = (unwind as f64) - f64::from(u8::from(is_le));
     if parse_const_finite(bound_smt).is_some_and(|bf| bf - init_f <= thresh)
         || r.ctx
             .max_int_bound_of_num(bound_smt)
@@ -566,7 +563,7 @@ where
         return None;
     }
 
-    let min_b = if is_le { init_f - 1.0 } else { init_f };
+    let min_b = init_f - f64::from(u8::from(is_le));
     let valid_b = format!(
         "(and (num-is-finite {bound_smt}) (>= (nval {bound_smt}) (nval {})))",
         smt_real_literal(min_b)
@@ -580,13 +577,15 @@ where
     {
         return None;
     }
-    let op_str = if is_le { "<=" } else { "<" };
     Some(AutoBound {
         counter_slot,
         init_smt: init_smt.clone(),
         bound_smt: bound_smt.clone(),
         is_le,
-        desc: format!("{init_f} <= counter && counter {op_str}= bound (finite)"),
+        desc: format!(
+            "{init_f} <= counter && counter {}= bound (finite)",
+            if is_le { "<=" } else { "<" }
+        ),
     })
 }
 
@@ -713,32 +712,6 @@ fn record_fail(
     InductOutcome::Handled
 }
 
-fn check_vc(
-    ctx: &mut SymCtx<'_>,
-    res: CheckResult,
-    location: &str,
-    phase: &str,
-    inv_src: &str,
-) -> Option<InductOutcome> {
-    match res {
-        CheckResult::Unsat => None,
-        CheckResult::Sat(m) => Some(record_fail(
-            ctx,
-            ObligationStatus::Falsified,
-            location,
-            format!("loop `@invariant` {phase} falsified (`{inv_src}`)"),
-            Some(m),
-        )),
-        CheckResult::Unknown(r) => Some(record_fail(
-            ctx,
-            ObligationStatus::Unproved,
-            location,
-            format!("solver `{r}` checking `@invariant` {phase} (`{inv_src}`)"),
-            None,
-        )),
-    }
-}
-
 fn verify_inv_on_states<'p, R>(
     r: &mut LoopRunner<'_, 'p, R>,
     inv_fn: &Function,
@@ -782,7 +755,23 @@ where
             .check_disjuncts(&viols)
             .unwrap_or_else(CheckResult::Unknown)
     };
-    check_vc(r.ctx, res, &lm.location, phase, inv_src)
+    match res {
+        CheckResult::Unsat => None,
+        CheckResult::Sat(m) => Some(record_fail(
+            r.ctx,
+            ObligationStatus::Falsified,
+            &lm.location,
+            format!("loop `@invariant` {phase} falsified (`{inv_src}`)"),
+            Some(m),
+        )),
+        CheckResult::Unknown(reason) => Some(record_fail(
+            r.ctx,
+            ObligationStatus::Unproved,
+            &lm.location,
+            format!("solver `{reason}` checking `@invariant` {phase} (`{inv_src}`)"),
+            None,
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -853,18 +842,12 @@ where
                         .symbolic_array_elem(src_aid, &origin, None, &mut cmp_st.heap),
                 )
             });
-            cmp_st.frames[f_idx].slots[left_val_slot as usize] = left_el;
-            cmp_st.frames[f_idx].slots[right_val_slot as usize] = right_el;
-            cmp_st.frames[f_idx].stack.clear();
-            cmp_st.frames[f_idx].pc = cmp_start_pc;
-            let cmp_mode = RunMode::LoopBody {
-                target_depth: entry.frames.len(),
-                fn_id: lm.fn_id,
-                head_pc: u32::MAX,
-                exit_pc: cmp_end_pc,
-                dry_limit: None,
-            };
-            let cmp_out = (r.run_fn)(r.env, r.ctx, vec![cmp_st], cmp_mode, unwind);
+            let f = &mut cmp_st.frames[f_idx];
+            f.slots[left_val_slot as usize] = left_el;
+            f.slots[right_val_slot as usize] = right_el;
+            f.stack.clear();
+            f.pc = cmp_start_pc;
+            let cmp_out = r.run_range(cmp_st, lm.fn_id, u32::MAX, cmp_end_pc, None, unwind);
             out.absorb(cmp_out, false, worklist);
         }
         let mut post = entry;
@@ -873,13 +856,13 @@ where
                 .fresh_int("sort_len", IntConstraint::Eq(&src_len, None)),
             origin,
         );
-        post.frames[f_idx].slots[src_slot as usize] =
-            SymVal::Arr(post.heap.alloc_arr(sorted.clone()));
-        if in_place && let SymVal::Arr(orig_aid) = post.frames[f_idx].slots[arr_slot as usize] {
+        let f = &mut post.frames[f_idx];
+        f.slots[src_slot as usize] = SymVal::Arr(post.heap.alloc_arr(sorted.clone()));
+        if in_place && let SymVal::Arr(orig_aid) = f.slots[arr_slot as usize] {
             post.heap.arrays[orig_aid] = sorted;
         }
-        post.frames[f_idx].stack.clear();
-        post.frames[f_idx].pc = lm.exit_pc;
+        f.stack.clear();
+        f.pc = lm.exit_pc;
         post.inducted_pcs.insert((lm.fn_id, lm.head_pc));
         r.ctx.record_loop(LoopRecord::Cert {
             location: &lm.location,
@@ -891,12 +874,12 @@ where
     }
 
     let mod_set = discover_mod_set(&mut r, &entry, lm);
-    let auto_bound = match lm.inv_fn {
-        Some(_) => None,
-        None => match detect_auto_counter(&mut r, &entry, lm, &mod_set, unwind) {
-            Some(ab) => Some(ab),
-            None => return InductOutcome::NotInducted(Box::new(entry)),
-        },
+    let auto_bound = if lm.inv_fn.is_some() {
+        None
+    } else if let Some(ab) = detect_auto_counter(&mut r, &entry, lm, &mod_set, unwind) {
+        Some(ab)
+    } else {
+        return InductOutcome::NotInducted(Box::new(entry));
     };
 
     if let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src)
@@ -941,7 +924,7 @@ where
             .filter_map(|p| p.eval(&h_try, &fracs))
             .collect();
         let _ = push_conds(&mut h_try.conds, &aux_exprs);
-        iter_out = r.run_body(h_try, lm, None, unwind);
+        iter_out = r.run_range(h_try, lm.fn_id, lm.head_pc, lm.exit_pc, None, unwind);
         if active.is_empty() || iter_out.back_edges.is_empty() {
             break;
         }
@@ -973,8 +956,8 @@ where
             formula: inv_src,
         });
     } else if let Some(ab) = &auto_bound {
-        let f_idx = havoc_base.frames.len() - 1;
-        let SymVal::Num(pre_c) = &havoc_base.frames[f_idx].slots[ab.counter_slot as usize] else {
+        let SymVal::Num(pre_c) = &havoc_base.frames.last().unwrap().slots[ab.counter_slot as usize]
+        else {
             return InductOutcome::NotInducted(Box::new(entry));
         };
         let progressed = iter_out.back_edges.iter().all(|b| {

@@ -102,89 +102,93 @@ fn load_suite(target: &Path, run_typecheck: bool) -> Result<CompiledSuite, Strin
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-
-    if is_json {
-        let spec = load_manifest_spec(target)?;
-        let mut unique_files = Vec::new();
-        for actor in &spec.actors {
-            if !unique_files.contains(&actor.program) {
-                unique_files.push(actor.program.clone());
+    let spec = is_json.then(|| load_manifest_spec(target)).transpose()?;
+    let mut unique_files = Vec::new();
+    match &spec {
+        Some(s) => {
+            for a in &s.actors {
+                if !unique_files.contains(&a.program) {
+                    unique_files.push(a.program.clone());
+                }
             }
         }
-        if run_typecheck && !typecheck_files(&unique_files) {
-            return Err("type-checking failed".to_string());
+        None => unique_files.push(target.to_path_buf()),
+    }
+    if run_typecheck && !typecheck_files(&unique_files) {
+        return Err("type-checking failed".to_string());
+    }
+    let (mut names, mut programs, mut first_kind) = (
+        Names::default(),
+        Vec::with_capacity(unique_files.len()),
+        String::new(),
+    );
+    for file in &unique_files {
+        let (kind_str, kind_u16) = kind_of_path(file)?;
+        if programs.iter().any(|(k, _)| k == &kind_u16) {
+            return Err(format!(
+                "{}: the kind {kind_str} is defined twice",
+                file.display()
+            ));
         }
-        let mut names = Names::default();
-        let mut programs: Vec<(Vec<u16>, Program)> = Vec::new();
-        for file in &unique_files {
-            let (kind_str, kind_u16) = kind_of_path(file)?;
-            if programs.iter().any(|(k, _)| k == &kind_u16) {
-                return Err(format!(
-                    "{}: the kind {kind_str} is defined twice",
-                    file.display()
-                ));
-            }
-            let prog = compile_file(file, &mut names)?;
-            programs.push((kind_u16, prog));
+        if first_kind.is_empty() {
+            first_kind = kind_str;
         }
-        let mut actors = Vec::new();
-        for actor in &spec.actors {
-            let kind_u16: Vec<u16> = actor.kind.encode_utf16().collect();
-            let program_idx = programs
+        programs.push((kind_u16, compile_file(file, &mut names)?));
+    }
+    let (base_config, actors) = match spec {
+        Some(spec) => {
+            let actors = spec
+                .actors
                 .iter()
-                .position(|(k, _)| k == &kind_u16)
-                .ok_or_else(|| format!("missing compiled kind {}", actor.kind))?;
-            let instance_name = if actor.is_pool {
-                format!("{}:sim1", actor.name)
-            } else {
-                actor.name.clone()
-            };
-            let schedules = if actor.is_pool {
-                Vec::new()
-            } else {
-                spec.schedule
-                    .iter()
-                    .filter(|(_, to)| to == &actor.name)
-                    .map(|(name, _)| name.clone())
-                    .collect()
-            };
-            actors.push(TargetActor {
-                instance_name,
-                kind_name: actor.kind.clone(),
-                cap: actor.cap,
-                program_idx,
-                has_capabilities: true,
-                schedules,
-            });
+                .map(|actor| {
+                    let kind_u16: Vec<u16> = actor.kind.encode_utf16().collect();
+                    let program_idx = programs
+                        .iter()
+                        .position(|(k, _)| k == &kind_u16)
+                        .ok_or_else(|| format!("missing compiled kind {}", actor.kind))?;
+                    let schedules = if actor.is_pool {
+                        Vec::new()
+                    } else {
+                        spec.schedule
+                            .iter()
+                            .filter(|(_, to)| to == &actor.name)
+                            .map(|(n, _)| n.clone())
+                            .collect()
+                    };
+                    Ok(TargetActor {
+                        instance_name: if actor.is_pool {
+                            format!("{}:sim1", actor.name)
+                        } else {
+                            actor.name.clone()
+                        },
+                        kind_name: actor.kind.clone(),
+                        cap: actor.cap,
+                        program_idx,
+                        has_capabilities: true,
+                        schedules,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            (spec.config, actors)
         }
-        Ok(CompiledSuite {
-            base_config: spec.config,
-            programs,
-            names,
-            actors,
-        })
-    } else {
-        if run_typecheck && !typecheck_files(&[target.to_path_buf()]) {
-            return Err("type-checking failed".to_string());
-        }
-        let mut names = Names::default();
-        let (kind_str, kind_u16) = kind_of_path(target)?;
-        let program = compile_file(target, &mut names)?;
-        let async_h = program.async_handle;
-        Ok(CompiledSuite {
-            base_config: Config::default(),
-            programs: vec![(kind_u16, program)],
-            names,
-            actors: vec![TargetActor {
+        None => (
+            Config::default(),
+            vec![TargetActor {
                 instance_name: "a0".to_string(),
-                kind_name: kind_str,
+                kind_name: first_kind,
                 cap: None,
                 program_idx: 0,
-                has_capabilities: async_h,
+                has_capabilities: programs[0].1.async_handle,
                 schedules: Vec::new(),
             }],
-        })
-    }
+        ),
+    };
+    Ok(CompiledSuite {
+        base_config,
+        programs,
+        names,
+        actors,
+    })
 }
 
 fn quote_str(s: &str) -> String {
@@ -222,25 +226,30 @@ fn extract_open_effect(reply_line: &str) -> Option<(&'static str, String)> {
 
 fn check_reply_health(reply_line: &str) -> Result<bool, String> {
     let parsed = parse_json(reply_line).map_err(|e| format!("invalid engine reply JSON: {e}"))?;
-    if let Some(err) = parsed.get("error").and_then(JsonVal::as_str) {
-        match err {
-            "bad_message" => return Ok(true),
-            "invariant_violated" => {
-                return Err(format!("invariant_violated ({reply_line})"));
-            }
-            "ended" => {
-                let reason = parsed
-                    .get("reason")
-                    .and_then(JsonVal::as_str)
-                    .unwrap_or("unknown");
-                return Err(format!("process ended with {reason} ({reply_line})"));
-            }
-            other => {
-                return Err(format!("unexpected engine error {other} ({reply_line})"));
-            }
+    let Some(err) = parsed.get("error").and_then(JsonVal::as_str) else {
+        return Ok(false);
+    };
+    match err {
+        "bad_message" => Ok(true),
+        "invariant_violated" => Err(format!("invariant_violated ({reply_line})")),
+        "ended" => {
+            let reason = parsed
+                .get("reason")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("unknown");
+            Err(format!("process ended with {reason} ({reply_line})"))
         }
+        other => Err(format!("unexpected engine error {other} ({reply_line})")),
     }
-    Ok(false)
+}
+
+fn send_cmd(id: &mut u64, to: &str, msg_json: &str) -> String {
+    let cur = *id;
+    *id += 1;
+    format!(
+        r#"{{"id":{cur},"op":"send","to":{},"msg":{msg_json}}}"#,
+        quote_str(to)
+    )
 }
 
 pub fn run_simulation(
@@ -357,11 +366,7 @@ pub fn run_simulation(
                 }
             };
 
-            let send_line = format!(
-                r#"{{"id":{next_id},"op":"send","to":{},"msg":{msg_json}}}"#,
-                quote_str(&actor.instance_name)
-            );
-            next_id += 1;
+            let send_line = send_cmd(&mut next_id, &actor.instance_name, &msg_json);
             let reply = match exec_both(send_line, step_idx, &actor.instance_name, &mut trace) {
                 Ok(r) => r,
                 Err(fail) => return Ok(Err(fail)),
@@ -400,11 +405,7 @@ pub fn run_simulation(
                     ) else {
                         break;
                     };
-                    let cont_line = format!(
-                        r#"{{"id":{next_id},"op":"send","to":{},"msg":{cont_env}}}"#,
-                        quote_str(&actor.instance_name)
-                    );
-                    next_id += 1;
+                    let cont_line = send_cmd(&mut next_id, &actor.instance_name, &cont_env);
                     let next_rep =
                         match exec_both(cont_line, step_idx, &actor.instance_name, &mut trace) {
                             Ok(r) => r,

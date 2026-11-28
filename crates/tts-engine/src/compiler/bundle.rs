@@ -39,16 +39,15 @@ fn err_at<T>(shown: &str, source: &str, at: u32, what: impl Into<String>) -> Res
 }
 
 pub(crate) fn parse_single<'a>(
-    shown: String,
+    shown: &str,
     source: &'a str,
     allocator: &'a Allocator,
-    _is_entry: bool,
 ) -> Result<ast::Program<'a>, String> {
-    diag::nesting(source).map_err(|r| format_refused(&shown, source, r))?;
+    diag::nesting(source).map_err(|r| format_refused(shown, source, r))?;
     let parsed = Parser::new(allocator, source, SourceType::ts().with_module(true)).parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
         let at = error.labels.first().map_or(0, |label| label.offset());
-        return err_at(&shown, source, at, error.message.to_string());
+        return err_at(shown, source, at, error.message.to_string());
     }
     Ok(parsed.program)
 }
@@ -104,6 +103,120 @@ pub fn display_path_from(path: &Path, anchor_dir: Option<&Path>) -> String {
     abs.to_string_lossy().into_owned()
 }
 
+struct Loader<'a> {
+    allocator: &'a Allocator,
+    done: HashMap<PathBuf, usize>,
+    visiting: Vec<PathBuf>,
+    modules: Vec<Module<'a>>,
+}
+
+impl<'a> Loader<'a> {
+    fn load(
+        &mut self,
+        canon: &Path,
+        logical: &Path,
+        shown: String,
+        is_entry: bool,
+    ) -> Result<usize, String> {
+        if let Some(&idx) = self.done.get(canon) {
+            return Ok(idx);
+        }
+        let raw_source = fs::read_to_string(canon).map_err(|e| format!("{shown}: {e}"))?;
+        let source = self.allocator.alloc_str(&raw_source);
+        let program = parse_single(&shown, source, self.allocator)?;
+        let err = |at: u32, what: String| format_refused(&shown, source, Refused { at, what });
+
+        self.visiting.push(canon.to_path_buf());
+        let parent_dir = canon.parent().unwrap_or_else(|| Path::new("."));
+        let logical_dir = logical.parent().unwrap_or_else(|| Path::new("."));
+        let mut imports = Vec::new();
+
+        for statement in &program.body {
+            let Statement::ImportDeclaration(import_decl) = statement else {
+                continue;
+            };
+            let Some(spec) = import_decl.source.value.as_str() else {
+                return Err(err(
+                    import_decl.source.span.start,
+                    "import specifier must be valid UTF-8".into(),
+                ));
+            };
+            if !(spec.starts_with("./") || spec.starts_with("../")) || !spec.ends_with(".ts") {
+                return Err(err(
+                    import_decl.source.span.start,
+                    format!(
+                        "import specifier {spec:?} is not allowed (must be a relative ./ or ../ .ts file)"
+                    ),
+                ));
+            }
+            if import_decl.with_clause.is_some() {
+                return Err(err(
+                    import_decl.span.start,
+                    "import attributes are not allowed".into(),
+                ));
+            }
+            let Some(specifiers) = &import_decl.specifiers else {
+                return Err(err(
+                    import_decl.span.start,
+                    "side-effect-only imports without named bindings are not allowed".into(),
+                ));
+            };
+            let child_canon = fs::canonicalize(parent_dir.join(spec)).map_err(|e| {
+                err(
+                    import_decl.source.span.start,
+                    format!("cannot load imported module {spec}: {e}"),
+                )
+            })?;
+            if self.visiting.contains(&child_canon) {
+                return Err(err(
+                    import_decl.source.span.start,
+                    format!("cyclic import involving {spec} is not allowed"),
+                ));
+            }
+            let child_logical = lexical_normalize(&logical_dir.join(spec));
+            let child_shown = child_logical.to_string_lossy().into_owned();
+            let target_module = self.load(&child_canon, &child_logical, child_shown, false)?;
+            for item in specifiers {
+                let ImportDeclarationSpecifier::ImportSpecifier(named) = item else {
+                    return Err(err(
+                        item.span().start,
+                        "default and namespace imports are not allowed".into(),
+                    ));
+                };
+                let Some(imported) = export_name(&named.imported, self.allocator) else {
+                    return Err(err(
+                        named.span.start,
+                        "string-literal import names are not allowed".into(),
+                    ));
+                };
+                imports.push(ImportBinding {
+                    target_module,
+                    imported,
+                    local: self.allocator.alloc_str(&named.local.name),
+                    local_span: named.local.span,
+                    type_only: import_decl.import_kind.is_type() || named.import_kind.is_type(),
+                });
+            }
+        }
+
+        if !is_entry {
+            validate_imported_module(&shown, source, &program)?;
+        }
+
+        self.visiting.pop();
+        let idx = self.modules.len();
+        self.modules.push(Module {
+            shown,
+            source,
+            program,
+            imports,
+            is_entry,
+        });
+        self.done.insert(canon.to_path_buf(), idx);
+        Ok(idx)
+    }
+}
+
 pub(crate) fn load_graph<'a>(
     entry: &Path,
     allocator: &'a Allocator,
@@ -111,157 +224,14 @@ pub(crate) fn load_graph<'a>(
     let entry_logical = lexical_normalize(entry);
     let entry_shown = entry_logical.to_string_lossy().into_owned();
     let entry_canon = fs::canonicalize(entry).map_err(|e| format!("{entry_shown}: {e}"))?;
-    let mut done: HashMap<PathBuf, usize> = HashMap::new();
-    let mut visiting: Vec<PathBuf> = Vec::new();
-    let mut modules: Vec<Module<'a>> = Vec::new();
-    load_rec(
-        &entry_canon,
-        &entry_logical,
-        entry_shown,
-        true,
+    let mut loader = Loader {
         allocator,
-        &mut done,
-        &mut visiting,
-        &mut modules,
-    )?;
-    Ok(modules)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_rec<'a>(
-    canon: &Path,
-    logical: &Path,
-    shown: String,
-    is_entry: bool,
-    allocator: &'a Allocator,
-    done: &mut HashMap<PathBuf, usize>,
-    visiting: &mut Vec<PathBuf>,
-    modules: &mut Vec<Module<'a>>,
-) -> Result<usize, String> {
-    if let Some(&idx) = done.get(canon) {
-        return Ok(idx);
-    }
-    let raw_source = fs::read_to_string(canon).map_err(|e| format!("{shown}: {e}"))?;
-    let source = allocator.alloc_str(&raw_source);
-    let program = parse_single(shown.clone(), source, allocator, is_entry)?;
-
-    visiting.push(canon.to_path_buf());
-    let parent_dir = canon.parent().unwrap_or_else(|| Path::new("."));
-    let logical_dir = logical.parent().unwrap_or_else(|| Path::new("."));
-    let mut imports = Vec::new();
-
-    for statement in &program.body {
-        let Statement::ImportDeclaration(import_decl) = statement else {
-            continue;
-        };
-        let Some(spec) = import_decl.source.value.as_str() else {
-            return err_at(
-                &shown,
-                source,
-                import_decl.source.span.start,
-                "import specifier must be valid UTF-8",
-            );
-        };
-        if !(spec.starts_with("./") || spec.starts_with("../")) || !spec.ends_with(".ts") {
-            return err_at(
-                &shown,
-                source,
-                import_decl.source.span.start,
-                format!(
-                    "import specifier {spec:?} is not allowed (must be a relative ./ or ../ .ts file)"
-                ),
-            );
-        }
-        if import_decl.with_clause.is_some() {
-            return err_at(
-                &shown,
-                source,
-                import_decl.span.start,
-                "import attributes are not allowed",
-            );
-        }
-        let Some(specifiers) = &import_decl.specifiers else {
-            return err_at(
-                &shown,
-                source,
-                import_decl.span.start,
-                "side-effect-only imports without named bindings are not allowed",
-            );
-        };
-        let child_canon = match fs::canonicalize(parent_dir.join(spec)) {
-            Ok(c) => c,
-            Err(e) => {
-                return err_at(
-                    &shown,
-                    source,
-                    import_decl.source.span.start,
-                    format!("cannot load imported module {spec}: {e}"),
-                );
-            }
-        };
-        if visiting.contains(&child_canon) {
-            return err_at(
-                &shown,
-                source,
-                import_decl.source.span.start,
-                format!("cyclic import involving {spec} is not allowed"),
-            );
-        }
-        let child_logical = lexical_normalize(&logical_dir.join(spec));
-        let child_shown = child_logical.to_string_lossy().into_owned();
-        let target_module = load_rec(
-            &child_canon,
-            &child_logical,
-            child_shown,
-            false,
-            allocator,
-            done,
-            visiting,
-            modules,
-        )?;
-        for item in specifiers {
-            let ImportDeclarationSpecifier::ImportSpecifier(named) = item else {
-                return err_at(
-                    &shown,
-                    source,
-                    item.span().start,
-                    "default and namespace imports are not allowed",
-                );
-            };
-            let Some(imported) = export_name(&named.imported, allocator) else {
-                return err_at(
-                    &shown,
-                    source,
-                    named.span.start,
-                    "string-literal import names are not allowed",
-                );
-            };
-            let type_only = import_decl.import_kind.is_type() || named.import_kind.is_type();
-            imports.push(ImportBinding {
-                target_module,
-                imported,
-                local: allocator.alloc_str(&named.local.name),
-                local_span: named.local.span,
-                type_only,
-            });
-        }
-    }
-
-    if !is_entry {
-        validate_imported_module(&shown, source, &program)?;
-    }
-
-    visiting.pop();
-    let idx = modules.len();
-    modules.push(Module {
-        shown,
-        source,
-        program,
-        imports,
-        is_entry,
-    });
-    done.insert(canon.to_path_buf(), idx);
-    Ok(idx)
+        done: HashMap::new(),
+        visiting: Vec::new(),
+        modules: Vec::new(),
+    };
+    loader.load(&entry_canon, &entry_logical, entry_shown, true)?;
+    Ok(loader.modules)
 }
 
 fn validate_imported_module(
@@ -269,11 +239,10 @@ fn validate_imported_module(
     source: &str,
     program: &ast::Program,
 ) -> Result<(), String> {
+    let fail = |at, msg: &str| err_at(shown, source, at, msg);
     let first = program.hashbang.as_ref().map(|h| h.span);
     if let Some(span) = first.or(program.directives.first().map(|d| d.span)) {
-        return err_at(
-            shown,
-            source,
+        return fail(
             span.start,
             "a top-level statement that is not allowed: directive or hashbang",
         );
@@ -282,20 +251,14 @@ fn validate_imported_module(
         if matches!(statement, Statement::ImportDeclaration(_))
             || top_function(statement).is_some()
             || top_var_decl(statement).is_some()
-        {
-            continue;
-        }
-        if let Some((alias, _)) = top_type_alias(statement)
-            && alias.type_parameters.is_none()
-            && !alias.declare
+            || top_type_alias(statement)
+                .is_some_and(|(a, _)| a.type_parameters.is_none() && !a.declare)
         {
             continue;
         }
         if let Some((iface, _)) = top_interface(statement) {
             if iface.declare || iface.type_parameters.is_some() {
-                return err_at(
-                    shown,
-                    source,
+                return fail(
                     iface.span.start,
                     "interface type parameters are not allowed",
                 );
@@ -303,9 +266,7 @@ fn validate_imported_module(
             continue;
         }
         if let Statement::ExportDeclaration(export) = statement {
-            return err_at(
-                shown,
-                source,
+            return fail(
                 export.span.start,
                 "imported modules may export only functions, primitive constants, interfaces and type aliases",
             );

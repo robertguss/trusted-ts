@@ -50,25 +50,22 @@ impl TaintVal {
     }
 
     pub fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
-        let direct = self
-            .direct
-            .iter()
-            .filter(|l| !stripped.contains(*l))
-            .cloned()
-            .collect();
-        let fields = self
-            .fields
-            .iter()
-            .map(|(k, v)| (k.clone(), v.strip_labels(stripped)))
-            .collect();
-        let elem = self
-            .elem
-            .as_ref()
-            .map(|e| Box::new(e.strip_labels(stripped)));
         TaintVal {
-            direct,
-            fields,
-            elem,
+            direct: self
+                .direct
+                .iter()
+                .filter(|l| !stripped.contains(*l))
+                .cloned()
+                .collect(),
+            fields: self
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), v.strip_labels(stripped)))
+                .collect(),
+            elem: self
+                .elem
+                .as_ref()
+                .map(|e| Box::new(e.strip_labels(stripped))),
         }
     }
 
@@ -137,27 +134,26 @@ pub enum CrossingEffect {
 
 impl CrossingEffect {
     pub fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
+        let s = |t: &TaintVal| t.strip_labels(stripped);
         match self {
-            CrossingEffect::StandaloneReply(tv) => {
-                CrossingEffect::StandaloneReply(tv.strip_labels(stripped))
-            }
-            CrossingEffect::HostReply { is_stop, taint } => CrossingEffect::HostReply {
+            Self::StandaloneReply(tv) => Self::StandaloneReply(s(tv)),
+            Self::HostReply { is_stop, taint } => Self::HostReply {
                 is_stop: *is_stop,
-                taint: taint.strip_labels(stripped),
+                taint: s(taint),
             },
-            CrossingEffect::HostAsk { box_name, taint } => CrossingEffect::HostAsk {
+            Self::HostAsk { box_name, taint } => Self::HostAsk {
                 box_name: box_name.clone(),
-                taint: taint.strip_labels(stripped),
+                taint: s(taint),
             },
-            CrossingEffect::HostHttp { origin_name, taint } => CrossingEffect::HostHttp {
+            Self::HostHttp { origin_name, taint } => Self::HostHttp {
                 origin_name: origin_name.clone(),
-                taint: taint.strip_labels(stripped),
+                taint: s(taint),
             },
-            CrossingEffect::HostPeer { to_name, taint } => CrossingEffect::HostPeer {
+            Self::HostPeer { to_name, taint } => Self::HostPeer {
                 to_name: to_name.clone(),
-                taint: taint.strip_labels(stripped),
+                taint: s(taint),
             },
-            CrossingEffect::HostTimer => CrossingEffect::HostTimer,
+            Self::HostTimer => Self::HostTimer,
         }
     }
 }

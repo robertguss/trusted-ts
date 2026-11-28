@@ -303,7 +303,7 @@ impl StepQueues<'_, '_, '_> {
         self.worklist.push(st);
     }
 
-    fn push_fault(&mut self, conds: Vec<String>, reason: End) {
+    pub(crate) fn push_fault(&mut self, conds: Vec<String>, reason: End) {
         self.faults.push(FaultPath {
             conds,
             reason,
@@ -312,7 +312,8 @@ impl StepQueues<'_, '_, '_> {
     }
 
     pub(crate) fn catchable_error(&mut self, mut state: PathState) {
-        if has_covering_handler(self.env.program, self.mode, &state.frames, self.cur_pc) {
+        if find_covering_handler(self.env.program, self.mode, &state.frames, self.cur_pc).is_some()
+        {
             let err_val = alloc_runtime_error_sym(&mut state.heap);
             self.unwind(state, err_val);
         } else {
@@ -332,50 +333,37 @@ impl StepQueues<'_, '_, '_> {
     }
 
     pub(crate) fn unwind(&mut self, mut state: PathState, thrown: SymVal) {
-        let mut fault_pc = self.cur_pc;
-        while let Some(frame_idx) = state.frames.len().checked_sub(1) {
-            let cur_fn_id = state.frames[frame_idx].fn_id;
-            let func = frame_func(self.env.program, self.mode, frame_idx, cur_fn_id);
-            if let Some(h) = func
-                .handlers
-                .iter()
-                .find(|h| h.start <= fault_pc && fault_pc < h.end)
-            {
-                let frame = &mut state.frames[frame_idx];
-                frame.stack.truncate(h.stack_depth as usize);
-                frame.stack.push(thrown);
-                frame.pc = h.target;
-                if let RunMode::LoopBody {
-                    target_depth,
-                    fn_id,
-                    head_pc,
-                    exit_pc,
-                    ..
-                } = self.mode
-                {
-                    let new_depth = state.frames.len();
-                    if new_depth < target_depth {
-                        self.caller_returns.push(state);
-                        return;
-                    }
-                    if new_depth == target_depth
-                        && cur_fn_id == fn_id
-                        && !(head_pc..exit_pc).contains(&h.target)
-                    {
-                        self.exits.push(state);
-                        return;
-                    }
-                }
-                self.worklist.push(state);
-                return;
+        let Some((frame_idx, h)) =
+            find_covering_handler(self.env.program, self.mode, &state.frames, self.cur_pc)
+        else {
+            return self.push_fault(state.conds, End::Error);
+        };
+        let (stack_depth, target) = (h.stack_depth as usize, h.target);
+        state.frames.truncate(frame_idx + 1);
+        let frame = &mut state.frames[frame_idx];
+        let cur_fn_id = frame.fn_id;
+        frame.stack.truncate(stack_depth);
+        frame.stack.push(thrown);
+        frame.pc = target;
+        if let RunMode::LoopBody {
+            target_depth,
+            fn_id,
+            head_pc,
+            exit_pc,
+            ..
+        } = self.mode
+        {
+            if state.frames.len() < target_depth {
+                return self.caller_returns.push(state);
             }
-            state.frames.pop();
-            let Some(caller) = state.frames.last() else {
-                break;
-            };
-            fault_pc = caller.pc - 1;
+            if state.frames.len() == target_depth
+                && cur_fn_id == fn_id
+                && !(head_pc..exit_pc).contains(&target)
+            {
+                return self.exits.push(state);
+            }
         }
-        self.push_fault(state.conds, End::Error);
+        self.worklist.push(state);
     }
 
     pub(crate) fn jump_to(&mut self, mut st: PathState, f_idx: usize, to: u32, unwind: usize) {
@@ -383,8 +371,7 @@ impl StepQueues<'_, '_, '_> {
             let hits = st.back_edges.entry((self.cur_fn, to)).or_insert(0);
             *hits += 1;
             if *hits > unwind {
-                self.push_unwind(st.conds);
-                return;
+                return self.push_unwind(st.conds);
             }
         }
         st.frames[f_idx].pc = to;
@@ -392,40 +379,26 @@ impl StepQueues<'_, '_, '_> {
     }
 }
 
-fn frame_func<'a>(
+fn find_covering_handler<'a>(
     program: &'a Program,
     mode: RunMode<'a>,
-    frame_idx: usize,
-    fn_id: u32,
-) -> &'a BcFunction {
-    match mode {
-        RunMode::CustomFn(cf) if frame_idx == 0 => cf,
-        _ => &program.functions[fn_id as usize],
-    }
-}
-
-fn has_covering_handler(
-    program: &Program,
-    mode: RunMode<'_>,
     frames: &[Frame],
     orig_pc: u32,
-) -> bool {
-    if frames.is_empty() {
-        return false;
-    }
-    let mut idx = frames.len() - 1;
+) -> Option<(usize, &'a tts_kernel::bytecode::Handler)> {
     let mut pc = orig_pc;
-    loop {
-        let func = frame_func(program, mode, idx, frames[idx].fn_id);
-        if func.handlers.iter().any(|h| h.start <= pc && pc < h.end) {
-            return true;
+    for idx in (0..frames.len()).rev() {
+        let func = match mode {
+            RunMode::CustomFn(cf) if idx == 0 => cf,
+            _ => &program.functions[frames[idx].fn_id as usize],
+        };
+        if let Some(h) = func.handlers.iter().find(|h| h.start <= pc && pc < h.end) {
+            return Some((idx, h));
         }
-        if idx == 0 {
-            return false;
+        if idx > 0 {
+            pc = frames[idx - 1].pc - 1;
         }
-        idx -= 1;
-        pc = frames[idx].pc - 1;
     }
+    None
 }
 
 fn alloc_runtime_error_sym(heap: &mut SymHeap) -> SymVal {

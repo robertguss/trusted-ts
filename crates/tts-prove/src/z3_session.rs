@@ -66,15 +66,11 @@ impl Z3Session {
         }
     }
 
-    fn kill_and_reap(mut proc: Z3Proc) {
-        drop(proc.stdin);
-        let _ = proc.child.kill();
-        let _ = proc.child.wait();
-    }
-
     fn reset_proc(&mut self) {
-        if let Some(proc) = self.proc.take() {
-            Self::kill_and_reap(proc);
+        if let Some(mut proc) = self.proc.take() {
+            drop(proc.stdin);
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
         }
     }
 

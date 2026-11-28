@@ -41,21 +41,16 @@ impl Machine {
                     self.require_num(program, recv, 2)?,
                     self.require_num(program, arg0, 2)?,
                 );
+                let (ai, bi, sh) = (ecma_to_int32(a), ecma_to_int32(b), ecma_to_uint32(b) & 0x1F);
                 let out = match builtin {
                     Builtin::Pow => js_pow(a, b),
-                    Builtin::MathImul => f64::from(ecma_to_int32(a).wrapping_mul(ecma_to_int32(b))),
-                    Builtin::BitAnd => f64::from(ecma_to_int32(a) & ecma_to_int32(b)),
-                    Builtin::BitOr => f64::from(ecma_to_int32(a) | ecma_to_int32(b)),
-                    Builtin::BitXor => f64::from(ecma_to_int32(a) ^ ecma_to_int32(b)),
-                    Builtin::Shl => {
-                        f64::from(ecma_to_int32(a).wrapping_shl(ecma_to_uint32(b) & 0x1F))
-                    }
-                    Builtin::Shr => {
-                        f64::from(ecma_to_int32(a).wrapping_shr(ecma_to_uint32(b) & 0x1F))
-                    }
-                    Builtin::Ushr => {
-                        f64::from(ecma_to_uint32(a).wrapping_shr(ecma_to_uint32(b) & 0x1F))
-                    }
+                    Builtin::MathImul => f64::from(ai.wrapping_mul(bi)),
+                    Builtin::BitAnd => f64::from(ai & bi),
+                    Builtin::BitOr => f64::from(ai | bi),
+                    Builtin::BitXor => f64::from(ai ^ bi),
+                    Builtin::Shl => f64::from(ai.wrapping_shl(sh)),
+                    Builtin::Shr => f64::from(ai.wrapping_shr(sh)),
+                    Builtin::Ushr => f64::from(ecma_to_uint32(a).wrapping_shr(sh)),
                     _ => unreachable!(),
                 };
                 Ok(Value::number(out))
@@ -210,22 +205,14 @@ impl Machine {
                 }
                 Ok(recv)
             }
-            Builtin::MathSqrt | Builtin::MathSign => {
+            Builtin::MathSqrt | Builtin::MathSign | Builtin::MathClz32 | Builtin::MathFround => {
                 let x = self.require_num(program, recv, 10)?;
-                let out = if builtin == Builtin::MathSqrt {
-                    if x == 0.0 {
-                        x
-                    } else if x < 0.0 {
-                        f64::NAN
-                    } else {
-                        x.sqrt()
-                    }
-                } else if x.is_nan() || x == 0.0 {
-                    x
-                } else if x > 0.0 {
-                    1.0
-                } else {
-                    -1.0
+                let out = match builtin {
+                    Builtin::MathSqrt => x.sqrt(),
+                    Builtin::MathSign if x.is_nan() || x == 0.0 => x,
+                    Builtin::MathSign => x.signum(),
+                    Builtin::MathClz32 => f64::from(ecma_to_uint32(x).leading_zeros()),
+                    _ => f64::from(x as f32),
                 };
                 Ok(Value::number(out))
             }
@@ -260,26 +247,20 @@ impl Machine {
                     return Err(End::Error);
                 }
                 let u = cp as u32;
-                if u <= 0xFFFF {
-                    check_str_capacity(1, self.meter.largest())?;
-                    self.region.new_string(&mut self.meter, &[u as u16])
+                let (buf, n) = if u <= 0xFFFF {
+                    ([u as u16, 0], 1)
                 } else {
-                    check_str_capacity(2, self.meter.largest())?;
                     let off = u - 0x10_000;
-                    let pair = [
-                        (0xD800 + (off >> 10)) as u16,
-                        (0xDC00 + (off & 0x3FF)) as u16,
-                    ];
-                    self.region.new_string(&mut self.meter, &pair)
-                }
-            }
-            Builtin::MathClz32 => {
-                let x = self.require_num(program, recv, 10)?;
-                Ok(Value::number(f64::from(ecma_to_uint32(x).leading_zeros())))
-            }
-            Builtin::MathFround => {
-                let x = self.require_num(program, recv, 10)?;
-                Ok(Value::number(f64::from(x as f32)))
+                    (
+                        [
+                            (0xD800 + (off >> 10)) as u16,
+                            (0xDC00 + (off & 0x3FF)) as u16,
+                        ],
+                        2,
+                    )
+                };
+                check_str_capacity(n, self.meter.largest())?;
+                self.region.new_string(&mut self.meter, &buf[..n])
             }
             Builtin::SetNew => {
                 let raw_map = self.region.new_map(&mut self.meter)?;
@@ -287,10 +268,8 @@ impl Machine {
                 if argc == 0 || arg0 == Value::UNDEFINED {
                     return Ok(set);
                 }
-                if arg0 == Value::NULL {
-                    return Err(End::Error);
-                }
                 match arg0.tag() {
+                    Tag::Null => Err(End::Error),
                     Tag::Arr => {
                         for i in 0..self.region.array_len(arg0) {
                             *fuel -= 1;

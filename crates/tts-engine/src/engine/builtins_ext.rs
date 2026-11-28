@@ -4,8 +4,8 @@ use std::fmt::Write;
 
 use super::alloc::{
     check_str_capacity, collect_obj_entries, dedup_sort_obj_entries, ecma_to_int32, ecma_to_uint32,
-    entry_key_units, push_ascii_to_u16, push_byte_checked, push_u16_checked, require_tag,
-    trim_leading_ws_and_sign,
+    entry_key_units, find_u16_subslice, push_ascii_to_u16, push_byte_checked, push_u16_checked,
+    require_tag, trim_leading_ws_and_sign, write_obj_slice,
 };
 use super::machine::Machine;
 use super::number::units_of;
@@ -13,7 +13,6 @@ use tts_kernel::End;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::{Names, key_index};
 use tts_kernel::object::{OBJ, header, high, object_words, pair, write_object};
-use tts_kernel::region::Region;
 use tts_kernel::value::{Tag, Value};
 
 fn append_substitution(
@@ -51,31 +50,40 @@ fn quote_json_units(units: &[u16], out: &mut Vec<u16>, max_alloc: usize) -> Resu
     out.push(u16::from(b'"'));
     let mut hex_buf = String::with_capacity(6);
     for decoded in char::decode_utf16(units.iter().copied()) {
-        match decoded {
-            Ok('"') => push_ascii_to_u16("\\\"", out, max_alloc)?,
-            Ok('\\') => push_ascii_to_u16("\\\\", out, max_alloc)?,
-            Ok('\u{08}') => push_ascii_to_u16("\\b", out, max_alloc)?,
-            Ok('\u{0c}') => push_ascii_to_u16("\\f", out, max_alloc)?,
-            Ok('\n') => push_ascii_to_u16("\\n", out, max_alloc)?,
-            Ok('\r') => push_ascii_to_u16("\\r", out, max_alloc)?,
-            Ok('\t') => push_ascii_to_u16("\\t", out, max_alloc)?,
-            Ok(ctrl) if (ctrl as u32) < 0x20 => {
-                hex_buf.clear();
-                let _ = write!(hex_buf, "\\u{:04x}", ctrl as u32);
-                push_ascii_to_u16(&hex_buf, out, max_alloc)?;
-            }
-            Ok(ch) => {
-                let mut buf = [0u16; 2];
-                push_u16_checked(out, ch.encode_utf16(&mut buf), max_alloc)?;
-            }
-            Err(lone) => {
-                hex_buf.clear();
-                let _ = write!(hex_buf, "\\u{:04x}", lone.unpaired_surrogate());
-                push_ascii_to_u16(&hex_buf, out, max_alloc)?;
-            }
+        let esc = match decoded {
+            Ok('"') => Some("\\\""),
+            Ok('\\') => Some("\\\\"),
+            Ok('\u{08}') => Some("\\b"),
+            Ok('\u{0c}') => Some("\\f"),
+            Ok('\n') => Some("\\n"),
+            Ok('\r') => Some("\\r"),
+            Ok('\t') => Some("\\t"),
+            _ => None,
+        };
+        if let Some(s) = esc {
+            push_ascii_to_u16(s, out, max_alloc)?;
+        } else if let Ok(ch) = decoded
+            && (ch as u32) >= 0x20
+        {
+            push_u16_checked(out, ch.encode_utf16(&mut [0u16; 2]), max_alloc)?;
+        } else {
+            let code = match decoded {
+                Ok(c) => c as u32,
+                Err(lone) => u32::from(lone.unpaired_surrogate()),
+            };
+            hex_buf.clear();
+            let _ = write!(hex_buf, "\\u{code:04x}");
+            push_ascii_to_u16(&hex_buf, out, max_alloc)?;
         }
     }
     push_byte_checked(out, b'"', max_alloc)
+}
+
+fn skip_u16_digits(s: &[u16], mut idx: usize) -> usize {
+    while idx < s.len() && (0x30..=0x39).contains(&s[idx]) {
+        idx += 1;
+    }
+    idx
 }
 
 impl Machine {
@@ -113,21 +121,21 @@ impl Machine {
         }
         let (mut p, mut pushed) = (0usize, 0usize);
         loop {
-            let found = {
-                let (hay, needle) = (self.region.units(recv), self.region.units(sep));
-                if p + sep_len > hay_len {
-                    None
-                } else {
-                    (p..=hay_len - sep_len).find(|&pos| {
-                        *fuel -= 1 + (sep_len as i64 / 32);
-                        &hay[pos..pos + sep_len] == needle
-                    })
-                }
+            let found = if p + sep_len > hay_len {
+                None
+            } else {
+                find_u16_subslice(
+                    self.region.units(recv),
+                    self.region.units(sep),
+                    p,
+                    hay_len - sep_len,
+                    false,
+                    fuel,
+                )
             };
-            let seg_end = found.unwrap_or(hay_len);
-            let seg = self
-                .region
-                .slice_string(&mut self.meter, recv, p, seg_end - p)?;
+            let seg =
+                self.region
+                    .slice_string(&mut self.meter, recv, p, found.unwrap_or(hay_len) - p)?;
             self.region.push(&mut self.meter, out, seg, fuel)?;
             let Some(pos) = found else {
                 return Ok(out);
@@ -277,14 +285,7 @@ impl Machine {
         let total = str_len.checked_mul(times).ok_or(End::Memory)?;
         check_str_capacity(total, self.meter.largest())?;
         *fuel -= total as i64 / 8;
-        let out = {
-            let s = self.region.units(recv);
-            let mut acc = Vec::with_capacity(total);
-            for _ in 0..times {
-                acc.extend_from_slice(s);
-            }
-            acc
-        };
+        let out = self.region.units(recv).repeat(times);
         self.region.new_string(&mut self.meter, &out)
     }
 
@@ -354,28 +355,21 @@ impl Machine {
                 if src_entries.is_empty() {
                     return Ok(target);
                 }
-                let simple_non_index = |ek: u64| -> Option<u32> {
-                    let id = u32::try_from(ek).ok()?;
-                    names.index(id).is_none().then_some(id)
-                };
-                if src_entries
+                let simple = src_entries
                     .iter()
-                    .all(|&(ek, _)| simple_non_index(ek).is_some())
-                {
-                    let mut dst_simple = true;
+                    .all(|&(ek, _)| u32::try_from(ek).is_ok_and(|id| names.index(id).is_none()));
+                if simple {
                     let mut at = target.index();
-                    loop {
+                    let dst_simple = loop {
                         let (used, next) = self.region.chunk(at);
-                        if (0..used).any(|idx| u32::try_from(self.region.entry(at, idx).0).is_err())
-                        {
-                            dst_simple = false;
-                            break;
+                        if (0..used).any(|i| u32::try_from(self.region.entry(at, i).0).is_err()) {
+                            break false;
                         }
                         if next == 0 {
-                            break;
+                            break true;
                         }
                         at = next;
-                    }
+                    };
                     if dst_simple {
                         for (ek, ev) in src_entries {
                             self.region
@@ -385,39 +379,31 @@ impl Machine {
                     }
                 }
                 let dst_entries = collect_obj_entries(&self.region, target, fuel);
-                let mut raw = Vec::with_capacity(dst_entries.len() + src_entries.len());
-                for (ek, ev) in dst_entries.into_iter().chain(src_entries) {
-                    let (units, idx) = match u32::try_from(ek) {
-                        Ok(id) => (names.units(id).to_vec(), names.index(id)),
-                        Err(_) => {
-                            let u = self.region.units(Value::from_bits(ek)).to_vec();
-                            let ki = key_index(&u);
-                            (u, ki)
-                        }
-                    };
-                    raw.push((units, ek, idx, ev));
-                }
+                let raw: Vec<_> = dst_entries
+                    .into_iter()
+                    .chain(src_entries)
+                    .map(|(ek, ev)| {
+                        let u = entry_key_units(&self.region, names, ek).to_vec();
+                        let idx =
+                            u32::try_from(ek).map_or_else(|_| key_index(&u), |i| names.index(i));
+                        (u, ek, idx, ev)
+                    })
+                    .collect();
                 let merged = dedup_sort_obj_entries(raw);
                 let n = merged.len();
                 *fuel -= n as i64;
                 let root = target.index();
                 let room0 = high(self.region.get(root + 1));
-                let write_slice = |reg: &mut Region, base: usize, items: &[(u64, Value)]| {
-                    for (i, &(k, v)) in items.iter().enumerate() {
-                        reg.set(base + 2 + 2 * i, k);
-                        reg.set(base + 3 + 2 * i, v.bits());
-                    }
-                };
                 if n <= room0 {
-                    write_slice(&mut self.region, root, &merged);
+                    write_obj_slice(&mut self.region, root, merged);
                     self.region.set(root, header(OBJ, n));
                     self.region.set(root + 1, pair(0, room0));
                 } else {
                     let rem = n - room0;
                     let tail = self.region.alloc(&mut self.meter, object_words(rem))?;
                     write_object(self.region.words_mut(tail, 2), rem);
-                    write_slice(&mut self.region, tail, &merged[room0..]);
-                    write_slice(&mut self.region, root, &merged[..room0]);
+                    write_obj_slice(&mut self.region, tail, merged[room0..].iter().copied());
+                    write_obj_slice(&mut self.region, root, merged[..room0].iter().copied());
                     self.region.set(root, header(OBJ, room0));
                     self.region.set(root + 1, pair(tail, room0));
                 }
@@ -442,22 +428,17 @@ impl Machine {
         let units = self.region.units(str_val);
         *fuel -= units.len() as i64 / 16;
         let (mut s, neg) = trim_leading_ws_and_sign(units);
-        let mut strip_prefix = true;
-        let mut radix = if raw_r != 0 {
-            if !(2..=36).contains(&raw_r) {
-                return Ok(Value::number(f64::NAN));
-            }
-            if raw_r != 16 {
-                strip_prefix = false;
-            }
+        let mut radix = if raw_r == 0 {
+            10u32
+        } else if (2..=36).contains(&raw_r) {
             raw_r as u32
         } else {
-            10
+            return Ok(Value::number(f64::NAN));
         };
-        if strip_prefix
+        if (raw_r == 0 || raw_r == 16)
             && s.len() >= 2
             && s[0] == u16::from(b'0')
-            && (s[1] == u16::from(b'x') || s[1] == u16::from(b'X'))
+            && matches!(s[1], 0x78 | 0x58)
         {
             s = &s[2..];
             radix = 16;
@@ -479,11 +460,11 @@ impl Machine {
             return Ok(Value::number(f64::NAN));
         }
         let digits = &s[..valid_len];
-        let trimmed_start = digits
+        let trimmed = digits
             .iter()
-            .position(|&u| u != u16::from(b'0'))
+            .position(|&u| u != 0x30)
             .unwrap_or(digits.len());
-        let significant = &digits[trimmed_start..];
+        let significant = &digits[trimmed..];
         if significant.is_empty() {
             return Ok(Value::number(if neg { -0.0 } else { 0.0 }));
         }
@@ -491,24 +472,20 @@ impl Machine {
             let ascii: String = significant.iter().map(|&u| u as u8 as char).collect();
             ascii.parse::<f64>().unwrap_or(f64::INFINITY)
         } else {
-            let mut exact: Option<u128> = Some(0);
-            for &u in significant {
-                let d = u128::from(digit_of(u).unwrap());
-                exact = exact
-                    .and_then(|acc| acc.checked_mul(u128::from(radix)))
-                    .and_then(|acc| acc.checked_add(d));
-                if exact.is_none() {
-                    break;
-                }
-            }
-            exact.map_or_else(
-                || {
-                    significant.iter().fold(0.0f64, |f, &u| {
-                        f * f64::from(radix) + f64::from(digit_of(u).unwrap())
-                    })
-                },
-                |val128| val128 as f64,
-            )
+            significant
+                .iter()
+                .try_fold(0u128, |acc, &u| {
+                    acc.checked_mul(u128::from(radix))?
+                        .checked_add(u128::from(digit_of(u).unwrap()))
+                })
+                .map_or_else(
+                    || {
+                        significant.iter().fold(0.0f64, |f, &u| {
+                            f * f64::from(radix) + f64::from(digit_of(u).unwrap())
+                        })
+                    },
+                    |val128| val128 as f64,
+                )
         };
         Ok(Value::number(if neg { -mag } else { mag }))
     }
@@ -523,46 +500,33 @@ impl Machine {
         let units = self.region.units(str_val);
         *fuel -= units.len() as i64 / 16;
         let (s, neg) = trim_leading_ws_and_sign(units);
-        let inf = (*b"Infinity").map(u16::from);
-        if s.starts_with(&inf) {
+        if s.starts_with(&(*b"Infinity").map(u16::from)) {
             return Ok(Value::number(if neg {
                 f64::NEG_INFINITY
             } else {
                 f64::INFINITY
             }));
         }
-        let is_digit = |u: u16| (0x30..=0x39).contains(&u);
-        let mut idx = 0usize;
-        while idx < s.len() && is_digit(s[idx]) {
-            idx += 1;
-        }
+        let mut idx = skip_u16_digits(s, 0);
         let mut has_digits = idx > 0;
-        if idx < s.len()
-            && s[idx] == u16::from(b'.')
-            && (has_digits || (idx + 1 < s.len() && is_digit(s[idx + 1])))
+        if s.get(idx) == Some(&u16::from(b'.'))
+            && (has_digits || s.get(idx + 1).is_some_and(|u| (0x30..=0x39).contains(u)))
         {
-            idx += 1;
-            let frac_start = idx;
-            while idx < s.len() && is_digit(s[idx]) {
-                idx += 1;
-            }
+            let frac_start = idx + 1;
+            idx = skip_u16_digits(s, frac_start);
             has_digits |= idx > frac_start;
         }
         if !has_digits {
             return Ok(Value::number(f64::NAN));
         }
-        if idx < s.len() && (s[idx] == u16::from(b'e') || s[idx] == u16::from(b'E')) {
+        if matches!(s.get(idx), Some(0x65 | 0x45)) {
             let mut exp_idx = idx + 1;
-            if exp_idx < s.len() && (s[exp_idx] == u16::from(b'+') || s[exp_idx] == u16::from(b'-'))
-            {
+            if matches!(s.get(exp_idx), Some(0x2B | 0x2D)) {
                 exp_idx += 1;
             }
-            let exp_digits_start = exp_idx;
-            while exp_idx < s.len() && is_digit(s[exp_idx]) {
-                exp_idx += 1;
-            }
-            if exp_idx > exp_digits_start {
-                idx = exp_idx;
+            let exp_end = skip_u16_digits(s, exp_idx);
+            if exp_end > exp_idx {
+                idx = exp_end;
             }
         }
         let ascii: String = s[..idx].iter().map(|&u| u as u8 as char).collect();
@@ -589,28 +553,32 @@ impl Machine {
         }
         let max_alloc = self.meter.largest();
         let out = {
-            let mut acc: Vec<u16> = Vec::new();
-            let mut stack: Vec<JsonFrame> = Vec::new();
+            let (mut acc, mut stack) = (Vec::new(), Vec::new());
             let mut digits = ryu_js::Buffer::new();
-
-            let push_scalar_or_open = |val: Value,
-                                       reg: &Region,
-                                       acc: &mut Vec<u16>,
-                                       stack: &mut Vec<JsonFrame>,
-                                       digits: &mut ryu_js::Buffer,
-                                       fuel: &mut i64|
+            let reg = &self.region;
+            let mut push_val = |val: Value,
+                                acc: &mut Vec<u16>,
+                                stack: &mut Vec<JsonFrame>,
+                                fuel: &mut i64|
              -> Result<(), End> {
                 match val.tag() {
-                    Tag::Number => {
-                        let s = match val.as_number() {
+                    Tag::Number => push_ascii_to_u16(
+                        match val.as_number() {
                             Some(n) if n.is_finite() => digits.format_finite(n),
                             _ => "null",
-                        };
-                        push_ascii_to_u16(s, acc, max_alloc)?;
-                    }
-                    Tag::Undefined | Tag::Null => push_ascii_to_u16("null", acc, max_alloc)?,
-                    Tag::False => push_ascii_to_u16("false", acc, max_alloc)?,
-                    Tag::True => push_ascii_to_u16("true", acc, max_alloc)?,
+                        },
+                        acc,
+                        max_alloc,
+                    )?,
+                    Tag::Undefined | Tag::Null | Tag::False | Tag::True => push_ascii_to_u16(
+                        match val.tag() {
+                            Tag::False => "false",
+                            Tag::True => "true",
+                            _ => "null",
+                        },
+                        acc,
+                        max_alloc,
+                    )?,
                     Tag::Str => {
                         let u = reg.units(val);
                         *fuel -= u.len() as i64 / 8;
@@ -623,13 +591,13 @@ impl Machine {
                         if stack.iter().any(|f| f.head == head) {
                             return Err(End::Error);
                         }
-                        let is_arr = val.tag() == Tag::Arr;
-                        push_byte_checked(acc, if is_arr { b'[' } else { b'{' }, max_alloc)?;
+                        let array = val.tag() == Tag::Arr;
+                        push_byte_checked(acc, if array { b'[' } else { b'{' }, max_alloc)?;
                         stack.push(JsonFrame {
                             head,
                             chunk: head,
                             next: 0,
-                            array: is_arr,
+                            array,
                             any: false,
                         });
                     }
@@ -637,13 +605,13 @@ impl Machine {
                 Ok(())
             };
 
-            push_scalar_or_open(root, &self.region, &mut acc, &mut stack, &mut digits, fuel)?;
+            push_val(root, &mut acc, &mut stack, fuel)?;
 
             while let Some(frame) = stack.last_mut() {
                 *fuel -= 1;
                 let container = Value::reference(Tag::Arr, frame.head);
                 let child = if frame.array {
-                    if frame.next == self.region.array_len(container) {
+                    if frame.next == reg.array_len(container) {
                         push_byte_checked(&mut acc, b']', max_alloc)?;
                         stack.pop();
                         continue;
@@ -653,22 +621,21 @@ impl Machine {
                     }
                     let idx = frame.next;
                     frame.next += 1;
-                    self.region.item(container, idx)
+                    reg.item(container, idx)
                 } else {
-                    let (used, following) = self.region.chunk(frame.chunk);
+                    let (used, following) = reg.chunk(frame.chunk);
                     if frame.next == used {
                         if following == 0 {
                             push_byte_checked(&mut acc, b'}', max_alloc)?;
                             stack.pop();
                         } else {
-                            frame.chunk = following;
-                            frame.next = 0;
+                            (frame.chunk, frame.next) = (following, 0);
                         }
                         continue;
                     }
                     let idx = frame.next;
                     frame.next += 1;
-                    let (key, value) = self.region.entry(frame.chunk, idx);
+                    let (key, value) = reg.entry(frame.chunk, idx);
                     if value == Value::UNDEFINED {
                         continue;
                     }
@@ -676,13 +643,13 @@ impl Machine {
                         push_byte_checked(&mut acc, b',', max_alloc)?;
                     }
                     frame.any = true;
-                    let ku = entry_key_units(&self.region, names, key);
+                    let ku = entry_key_units(reg, names, key);
                     *fuel -= ku.len() as i64 / 8;
                     quote_json_units(ku, &mut acc, max_alloc)?;
                     push_byte_checked(&mut acc, b':', max_alloc)?;
                     value
                 };
-                push_scalar_or_open(child, &self.region, &mut acc, &mut stack, &mut digits, fuel)?;
+                push_val(child, &mut acc, &mut stack, fuel)?;
             }
             acc
         };

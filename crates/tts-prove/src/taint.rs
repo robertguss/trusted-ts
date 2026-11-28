@@ -120,8 +120,7 @@ fn build_audit(
 }
 
 pub fn check_standalone_taint(actor_name: &str, meta: &ProgramMeta) -> ActorTaintAudit {
-    let mut violations = Vec::new();
-    let empty_allowed = BTreeSet::new();
+    let (mut violations, empty) = (Vec::new(), BTreeSet::new());
     for site in &meta.handle_returns {
         let sr = SiteRef {
             actor: actor_name,
@@ -131,14 +130,14 @@ pub fn check_standalone_taint(actor_name: &str, meta: &ProgramMeta) -> ActorTain
         };
         sr.check_state(&meta.state_schema, &site.next_state_taint, &mut violations);
         let carried = match &site.effect {
-            CrossingEffect::StandaloneReply(tv) => tv.all_labels(),
-            CrossingEffect::HostReply { taint, .. }
-            | CrossingEffect::HostAsk { taint, .. }
-            | CrossingEffect::HostHttp { taint, .. }
-            | CrossingEffect::HostPeer { taint, .. } => taint.all_labels(),
+            CrossingEffect::StandaloneReply(t)
+            | CrossingEffect::HostReply { taint: t, .. }
+            | CrossingEffect::HostAsk { taint: t, .. }
+            | CrossingEffect::HostHttp { taint: t, .. }
+            | CrossingEffect::HostPeer { taint: t, .. } => t.all_labels(),
             CrossingEffect::HostTimer => BTreeSet::new(),
         };
-        sr.check("reply", carried, &empty_allowed, &mut violations);
+        sr.check("reply", carried, &empty, &mut violations);
     }
     build_audit(actor_name, meta, violations)
 }
@@ -153,11 +152,19 @@ fn allowed_labels_for<'a, T: 'a>(
         Some(name) => {
             lookup(name).map_or_else(BTreeSet::new, |s| labels_of(s).iter().cloned().collect())
         }
-        None => intersect_labels(
-            actor_targets
+        None => {
+            let mut iter = actor_targets
                 .iter()
-                .filter_map(|name| lookup(name).map(&labels_of)),
-        ),
+                .filter_map(|n| lookup(n).map(&labels_of));
+            let Some(first) = iter.next() else {
+                return BTreeSet::new();
+            };
+            let mut acc: BTreeSet<String> = first.iter().cloned().collect();
+            for next in iter {
+                acc.retain(|item| next.iter().any(|s| s == item));
+            }
+            acc
+        }
     }
 }
 
@@ -180,46 +187,33 @@ pub fn check_manifest_actor_taint(
             col: site.col,
         };
         sr.check_state(&meta.state_schema, &site.next_state_taint, &mut violations);
-        match &site.effect {
-            CrossingEffect::StandaloneReply(tv) => {
-                sr.check("reply", tv.all_labels(), &reply_allowed, &mut violations);
-            }
-            CrossingEffect::HostReply { is_stop, taint } => {
-                sr.check(
-                    if *is_stop { "stop" } else { "reply" },
-                    taint.all_labels(),
-                    &reply_allowed,
-                    &mut violations,
-                );
-            }
-            CrossingEffect::HostAsk { box_name, taint } => {
-                let allowed = allowed_labels_for(
+        let (sink, taint, allowed) = match &site.effect {
+            CrossingEffect::StandaloneReply(t) => ("reply".to_string(), t, reply_allowed.clone()),
+            CrossingEffect::HostReply { is_stop, taint } => (
+                if *is_stop { "stop" } else { "reply" }.to_string(),
+                taint,
+                reply_allowed.clone(),
+            ),
+            CrossingEffect::HostAsk { box_name, taint } => (
+                sink_name("box", box_name),
+                taint,
+                allowed_labels_for(
                     box_name,
                     &actor.boxes,
                     |b| manifest.boxes.get(b),
-                    |s| s.allow_labels.as_slice(),
-                );
-                sr.check(
-                    &sink_name("box", box_name),
-                    taint.all_labels(),
-                    &allowed,
-                    &mut violations,
-                );
-            }
-            CrossingEffect::HostHttp { origin_name, taint } => {
-                let allowed = allowed_labels_for(
+                    |s| &s.allow_labels,
+                ),
+            ),
+            CrossingEffect::HostHttp { origin_name, taint } => (
+                sink_name("http", origin_name),
+                taint,
+                allowed_labels_for(
                     origin_name,
                     &actor.http,
                     |h| manifest.http.get(h),
-                    |s| s.allow_labels.as_slice(),
-                );
-                sr.check(
-                    &sink_name("http", origin_name),
-                    taint.all_labels(),
-                    &allowed,
-                    &mut violations,
-                );
-            }
+                    |s| &s.allow_labels,
+                ),
+            ),
             CrossingEffect::HostPeer { to_name, taint } => {
                 let find_peer = |base: &str| {
                     let base = base
@@ -227,31 +221,16 @@ pub fn check_manifest_actor_taint(
                         .unwrap_or_else(|| base.split_once(':').map_or(base, |(p, _)| p));
                     manifest.actors.iter().find(|a| a.name == base)
                 };
-                let allowed = allowed_labels_for(to_name, &actor.peers, find_peer, |a| {
-                    a.allow_labels.as_slice()
-                });
-                sr.check(
-                    &sink_name("peer", to_name),
-                    taint.all_labels(),
-                    &allowed,
-                    &mut violations,
-                );
+                (
+                    sink_name("peer", to_name),
+                    taint,
+                    allowed_labels_for(to_name, &actor.peers, find_peer, |a| &a.allow_labels),
+                )
             }
-            CrossingEffect::HostTimer => {}
-        }
+            CrossingEffect::HostTimer => continue,
+        };
+        sr.check(&sink, taint.all_labels(), &allowed, &mut violations);
     }
 
     build_audit(&actor.name, meta, violations)
-}
-
-fn intersect_labels<'a>(mut iter: impl Iterator<Item = &'a [String]>) -> BTreeSet<String> {
-    let Some(first) = iter.next() else {
-        return BTreeSet::new();
-    };
-    let mut acc: BTreeSet<String> = first.iter().cloned().collect();
-    for next in iter {
-        let next_set: BTreeSet<&str> = next.iter().map(String::as_str).collect();
-        acc.retain(|item| next_set.contains(item.as_str()));
-    }
-    acc
 }

@@ -1,6 +1,6 @@
 //! Region-metered ECMA-262 / RFC 8259 `JSON.parse` over VM UTF-16 strings (`contract/contract.md` §3.3, §3.5, §6).
 
-use super::alloc::check_str_capacity;
+use super::alloc::{check_str_capacity, require_tag};
 use super::machine::Machine;
 use tts_kernel::End;
 use tts_kernel::names::{Names, key_index};
@@ -24,21 +24,14 @@ enum ParseFrame {
     },
 }
 
-fn is_json_ws(u: u16) -> bool {
-    matches!(u, 0x0020 | 0x0009 | 0x000A | 0x000D)
-}
-
 fn is_ascii_digit(u: u16) -> bool {
     (0x0030..=0x0039).contains(&u)
 }
 
 fn hex_val(u: u16) -> Option<u16> {
-    match u {
-        0x0030..=0x0039 => Some(u - 0x0030),
-        0x0041..=0x0046 => Some(u - 0x0041 + 10),
-        0x0061..=0x0066 => Some(u - 0x0061 + 10),
-        _ => None,
-    }
+    char::from_u32(u32::from(u))
+        .and_then(|c| c.to_digit(16))
+        .map(|d| d as u16)
 }
 
 struct Cursor<'a> {
@@ -50,7 +43,7 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn peek(&mut self) -> Option<u16> {
         while let Some(&u) = self.src.get(self.pos) {
-            if !is_json_ws(u) {
+            if !matches!(u, 0x0020 | 0x0009 | 0x000A | 0x000D) {
                 return Some(u);
             }
             self.pos += 1;
@@ -70,13 +63,9 @@ impl<'a> Cursor<'a> {
         let slice = self
             .src
             .get(self.pos..self.pos + ascii.len())
+            .filter(|s| s.iter().zip(ascii).all(|(&u, &b)| u == u16::from(b)))
             .ok_or(End::Error)?;
-        for (&u, &b) in slice.iter().zip(ascii) {
-            if u != u16::from(b) {
-                return Err(End::Error);
-            }
-        }
-        self.pos += ascii.len();
+        self.pos += slice.len();
         Ok(val)
     }
 
@@ -105,12 +94,11 @@ impl<'a> Cursor<'a> {
                     0x0074 => 0x0009,
                     0x0075 => {
                         let hex = self.src.get(self.pos..self.pos + 4).ok_or(End::Error)?;
-                        let d0 = hex_val(hex[0]).ok_or(End::Error)?;
-                        let d1 = hex_val(hex[1]).ok_or(End::Error)?;
-                        let d2 = hex_val(hex[2]).ok_or(End::Error)?;
-                        let d3 = hex_val(hex[3]).ok_or(End::Error)?;
+                        let code = hex.iter().try_fold(0u16, |acc, &u| {
+                            Ok((acc << 4) | hex_val(u).ok_or(End::Error)?)
+                        })?;
                         self.pos += 4;
-                        (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+                        code
                     }
                     _ => return Err(End::Error),
                 }
@@ -122,53 +110,46 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn req_digits(&mut self) -> Result<(), End> {
+        let start = self.pos;
+        while self.src.get(self.pos).copied().is_some_and(is_ascii_digit) {
+            self.pos += 1;
+        }
+        (self.pos > start).then_some(()).ok_or(End::Error)
+    }
+
     fn parse_number(&mut self, fuel: &mut i64) -> Result<Value, End> {
         let start = self.pos;
         if self.src.get(self.pos) == Some(&u16::from(b'-')) {
             self.pos += 1;
         }
-        let first = *self.src.get(self.pos).ok_or(End::Error)?;
-        if first == u16::from(b'0') {
-            self.pos += 1;
-            if self.src.get(self.pos).copied().is_some_and(is_ascii_digit) {
-                return Err(End::Error);
-            }
-        } else if (0x0031..=0x0039).contains(&first) {
-            self.pos += 1;
-            while self.src.get(self.pos).copied().is_some_and(is_ascii_digit) {
+        match *self.src.get(self.pos).ok_or(End::Error)? {
+            0x0030 => {
                 self.pos += 1;
+                if self.src.get(self.pos).copied().is_some_and(is_ascii_digit) {
+                    return Err(End::Error);
+                }
             }
-        } else {
-            return Err(End::Error);
+            0x0031..=0x0039 => {
+                let _ = self.req_digits();
+            }
+            _ => return Err(End::Error),
         }
         if self.src.get(self.pos) == Some(&u16::from(b'.')) {
             self.pos += 1;
-            let frac_start = self.pos;
-            while self.src.get(self.pos).copied().is_some_and(is_ascii_digit) {
-                self.pos += 1;
-            }
-            if self.pos == frac_start {
-                return Err(End::Error);
-            }
+            self.req_digits()?;
         }
         if matches!(self.src.get(self.pos), Some(0x0065 | 0x0045)) {
             self.pos += 1;
             if matches!(self.src.get(self.pos), Some(0x002B | 0x002D)) {
                 self.pos += 1;
             }
-            let exp_start = self.pos;
-            while self.src.get(self.pos).copied().is_some_and(is_ascii_digit) {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
-                return Err(End::Error);
-            }
+            self.req_digits()?;
         }
         let span = &self.src[start..self.pos];
         *fuel -= span.len() as i64 / 16;
         let ascii: String = span.iter().map(|&u| char::from(u as u8)).collect();
-        let num = ascii.parse::<f64>().map_err(|_| End::Error)?;
-        Ok(Value::number(num))
+        Ok(Value::number(ascii.parse::<f64>().map_err(|_| End::Error)?))
     }
 }
 
@@ -206,15 +187,32 @@ impl Machine {
         self.alloc_obj_entries(entries.into_iter().map(|e| (e.key, e.value)), n)
     }
 
+    fn parse_obj_frame(
+        &mut self,
+        names: &Names,
+        cur: &mut Cursor<'_>,
+        entries: Vec<RawEntry>,
+        fuel: &mut i64,
+    ) -> Result<ParseFrame, End> {
+        let pending_units = cur.parse_string_units(fuel)?;
+        cur.eat(u16::from(b':'))?;
+        let (pending_key, pending_index) =
+            self.intern_or_alloc_key(names, &entries, &pending_units)?;
+        Ok(ParseFrame::Object {
+            entries,
+            pending_units,
+            pending_key,
+            pending_index,
+        })
+    }
+
     pub(super) fn builtin_json_parse(
         &mut self,
         names: &Names,
         arg: Value,
         fuel: &mut i64,
     ) -> Result<Value, End> {
-        if arg.tag() != Tag::Str {
-            return Err(End::Error);
-        }
+        require_tag(arg, Tag::Str)?;
         let src: Vec<u16> = {
             let units = self.region.units(arg);
             *fuel -= (units.len() as i64 / 4).max(1);
@@ -235,37 +233,26 @@ impl Machine {
             *fuel -= 1;
             let b = cur.peek().ok_or(End::Error)?;
             let mut val = match b {
-                0x007B => {
+                0x007B | 0x005B => {
                     if stack.len() + 1 > max_depth {
                         return Err(End::Error);
                     }
                     cur.pos += 1;
-                    if cur.peek() == Some(u16::from(b'}')) {
+                    let is_obj = b == 0x007B;
+                    if cur.peek() == Some(if is_obj { 0x007D } else { 0x005D }) {
                         cur.pos += 1;
-                        self.finish_parsed_object(Vec::new(), fuel)?
+                        if is_obj {
+                            self.finish_parsed_object(Vec::new(), fuel)?
+                        } else {
+                            self.region.new_array(&mut self.meter, 0)?
+                        }
                     } else {
-                        let key_units = cur.parse_string_units(fuel)?;
-                        cur.eat(u16::from(b':'))?;
-                        let (key, index) = self.intern_or_alloc_key(names, &[], &key_units)?;
-                        stack.push(ParseFrame::Object {
-                            entries: Vec::new(),
-                            pending_units: key_units,
-                            pending_key: key,
-                            pending_index: index,
-                        });
-                        continue 'expect_val;
-                    }
-                }
-                0x005B => {
-                    if stack.len() + 1 > max_depth {
-                        return Err(End::Error);
-                    }
-                    cur.pos += 1;
-                    if cur.peek() == Some(u16::from(b']')) {
-                        cur.pos += 1;
-                        self.region.new_array(&mut self.meter, 0)?
-                    } else {
-                        stack.push(ParseFrame::Array(Vec::new()));
+                        let frame = if is_obj {
+                            self.parse_obj_frame(names, &mut cur, Vec::new(), fuel)?
+                        } else {
+                            ParseFrame::Array(Vec::new())
+                        };
+                        stack.push(frame);
                         continue 'expect_val;
                     }
                 }
@@ -323,16 +310,7 @@ impl Machine {
                         match cur.peek().ok_or(End::Error)? {
                             0x002C => {
                                 cur.pos += 1;
-                                let next_units = cur.parse_string_units(fuel)?;
-                                cur.eat(u16::from(b':'))?;
-                                let (key, index) =
-                                    self.intern_or_alloc_key(names, &entries, &next_units)?;
-                                stack.push(ParseFrame::Object {
-                                    entries,
-                                    pending_units: next_units,
-                                    pending_key: key,
-                                    pending_index: index,
-                                });
+                                stack.push(self.parse_obj_frame(names, &mut cur, entries, fuel)?);
                                 continue 'expect_val;
                             }
                             0x007D => {

@@ -6,8 +6,8 @@ use tts_engine::compiler::meta::ShapeKind;
 use tts_kernel::message::Type;
 
 use super::helpers::{
-    OriginCheck, arg_or_undef, fork_empty_sym_arr, is_all_str, origin_matches,
-    resolve_concrete_smt_str, sym_obj_has_own_smt,
+    OriginCheck, arg_or_undef, for_each_num_arg, for_each_str_arg, is_all_str,
+    resolve_concrete_smt_str, step_sym_arr_checked, sym_obj_has_own_smt,
 };
 use crate::domain::SymCtx;
 use crate::smt::{
@@ -59,16 +59,15 @@ pub(super) fn step_at_builtin(
                         format!("(> (str.len {s}) {k})"),
                         format!("(str.substr {s} {k} 1)"),
                     ),
-                    Some(k) => {
-                        let need = -k;
-                        (
-                            format!("(>= (str.len {s}) {need})"),
-                            format!("(str.substr {s} (- (str.len {s}) {need}) 1)"),
-                        )
-                    }
+                    Some(k) => (
+                        format!("(>= (str.len {s}) {})", -k),
+                        format!("(str.substr {s} (- (str.len {s}) {}) 1)", -k),
+                    ),
                     None => {
-                        let cv = ctx.fresh_decl("sat_s", "String");
-                        let ib = ctx.fresh_decl("sat_ib", "Bool");
+                        let (cv, ib) = (
+                            ctx.fresh_decl("sat_s", "String"),
+                            ctx.fresh_decl("sat_ib", "Bool"),
+                        );
                         ctx.assert_global(&format!(
                             "(and (= (str.len {cv}) 1) (=> {ib} (> (str.len {s}) 0)))"
                         ));
@@ -93,22 +92,16 @@ pub(super) fn step_at_builtin(
                     }
                 },
                 ref sym @ SymArr::Symbolic { ref origin, .. } => {
-                    let total_len = sym.sym_len_smt();
+                    let len = sym.sym_len_smt();
                     let (cond, idx_s) = match idx_kind {
-                        Some(k) if k >= 0 => (format!("(> {total_len} {k})"), k.to_string()),
-                        Some(k) => {
-                            let need = -k;
-                            (
-                                format!("(>= {total_len} {need})"),
-                                format!("(- {total_len} {need})"),
-                            )
-                        }
+                        Some(k) if k >= 0 => (format!("(> {len} {k})"), k.to_string()),
+                        Some(k) => (format!("(>= {len} {})", -k), format!("(- {len} {})", -k)),
                         None => {
-                            let ib = ctx.fresh_decl("aat_ib", "Bool");
-                            let iv = ctx.fresh_decl("aat_i", "Int");
-                            ctx.assert_global(&format!(
-                                "(and (>= {iv} 0) (=> {ib} (> {total_len} 0)))"
-                            ));
+                            let (ib, iv) = (
+                                ctx.fresh_decl("aat_ib", "Bool"),
+                                ctx.fresh_decl("aat_i", "Int"),
+                            );
+                            ctx.assert_global(&format!("(and (>= {iv} 0) (=> {ib} (> {len} 0)))"));
                             (ib, iv)
                         }
                     };
@@ -255,33 +248,19 @@ pub(super) fn step_obj_from_entries(
                     origin,
                     writes,
                     pushed,
-                } => {
-                    if !pushed
-                        .iter()
-                        .chain(writes.iter().map(|(_, v)| v))
-                        .all(|it| is_valid_sym_pair(&st0.heap, it))
-                    {
-                        q.unsupported(st0);
-                        continue;
-                    }
-                    let origin_ok = origin_matches(q.env, &origin, OriginCheck::IsValidEntry)
-                        .unwrap_or_else(|| {
-                            matches!(&origin, ElemOrigin::Filled(v) if is_valid_sym_pair(&st0.heap, v))
-                        });
-                    if origin_ok {
-                        let oid = st0.heap.alloc_obj(BTreeMap::new());
-                        q.push_val(st0, f_idx, SymVal::Obj(oid));
-                    } else {
-                        fork_empty_sym_arr(
-                            st0,
-                            &len_var,
-                            f_idx,
-                            q,
-                            |h| SymVal::Obj(h.alloc_obj(BTreeMap::new())),
-                            |st, q| q.unsupported(st),
-                        );
-                    }
-                }
+                } => step_sym_arr_checked(
+                    st0,
+                    f_idx,
+                    &len_var,
+                    &origin,
+                    &writes,
+                    &pushed,
+                    OriginCheck::IsValidEntry,
+                    is_valid_sym_pair,
+                    |h| SymVal::Obj(h.alloc_obj(BTreeMap::new())),
+                    |h| SymVal::Obj(h.alloc_obj(BTreeMap::new())),
+                    q,
+                ),
             },
             _ => q.unsupported(st0),
         }
@@ -314,20 +293,14 @@ pub(super) fn step_obj_has_own(
     args: &[SymVal],
     q: &mut StepQueues<'_, '_, '_>,
 ) {
-    let (arg0, arg1) = (arg_or_undef(args, 0), arg_or_undef(args, 1));
+    let arg0 = arg_or_undef(args, 0);
     for (sto, obj_v) in branch_choices(&state, &arg0) {
         match obj_v {
             SymVal::Null | SymVal::Undefined => q.catchable_error(sto),
-            SymVal::Obj(oid) => {
-                for (stk, key_v) in branch_choices(&sto, &arg1) {
-                    let SymVal::Str(ks) = key_v else {
-                        q.unsupported(stk);
-                        continue;
-                    };
-                    let has = sym_obj_has_own_smt(q.env.names, &stk.heap.objs[oid], &ks);
-                    q.push_val(stk, f_idx, SymVal::Bool(has));
-                }
-            }
+            SymVal::Obj(oid) => for_each_str_arg(&sto, args, 1, q, |stk, ks, q| {
+                let has = sym_obj_has_own_smt(q.env.names, &stk.heap.objs[oid], &ks);
+                q.push_val(stk, f_idx, SymVal::Bool(has));
+            }),
             _ => q.unsupported(sto),
         }
     }
@@ -340,11 +313,7 @@ pub(super) fn step_str_from_char_code(
     arg0: &SymVal,
     q: &mut StepQueues<'_, '_, '_>,
 ) {
-    for (st0, v0) in branch_choices(&state, arg0) {
-        let SymVal::Num(n) = v0 else {
-            q.unsupported(st0);
-            continue;
-        };
+    for_each_num_arg(&state, std::slice::from_ref(arg0), 0, q, |st0, n, q| {
         let out = if let Some(f) = const_f64(&n) {
             let unit = if !f.is_finite() || f == 0.0 {
                 0u16
@@ -358,5 +327,5 @@ pub(super) fn step_str_from_char_code(
             SymVal::Str(cv)
         };
         q.push_val(st0, f_idx, out);
-    }
+    });
 }

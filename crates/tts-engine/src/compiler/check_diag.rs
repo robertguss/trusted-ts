@@ -133,14 +133,14 @@ fn parse_tts_refusal(err: &str, fallback_path: &Path) -> CheckDiagnostic {
 }
 
 pub fn format_check_json(diagnostics: &[CheckDiagnostic]) -> String {
-    let ok = diagnostics.is_empty();
     let mut out = String::with_capacity(64 + diagnostics.len() * 128);
-    let _ = write!(out, "{{\"ok\":{ok},\"diagnostics\":[");
+    let _ = write!(out, "{{\"ok\":{},\"diagnostics\":[", diagnostics.is_empty());
     for (idx, d) in diagnostics.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"source\":");
+        out.push_str(if idx > 0 {
+            ",{\"source\":"
+        } else {
+            "{\"source\":"
+        });
         push_json_str(&mut out, d.source);
         out.push_str(",\"file\":");
         push_json_str(&mut out, &d.file);

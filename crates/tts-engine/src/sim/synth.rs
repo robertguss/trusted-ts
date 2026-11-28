@@ -35,43 +35,9 @@ impl Rng {
     }
 }
 
-const BOUNDARY_NUMBERS: &[&str] = &[
-    "0",
-    "-0",
-    "1",
-    "-1",
-    "2",
-    "-2",
-    "5",
-    "-5",
-    "10",
-    "-10",
-    "50",
-    "-50",
-    "100",
-    "-100",
-    "0.5",
-    "-1.5",
-    "4294967294",
-    "4294967295",
-    "9007199254740991",
-    "-9007199254740991",
-];
-
-const SAMPLE_STRINGS: &[&str] = &[
-    r#""""#,
-    r#""a""#,
-    r#""ok""#,
-    r#""0""#,
-    r#""u1""#,
-    r#""/health""#,
-    r#""GET""#,
-    r#""POST""#,
-    r#""__proto__""#,
-    r#""café""#,
-    r#""line\nbreak""#,
-    r#""😀""#,
-];
+const BOUNDARY_NUMBERS: &str = "0 -0 1 -1 2 -2 5 -5 10 -10 50 -50 100 -100 0.5 -1.5 4294967294 4294967295 9007199254740991 -9007199254740991";
+const SAMPLE_STRINGS: &str =
+    r#""" "a" "ok" "0" "u1" "/health" "GET" "POST" "__proto__" "café" "line\nbreak" "😀""#;
 
 pub use crate::engine::number::quote_utf16;
 
@@ -109,28 +75,32 @@ fn gen_member(
     depth: usize,
 ) -> Option<String> {
     match mt.types.get(member.ty as usize) {
-        Some(Type::Object(obj)) => gen_object(mt, names, obj, Some(member), rng, depth),
+        Some(Type::Object(obj)) => {
+            gen_object_with_tag(mt, names, obj, Some(member), None, rng, depth)
+        }
         _ => gen_at(mt, names, member.ty, rng, depth, None),
     }
+}
+
+fn is_lit_text_in(mt: &MessageType, ty_id: u32, allowed: &[&str]) -> bool {
+    matches!(
+        mt.types.get(ty_id as usize),
+        Some(Type::Literal(Literal::Text(lit))) if allowed.iter().any(|s| units_eq_str(lit, s))
+    )
 }
 
 pub fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bool {
     let Some(Type::Object(obj)) = mt.types.get(ty_id as usize) else {
         return false;
     };
-    let mut from_ok = false;
-    let mut tag_str = false;
+    let (mut from_ok, mut tag_str) = (false, false);
     for f in obj.fields.iter() {
         let u = names.units(f.key);
         if units_eq_str(u, "peer") {
             return false;
         }
         if !f.optional && units_eq_str(u, "from") {
-            if let Some(Type::Literal(Literal::Text(lit))) = mt.types.get(f.ty as usize) {
-                from_ok = ["box", "peer", "http", "timer"]
-                    .iter()
-                    .any(|s| units_eq_str(lit, s));
-            }
+            from_ok = is_lit_text_in(mt, f.ty, &["box", "peer", "http", "timer"]);
         } else if !f.optional && units_eq_str(u, "tag") {
             tag_str = matches!(mt.types.get(f.ty as usize), Some(Type::String));
         }
@@ -145,7 +115,7 @@ fn is_schedule_member(mt: &MessageType, names: &Names, ty_id: u32) -> bool {
     obj.fields.iter().any(|f| {
         !f.optional
             && units_eq_str(names.units(f.key), "from")
-            && matches!(mt.types.get(f.ty as usize), Some(Type::Literal(Literal::Text(l))) if units_eq_str(l, "schedule"))
+            && is_lit_text_in(mt, f.ty, &["schedule"])
     })
 }
 
@@ -207,15 +177,22 @@ fn gen_at(
         return None;
     }
     match mt.types.get(ty_id as usize)? {
-        Type::Number => {
-            if rng.chance(1, 2) {
-                let v = (rng.below(41) as i32) - 20;
-                Some(v.to_string())
-            } else {
-                Some(BOUNDARY_NUMBERS[rng.below(BOUNDARY_NUMBERS.len())].to_string())
-            }
-        }
-        Type::String => Some(SAMPLE_STRINGS[rng.below(SAMPLE_STRINGS.len())].to_string()),
+        Type::Number => Some(if rng.chance(1, 2) {
+            ((rng.below(41) as i32) - 20).to_string()
+        } else {
+            BOUNDARY_NUMBERS
+                .split(' ')
+                .nth(rng.below(20))
+                .unwrap()
+                .to_string()
+        }),
+        Type::String => Some(
+            SAMPLE_STRINGS
+                .split(' ')
+                .nth(rng.below(12))
+                .unwrap()
+                .to_string(),
+        ),
         Type::Boolean => Some(if rng.chance(1, 2) { "true" } else { "false" }.to_string()),
         Type::Null => Some("null".to_string()),
         Type::Undefined => None,
@@ -239,47 +216,34 @@ fn gen_at(
             }
             Some(format!("[{}]", items.join(",")))
         }
-        Type::Object(obj) => gen_object(mt, names, obj, None, rng, depth),
+        Type::Object(obj) => gen_object_with_tag(mt, names, obj, None, None, rng, depth),
         Type::Union(members) => {
             if members.is_empty() {
                 return None;
             }
-            let preferred: Vec<usize> = if depth >= 4 {
-                let leaves: Vec<usize> = members
+            let leaves: Vec<usize> = if depth >= 4 {
+                members
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| is_leaf_type(mt, m.ty))
                     .map(|(i, _)| i)
-                    .collect();
-                if leaves.is_empty() {
-                    (0..members.len()).collect()
-                } else {
-                    leaves
-                }
+                    .collect()
             } else {
+                Vec::new()
+            };
+            let preferred: Vec<usize> = if leaves.is_empty() {
                 (0..members.len()).collect()
+            } else {
+                leaves
             };
-            let start = match branch_hint {
-                Some(h) => h % preferred.len(),
-                None => rng.below(preferred.len()),
-            };
+            let start =
+                branch_hint.map_or_else(|| rng.below(preferred.len()), |h| h % preferred.len());
             (0..preferred.len()).find_map(|offset| {
                 let member = &members[preferred[(start + offset) % preferred.len()]];
                 gen_member(mt, names, member, rng, depth + 1)
             })
         }
     }
-}
-
-fn gen_object(
-    mt: &MessageType,
-    names: &Names,
-    obj: &Object,
-    member: Option<&Member>,
-    rng: &mut Rng,
-    depth: usize,
-) -> Option<String> {
-    gen_object_with_tag(mt, names, obj, member, None, rng, depth)
 }
 
 fn gen_object_with_tag(
@@ -354,11 +318,7 @@ pub fn gen_capability_reply_envelope(
                 let has_from = obj.fields.iter().any(|f| {
                     let u = names.units(f.key);
                     units_eq_str(u, effect_kind)
-                        || (units_eq_str(u, "from")
-                            && matches!(
-                                mt.types.get(f.ty as usize),
-                                Some(Type::Literal(Literal::Text(t))) if units_eq_str(t, effect_kind)
-                            ))
+                        || (units_eq_str(u, "from") && is_lit_text_in(mt, f.ty, &[effect_kind]))
                 });
                 if has_from {
                     matching.push(idx);
