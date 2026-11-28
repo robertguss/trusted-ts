@@ -504,8 +504,9 @@ fn payments_webhook_reference_service_end_to_end() {
                     let flake_c = Arc::clone(&flake_srv);
                     let auth_c = expected_auth.clone();
                     thread::spawn(move || {
-                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
                         let mut reader = BufReader::new(tcp);
                         while let Some((method, path, hdrs, _body)) = read_incoming_req(&mut reader)
                         {
@@ -1373,8 +1374,9 @@ fn edge_tls_gateway_reference_service_end_to_end() {
                     let tp_c = Arc::clone(&trace_srv);
                     let v2_c = v2_der.clone();
                     thread::spawn(move || {
-                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
                         let Ok(conn) = rustls::ServerConnection::new(cfg) else {
                             return;
                         };
