@@ -1,5 +1,6 @@
-//! Subcommand front-ends (`init`, `doctor`, `mcp` schema builder, `wal` admin/verify).
+//! Subcommand front-ends (`init`, `dev`, `doctor`, `mcp` schema builder, `wal` admin/verify).
 
+pub(crate) mod dev;
 pub(crate) mod doctor;
 pub(crate) mod init;
 pub(crate) mod mcp;

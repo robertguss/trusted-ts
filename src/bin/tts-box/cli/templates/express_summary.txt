@@ -1,0 +1,16 @@
+Created express project in {{DIR}}:
+  {{DIR}}/policy.ts
+  {{DIR}}/policy.test.ts
+  {{DIR}}/manifest.json
+  {{DIR}}/box/adapter.mjs
+  {{DIR}}/box/app/server.ts
+  {{DIR}}/README.md
+
+Next steps:
+  tts check {{DIR}}/policy.ts {{DIR}}/policy.test.ts
+  tts test --compare-node {{DIR}}/policy.test.ts
+  tts prove {{DIR}}/policy.ts
+  tts-box add {{DIR}}/box express marked --adapter={{DIR}}/box/adapter.mjs
+  tts-box install {{DIR}}/box {{DIR}}/box/installed
+  tts-box dev {{DIR}}/manifest.json
+  tts-box serve {{DIR}}/manifest.json

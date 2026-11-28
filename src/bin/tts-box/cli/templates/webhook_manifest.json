@@ -1,0 +1,33 @@
+{
+  "processes": [
+    {
+      "name": "actor",
+      "program": "actor.ts",
+      "description": "HMAC webhook workflow actor",
+      "timer": true
+    }
+  ],
+  "listen": [
+    {
+      "name": "webhook",
+      "bind": "127.0.0.1:8080",
+      "mode": "http",
+      "to": "actor",
+      "parse": "json",
+      "auth": {
+        "type": "hmac-sha256",
+        "header": "X-Hub-Signature-256",
+        "env": "WEBHOOK_SECRET",
+        "prefix": "sha256=",
+        "encoding": "hex",
+        "stripHeader": true
+      }
+    },
+    {
+      "name": "admin",
+      "bind": "127.0.0.1:9090",
+      "mode": "admin"
+    }
+  ],
+  "boxes": []
+}
