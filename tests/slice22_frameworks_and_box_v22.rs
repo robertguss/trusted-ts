@@ -440,13 +440,13 @@ fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
     check_refused("depth > 8");
     fs::remove_dir_all(app_dir.join("d1")).unwrap();
 
-    // 65 files
+    // 257+ files
     let many_dir = app_dir.join("many");
     fs::create_dir_all(&many_dir).unwrap();
-    for i in 0..64 {
+    for i in 0..256 {
         fs::write(many_dir.join(format!("f{i}.ts")), b"export const x = 1;\n").unwrap();
     }
-    check_refused("> 64 files");
+    check_refused("> 256 files");
     fs::remove_dir_all(&many_dir).unwrap();
 
     // Remove adapter.mjs -> app/ without adapter refused.

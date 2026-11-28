@@ -757,15 +757,15 @@ fn redteam_app_tree_traversal_symlinks_limits_and_stamp_tamper() {
             fs::create_dir_all(&deep).unwrap();
             fs::write(deep.join("x.ts"), "export const x = 1;\n").unwrap();
         }),
-        ("count-exceeds-64", |src| {
+        ("count-exceeds-256", |src| {
             fs::create_dir_all(src.join("app")).unwrap();
-            for i in 0..65 {
-                fs::write(src.join(format!("app/f{i:02}.ts")), "export const x = 1;\n").unwrap();
+            for i in 0..257 {
+                fs::write(src.join(format!("app/f{i:03}.ts")), "export const x = 1;\n").unwrap();
             }
         }),
-        ("size-exceeds-4mib", |src| {
+        ("size-exceeds-16mib", |src| {
             fs::create_dir_all(src.join("app")).unwrap();
-            let big = vec![b'a'; 4 * 1024 * 1024 + 16];
+            let big = vec![b'a'; 16 * 1024 * 1024 + 16];
             fs::write(src.join("app/big.ts"), big).unwrap();
         }),
     ];

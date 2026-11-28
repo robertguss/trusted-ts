@@ -36,12 +36,18 @@ const fn u32s<const N: usize>(xs: [i32; N]) -> [u32; N] {
     }
     out
 }
-const FCNTL_CMDS: [u32; 7] = u32s([
+const FCNTL_CMDS: [u32; 13] = u32s([
     F_DUPFD,
     F_GETFD,
     F_SETFD,
     F_GETFL,
     F_SETFL,
+    F_GETLK,
+    F_SETLK,
+    F_SETLKW,
+    F_OFD_GETLK,
+    F_OFD_SETLK,
+    F_OFD_SETLKW,
     F_DUPFD_CLOEXEC,
     F_GETPIPE_SZ,
 ]);
@@ -397,6 +403,22 @@ mod tests {
                 assert_eq!(
                     check(sys.fcntl, arch_id, [0, libc::F_GETFD as u64, 0, 0, 0, 0]),
                     ALLOW
+                );
+                assert_eq!(
+                    check(sys.fcntl, arch_id, [0, libc::F_SETLK as u64, 0, 0, 0, 0]),
+                    ALLOW
+                );
+                assert_eq!(
+                    check(
+                        sys.fcntl,
+                        arch_id,
+                        [0, libc::F_OFD_SETLKW as u64, 0, 0, 0, 0]
+                    ),
+                    ALLOW
+                );
+                assert_eq!(
+                    check(sys.fcntl, arch_id, [0, libc::F_SETOWN as u64, 0, 0, 0, 0]),
+                    refuse(libc::EPERM)
                 );
                 assert_eq!(
                     check(

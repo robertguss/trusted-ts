@@ -49,10 +49,6 @@ pub struct Process {
     pub crypto: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
-    #[allow(dead_code)]
-    pub allow_labels: Vec<String>,
-    #[allow(dead_code)]
-    pub reply_labels: Vec<String>,
 }
 
 pub struct Pool {
@@ -65,10 +61,6 @@ pub struct Pool {
     pub crypto: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
-    #[allow(dead_code)]
-    pub allow_labels: Vec<String>,
-    #[allow(dead_code)]
-    pub reply_labels: Vec<String>,
 }
 
 pub struct Boxed {
@@ -77,8 +69,6 @@ pub struct Boxed {
     pub lockfile: String,
     pub flags: Vec<OsString>,
     pub restart: Option<RestartPolicy>,
-    #[allow(dead_code)]
-    pub allow_labels: Vec<String>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -347,8 +337,6 @@ struct CommonActorFields {
     crypto: Vec<usize>,
     raw_peers: Vec<String>,
     timer: bool,
-    allow_labels: Vec<String>,
-    reply_labels: Vec<String>,
 }
 
 fn parse_common_actor(
@@ -360,6 +348,8 @@ fn parse_common_actor(
     crypto: &[CryptoGrant],
 ) -> Result<CommonActorFields, String> {
     let c = (role, name);
+    label_tags(f.get("allowLabels"), &format!("{role} {name} allowLabels"))?;
+    label_tags(f.get("replyLabels"), &format!("{role} {name} replyLabels"))?;
     Ok(CommonActorFields {
         http: parse_named_grants(
             f.get("http"),
@@ -382,8 +372,6 @@ fn parse_common_actor(
             .get("peers")
             .map_or(Ok(Vec::new()), |p| texts(p, &format!("a {role}'s peers")))?,
         timer: bool_opt(f.get("timer"), &format!("{role} {name} timer"), false)?,
-        allow_labels: label_tags(f.get("allowLabels"), &format!("{role} {name} allowLabels"))?,
-        reply_labels: label_tags(f.get("replyLabels"), &format!("{role} {name} replyLabels"))?,
     })
 }
 
@@ -434,24 +422,20 @@ pub(crate) fn reload_listen_network_policies(
         .collect()
 }
 
-#[allow(dead_code)]
-pub fn read(file: &Path) -> Result<Manifest, String> {
-    read_with_db(file, None)
-}
-
 pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
     let file = real(file)?;
     let base = file.parent().unwrap();
     let content = load_manifest_json(&file)?;
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
     let json = object(&json, "the manifest", &["processes"], &MANIFEST_OPT_KEYS)?;
-    let flags = json
+    let mut flags = json
         .get("flags")
         .map_or(Ok(Vec::new()), |f| texts(f, "flags"))?;
     let mut config = Config::default();
     if let Some(odd) = flags.iter().find(|f| config.set(f).is_none()) {
         return Err(format!("flags: {odd} is not a flag of tts run"));
     }
+    let has_line_flag = flags.iter().any(|f| f.starts_with("--line="));
     let limits = json
         .get("limits")
         .map(|l| {
@@ -464,6 +448,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                     "waiting",
                     "snapshotEvery",
                     "compactEvery",
+                    "maxLine",
                     "memory",
                     "tasks",
                     "cpuWeight",
@@ -474,12 +459,22 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         })
         .transpose()?;
     let of = |k: &str| limits.and_then(|l| l.get(k));
-    let (deadline, waiting, descriptors) = (
+    let max_line = opt_whole_range(of("maxLine"), 1024..=16_777_216, || {
+        "limits.maxLine must be from 1024 to 16777216".into()
+    })?;
+    if has_line_flag && max_line.is_some() {
+        return Err("manifest sets both flags --line and limits.maxLine".into());
+    }
+    if !has_line_flag {
+        config.line = max_line.map_or(1_048_576, |n| n as usize);
+        flags.push(format!("--line={}", config.line));
+    }
+    let (deadline, waiting, descriptors, snapshot_every) = (
         count(of("deadline"), "limits.deadline", 5000)?,
         count(of("waiting"), "limits.waiting", 64)?,
         count(of("descriptors"), "limits.descriptors", 64)?,
+        count(of("snapshotEvery"), "limits.snapshotEvery", 500)?,
     );
-    let snapshot_every = count(of("snapshotEvery"), "limits.snapshotEvery", 500)?;
     if snapshot_every > 1_000_000 {
         return Err("limits.snapshotEvery must be at most 1000000".into());
     }
@@ -497,9 +492,11 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             Bound::Space(whole(space, "limits.addressSpace")?)
         }
         None => {
-            let memory = count(of("memory"), "limits.memory", 1_073_741_824)?;
-            let tasks = count(of("tasks"), "limits.tasks", 64)?;
-            let cpu_weight = count(of("cpuWeight"), "limits.cpuWeight", 100)?;
+            let (memory, tasks, cpu_weight) = (
+                count(of("memory"), "limits.memory", 1_073_741_824)?,
+                count(of("tasks"), "limits.tasks", 64)?,
+                count(of("cpuWeight"), "limits.cpuWeight", 100)?,
+            );
             if cpu_weight > 10_000 {
                 return Err("limits.cpuWeight must be at most 10000".into());
             }
@@ -557,8 +554,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             ));
         }
         let restart = parse_restart(found.get("restart"), &name)?;
-        let allow_labels =
-            label_tags(found.get("allowLabels"), &format!("box {name} allowLabels"))?;
+        label_tags(found.get("allowLabels"), &format!("box {name} allowLabels"))?;
         let flags = granted(found.get("grant").unwrap(), base, &mut paths)?;
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
@@ -567,7 +563,6 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             lockfile: approved,
             flags,
             restart,
-            allow_labels,
         });
     }
     unique(boxes.iter().map(|h| &h.name), "boxes")?;
@@ -620,8 +615,6 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             crypto: common.crypto,
             peers: Vec::new(),
             timer: common.timer,
-            allow_labels: common.allow_labels,
-            reply_labels: common.reply_labels,
         });
     }
     unique(processes.iter().map(|p| &p.name), "processes")?;
@@ -668,8 +661,6 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 crypto: common.crypto,
                 peers: Vec::new(),
                 timer: common.timer,
-                allow_labels: common.allow_labels,
-                reply_labels: common.reply_labels,
             });
         }
     }

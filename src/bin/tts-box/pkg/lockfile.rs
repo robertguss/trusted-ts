@@ -17,10 +17,10 @@ const UNWANTED: [&str; 4] = [
 ];
 const REGISTRY: &str = "https://registry.npmjs.org/";
 pub(super) const MAX_DEPS: usize = 64;
-const MAX_APP_FILES: usize = 64;
+const MAX_APP_FILES: usize = 256;
 const MAX_APP_DEPTH: usize = 8;
-const MAX_APP_BYTES: usize = 4 * 1024 * 1024;
-const APP_EXTS: [&str; 5] = ["ts", "mts", "js", "mjs", "json"];
+const MAX_APP_BYTES: usize = 16 * 1024 * 1024;
+const APP_EXTS: &str = "ts mts js mjs cjs json html css sql svg txt md wasm ejs hbs";
 
 #[derive(Debug)]
 pub enum Failed {
@@ -251,19 +251,19 @@ fn walk_app(
             if !path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| APP_EXTS.contains(&e))
+                .is_some_and(|e| APP_EXTS.split(' ').any(|x| x == e))
             {
                 return Err(refused(&path, "disallowed file extension in app/"));
             }
             if out.len() >= MAX_APP_FILES {
-                return Err(refused(&path, "app/ contains more than 64 files"));
+                return Err(refused(&path, "app/ contains more than 256 files"));
             }
             if meta.len() > (MAX_APP_BYTES - *total) as u64 {
-                return Err(refused(&path, "app/ exceeds 4 MiB"));
+                return Err(refused(&path, "app/ exceeds 16 MiB"));
             }
             let bytes = read_regular(&path)?;
             if bytes.len() > MAX_APP_BYTES - *total {
-                return Err(refused(&path, "app/ exceeds 4 MiB"));
+                return Err(refused(&path, "app/ exceeds 16 MiB"));
             }
             *total += bytes.len();
             out.push((rel_path, bytes));

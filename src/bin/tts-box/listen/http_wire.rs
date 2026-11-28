@@ -131,15 +131,16 @@ pub(super) fn parse_http_request_for_peer(
     proxies: Option<&[CidrNet]>,
     allow: Option<&[CidrNet]>,
 ) -> ParseOutcome {
+    let max_hdr = max_line.min(65_536);
     let Some(hdr_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return if buf.len() > max_line {
+        return if buf.len() > max_hdr {
             ParseOutcome::TooLarge
         } else {
             ParseOutcome::NeedMore
         };
     };
     let hdr_end = hdr_pos + 4;
-    if hdr_end > max_line {
+    if hdr_end > max_hdr {
         return ParseOutcome::TooLarge;
     }
     let Ok(head) = std::str::from_utf8(&buf[..hdr_pos]) else {
