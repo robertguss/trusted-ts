@@ -69,6 +69,11 @@ pub(crate) struct SymCtx<'p> {
     max_int_bounds: HashMap<String, i64>,
     num_frac_vars: HashMap<String, FracInfo>,
     well_formed_strs: HashSet<String>,
+    latin1_strs: HashSet<String>,
+    valid_uri_strs: HashSet<String>,
+    valid_b64_strs: HashSet<String>,
+    str_wf_guards: HashMap<String, Vec<String>>,
+    str_latin1_guards: HashMap<String, Vec<String>>,
     loop_certs: Vec<LoopCertEntry>,
     loop_failures: Vec<LoopFailure>,
 }
@@ -87,6 +92,11 @@ impl<'p> SymCtx<'p> {
             max_int_bounds: HashMap::new(),
             num_frac_vars: HashMap::new(),
             well_formed_strs: HashSet::new(),
+            latin1_strs: HashSet::new(),
+            valid_uri_strs: HashSet::new(),
+            valid_b64_strs: HashSet::new(),
+            str_wf_guards: HashMap::new(),
+            str_latin1_guards: HashMap::new(),
             loop_certs: Vec::new(),
             loop_failures: Vec::new(),
         }
@@ -466,6 +476,63 @@ impl<'p> SymCtx<'p> {
             self.well_formed_strs.insert(sv.clone());
             SymVal::Str(sv)
         }
+    }
+
+    pub(crate) fn mark_str_props(
+        &mut self,
+        s: &str,
+        wf: bool,
+        latin1: bool,
+        valid_uri: bool,
+        valid_b64: bool,
+    ) {
+        if wf {
+            self.well_formed_strs.insert(s.to_string());
+        }
+        if latin1 {
+            self.latin1_strs.insert(s.to_string());
+        }
+        if valid_uri {
+            self.valid_uri_strs.insert(s.to_string());
+        }
+        if valid_b64 {
+            self.valid_b64_strs.insert(s.to_string());
+        }
+    }
+
+    pub(crate) fn record_str_guard(&mut self, s: &str, guard: &str, latin1: bool) {
+        self.str_wf_guards
+            .entry(s.to_string())
+            .or_default()
+            .push(guard.to_string());
+        if latin1 {
+            self.str_latin1_guards
+                .entry(s.to_string())
+                .or_default()
+                .push(guard.to_string());
+        }
+    }
+
+    pub(crate) fn str_wf_guards(&self, s: &str) -> (bool, Vec<String>) {
+        (
+            self.well_formed_strs.contains(s),
+            self.str_wf_guards.get(s).cloned().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn str_latin1_guards(&self, s: &str) -> (bool, Vec<String>) {
+        (
+            self.latin1_strs.contains(s),
+            self.str_latin1_guards.get(s).cloned().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn is_valid_uri_str(&self, s: &str) -> bool {
+        self.valid_uri_strs.contains(s)
+    }
+
+    pub(crate) fn is_valid_b64_str(&self, s: &str) -> bool {
+        self.valid_b64_strs.contains(s)
     }
 
     pub(crate) fn record_loop(&mut self, rec: LoopRecord<'_>) {

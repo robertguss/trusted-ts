@@ -721,17 +721,23 @@ fn translate_modules_core<'a>(
                 if let BindingPattern::BindingIdentifier(id) = &declarator.id
                     && id.name != "start"
                 {
-                    allow::annotation(&declarator.type_annotation, &context.aliases)
-                        .map_err(|r| (m_idx, r))?;
-                    if let Some(ann) = &declarator.type_annotation {
-                        check_non_caps_brands(
-                            m_idx,
-                            &ann.type_annotation,
-                            &alias_maps,
-                            Some(&context.disallowed_aliases),
-                            false,
-                        )
-                        .map_err(|r| (m_idx, r))?;
+                    let is_re = matches!(
+                        context.consts.get(id.name.as_str()),
+                        Some(PrimConst::RegExp { .. })
+                    );
+                    if !(is_re && allow::is_regexp_annotation(&declarator.type_annotation)) {
+                        allow::annotation(&declarator.type_annotation, &context.aliases)
+                            .map_err(|r| (m_idx, r))?;
+                        if let Some(ann) = &declarator.type_annotation {
+                            check_non_caps_brands(
+                                m_idx,
+                                &ann.type_annotation,
+                                &alias_maps,
+                                Some(&context.disallowed_aliases),
+                                false,
+                            )
+                            .map_err(|r| (m_idx, r))?;
+                        }
                     }
                     continue;
                 }

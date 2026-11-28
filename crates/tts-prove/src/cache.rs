@@ -44,8 +44,8 @@ impl Default for ProveOptions {
     }
 }
 
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 8;
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v8";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 9;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v9";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],

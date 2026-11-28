@@ -1,0 +1,12 @@
+{"id":1,"op":"spawn","kind":"slice22_web_builtins","name":"w"}
+{"id":2,"op":"send","to":"w","msg":{"kind":"uri","text":"Hello 42 world! caf\u00e9 \ud83d\ude80 ?a=1&b=2#x"}}
+{"id":3,"op":"send","to":"w","msg":{"kind":"uri","text":"AZaz09-_.!~*'()"}}
+{"id":4,"op":"send","to":"w","msg":{"kind":"b64","text":"hello:world\u0000\u00ff"}}
+{"id":5,"op":"send","to":"w","msg":{"kind":"b64","text":""}}
+{"id":6,"op":"send","to":"w","msg":{"kind":"regex","text":"Alice.Smith@Example.ORG","extra":"k=42, b ; c , d"}}
+{"id":7,"op":"send","to":"w","msg":{"kind":"regex","text":"not-an-email","extra":"single"}}
+{"id":8,"op":"send","to":"w","msg":{"kind":"edge","text":"a\nb\rc foo aaaa f00d"}}
+{"id":9,"op":"send","to":"w","msg":{"kind":"edge","text":"dead"}}
+{"id":10,"op":"send","to":"w","msg":{"kind":"redos","text":"aaaaaaaaaaaaaaaaaaaa!"}}
+{"id":11,"op":"snapshot","name":"w"}
+{"id":12,"op":"stop","name":"w"}

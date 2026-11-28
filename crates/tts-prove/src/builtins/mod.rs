@@ -5,6 +5,7 @@ mod helpers;
 mod s12;
 mod s15;
 mod s20;
+mod s22;
 
 use tts_kernel::bytecode::Builtin;
 
@@ -20,6 +21,7 @@ use self::s12::{
 };
 use self::s15::step_s15_builtin;
 use self::s20::{materialize_set_elements, step_s20_builtin};
+use self::s22::step_s22_builtin;
 use crate::domain::SymCtx;
 use crate::smt::{smt_not, smt_or_all};
 use crate::types::{ElemOrigin, IntConstraint, SymArr, SymField, SymMap, SymVal};
@@ -321,6 +323,8 @@ pub(crate) fn step_builtin(
                 if let Some((st, recv)) = step_str_builtin(ctx, st, f_idx, builtin, recv, &args, q)
                     && let Some((st, recv)) =
                         step_s15_builtin(ctx, st, f_idx, builtin, recv, &args, q)
+                    && let Some((st, recv)) =
+                        step_s22_builtin(ctx, st, f_idx, builtin, recv, &args, q)
                 {
                     step_s20_builtin(ctx, st, f_idx, builtin, recv, &args, argc, q);
                 }
