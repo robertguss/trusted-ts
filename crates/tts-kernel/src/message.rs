@@ -42,10 +42,9 @@ pub struct Member {
 
 impl Member {
     pub fn tag(&self, field: usize) -> Option<&[Literal]> {
-        let field = field as u32;
         let at = self
             .tags
-            .binary_search_by_key(&field, |tag| tag.field)
+            .binary_search_by_key(&(field as u32), |t| t.field)
             .ok()?;
         Some(&self.tags[at].values)
     }
@@ -98,18 +97,17 @@ impl MessageType {
                             .all(|&(k, i)| o.fields.get(i as usize).is_some_and(|f| f.key == k))
                 }
                 Type::Union(ms) => ms.iter().all(|m| {
-                    let Some(t) = self.types.get(m.ty as usize) else {
-                        return false;
-                    };
-                    !matches!(t, Type::Union(_))
-                        && m.tags.windows(2).all(|w| w[0].field < w[1].field)
-                        && match t {
-                            Type::Object(o) => m
-                                .tags
-                                .iter()
-                                .all(|tag| (tag.field as usize) < o.fields.len()),
-                            _ => m.tags.is_empty(),
-                        }
+                    self.types.get(m.ty as usize).is_some_and(|t| {
+                        !matches!(t, Type::Union(_))
+                            && m.tags.windows(2).all(|w| w[0].field < w[1].field)
+                            && match t {
+                                Type::Object(o) => m
+                                    .tags
+                                    .iter()
+                                    .all(|tag| (tag.field as usize) < o.fields.len()),
+                                _ => m.tags.is_empty(),
+                            }
+                    })
                 }),
                 _ => true,
             })

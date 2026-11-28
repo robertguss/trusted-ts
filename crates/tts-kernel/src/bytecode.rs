@@ -150,43 +150,20 @@ pub enum Op {
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn stack_effect(op: Op, shapes: &[Box<[u32]>], arity: &[u32]) -> (u32, u32) {
+    use Op::*;
     match op {
-        Op::Number(_)
-        | Op::Text(_)
-        | Op::Undefined
-        | Op::Null
-        | Op::True
-        | Op::False
-        | Op::Load(_) => (0, 1),
-        Op::Store(_)
-        | Op::Pop
-        | Op::JumpIfNot(_)
-        | Op::And(_)
-        | Op::Or(_)
-        | Op::Return
-        | Op::Throw => (1, 0),
-        Op::Object(shape) => (shapes[shape as usize].len() as u32, 1),
-        Op::Array(len) => (len, 1),
-        Op::NewMap(argc) => (u32::from(argc), 1),
-        Op::Get(_) | Op::Length | Op::Size | Op::Not | Op::Neg => (1, 1),
-        Op::Receiver | Op::Jump(_) => (0, 0),
-        Op::Set(_) => (2, 0),
-        Op::SetIndex => (3, 0),
-        Op::Builtin(_, argc) => (1 + u32::from(argc), 1),
-        Op::Call(callee) => (arity[callee as usize], 1),
-        Op::Index
-        | Op::Push
-        | Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::Div
-        | Op::Rem
-        | Op::Lt
-        | Op::Le
-        | Op::Gt
-        | Op::Ge
-        | Op::Eq
-        | Op::Ne => (2, 1),
+        Number(_) | Text(_) | Undefined | Null | True | False | Load(_) => (0, 1),
+        Store(_) | Pop | JumpIfNot(_) | And(_) | Or(_) | Return | Throw => (1, 0),
+        Object(s) => (shapes[s as usize].len() as u32, 1),
+        Array(n) => (n, 1),
+        NewMap(a) => (u32::from(a), 1),
+        Get(_) | Length | Size | Not | Neg => (1, 1),
+        Receiver | Jump(_) => (0, 0),
+        Set(_) => (2, 0),
+        SetIndex => (3, 0),
+        Builtin(_, a) => (1 + u32::from(a), 1),
+        Call(c) => (arity[c as usize], 1),
+        Index | Push | Add | Sub | Mul | Div | Rem | Lt | Le | Gt | Ge | Eq | Ne => (2, 1),
     }
 }
 
@@ -237,137 +214,93 @@ impl Program {
     }
 
     #[cfg_attr(verus_keep_ghost, verifier::external)]
-    pub fn verify_function_stack(&self, function: &Function) -> bool {
-        let Some(min_frame) = function.slots.checked_add(2) else {
+    pub fn verify_function_stack(&self, f: &Function) -> bool {
+        let Some(min_f) = f.slots.checked_add(2) else {
             return false;
         };
-        if function.params > function.slots || function.frame < min_frame {
+        if f.params > f.slots
+            || f.frame < min_f
+            || f.code.is_empty()
+            || f.handlers.iter().any(|h| {
+                (h.start as usize) >= (h.end as usize)
+                    || (h.end as usize) > f.code.len()
+                    || (h.target as usize) >= f.code.len()
+                    || !h
+                        .stack_depth
+                        .checked_add(1)
+                        .is_some_and(|d| d <= f.frame - min_f)
+            })
+        {
             return false;
         }
-        if function.code.is_empty() {
-            return false;
-        }
-        let max_depth = function.frame - min_frame;
-        let n = function.code.len();
-        let mut hi = 0usize;
-        while hi < function.handlers.len() {
-            let h = function.handlers[hi];
-            if (h.start as usize) >= (h.end as usize)
-                || (h.end as usize) > n
-                || (h.target as usize) >= n
-                || !h.stack_depth.checked_add(1).is_some_and(|d| d <= max_depth)
-            {
-                return false;
-            }
-            hi += 1;
-        }
-        let fn_count = self.functions.len();
-        let mut arity = vec![0u32; fn_count];
-        let mut fi = 0usize;
-        while fi < fn_count {
-            arity[fi] = self.functions[fi].params;
-            fi += 1;
-        }
-        let mut heights: Vec<Option<u32>> = vec![None; n];
-        let mut queue = vec![0usize; n];
-        heights[0] = Some(0);
-        let mut q_head = 0usize;
-        let mut q_tail = 1usize;
-
-        let propagate = |heights: &mut [Option<u32>],
-                         queue: &mut [usize],
-                         q_tail: &mut usize,
-                         target: usize,
-                         h: u32| {
-            if target >= n || h > max_depth {
-                return false;
-            }
-            match heights[target] {
-                Some(existing) => existing == h,
-                None => {
-                    heights[target] = Some(h);
-                    queue[*q_tail] = target;
-                    *q_tail += 1;
-                    true
+        let (max_d, n, fns) = (f.frame - min_f, f.code.len(), self.functions.len());
+        let arity: Vec<u32> = self.functions.iter().map(|g| g.params).collect();
+        let (mut hs, mut q, mut qh, mut qt) = (vec![None; n], vec![0usize; n], 0, 1);
+        hs[0] = Some(0);
+        let push = |hs: &mut [Option<u32>], q: &mut [usize], qt: &mut usize, t: usize, h: u32| {
+            t < n
+                && h <= max_d
+                && match hs[t] {
+                    Some(e) => e == h,
+                    None => {
+                        hs[t] = Some(h);
+                        q[*qt] = t;
+                        *qt += 1;
+                        true
+                    }
+                }
+        };
+        while qh < qt {
+            let pc = q[qh];
+            qh += 1;
+            let Some(h) = hs[pc] else { return false };
+            for x in &f.handlers {
+                if (x.start as usize) <= pc
+                    && pc < (x.end as usize)
+                    && (h < x.stack_depth
+                        || !push(
+                            &mut hs,
+                            &mut q,
+                            &mut qt,
+                            x.target as usize,
+                            x.stack_depth + 1,
+                        ))
+                {
+                    return false;
                 }
             }
-        };
-
-        while q_head < q_tail {
-            let pc = queue[q_head];
-            q_head += 1;
-            let Some(h) = heights[pc] else {
-                return false;
+            let op = f.code[pc];
+            let bad = match op {
+                Op::Number(i) => (i as usize) >= self.numbers.len(),
+                Op::Text(i) => (i as usize) >= self.texts.len(),
+                Op::Load(s) | Op::Store(s) => s >= f.slots,
+                Op::Object(s) => (s as usize) >= self.shapes.len(),
+                Op::NewMap(a) => a > 1,
+                Op::Builtin(_, a) => a > 2,
+                Op::Call(c) => (c as usize) >= fns,
+                _ => false,
             };
-            let mut idx = 0usize;
-            while idx < function.handlers.len() {
-                let handler = function.handlers[idx];
-                if (handler.start as usize) <= pc && pc < (handler.end as usize) {
-                    let Some(catch_h) = handler.stack_depth.checked_add(1) else {
-                        return false;
-                    };
-                    if h < handler.stack_depth
-                        || !propagate(
-                            &mut heights,
-                            &mut queue,
-                            &mut q_tail,
-                            handler.target as usize,
-                            catch_h,
-                        )
-                    {
-                        return false;
+            let ok = !bad
+                && match op {
+                    Op::Return | Op::Throw => h >= 1,
+                    Op::Jump(to) => push(&mut hs, &mut q, &mut qt, to as usize, h),
+                    Op::JumpIfNot(to) => {
+                        h >= 1
+                            && push(&mut hs, &mut q, &mut qt, to as usize, h - 1)
+                            && push(&mut hs, &mut q, &mut qt, pc + 1, h - 1)
                     }
-                }
-                idx += 1;
-            }
-            let op = function.code[pc];
-            match op {
-                Op::Number(at) if (at as usize) >= self.numbers.len() => return false,
-                Op::Text(at) if (at as usize) >= self.texts.len() => return false,
-                Op::Load(slot) | Op::Store(slot) if slot >= function.slots => return false,
-                Op::Object(shape) if (shape as usize) >= self.shapes.len() => return false,
-                Op::NewMap(argc) if argc > 1 => return false,
-                Op::Builtin(_, argc) if argc > 2 => return false,
-                Op::Call(callee) if (callee as usize) >= fn_count => return false,
-                _ => {}
-            }
-            match op {
-                Op::Return | Op::Throw => {
-                    if h < 1 {
-                        return false;
+                    Op::And(to) | Op::Or(to) => {
+                        h >= 1
+                            && push(&mut hs, &mut q, &mut qt, to as usize, h)
+                            && push(&mut hs, &mut q, &mut qt, pc + 1, h - 1)
                     }
-                }
-                Op::Jump(to) => {
-                    if !propagate(&mut heights, &mut queue, &mut q_tail, to as usize, h) {
-                        return false;
+                    _ => {
+                        let (pops, pushes) = stack_effect(op, &self.shapes, &arity);
+                        h >= pops && push(&mut hs, &mut q, &mut qt, pc + 1, h - pops + pushes)
                     }
-                }
-                Op::JumpIfNot(to) => {
-                    if h < 1
-                        || !propagate(&mut heights, &mut queue, &mut q_tail, to as usize, h - 1)
-                        || !propagate(&mut heights, &mut queue, &mut q_tail, pc + 1, h - 1)
-                    {
-                        return false;
-                    }
-                }
-                Op::And(to) | Op::Or(to) => {
-                    if h < 1
-                        || !propagate(&mut heights, &mut queue, &mut q_tail, to as usize, h)
-                        || !propagate(&mut heights, &mut queue, &mut q_tail, pc + 1, h - 1)
-                    {
-                        return false;
-                    }
-                }
-                _ => {
-                    let (pops, pushes) = stack_effect(op, &self.shapes, &arity);
-                    if h < pops {
-                        return false;
-                    }
-                    let next_h = h - pops + pushes;
-                    if !propagate(&mut heights, &mut queue, &mut q_tail, pc + 1, next_h) {
-                        return false;
-                    }
-                }
+                };
+            if !ok {
+                return false;
             }
         }
         true
@@ -375,21 +308,11 @@ impl Program {
 
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn verify_stack_safety(&self) -> bool {
-        if (self.handle as usize) >= self.functions.len()
-            || !self.invariant.is_none_or(|inv| {
+        (self.handle as usize) < self.functions.len()
+            && self.invariant.is_none_or(|inv| {
                 (inv as usize) < self.functions.len() && self.functions[inv as usize].params == 1
             })
-        {
-            return false;
-        }
-        let mut i = 0usize;
-        while i < self.functions.len() {
-            if !self.verify_function_stack(&self.functions[i]) {
-                return false;
-            }
-            i += 1;
-        }
-        true
+            && self.functions.iter().all(|f| self.verify_function_stack(f))
     }
 }
 

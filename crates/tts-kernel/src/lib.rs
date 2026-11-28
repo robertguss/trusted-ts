@@ -20,6 +20,8 @@ pub(crate) use vstd::prelude::verus as verus_kernel;
 
 pub mod arena;
 pub mod bytecode;
+#[cfg(not(verus_keep_ghost))]
+pub mod crypto;
 pub mod image;
 pub mod map;
 pub mod message;
@@ -40,16 +42,6 @@ mod kani_proofs;
 pub const MAX_ID: f64 = 9_007_199_254_740_992.0;
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum End {
-    Error,
-    Stack,
-    Memory,
-    Unsupported,
-    Stopped,
-}
-
-#[cfg(not(verus_keep_ghost))]
 pub struct Meter {
     cap: usize,
     used: usize,
@@ -58,6 +50,14 @@ pub struct Meter {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub struct Meter {
+    pub cap: usize,
+    pub used: usize,
+    pub alloc: usize,
+}
+}
+
+verus_kernel! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Error,
@@ -65,12 +65,6 @@ pub enum End {
     Memory,
     Unsupported,
     Stopped,
-}
-
-pub struct Meter {
-    pub cap: usize,
-    pub used: usize,
-    pub alloc: usize,
 }
 }
 

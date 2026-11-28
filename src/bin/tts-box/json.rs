@@ -70,18 +70,16 @@ fn read<'a>(text: &'a str, reader: &mut Reader<'a>, depth: usize) -> Result<Json
 }
 
 pub fn quoted(text: &str) -> String {
-    let mut quoted = String::from('"');
-    for character in text.chars() {
-        match character {
-            '"' | '\\' => quoted.extend(['\\', character]),
-            character if character < ' ' => {
-                quoted.push_str(&format!("\\u{:04x}", u32::from(character)));
-            }
-            character => quoted.push(character),
+    let mut out = String::from('"');
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => out.extend(['\\', ch]),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
         }
     }
-    quoted.push('"');
-    quoted
+    out.push('"');
+    out
 }
 
 pub fn clipped(line: &[u8], depth: usize) -> Option<Vec<u8>> {
@@ -127,8 +125,10 @@ impl<'a> Json<'a> {
     }
 
     pub fn get(&self, key: &str) -> Option<&Json<'a>> {
-        let found = self.entries().iter().find(|(held, _)| held == key);
-        found.map(|(_, value)| value)
+        self.entries()
+            .iter()
+            .find(|(held, _)| held == key)
+            .map(|(_, v)| v)
     }
 
     pub fn text(&self) -> Option<&str> {
@@ -147,9 +147,7 @@ impl<'a> Json<'a> {
 
     pub fn whole(&self) -> Option<u64> {
         match self.kind {
-            Kind::Number(number) if number >= 0.0 && number.fract() == 0.0 => {
-                (number <= MAX_ID).then_some(number as u64)
-            }
+            Kind::Number(n) if n >= 0.0 && n.fract() == 0.0 && n <= MAX_ID => Some(n as u64),
             _ => None,
         }
     }
@@ -164,12 +162,15 @@ pub(crate) fn object<'j, 'a>(
     if !matches!(json.kind, Kind::Object(_)) {
         return Err(format!("{place} must be an object"));
     }
-    if let Some(missing) = required.iter().find(|key| json.get(key).is_none()) {
+    if let Some(missing) = required.iter().find(|k| json.get(k).is_none()) {
         return Err(format!("{place} has no {missing}"));
     }
-    let named = |key: &str| required.contains(&key) || optional.contains(&key);
-    match json.entries().iter().find(|(key, _)| !named(key)) {
-        Some((key, _)) => Err(format!("{place} has the unknown key {key}")),
+    match json
+        .entries()
+        .iter()
+        .find(|(k, _)| !required.contains(&k.as_str()) && !optional.contains(&k.as_str()))
+    {
+        Some((k, _)) => Err(format!("{place} has the unknown key {k}")),
         None => Ok(json),
     }
 }
@@ -190,15 +191,12 @@ pub(crate) fn list<'j, 'a>(json: &'j Json<'a>, place: &str) -> Result<&'j [Json<
 }
 
 pub(crate) fn texts(json: &Json, place: &str) -> Result<Vec<String>, String> {
-    list(json, place)?
-        .iter()
-        .map(|item| text(item, place))
-        .collect()
+    list(json, place)?.iter().map(|i| text(i, place)).collect()
 }
 
 pub(crate) fn whole(json: &Json, place: &str) -> Result<u64, String> {
     json.whole()
-        .filter(|&count| count > 0)
+        .filter(|&n| n > 0)
         .ok_or_else(|| format!("{place} must be a whole number above 0"))
 }
 
@@ -207,7 +205,7 @@ pub(crate) fn req_whole(obj: &Json, key: &str, place: &str) -> Result<u64, Strin
 }
 
 pub(crate) fn count(json: Option<&Json>, place: &str, default: u64) -> Result<u64, String> {
-    json.map_or(Ok(default), |json| whole(json, place))
+    json.map_or(Ok(default), |j| whole(j, place))
 }
 
 pub(crate) fn bool_opt(json: Option<&Json>, place: &str, default: bool) -> Result<bool, String> {
@@ -223,14 +221,8 @@ pub(crate) fn opt_whole_range(
     range: RangeInclusive<u64>,
     err: impl FnOnce() -> String,
 ) -> Result<Option<u64>, String> {
-    match json {
-        None => Ok(None),
-        Some(v) => v
-            .whole()
-            .filter(|n| range.contains(n))
-            .map(Some)
-            .ok_or_else(err),
-    }
+    json.map(|v| v.whole().filter(|n| range.contains(n)).ok_or_else(err))
+        .transpose()
 }
 
 pub(crate) fn unique<'n>(
@@ -238,10 +230,9 @@ pub(crate) fn unique<'n>(
     kind: &str,
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
-    for name in names {
-        if !seen.insert(name) {
-            return Err(format!("two {kind} are named {name}"));
-        }
-    }
-    Ok(())
+    names.into_iter().try_for_each(|n| {
+        seen.insert(n)
+            .then_some(())
+            .ok_or_else(|| format!("two {kind} are named {n}"))
+    })
 }

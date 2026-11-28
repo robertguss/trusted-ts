@@ -161,6 +161,16 @@ impl ConnPhase {
     }
 }
 
+#[derive(Default)]
+struct ReqMeta {
+    logged: bool,
+    observed: bool,
+    method: Option<String>,
+    path: Option<String>,
+    cors_origin: Option<String>,
+    traceparent: Option<String>,
+}
+
 struct Conn {
     listener_idx: usize,
     peer_ip: IpAddr,
@@ -171,14 +181,9 @@ struct Conn {
     req_started_at: Instant,
     deadline: Instant,
     counted: bool,
-    logged: bool,
-    observed: bool,
     ready_buffered: bool,
     requests_handled: usize,
-    method: Option<String>,
-    path: Option<String>,
-    cors_origin: Option<String>,
-    traceparent: Option<String>,
+    req: ReqMeta,
     phase: ConnPhase,
 }
 
@@ -202,14 +207,9 @@ impl Conn {
             req_started_at: now,
             deadline,
             counted: true,
-            logged: false,
-            observed: false,
             ready_buffered: false,
             requests_handled: 0,
-            method: None,
-            path: None,
-            cors_origin: None,
-            traceparent: None,
+            req: ReqMeta::default(),
             phase: ConnPhase::Reading { buf: Vec::new() },
         }
     }
@@ -232,8 +232,9 @@ impl Conn {
             (ConnPhase::Writing { .. }, None) => libc::POLLOUT,
             (ConnPhase::WaitingActor { .. }, _) => 0,
         };
+        let fd = if events == 0 { -1 } else { self.fd.as_raw_fd() };
         libc::pollfd {
-            fd: if events == 0 { -1 } else { self.fd.as_raw_fd() },
+            fd,
             events,
             revents: 0,
         }
@@ -250,6 +251,15 @@ impl Conn {
     }
 }
 
+#[derive(Default)]
+struct HttpMetrics {
+    requests: u64,
+    auth_failures: u64,
+    ip_denied: u64,
+    rate_limited: u64,
+    duration: HttpDurationHistogram,
+}
+
 pub(crate) struct ListenHub {
     listeners: Vec<BoundListener>,
     conns: BTreeMap<u64, Conn>,
@@ -261,11 +271,7 @@ pub(crate) struct ListenHub {
     tools_json: String,
     draining: bool,
     logger: Logger,
-    http_requests_total: u64,
-    http_auth_failures_total: u64,
-    http_ip_denied_total: u64,
-    http_rate_limited_total: u64,
-    http_duration: HttpDurationHistogram,
+    metrics: HttpMetrics,
 }
 
 impl ListenHub {
@@ -278,14 +284,11 @@ impl ListenHub {
         let mut listeners = Vec::with_capacity(cfg.listeners.len());
         let mut bound_json = Vec::with_capacity(cfg.listeners.len());
         for spec in cfg.listeners {
+            let err = |e| format!("listen {}: {e}", spec.name);
             let listener = TcpListener::bind(spec.bind)
                 .map_err(|e| format!("listen {}: {}: {e}", spec.name, spec.bind))?;
-            listener
-                .set_nonblocking(true)
-                .map_err(|e| format!("listen {}: {e}", spec.name))?;
-            let local = listener
-                .local_addr()
-                .map_err(|e| format!("listen {}: {e}", spec.name))?;
+            listener.set_nonblocking(true).map_err(err)?;
+            let local = listener.local_addr().map_err(err)?;
             bound_json.push(format!(
                 "{}:{}",
                 quoted(&spec.name),
@@ -309,10 +312,9 @@ impl ListenHub {
                 )),
                 ListenTarget::Admin => ListenerKind::Admin,
             };
-            let (tls_spec, tls) = match &spec.tls {
-                Some(loaded) => (Some(loaded.spec.clone()), Some(Arc::clone(&loaded.config))),
-                None => (None, None),
-            };
+            let (tls_spec, tls) = spec.tls.as_ref().map_or((None, None), |l| {
+                (Some(l.spec.clone()), Some(Arc::clone(&l.config)))
+            });
             listeners.push(BoundListener {
                 name: spec.name.clone(),
                 kind,
@@ -344,11 +346,7 @@ impl ListenHub {
             tools_json: tools_json.unwrap_or_else(|| "[]".to_string()),
             draining: false,
             logger: Logger::new(log_format),
-            http_requests_total: 0,
-            http_auth_failures_total: 0,
-            http_ip_denied_total: 0,
-            http_rate_limited_total: 0,
-            http_duration: HttpDurationHistogram::default(),
+            metrics: HttpMetrics::default(),
         })
     }
 
@@ -424,32 +422,24 @@ impl ListenHub {
 
     pub(crate) fn push_pollfds(&self, fds: &mut Vec<libc::pollfd>) {
         for bound in &self.listeners {
+            let fd = bound.listener.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+            let events = if fd >= 0 { libc::POLLIN } else { 0 };
             fds.push(libc::pollfd {
-                fd: bound.listener.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: if bound.listener.is_some() {
-                    libc::POLLIN
-                } else {
-                    0
-                },
+                fd,
+                events,
                 revents: 0,
             });
         }
-        for conn in self.conns.values() {
-            fds.push(conn.poll_fd());
-        }
+        fds.extend(self.conns.values().map(Conn::poll_fd));
     }
 
     pub(crate) fn request_counters(&self) -> (u64, u64, u64, u64) {
-        (
-            self.http_requests_total,
-            self.http_auth_failures_total,
-            self.http_ip_denied_total,
-            self.http_rate_limited_total,
-        )
+        let m = &self.metrics;
+        (m.requests, m.auth_failures, m.ip_denied, m.rate_limited)
     }
 
     pub(crate) fn write_duration_prometheus(&self, out: &mut String) {
-        self.http_duration.write_prometheus(out);
+        self.metrics.duration.write_prometheus(out);
     }
 
     pub(crate) fn is_draining(&self) -> bool {
@@ -487,39 +477,37 @@ impl ListenHub {
         if listener
             .allow_cidrs
             .as_ref()
-            .is_some_and(|cidrs| !cidr_list_allows(cidrs, eff_ip))
+            .is_some_and(|c| !cidr_list_allows(c, eff_ip))
         {
             return None;
         }
-        if let Some(ref orig) = conn.cors_origin {
+        if let Some(ref orig) = conn.req.cors_origin {
             return Some(orig.clone());
         }
-        if let ConnPhase::Reading { buf } = &conn.phase
-            && let Some(ref cors) = listener.cors
-        {
-            return cors.peek_raw_origin(buf);
+        match (&conn.phase, &listener.cors) {
+            (ConnPhase::Reading { buf }, Some(cors)) => cors.peek_raw_origin(buf),
+            _ => None,
         }
-        None
     }
 
     fn log_conn_http(&mut self, conn_id: u64, event: &str, status: u16) {
         let Some(c) = self.conns.get_mut(&conn_id) else {
             return;
         };
-        if c.logged {
+        if c.req.logged {
             return;
         }
-        c.logged = true;
+        c.req.logged = true;
         let dur_ms = u64::try_from(c.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.logger.log_http(
             event,
             &self.listeners[c.listener_idx].name,
-            c.method.as_deref().unwrap_or("-"),
-            c.path.as_deref().unwrap_or("-"),
+            c.req.method.as_deref().unwrap_or("-"),
+            c.req.path.as_deref().unwrap_or("-"),
             status,
             dur_ms,
             &c.request_id,
-            c.traceparent.as_deref(),
+            c.req.traceparent.as_deref(),
         );
     }
 
@@ -536,7 +524,7 @@ impl ListenHub {
             return;
         };
         let ka = ka_leftover.is_some();
-        let is_head = c.method.as_deref() == Some("HEAD");
+        let is_head = c.req.method.as_deref() == Some("HEAD");
         let hsts = self.listeners[c.listener_idx].hsts.as_deref();
         let wire = build_http_response(status, &c.request_id, extra, body, ka, is_head, hsts);
         self.start_response(
@@ -556,19 +544,20 @@ impl ListenHub {
         cors_origin: Option<&str>,
         dl_secs: u64,
     ) {
-        let Some(c) = self.conns.get(&conn_id) else {
-            return;
-        };
-        let hsts = self.listeners[c.listener_idx].hsts.as_deref();
-        let wire = plain_response_cors(status, &c.request_id, false, cors_origin, hsts);
-        self.start_response(
-            conn_id,
-            status,
-            wire,
-            false,
-            Vec::new(),
-            Instant::now() + Duration::from_secs(dl_secs),
-        );
+        let extra = cors_headers(&[], cors_origin);
+        self.respond_built(conn_id, status, &extra, &[], None, dl_secs);
+    }
+
+    fn respond_json_err(
+        &mut self,
+        conn_id: u64,
+        status: u16,
+        body: &[u8],
+        cors_origin: Option<&str>,
+        ka_leftover: Option<Vec<u8>>,
+    ) {
+        let extra = cors_headers(&[("Content-Type", "application/json")], cors_origin);
+        self.respond_built(conn_id, status, &extra, body, ka_leftover, 1);
     }
 
     fn set_waiting(
@@ -615,7 +604,7 @@ impl ListenHub {
             depth,
             is_head,
             keep_alive && !self.draining,
-            c.cors_origin.as_deref(),
+            c.req.cors_origin.as_deref(),
             hsts,
         );
         self.start_response(
@@ -630,7 +619,10 @@ impl ListenHub {
 
     pub(crate) fn respond_status(&mut self, conn_id: u64, status: u16) {
         if self.take_waiting(conn_id).is_some() {
-            let cors_orig = self.conns.get(&conn_id).and_then(|c| c.cors_origin.clone());
+            let cors_orig = self
+                .conns
+                .get(&conn_id)
+                .and_then(|c| c.req.cors_origin.clone());
             self.respond_plain_close(conn_id, status, cors_orig.as_deref(), 2);
         }
     }
@@ -679,8 +671,8 @@ impl ListenHub {
             && let ConnPhase::Reading { buf } = &conn.phase
         {
             if let Some((m, p)) = peek_request_line(buf) {
-                conn.method = Some(m);
-                conn.path = Some(p);
+                conn.req.method = Some(m);
+                conn.req.path = Some(p);
             }
             if let Some(id) = peek_raw_request_id(buf) {
                 conn.request_id = id;
@@ -731,9 +723,10 @@ impl ListenHub {
         write_deadline: Instant,
     ) {
         if let Some(conn) = self.conns.get_mut(&conn_id) {
-            if !conn.observed {
-                conn.observed = true;
-                self.http_duration
+            if !conn.req.observed {
+                conn.req.observed = true;
+                self.metrics
+                    .duration
                     .observe(conn.req_started_at.elapsed().as_secs_f64());
             }
             conn.deadline = write_deadline;
@@ -752,12 +745,7 @@ impl ListenHub {
                 conn.request_id = next_req_id;
                 conn.req_started_at = now;
                 conn.deadline = now + self.deadline;
-                conn.logged = false;
-                conn.observed = false;
-                conn.method = None;
-                conn.path = None;
-                conn.cors_origin = None;
-                conn.traceparent = None;
+                conn.req = ReqMeta::default();
                 let tls_buf = conn.tls.as_mut().is_some_and(tls::has_buffered_plaintext);
                 conn.ready_buffered = !leftover.is_empty() || tls_buf;
                 conn.phase = ConnPhase::Reading { buf: leftover };
@@ -831,7 +819,7 @@ impl ListenHub {
                 let (request_id, traceparent) = self
                     .conns
                     .get(&conn_id)
-                    .map(|c| (c.request_id.clone(), c.traceparent.clone()))?;
+                    .map(|c| (c.request_id.clone(), c.req.traceparent.clone()))?;
                 self.set_waiting(conn_id, false, false, allow_ka, leftover);
                 Some(InboundEvent::McpCall(InboundMcpCall {
                     conn_id,
@@ -852,7 +840,6 @@ impl ListenHub {
             .as_ref()
             .map(TcpListener::accept)
         {
-            let peer_ip = normalize_ip(peer_addr.ip());
             let fd: OwnedFd = stream.into();
             unblock(&fd);
             let tls = match &self.listeners[idx].tls {
@@ -865,8 +852,15 @@ impl ListenHub {
             let conn_id = self.next_conn;
             self.next_conn += 1;
             let request_id = self.logger.fresh_request_id();
-            let mut conn =
-                Conn::reading(idx, peer_ip, fd, tls, request_id, now, now + self.deadline);
+            let mut conn = Conn::reading(
+                idx,
+                normalize_ip(peer_addr.ip()),
+                fd,
+                tls,
+                request_id,
+                now,
+                now + self.deadline,
+            );
             if self.listeners[idx].open >= self.max_waiting {
                 self.logger.log_http(
                     "http_request",
@@ -892,8 +886,8 @@ impl ListenHub {
                     try_write_bytes(&conn.fd, &resp).unwrap_or(resp.len())
                 };
                 conn.counted = false;
-                conn.logged = true;
-                conn.observed = true;
+                conn.req.logged = true;
+                conn.req.observed = true;
                 conn.deadline = now + Duration::from_millis(200);
                 conn.phase = if pos < resp.len() {
                     ConnPhase::writing(resp, pos, false, Vec::new())
@@ -948,18 +942,15 @@ impl ListenHub {
         let num_listeners = self.listeners.len();
         let conn_ids: Vec<u64> = self.conns.keys().copied().collect();
         for (offset, conn_id) in conn_ids.into_iter().enumerate() {
-            let revents = pollfds
-                .get(num_listeners + offset)
-                .map_or(0, |pfd| pfd.revents);
-            let buffered = self.conns.get(&conn_id).is_some_and(|c| c.ready_buffered);
-            if (revents != 0 || buffered)
+            let revents = pollfds.get(num_listeners + offset).map_or(0, |p| p.revents);
+            if (revents != 0 || self.conns.get(&conn_id).is_some_and(|c| c.ready_buffered))
                 && let Some(ev) = self.advance_conn(conn_id, now)
             {
                 events.push(ev);
             }
         }
         for idx in 0..num_listeners {
-            if pollfds.get(idx).is_some_and(|pfd| pfd.revents != 0)
+            if pollfds.get(idx).is_some_and(|p| p.revents != 0)
                 && self.listeners[idx].listener.is_some()
             {
                 self.accept_listener(idx, now, &mut events);
@@ -1028,37 +1019,28 @@ impl ListenHub {
                 };
                 let leftover = buf[req.consumed..].to_vec();
                 conn.effective_ip = req.effective_ip;
-                if let Some(client_req_id) = extract_request_id(&req.headers) {
-                    conn.request_id = client_req_id.to_string();
+                if let Some(id) = extract_request_id(&req.headers) {
+                    conn.request_id = id.to_string();
                 }
-                let traceparent = if matches!(self.listeners[idx].kind, ListenerKind::Admin) {
-                    None
-                } else {
-                    extract_traceparent(&req.headers).map(str::to_string)
-                };
-                conn.traceparent = traceparent.clone();
+                let traceparent = (!matches!(self.listeners[idx].kind, ListenerKind::Admin))
+                    .then(|| extract_traceparent(&req.headers).map(str::to_string))
+                    .flatten();
+                conn.req.traceparent = traceparent.clone();
                 let req_id = conn.request_id.clone();
                 conn.requests_handled += 1;
                 conn.deadline = now + self.deadline;
-                conn.method = Some(req.method.clone());
-                conn.path = Some(req.path.clone());
-                self.http_requests_total += 1;
+                conn.req.method = Some(req.method.clone());
+                conn.req.path = Some(req.path.clone());
+                self.metrics.requests += 1;
                 let allow_ka =
                     req.keep_alive && conn.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
                 let hsts = self.listeners[idx].hsts.clone();
                 let short_dl = now + Duration::from_secs(1);
                 let is_head = req.method == "HEAD";
                 if req.ip_denied {
-                    self.http_ip_denied_total += 1;
+                    self.metrics.ip_denied += 1;
                     self.log_conn_http(conn_id, "ip_denied", 403);
-                    self.respond_built(
-                        conn_id,
-                        403,
-                        &[("Content-Type", "application/json")],
-                        br#"{"error":"ip_denied"}"#,
-                        None,
-                        1,
-                    );
+                    self.respond_json_err(conn_id, 403, br#"{"error":"ip_denied"}"#, None, None);
                     return None;
                 }
                 let mut cors_origin = None;
@@ -1071,13 +1053,19 @@ impl ListenHub {
                             allow_ka,
                             hsts.as_deref(),
                         );
-                        let rem = if ka { leftover } else { Vec::new() };
-                        self.start_response(conn_id, status, wire, ka, rem, short_dl);
+                        self.start_response(
+                            conn_id,
+                            status,
+                            wire,
+                            ka,
+                            if ka { leftover } else { Vec::new() },
+                            short_dl,
+                        );
                         return None;
                     }
                     cors_origin = cors.match_origin(&req.headers).map(str::to_string);
                     if let Some(c) = self.conns.get_mut(&conn_id) {
-                        c.cors_origin = cors_origin.clone();
+                        c.req.cors_origin = cors_origin.clone();
                     }
                 }
                 let path_only = req.path.split('?').next().unwrap_or(&req.path);
@@ -1097,35 +1085,26 @@ impl ListenHub {
                 if let Some(www_auth) =
                     self.listeners[idx].verify_auth(route_idx, &mut req.headers, &req.body)
                 {
-                    self.http_auth_failures_total += 1;
+                    self.metrics.auth_failures += 1;
                     let extra = cors_headers(www_auth.as_slice(), cors_origin.as_deref());
                     self.respond_built(conn_id, 401, &extra, &[], None, 1);
                     return None;
                 }
-                let http_target = if matches!(self.listeners[idx].kind, ListenerKind::Http { .. }) {
-                    let Some(target) = http_route_target else {
-                        let extra = cors_headers(
-                            &[("Content-Type", "application/json")],
-                            cors_origin.as_deref(),
-                        );
-                        self.respond_built(
-                            conn_id,
-                            404,
-                            &extra,
-                            br#"{"error":"not_found"}"#,
-                            allow_ka.then_some(leftover),
-                            1,
-                        );
-                        return None;
-                    };
-                    Some(target)
-                } else {
-                    None
-                };
+                let is_http = matches!(self.listeners[idx].kind, ListenerKind::Http { .. });
+                if is_http && http_route_target.is_none() {
+                    self.respond_json_err(
+                        conn_id,
+                        404,
+                        br#"{"error":"not_found"}"#,
+                        cors_origin.as_deref(),
+                        allow_ka.then_some(leftover),
+                    );
+                    return None;
+                }
                 if let Some(retry_after) =
                     self.listeners[idx].check_rate_limit(route_idx, req.effective_ip, now)
                 {
-                    self.http_rate_limited_total += 1;
+                    self.metrics.rate_limited += 1;
                     self.log_conn_http(conn_id, "rate_limited", 429);
                     let wire = rate_limited_response(
                         &req_id,
@@ -1138,7 +1117,7 @@ impl ListenHub {
                     self.start_response(conn_id, 429, wire, allow_ka, leftover, short_dl);
                     return None;
                 }
-                if let Some((to, parse_mode)) = http_target {
+                if let Some((to, parse_mode)) = http_route_target.filter(|_| is_http) {
                     return match encode_http_body(parse_mode, &req.body, self.json_depth) {
                         Err(st) => {
                             self.respond_plain_close(conn_id, st, cors_origin.as_deref(), 1);

@@ -14,30 +14,10 @@ use crate::verus_kernel;
 const FIRST_ROOM: usize = 4;
 const TOMBSTONE_LOW: usize = u32::MAX as usize;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn units_eq(a: &[u16], b: &[u16]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < b.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub fn hash_units(units: &[u16]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    let mut i = 0;
-    while i < units.len() {
-        h ^= u32::from(units[i]);
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    h
+    units.iter().fold(0x811c_9dc5u32, |h, &u| {
+        (h ^ u32::from(u)).wrapping_mul(0x0100_0193)
+    })
 }
 
 verus_kernel! {
@@ -347,12 +327,9 @@ impl Region {
         if self.map_size(map) == 0 {
             return None;
         }
-        let cap = self.map_cap(map);
-        let mask = cap - 1;
-        let target = self.units(key);
-        let mut slot = (h as usize) & mask;
-        let mut step = 0;
-        while step < cap {
+        let (cap, target) = (self.map_cap(map), self.units(key));
+        let (mask, mut slot) = (cap - 1, (h as usize) & (cap - 1));
+        for _ in 0..cap {
             *fuel -= 1;
             let b = self.map_bucket(map, slot);
             let lo = low(b);
@@ -360,35 +337,30 @@ impl Region {
                 return None;
             }
             if lo != TOMBSTONE_LOW && high(b) == h as usize {
-                let entry_idx = lo - 1;
-                let (cand_key, _) = self.map_entry(map, entry_idx);
-                if cand_key.tag() == Tag::Str {
-                    let cand = self.units(cand_key);
+                let (ck, _) = self.map_entry(map, lo - 1);
+                if ck.tag() == Tag::Str {
+                    let cand = self.units(ck);
                     *fuel -= cand.len().min(target.len()) as i64 / 16;
-                    if units_eq(cand, target) {
-                        return Some((slot, entry_idx));
+                    if cand == target {
+                        return Some((slot, lo - 1));
                     }
                 }
             }
             slot = (slot + 1) & mask;
-            step += 1;
         }
         None
     }
 
     fn insert_bucket(&mut self, map: Value, h: u32, entry_idx: usize) {
         let cap = self.map_cap(map);
-        let mask = cap - 1;
-        let mut slot = (h as usize) & mask;
-        let mut step = 0;
-        while step < cap {
+        let (mask, mut slot) = (cap - 1, (h as usize) & (cap - 1));
+        for _ in 0..cap {
             let lo = low(self.map_bucket(map, slot));
             if lo == 0 || lo == TOMBSTONE_LOW {
                 self.set_map_bucket(map, slot, pair(entry_idx + 1, h as usize));
                 return;
             }
             slot = (slot + 1) & mask;
-            step += 1;
         }
         unreachable!("map bucket table always maintains < 50% load factor");
     }
@@ -399,46 +371,40 @@ impl Region {
         map: Value,
         fuel: &mut i64,
     ) -> Result<(), End> {
-        let at = map.index();
-        let size = self.map_size(map);
-        let old_room = self.map_room(map);
-        let old_used = self.map_used(map);
+        let (at, size, old_room, old_used) = (
+            map.index(),
+            self.map_size(map),
+            self.map_room(map),
+            self.map_used(map),
+        );
         let old_entries = low(self.get(at + 1));
-
         let next_room = if old_room == 0 {
             FIRST_ROOM
         } else if size * 2 < old_room {
             old_room
         } else {
-            let largest_words = meter.largest() / 8;
-            // Must fit `(1 + 2 * r) + (1 + cap_for_room(r))` <= largest_words
-            let doubled = old_room.saturating_mul(2).max(FIRST_ROOM);
-            let mut r = doubled;
-            while r > old_room && (2 + 2 * r + Self::cap_for_room(r)) > largest_words {
+            let max_w = meter.largest() / 8;
+            let fits = |r: usize| 2 + 2 * r + Self::cap_for_room(r) <= max_w;
+            let mut r = old_room.saturating_mul(2).max(FIRST_ROOM);
+            while r > old_room && !fits(r) {
                 r /= 2;
             }
-            if r <= old_room {
-                // Try minimal +1 growth if power-of-two jump exceeded single-alloc limit
-                let min_r = old_room + 1;
-                if 2 + 2 * min_r + Self::cap_for_room(min_r) <= largest_words {
-                    min_r
-                } else {
-                    return Err(End::Memory);
-                }
-            } else {
+            if r > old_room {
                 r
+            } else if fits(old_room + 1) {
+                old_room + 1
+            } else {
+                return Err(End::Memory);
             }
         };
-        let next_cap = Self::cap_for_room(next_room);
-        let (new_entries, new_buckets) = self.alloc_map_storage(meter, next_room, next_cap)?;
-        self.set(at + 1, pair(new_entries, next_room));
-        self.set(at + 2, pair(new_buckets, size));
+        let (new_e, new_b) =
+            self.alloc_map_storage(meter, next_room, Self::cap_for_room(next_room))?;
+        self.set(at + 1, pair(new_e, next_room));
+        self.set(at + 2, pair(new_b, size));
         self.set(at, header(MAP, size));
-
         let mut dst = 0usize;
         if old_room > 0 {
-            let mut idx = 0usize;
-            while idx < old_used {
+            for idx in 0..old_used {
                 let k = Value::from_bits(self.get(old_entries + 1 + 2 * idx));
                 if k != Value::UNDEFINED {
                     let v = Value::from_bits(self.get(old_entries + 2 + 2 * idx));
@@ -447,7 +413,6 @@ impl Region {
                     self.insert_bucket(map, h, dst);
                     dst += 1;
                 }
-                idx += 1;
             }
             *fuel -= old_used as i64 / 2;
         }
@@ -457,15 +422,13 @@ impl Region {
 
     pub fn map_get(&self, map: Value, key: Value, fuel: &mut i64) -> Value {
         let h = hash_units(self.units(key));
-        match self.probe_find(map, key, h, fuel) {
-            Some((_, idx)) => self.map_entry(map, idx).1,
-            None => Value::UNDEFINED,
-        }
+        self.probe_find(map, key, h, fuel)
+            .map_or(Value::UNDEFINED, |(_, idx)| self.map_entry(map, idx).1)
     }
 
     pub fn map_has(&self, map: Value, key: Value, fuel: &mut i64) -> bool {
-        let h = hash_units(self.units(key));
-        self.probe_find(map, key, h, fuel).is_some()
+        self.probe_find(map, key, hash_units(self.units(key)), fuel)
+            .is_some()
     }
 
     pub fn map_set(
@@ -484,8 +447,7 @@ impl Region {
         if self.map_used(map) == self.map_room(map) {
             self.grow_or_compact_map(meter, map, fuel)?;
         }
-        let size = self.map_size(map);
-        let used = self.map_used(map);
+        let (size, used) = (self.map_size(map), self.map_used(map));
         self.set_map_entry(map, used, key, val);
         self.insert_bucket(map, h, used);
         self.set_map_counts(map, size + 1, used + 1);
@@ -493,12 +455,10 @@ impl Region {
     }
 
     pub fn map_delete(&mut self, map: Value, key: Value, fuel: &mut i64) -> bool {
-        let h = hash_units(self.units(key));
-        let Some((slot, idx)) = self.probe_find(map, key, h, fuel) else {
+        let Some((slot, idx)) = self.probe_find(map, key, hash_units(self.units(key)), fuel) else {
             return false;
         };
-        let size = self.map_size(map);
-        let used = self.map_used(map);
+        let (size, used) = (self.map_size(map), self.map_used(map));
         self.set_map_entry(map, idx, Value::UNDEFINED, Value::UNDEFINED);
         self.set_map_bucket(map, slot, pair(TOMBSTONE_LOW, 0));
         self.set_map_counts(map, size - 1, used);
@@ -511,20 +471,18 @@ impl Region {
         map: Value,
         fuel: &mut i64,
     ) -> Result<Value, End> {
-        let size = self.map_size(map);
-        let used = self.map_used(map);
-        let out = self.new_array(meter, size)?;
-        let mut dst = 0usize;
+        let (size, used) = (self.map_size(map), self.map_used(map));
+        let (out, mut dst) = (self.new_array(meter, size)?, 0usize);
         for idx in 0..used {
             let (k, v) = self.map_entry(map, idx);
             if k == Value::UNDEFINED {
                 continue;
             }
             *fuel -= 1;
-            let pair_arr = self.new_array(meter, 2)?;
-            self.set_item(pair_arr, 0, k);
-            self.set_item(pair_arr, 1, v);
-            self.set_item(out, dst, pair_arr);
+            let p = self.new_array(meter, 2)?;
+            self.set_item(p, 0, k);
+            self.set_item(p, 1, v);
+            self.set_item(out, dst, p);
             dst += 1;
         }
         debug_assert_eq!(dst, size);
@@ -537,40 +495,36 @@ impl Region {
         old: &Region,
         old_at: usize,
     ) -> Result<(usize, usize), End> {
-        let size = high(old.get(old_at));
-        let made = self.new_map(meter)?;
+        let (size, made) = (high(old.get(old_at)), self.new_map(meter)?);
         let to = made.index();
         if size == 0 {
             return Ok((to, MAP_WORDS));
         }
         let room = size.max(FIRST_ROOM);
         let cap = Self::cap_for_room(room);
-        let (new_entries, new_buckets) = self.alloc_map_storage(meter, room, cap)?;
+        let (new_e, new_b) = self.alloc_map_storage(meter, room, cap)?;
         self.set(to, header(MAP, size));
-        self.set(to + 1, pair(new_entries, room));
-        self.set(to + 2, pair(new_buckets, size));
-
-        let old_entries = low(old.get(old_at + 1));
-        let old_used = high(old.get(old_at + 2));
-        let mut dst = 0usize;
+        self.set(to + 1, pair(new_e, room));
+        self.set(to + 2, pair(new_b, size));
+        let (old_e, old_used, mut dst) =
+            (low(old.get(old_at + 1)), high(old.get(old_at + 2)), 0usize);
         for idx in 0..old_used {
-            let k = Value::from_bits(old.get(old_entries + 1 + 2 * idx));
+            let k = Value::from_bits(old.get(old_e + 1 + 2 * idx));
             if k == Value::UNDEFINED {
                 continue;
             }
-            let v = Value::from_bits(old.get(old_entries + 2 + 2 * idx));
-            let k_head = old.get(k.index());
-            let units = if super::object::kind(k_head) == super::object::FWD {
-                self.units(k.with_index(high(k_head)))
+            let v = Value::from_bits(old.get(old_e + 2 + 2 * idx));
+            let kh = old.get(k.index());
+            let h = hash_units(if super::object::kind(kh) == super::object::FWD {
+                self.units(k.with_index(high(kh)))
             } else {
                 old.units(k)
-            };
-            let h = hash_units(units);
+            });
             self.set_map_entry(made, dst, k, v);
             self.insert_bucket(made, h, dst);
             dst += 1;
         }
         debug_assert_eq!(dst, size);
-        Ok((to, MAP_WORDS + (1 + 2 * room) + (1 + cap)))
+        Ok((to, MAP_WORDS + 2 + 2 * room + cap))
     }
 }

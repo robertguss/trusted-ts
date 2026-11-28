@@ -1277,78 +1277,54 @@ mod proofs {
         fn is_empty(&self) -> bool {
             self.0 == 0
         }
-
         fn pop_first(&mut self) -> Option<usize> {
-            if self.0 == 0 {
-                return None;
-            }
-            let bit = self.0.trailing_zeros() as usize;
-            self.0 &= self.0 - 1;
-            Some(bit * PAGE)
+            (self.0 != 0).then(|| {
+                let bit = self.0.trailing_zeros() as usize;
+                self.0 &= self.0 - 1;
+                bit * PAGE
+            })
         }
-
         fn insert(&mut self, at: usize) {
-            let bit = at / PAGE;
-            assert!(bit < 64);
-            self.0 |= 1u64 << bit;
+            assert!(at / PAGE < 64);
+            self.0 |= 1u64 << (at / PAGE);
         }
-
         fn remove(&mut self, at: usize) -> bool {
-            let bit = at / PAGE;
-            assert!(bit < 64);
-            let mask = 1u64 << bit;
-            let present = (self.0 & mask) != 0;
-            self.0 &= !mask;
-            present
+            assert!(at / PAGE < 64);
+            let m = 1u64 << (at / PAGE);
+            let had = (self.0 & m) != 0;
+            self.0 &= !m;
+            had
         }
     }
 
     #[kani::proof]
     fn page_bits_refines_ordered_set() {
-        let p1: usize = kani::any();
-        let p2: usize = kani::any();
+        let (p1, p2): (usize, usize) = (kani::any(), kani::any());
         kani::assume(p1 < 64 && p2 < 64 && p1 != p2);
-        let a1 = p1 * PAGE;
-        let a2 = p2 * PAGE;
-
+        let (a1, a2) = (p1 * PAGE, p2 * PAGE);
         let mut set = PageBits::default();
         assert!(set.is_empty());
         set.insert(a1);
         set.insert(a2);
-        assert!(!set.is_empty());
-
-        let low = a1.min(a2);
-        let high = a1.max(a2);
-        assert_eq!(set.pop_first(), Some(low));
-        assert!(!set.remove(low));
-        assert!(set.remove(high));
-        assert!(set.is_empty());
-        assert_eq!(set.pop_first(), None);
+        let (low, high) = (a1.min(a2), a1.max(a2));
+        assert!(!set.is_empty() && set.pop_first() == Some(low));
+        assert!(
+            !set.remove(low) && set.remove(high) && set.is_empty() && set.pop_first().is_none()
+        );
     }
 
     #[kani::proof]
     #[kani::unwind(6)]
     fn bounded_buddy_never_overlaps_and_coalesces() {
         let total = 16 * PAGE;
-        let s1: usize = kani::any();
-        let s2: usize = kani::any();
-        let reverse: bool = kani::any();
-        kani::assume((1..=8 * PAGE).contains(&s1));
-        kani::assume((1..=8 * PAGE).contains(&s2));
-
+        let (s1, s2, rev): (usize, usize, bool) = (kani::any(), kani::any(), kani::any());
+        kani::assume((1..=8 * PAGE).contains(&s1) && (1..=8 * PAGE).contains(&s2));
         let mut buddy: Buddy<PageBits, 5> = Buddy::with_orders(total);
-        let a1 = buddy.take(s1).expect("first block fits");
-        let a2 = buddy.take(s2).expect("second block fits");
-        let b1 = PAGE << order(s1);
-        let b2 = PAGE << order(s2);
-
-        assert_eq!(a1 % b1, 0);
-        assert_eq!(a2 % b2, 0);
-        assert!(a1 + b1 <= total);
-        assert!(a2 + b2 <= total);
+        let (a1, a2) = (buddy.take(s1).expect("fits"), buddy.take(s2).expect("fits"));
+        let (b1, b2) = (PAGE << order(s1), PAGE << order(s2));
+        assert!(a1 % b1 == 0 && a2 % b2 == 0 && a1 + b1 <= total && a2 + b2 <= total);
         assert!(a1 + b1 <= a2 || a2 + b2 <= a1);
-
-        if reverse {
+        if rev {
             buddy.give(a2, s2);
             buddy.give(a1, s1);
         } else {

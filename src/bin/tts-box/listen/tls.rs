@@ -94,27 +94,20 @@ pub(super) fn pump_tls_read(
     if flush_tls_socket(tls, fd).is_err() {
         return TlsReadStep::Fatal;
     }
-    let mut saw_eof = false;
-    let mut scratch = [0u8; 4096];
+    let (mut saw_eof, mut scratch) = (false, [0u8; 4096]);
     loop {
         match tls.reader().read(&mut scratch) {
-            Ok(0) => {
-                saw_eof = true;
-                break;
-            }
-            Ok(n) => {
+            Ok(n) if n > 0 => {
                 out.extend_from_slice(&scratch[..n]);
                 if out.len() > max_line {
                     break;
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                if tcp_eof {
-                    saw_eof = true;
-                }
+                saw_eof = tcp_eof;
                 break;
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 saw_eof = true;
                 break;
             }

@@ -77,75 +77,41 @@ pub(crate) fn mcp_tool_result_json(rpc_id: &str, text_payload: &str, is_error: b
     )
 }
 
-#[cfg_attr(
-    any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ),
-    allow(dead_code)
-)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn fill_urandom(dest: &mut [u8]) -> Result<(), String> {
     use std::fs::File;
     use std::io::Read;
-    let mut f = File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
-    f.read_exact(dest).map_err(|e| format!("/dev/urandom: {e}"))
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(dest))
+        .map_err(|e| format!("/dev/urandom: {e}"))
 }
 
 pub(crate) fn fill_random_16() -> Result<[u8; 16], String> {
+    let mut bytes = [0u8; 16];
     #[cfg(target_os = "linux")]
     {
-        let mut bytes = [0u8; 16];
         let mut filled = 0usize;
         while filled < bytes.len() {
-            // SAFETY: `bytes[filled..]` is a valid mutable stack slice of `bytes.len() - filled` bytes.
+            // SAFETY: `bytes[filled..]` is a valid mutable stack slice.
             let rc = unsafe {
                 libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
             };
             if rc > 0 {
                 filled += rc as usize;
-            } else {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
+            } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                 fill_urandom(&mut bytes[filled..])?;
                 break;
             }
         }
-        Ok(bytes)
     }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        let mut bytes = [0u8; 16];
-        // SAFETY: `bytes` is a valid 16-byte mutable stack buffer; `arc4random_buf` fills
-        // `bytes.len()` cryptographically random bytes in place and never fails.
-        unsafe {
-            libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len());
-        }
-        Ok(bytes)
+    #[cfg(target_os = "macos")]
+    // SAFETY: `bytes` is a valid 16-byte mutable stack buffer; `arc4random_buf` never fails.
+    unsafe {
+        libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len());
     }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        let mut bytes = [0u8; 16];
-        fill_urandom(&mut bytes)?;
-        Ok(bytes)
-    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fill_urandom(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn random_session_id() -> String {
@@ -157,34 +123,28 @@ fn random_session_id() -> String {
 }
 
 fn valid_port_suffix(rest: &str) -> bool {
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(port_str) = rest.strip_prefix(':') else {
-        return false;
-    };
-    !port_str.is_empty()
-        && port_str.bytes().all(|b| b.is_ascii_digit())
-        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| p > 0)
 }
 
 pub(super) fn is_loopback_origin(origin: &str) -> bool {
-    let Some(after_scheme) = origin
+    let Some(rest) = origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))
     else {
         return false;
     };
-    if let Some(rest) = after_scheme.strip_prefix("127.0.0.1") {
-        return valid_port_suffix(rest);
+    if let Some(tail) = rest
+        .strip_prefix("127.0.0.1")
+        .or_else(|| rest.strip_prefix("[::1]"))
+    {
+        return valid_port_suffix(tail);
     }
-    if let Some(rest) = after_scheme.strip_prefix("[::1]") {
-        return valid_port_suffix(rest);
-    }
-    if after_scheme.len() >= 9 && after_scheme[..9].eq_ignore_ascii_case("localhost") {
-        return valid_port_suffix(&after_scheme[9..]);
-    }
-    false
+    rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("localhost") && valid_port_suffix(&rest[9..])
 }
 
 impl McpDispatch {
@@ -246,14 +206,6 @@ impl McpEndpoint {
         }
     }
 
-    fn check_origin(&self, headers: &[(String, String)]) -> bool {
-        match single_exact_hdr(headers, "origin") {
-            Ok(None) => true,
-            Ok(Some(v)) => is_loopback_origin(v) || self.allowed_origins.iter().any(|a| a == v),
-            Err(()) => false,
-        }
-    }
-
     fn create_session(&mut self) -> String {
         if self.sessions.len() >= self.max_sessions {
             self.sessions.pop_front();
@@ -261,18 +213,6 @@ impl McpEndpoint {
         let sid = random_session_id();
         self.sessions.push_back(sid.clone());
         sid
-    }
-
-    fn has_session(&self, sid: &str) -> bool {
-        !sid.is_empty() && self.sessions.iter().any(|s| s == sid)
-    }
-
-    fn remove_session(&mut self, sid: &str) -> bool {
-        let Some(pos) = self.sessions.iter().position(|s| s == sid) else {
-            return false;
-        };
-        self.sessions.remove(pos);
-        true
     }
 
     pub(super) fn handle_request(
@@ -284,30 +224,35 @@ impl McpEndpoint {
         tools_json: &str,
         json_depth: usize,
     ) -> McpDispatch {
-        if !self.check_origin(headers) {
-            return McpDispatch::empty(403);
+        match single_exact_hdr(headers, "origin") {
+            Ok(None) => {}
+            Ok(Some(v)) if is_loopback_origin(v) || self.allowed_origins.iter().any(|a| a == v) => {
+            }
+            _ => return McpDispatch::empty(403),
         }
-        let route_path = req_path.split('?').next().unwrap_or(req_path);
-        if route_path != self.path {
+        if req_path.split('?').next().unwrap_or(req_path) != self.path {
             return McpDispatch::empty(404);
         }
-
         let session_hdr = single_exact_hdr(headers, "mcp-session-id");
         if method == "DELETE" {
-            let deleted = matches!(session_hdr, Ok(Some(sid)) if self.remove_session(sid));
-            return McpDispatch::empty(if deleted { 204 } else { 404 });
+            let ok = matches!(session_hdr, Ok(Some(sid)) if self
+                .sessions
+                .iter()
+                .position(|s| s == sid)
+                .and_then(|p| self.sessions.remove(p))
+                .is_some());
+            return McpDispatch::empty(if ok { 204 } else { 404 });
         }
         if method != "POST" {
             return McpDispatch::Respond {
                 status: 405,
-                extra: vec![("Allow", "POST, DELETE".to_string())],
+                extra: vec![("Allow", "POST, DELETE".into())],
                 body: Vec::new(),
             };
         }
         if !has_json_content_type(headers) {
             return McpDispatch::empty(415);
         }
-
         let Ok(body) = std::str::from_utf8(body) else {
             return McpDispatch::empty(400);
         };
@@ -318,7 +263,6 @@ impl McpEndpoint {
             Ok(pair) => pair,
             Err((id, code, msg)) => return json_ok(None, mcp_error_json(id, code, msg)),
         };
-
         if rpc_method == "initialize"
             && let Some(id_raw) = rpc_id
         {
@@ -327,48 +271,43 @@ impl McpEndpoint {
                 .get("params")
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(Json::text);
-            let version = match wanted {
-                Some("2024-11-05") => "2024-11-05",
-                _ => "2025-03-26",
+            let ver = if wanted == Some("2024-11-05") {
+                "2024-11-05"
+            } else {
+                "2025-03-26"
             };
-            return json_ok(Some(&sid), mcp_init_json(id_raw, version));
+            return json_ok(Some(&sid), mcp_init_json(id_raw, ver));
         }
-
         let active_sid = match session_hdr {
             Ok(None) => None,
-            Ok(Some(sid)) if self.has_session(sid) => Some(sid.to_string()),
-            Ok(Some(_)) | Err(()) => return McpDispatch::empty(404),
+            Ok(Some(sid)) if !sid.is_empty() && self.sessions.iter().any(|s| s == sid) => {
+                Some(sid.to_string())
+            }
+            _ => return McpDispatch::empty(404),
         };
-
         let Some(id_raw) = rpc_id else {
             return McpDispatch::empty(202);
         };
-
+        let sid = active_sid.as_deref();
         match rpc_method {
             "ping" => json_ok(
-                active_sid.as_deref(),
+                sid,
                 format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#),
             ),
             "tools/list" => json_ok(
-                active_sid.as_deref(),
+                sid,
                 format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"tools":{tools_json}}}}}"#),
             ),
             "tools/call" => match parse_mcp_tool_call(&json) {
-                Some((name, args_raw)) => McpDispatch::ToolCall {
-                    rpc_id: id_raw.to_string(),
+                Some((name, args)) => McpDispatch::ToolCall {
+                    rpc_id: id_raw.into(),
                     session_id: active_sid,
-                    tool_name: name.to_string(),
-                    arguments_raw: args_raw.to_string(),
+                    tool_name: name.into(),
+                    arguments_raw: args.into(),
                 },
-                None => json_ok(
-                    active_sid.as_deref(),
-                    mcp_error_json(id_raw, -32602, "Invalid params"),
-                ),
+                None => json_ok(sid, mcp_error_json(id_raw, -32602, "Invalid params")),
             },
-            _ => json_ok(
-                active_sid.as_deref(),
-                mcp_error_json(id_raw, -32601, "Method not found"),
-            ),
+            _ => json_ok(sid, mcp_error_json(id_raw, -32601, "Method not found")),
         }
     }
 }

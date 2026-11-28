@@ -67,6 +67,20 @@ struct PoolState {
 #[derive(Default)]
 pub(crate) struct HttpPool(Mutex<PoolState>);
 
+fn evict_expired(
+    queue: &mut VecDeque<IdleConn>,
+    timeout: Duration,
+    now: Instant,
+    evicted: &mut Vec<IdleConn>,
+) {
+    while queue
+        .front()
+        .is_some_and(|c| now.saturating_duration_since(c.last_used) >= timeout)
+    {
+        evicted.extend(queue.pop_front());
+    }
+}
+
 impl HttpPool {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -89,17 +103,9 @@ impl HttpPool {
         let out = {
             let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let generation = guard.generation;
-            let popped = guard.queues.get_mut(&origin).and_then(|queue| {
-                while let Some(front) = queue.front() {
-                    if now.saturating_duration_since(front.last_used) >= spec.idle_timeout {
-                        if let Some(old) = queue.pop_front() {
-                            evicted.push(old);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                while let Some(cand) = queue.pop_back() {
+            let popped = guard.queues.get_mut(&origin).and_then(|q| {
+                evict_expired(q, spec.idle_timeout, now, &mut evicted);
+                while let Some(cand) = q.pop_back() {
                     if now.saturating_duration_since(cand.last_used) < spec.idle_timeout {
                         return Some(cand.stream);
                     }
@@ -121,36 +127,24 @@ impl HttpPool {
         stream: PooledStream,
         now: Instant,
     ) {
-        let mut evicted = Vec::new();
-        let mut rejected: Option<PooledStream> = None;
+        let (mut evicted, mut rejected) = (Vec::new(), None);
         {
             let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.generation != start_gen || spec.max_idle == 0 {
                 rejected = Some(stream);
             } else {
-                let queue = guard.queues.entry(origin).or_default();
-                while let Some(front) = queue.front() {
-                    if now.saturating_duration_since(front.last_used) >= spec.idle_timeout {
-                        if let Some(old) = queue.pop_front() {
-                            evicted.push(old);
-                        }
-                    } else {
-                        break;
-                    }
+                let q = guard.queues.entry(origin).or_default();
+                evict_expired(q, spec.idle_timeout, now, &mut evicted);
+                while q.len() >= spec.max_idle {
+                    evicted.extend(q.pop_front());
                 }
-                while queue.len() >= spec.max_idle {
-                    if let Some(old) = queue.pop_front() {
-                        evicted.push(old);
-                    }
-                }
-                queue.push_back(IdleConn {
+                q.push_back(IdleConn {
                     stream,
                     last_used: now,
                 });
             }
         }
-        drop(rejected);
-        drop(evicted);
+        drop((rejected, evicted));
     }
 
     pub(crate) fn clear_all(&self) {

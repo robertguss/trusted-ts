@@ -6,26 +6,16 @@ use crate::verus_kernel;
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tag {
-    Number,
-    Undefined,
-    Null,
-    False,
-    True,
-    Str,
-    Arr,
-    Obj,
-    Map,
-    Set,
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Value(u64);
 
 #[cfg(verus_keep_ghost)]
 vstd::prelude::verus! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Value(pub u64);
+}
+
+verus_kernel! {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tag {
     Number,
     Undefined,
@@ -38,9 +28,6 @@ pub enum Tag {
     Map,
     Set,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Value(pub u64);
 }
 
 impl Value {
@@ -345,61 +332,41 @@ mod proofs {
 
     #[kani::proof]
     fn number_roundtrip_and_canonical_nan() {
-        let bits: u64 = kani::any();
-        let by: u32 = kani::any();
-        let n = f64::from_bits(bits);
-        let v = Value::number(n);
-        assert_eq!(v.tag(), Tag::Number);
-        assert!(!v.is_ref());
-        assert!(!v.is_nullish());
-        assert_eq!(v.rebase(by as usize), v);
-        let recovered = v.as_number().expect("every number decodes");
+        let (bits, by): (u64, u32) = (kani::any(), kani::any());
+        let (n, v) = (f64::from_bits(bits), Value::number(f64::from_bits(bits)));
+        assert!(
+            v.tag() == Tag::Number && !v.is_ref() && !v.is_nullish() && v.rebase(by as usize) == v
+        );
+        let rec = v.as_number().expect("every number decodes");
         if n.is_nan() {
-            assert_eq!(v.bits(), NAN);
-            assert!(recovered.is_nan());
+            assert!(v.bits() == NAN && rec.is_nan());
         } else {
-            assert_eq!(recovered.to_bits(), bits);
+            assert_eq!(rec.to_bits(), bits);
         }
     }
 
     #[kani::proof]
     fn reference_and_singleton_disjointness() {
-        let tag = match kani::any::<u8>() % 5 {
-            0 => Tag::Str,
-            1 => Tag::Arr,
-            2 => Tag::Obj,
-            3 => Tag::Map,
-            _ => Tag::Set,
-        };
-        let index: u32 = kani::any();
-        let next: u32 = kani::any();
-        let by: u32 = kani::any();
-        kani::assume((index as u64) + (by as u64) <= u32::MAX as u64);
-
-        let v = Value::reference(tag, index as usize);
-        assert_eq!(v.tag(), tag);
-        assert!(v.is_ref());
-        assert!(!v.is_nullish());
-        assert!(v.as_number().is_none());
-        assert_eq!(v.index(), index as usize);
-        assert_ne!(v, Value::UNDEFINED);
-        assert_ne!(v, Value::NULL);
-        assert_ne!(v, Value::FALSE);
-        assert_ne!(v, Value::TRUE);
-
-        let mv = v.as_map_view();
-        assert_eq!(mv.tag(), Tag::Map);
-        assert!(mv.is_ref());
-        assert_eq!(mv.index(), index as usize);
-
-        let moved = v.with_index(next as usize);
-        assert_eq!(moved.tag(), tag);
-        assert!(moved.is_ref());
-        assert_eq!(moved.index(), next as usize);
-
-        let rebased = v.rebase(by as usize);
-        assert_eq!(rebased.tag(), tag);
-        assert!(rebased.is_ref());
-        assert_eq!(rebased.index(), (index + by) as usize);
+        let tag =
+            [Tag::Str, Tag::Arr, Tag::Obj, Tag::Map, Tag::Set][(kani::any::<u8>() % 5) as usize];
+        let (idx, next, by): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
+        kani::assume((idx as u64) + (by as u64) <= u32::MAX as u64);
+        let v = Value::reference(tag, idx as usize);
+        assert!(
+            v.tag() == tag
+                && v.is_ref()
+                && !v.is_nullish()
+                && v.as_number().is_none()
+                && v.index() == idx as usize
+        );
+        assert!(v != Value::UNDEFINED && v != Value::NULL && v != Value::FALSE && v != Value::TRUE);
+        let (mv, moved, rebased) = (
+            v.as_map_view(),
+            v.with_index(next as usize),
+            v.rebase(by as usize),
+        );
+        assert!(mv.tag() == Tag::Map && mv.is_ref() && mv.index() == idx as usize);
+        assert!(moved.tag() == tag && moved.is_ref() && moved.index() == next as usize);
+        assert!(rebased.tag() == tag && rebased.is_ref() && rebased.index() == (idx + by) as usize);
     }
 }

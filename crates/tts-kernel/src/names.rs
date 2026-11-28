@@ -13,17 +13,15 @@ pub fn as_index(n: f64) -> Option<u32> {
 }
 
 pub fn key_index(units: &[u16]) -> Option<u32> {
-    let digit = |unit: u16| char::from_u32(u32::from(unit)).and_then(|unit| unit.to_digit(10));
-    if units.is_empty() || units.len() > 10 || (units[0] == u16::from(b'0') && units.len() > 1) {
+    if units.is_empty() || units.len() > 10 || (units[0] == 0x30 && units.len() > 1) {
         return None;
     }
-    let mut value: u64 = 0;
-    for &unit in units {
-        value = value * 10 + u64::from(digit(unit)?);
-    }
-    u32::try_from(value)
-        .ok()
-        .filter(|&index| index <= MAX_INDEX)
+    let v = units.iter().try_fold(0u64, |acc, &u| {
+        (0x30..=0x39)
+            .contains(&u)
+            .then_some(acc * 10 + u64::from(u.wrapping_sub(0x30)))
+    })?;
+    u32::try_from(v).ok().filter(|&i| i <= MAX_INDEX)
 }
 
 #[derive(Clone)]
@@ -38,10 +36,9 @@ impl Default for Names {
             ids: HashMap::new(),
             list: Vec::new(),
         };
-        names.intern_str("length");
-        names.intern_str("size");
-        names.intern_str("name");
-        names.intern_str("message");
+        for s in ["length", "size", "name", "message"] {
+            names.intern_str(s);
+        }
         names
     }
 }

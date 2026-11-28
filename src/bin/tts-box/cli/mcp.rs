@@ -258,50 +258,32 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 fn matches_export_function_handle(rest: &str) -> bool {
-    let Some(after_export) = rest.strip_prefix("export") else {
-        return false;
-    };
-    let trimmed1 = after_export.trim_start();
-    if trimmed1.len() == after_export.len() {
-        return false;
+    fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+        let tail = s.strip_prefix(kw)?;
+        let t = tail.trim_start();
+        (t.len() < tail.len()).then_some(t)
     }
-    let before_fn = if let Some(after_async) = trimmed1.strip_prefix("async") {
-        let t = after_async.trim_start();
-        if t.len() == after_async.len() {
-            trimmed1
-        } else {
-            t
-        }
-    } else {
-        trimmed1
-    };
-    let Some(after_fn) = before_fn.strip_prefix("function") else {
+    let Some(after_exp) = strip_kw(rest, "export") else {
         return false;
     };
-    let trimmed2 = after_fn.trim_start();
-    if trimmed2.len() == after_fn.len() {
-        return false;
-    }
-    let Some(after_handle) = trimmed2.strip_prefix("handle") else {
-        return false;
-    };
-    after_handle
-        .chars()
-        .next()
+    let before_fn = strip_kw(after_exp, "async").unwrap_or(after_exp);
+    strip_kw(before_fn, "function")
+        .and_then(|s| s.strip_prefix("handle"))
+        .and_then(|s| s.chars().next())
         .is_some_and(|c| c == '(' || c.is_whitespace())
 }
 
 fn clean_jsdoc(inner: &str) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for line in inner.lines() {
-        let trimmed = line.trim();
-        let body = trimmed.strip_prefix('*').map_or(trimmed, str::trim);
-        let collapsed: Vec<&str> = body.split_whitespace().collect();
-        if !collapsed.is_empty() {
-            parts.push(collapsed.join(" "));
-        }
-    }
-    let joined = parts.join(" ");
+    let joined: String = inner
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let body = trimmed.strip_prefix('*').map_or(trimmed, str::trim);
+            let words: Vec<&str> = body.split_whitespace().collect();
+            (!words.is_empty()).then(|| words.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     if joined.is_empty() {
         return None;
     }

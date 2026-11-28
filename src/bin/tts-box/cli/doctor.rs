@@ -41,12 +41,9 @@ impl DoctorCheck {
 }
 
 fn parse_doctor_args(args: &[OsString]) -> Result<(bool, Option<PathBuf>), String> {
-    let mut json_mode = false;
-    let mut manifest_path: Option<PathBuf> = None;
+    let (mut json_mode, mut manifest_path) = (false, None);
     for arg in args {
-        let s = arg
-            .to_str()
-            .ok_or_else(|| "invalid UTF-8 argument".to_string())?;
+        let s = arg.to_str().ok_or("invalid UTF-8 argument")?;
         if s == "--json" {
             if json_mode {
                 return Err("--json given more than once".to_string());
@@ -54,10 +51,8 @@ fn parse_doctor_args(args: &[OsString]) -> Result<(bool, Option<PathBuf>), Strin
             json_mode = true;
         } else if s.is_empty() || s.starts_with('-') {
             return Err(format!("unknown doctor flag {s:?}"));
-        } else if manifest_path.is_some() {
+        } else if manifest_path.replace(PathBuf::from(s)).is_some() {
             return Err(format!("unexpected argument {s:?}"));
-        } else {
-            manifest_path = Some(PathBuf::from(s));
         }
     }
     Ok((json_mode, manifest_path))
@@ -94,73 +89,61 @@ fn check_tts_binary() -> DoctorCheck {
             format!("sibling tts binary not found at {}", exe.display()),
         );
     }
-    match run_version_cmd(&exe) {
-        Ok(got) if got == expected => {
-            DoctorCheck::req("tts_binary", true, format!("{} ({got})", exe.display()))
-        }
-        Ok(got) => DoctorCheck::req(
-            "tts_binary",
+    let (ok, msg) = match run_version_cmd(&exe) {
+        Ok(got) if got == expected => (true, format!("{} ({got})", exe.display())),
+        Ok(got) => (
             false,
             format!(
                 "{}: commit {got} does not match tts-box {expected}",
                 exe.display()
             ),
         ),
-        Err(msg) => DoctorCheck::req("tts_binary", false, msg),
-    }
+        Err(msg) => (false, msg),
+    };
+    DoctorCheck::req("tts_binary", ok, msg)
 }
 
 fn check_node(required: bool) -> DoctorCheck {
-    let Ok(node_path) = lockfile::node() else {
+    let Ok(p) = lockfile::node() else {
         return DoctorCheck::new("node", false, required, "node not found on PATH");
     };
-    match run_version_cmd(&node_path) {
+    let (ok, msg) = match run_version_cmd(&p) {
         Ok(ver) => {
-            let major = ver
-                .strip_prefix('v')
-                .unwrap_or(&ver)
+            let major: u32 = ver
+                .trim_start_matches('v')
                 .split('.')
                 .next()
-                .and_then(|s| s.parse::<u32>().ok())
+                .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             if major >= 24 {
-                DoctorCheck::new(
-                    "node",
-                    true,
-                    required,
-                    format!("{} ({ver})", node_path.display()),
-                )
+                (true, format!("{} ({ver})", p.display()))
             } else {
-                DoctorCheck::new(
-                    "node",
+                (
                     false,
-                    required,
-                    format!("{} is {ver} (Node 24+ required)", node_path.display()),
+                    format!("{} is {ver} (Node 24+ required)", p.display()),
                 )
             }
         }
-        Err(msg) => DoctorCheck::new("node", false, required, msg),
-    }
+        Err(msg) => (false, msg),
+    };
+    DoctorCheck::new("node", ok, required, msg)
 }
 
 fn check_tsc() -> DoctorCheck {
-    let tsc_bin = find_tsc();
-    match run_version_cmd(&tsc_bin) {
-        Ok(ver) => DoctorCheck::new("tsc", true, false, format!("{} ({ver})", tsc_bin.display())),
-        Err(_) => DoctorCheck::new(
-            "tsc",
+    let bin = find_tsc();
+    let (ok, msg) = match run_version_cmd(&bin) {
+        Ok(ver) => (true, format!("{} ({ver})", bin.display())),
+        Err(_) => (
             false,
-            false,
-            "tsc not found (install typescript for tts check)",
+            "tsc not found (install typescript for tts check)".into(),
         ),
-    }
+    };
+    DoctorCheck::new("tsc", ok, false, msg)
 }
 
 fn check_z3() -> DoctorCheck {
     match find_z3() {
-        Ok((path, ver)) => {
-            DoctorCheck::new("z3", true, false, format!("{} ({ver})", path.display()))
-        }
+        Ok((p, ver)) => DoctorCheck::new("z3", true, false, format!("{} ({ver})", p.display())),
         Err(err) => DoctorCheck::new("z3", false, false, err),
     }
 }
@@ -168,34 +151,29 @@ fn check_z3() -> DoctorCheck {
 #[cfg(target_os = "linux")]
 fn check_sandbox(has_boxes: bool, needs_cgroup: bool) -> DoctorCheck {
     let abi = lock::abi();
-    // SAFETY: `PR_GET_SECCOMP` with scalar zero arguments queries kernel seccomp availability
-    // without dereferencing any pointer or mutating process state.
-    let seccomp_rc = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
-    let seccomp_ok = seccomp_rc >= 0 && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-    let cgroup_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").is_file();
-    let systemd_ok = cgroup_v2 && group::guarded().is_ok();
-
-    if abi >= 6 && seccomp_ok && systemd_ok {
-        DoctorCheck::req(
-            "sandbox",
+    // SAFETY: `PR_GET_SECCOMP` with scalar zero arguments queries kernel seccomp availability.
+    let seccomp_ok = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } >= 0
+        && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+    let systemd_ok =
+        Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() && group::guarded().is_ok();
+    let (ok, req, msg) = match (abi >= 6 && seccomp_ok, systemd_ok) {
+        (true, true) => (
+            true,
             true,
             format!("landlock v{abi}, seccomp-bpf ok, cgroup v2 + user systemd ready"),
-        )
-    } else if abi >= 6 && seccomp_ok {
-        DoctorCheck::new(
-            "sandbox",
+        ),
+        (true, false) => (
             !needs_cgroup,
             needs_cgroup,
             format!("landlock v{abi}, seccomp-bpf ok (cgroup v2 / user systemd unavailable)"),
-        )
-    } else {
-        DoctorCheck::new(
-            "sandbox",
+        ),
+        (false, _) => (
             false,
             has_boxes,
             format!("landlock abi={abi} (need >= 6), seccomp={seccomp_ok}"),
-        )
-    }
+        ),
+    };
+    DoctorCheck::new("sandbox", ok, req, msg)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -223,6 +201,96 @@ fn compile_manifest_actors(m: &Manifest) -> Result<usize, String> {
     Ok(programs.len())
 }
 
+fn push_manifest_checks(checks: &mut Vec<DoctorCheck>, mpath: &Path, m: &Manifest) {
+    let routes: usize = m
+        .listen
+        .iter()
+        .map(|l| match &l.target {
+            ListenTarget::Http { routes, .. } => routes.len(),
+            _ => 0,
+        })
+        .sum();
+    let proxies = m
+        .listen
+        .iter()
+        .filter(|l| l.trusted_proxies.is_some())
+        .count();
+    let mut extra = String::new();
+    for (n, lbl) in [
+        (routes, "route(s)"),
+        (proxies, "trustedProxies"),
+        (m.schedule.len(), "schedule(s)"),
+    ] {
+        if n > 0 {
+            extra.push_str(&format!(", {n} {lbl}"));
+        }
+    }
+    checks.push(DoctorCheck::req(
+        "manifest",
+        true,
+        format!(
+            "{} ({} process(es), {} pool(s), {} listen, {} box(es){extra})",
+            mpath.display(),
+            m.processes.len(),
+            m.pools.len(),
+            m.listen.len(),
+            m.boxes.len()
+        ),
+    ));
+    let (ok, msg) = match compile_manifest_actors(m) {
+        Ok(n) => (true, format!("compiled {n} actor program(s)")),
+        Err(err) => (false, err),
+    };
+    checks.push(DoctorCheck::req("actors", ok, msg));
+    let listen_tls = m.listen.iter().filter(|l| l.tls.is_some()).count();
+    let http_tls = m.http.iter().filter(|h| h.tls.is_some()).count();
+    if listen_tls + http_tls > 0 {
+        let mtls = |n: usize| {
+            if n > 0 {
+                format!(" ({n} mTLS)")
+            } else {
+                String::new()
+            }
+        };
+        let detail = match (listen_tls > 0, http_tls > 0) {
+            (true, false) => {
+                let n = m
+                    .listen
+                    .iter()
+                    .filter(|l| l.tls.as_ref().is_some_and(|t| t.spec.client_ca.is_some()))
+                    .count();
+                format!("validated {listen_tls} TLS listener(s){}", mtls(n))
+            }
+            (false, true) => {
+                let n = m
+                    .http
+                    .iter()
+                    .filter(|h| h.tls.as_ref().is_some_and(|t| t.spec.identity.is_some()))
+                    .count();
+                format!("validated {http_tls} outbound TLS origin(s){}", mtls(n))
+            }
+            _ => format!(
+                "validated {listen_tls} TLS listener(s) and {http_tls} outbound TLS origin(s)"
+            ),
+        };
+        checks.push(DoctorCheck::req("tls", true, detail));
+    }
+    let vars: usize = m
+        .listen
+        .iter()
+        .flat_map(Listener::auth_entries)
+        .map(|a| 1 + usize::from(a.prev_env_name().is_some()))
+        .sum::<usize>()
+        + m.http.iter().map(|h| h.secret_envs.len()).sum::<usize>();
+    if vars > 0 {
+        checks.push(DoctorCheck::req(
+            "secrets",
+            true,
+            format!("validated {vars} secret environment variable(s)"),
+        ));
+    }
+}
+
 pub(crate) fn cli(args: &[OsString]) -> i32 {
     let (json_mode, manifest_path) = match parse_doctor_args(args) {
         Ok(parsed) => parsed,
@@ -231,7 +299,6 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
             return 2;
         }
     };
-
     let manifest_res = manifest_path
         .as_deref()
         .map(|p| config::read_with_db(p, None));
@@ -245,146 +312,40 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
     });
     #[cfg(not(target_os = "linux"))]
     let needs_cgroup = false;
-
     let platform = format!("{}/{}", env::consts::OS, env::consts::ARCH);
-    let supported_platform = (cfg!(target_os = "linux") || cfg!(target_os = "macos"))
+    let supported = (cfg!(target_os = "linux") || cfg!(target_os = "macos"))
         && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-
     let mut checks = vec![
-        DoctorCheck::req("platform", supported_platform, platform.clone()),
+        DoctorCheck::req("platform", supported, platform.clone()),
         check_tts_binary(),
         check_node(has_boxes),
         check_tsc(),
         check_z3(),
         check_sandbox(has_boxes, needs_cgroup),
     ];
-
     if let (Some(mpath), Some(res)) = (manifest_path.as_deref(), manifest_res) {
         match res {
             Err(err) => checks.push(DoctorCheck::req("manifest", false, err)),
-            Ok(m) => {
-                let route_count: usize = m
-                    .listen
-                    .iter()
-                    .map(|l| match &l.target {
-                        ListenTarget::Http { routes, .. } => routes.len(),
-                        _ => 0,
-                    })
-                    .sum();
-                let proxy_listeners = m
-                    .listen
-                    .iter()
-                    .filter(|l| l.trusted_proxies.is_some())
-                    .count();
-                let mut extra = String::new();
-                if route_count > 0 {
-                    extra.push_str(&format!(", {route_count} route(s)"));
-                }
-                if proxy_listeners > 0 {
-                    extra.push_str(&format!(", {proxy_listeners} trustedProxies"));
-                }
-                if !m.schedule.is_empty() {
-                    extra.push_str(&format!(", {} schedule(s)", m.schedule.len()));
-                }
-                checks.push(DoctorCheck::req(
-                    "manifest",
-                    true,
-                    format!(
-                        "{} ({} process(es), {} pool(s), {} listen, {} box(es){extra})",
-                        mpath.display(),
-                        m.processes.len(),
-                        m.pools.len(),
-                        m.listen.len(),
-                        m.boxes.len()
-                    ),
-                ));
-                match compile_manifest_actors(&m) {
-                    Ok(n) => checks.push(DoctorCheck::req(
-                        "actors",
-                        true,
-                        format!("compiled {n} actor program(s)"),
-                    )),
-                    Err(err) => checks.push(DoctorCheck::req("actors", false, err)),
-                }
-                let listen_tls = m.listen.iter().filter(|l| l.tls.is_some()).count();
-                let http_tls = m.http.iter().filter(|h| h.tls.is_some()).count();
-                if listen_tls > 0 || http_tls > 0 {
-                    let mtls_suffix = |n: usize| {
-                        if n > 0 {
-                            format!(" ({n} mTLS)")
-                        } else {
-                            String::new()
-                        }
-                    };
-                    let detail = match (listen_tls > 0, http_tls > 0) {
-                        (true, false) => {
-                            let n = m
-                                .listen
-                                .iter()
-                                .filter(|l| {
-                                    l.tls.as_ref().is_some_and(|t| t.spec.client_ca.is_some())
-                                })
-                                .count();
-                            format!("validated {listen_tls} TLS listener(s){}", mtls_suffix(n))
-                        }
-                        (false, true) => {
-                            let n = m
-                                .http
-                                .iter()
-                                .filter(|h| {
-                                    h.tls.as_ref().is_some_and(|t| t.spec.identity.is_some())
-                                })
-                                .count();
-                            format!(
-                                "validated {http_tls} outbound TLS origin(s){}",
-                                mtls_suffix(n)
-                            )
-                        }
-                        (true, true) => format!(
-                            "validated {listen_tls} TLS listener(s) and {http_tls} outbound TLS origin(s)"
-                        ),
-                        (false, false) => unreachable!(),
-                    };
-                    checks.push(DoctorCheck::req("tls", true, detail));
-                }
-                let auth_vars: usize = m
-                    .listen
-                    .iter()
-                    .flat_map(Listener::auth_entries)
-                    .map(|a| 1 + usize::from(a.prev_env_name().is_some()))
-                    .sum();
-                let http_vars: usize = m.http.iter().map(|h| h.secret_envs.len()).sum();
-                if auth_vars + http_vars > 0 {
-                    checks.push(DoctorCheck::req(
-                        "secrets",
-                        true,
-                        format!(
-                            "validated {} secret environment variable(s)",
-                            auth_vars + http_vars
-                        ),
-                    ));
-                }
-            }
+            Ok(m) => push_manifest_checks(&mut checks, mpath, &m),
         }
     }
-
     let overall_ok = checks.iter().filter(|c| c.required).all(|c| c.ok);
     if json_mode {
-        let items: Vec<String> = checks
+        let items: Vec<_> = checks
             .iter()
             .map(|c| {
                 format!(
                     r#"{{"name":{},"ok":{},"detail":{}}}"#,
                     quoted(c.name),
                     c.ok,
-                    quoted(&c.detail),
+                    quoted(&c.detail)
                 )
             })
             .collect();
         println!(
             r#"{{"ok":{overall_ok},"platform":{},"checks":[{}]}}"#,
             quoted(&platform),
-            items.join(","),
+            items.join(",")
         );
     } else {
         println!(
@@ -400,7 +361,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
             println!("  [{tag}] {}: {}", c.name, c.detail);
         }
     }
-    if overall_ok { 0 } else { 1 }
+    i32::from(!overall_ok)
 }
 
 #[cfg(test)]

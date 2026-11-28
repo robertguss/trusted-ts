@@ -39,22 +39,18 @@ impl Bucket {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.last_refill = now;
-        self.last_seq = seq;
+        (self.last_refill, self.last_seq) = (now, seq);
         self.tokens = (self.tokens + elapsed * rate).min(burst);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
-            Ok(())
-        } else {
-            let deficit = (1.0 - self.tokens).max(0.0);
-            let secs = (deficit / rate).ceil();
-            let retry_after = if secs.is_finite() && secs >= 1.0 {
-                (secs as u64).max(1)
-            } else {
-                1
-            };
-            Err(retry_after)
+            return Ok(());
         }
+        let secs = ((1.0 - self.tokens).max(0.0) / rate).ceil();
+        Err(if secs.is_finite() && secs >= 1.0 {
+            (secs as u64).max(1)
+        } else {
+            1
+        })
     }
 }
 
@@ -93,7 +89,7 @@ impl RateLimiter {
 
     pub(crate) fn check_and_take(&mut self, peer_ip: IpAddr, now: Instant) -> Result<(), u64> {
         match &mut self.state {
-            LimiterState::Global(bucket) => bucket.take(self.rate, self.burst, 0, now),
+            LimiterState::Global(b) => b.take(self.rate, self.burst, 0, now),
             LimiterState::PerIp {
                 buckets,
                 max_keys,
@@ -102,19 +98,19 @@ impl RateLimiter {
                 let ip = normalize_ip(peer_ip);
                 *next_seq += 1;
                 let seq = *next_seq;
-                if let Some(bucket) = buckets.get_mut(&ip) {
-                    return bucket.take(self.rate, self.burst, seq, now);
+                if let Some(b) = buckets.get_mut(&ip) {
+                    return b.take(self.rate, self.burst, seq, now);
                 }
                 if buckets.len() >= *max_keys
-                    && let Some((&victim, _)) = buckets
+                    && let Some((&v, _)) = buckets
                         .iter()
                         .min_by_key(|(_, b)| (b.last_refill, b.last_seq))
                 {
-                    buckets.remove(&victim);
+                    buckets.remove(&v);
                 }
-                let mut bucket = Bucket::new(self.burst, now, seq);
-                let res = bucket.take(self.rate, self.burst, seq, now);
-                buckets.insert(ip, bucket);
+                let mut b = Bucket::new(self.burst, now, seq);
+                let res = b.take(self.rate, self.burst, seq, now);
+                buckets.insert(ip, b);
                 res
             }
         }

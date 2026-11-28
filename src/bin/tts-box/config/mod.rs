@@ -214,9 +214,12 @@ fn granted(
     base: &Path,
     paths: &mut Vec<(bool, PathBuf)>,
 ) -> Result<Vec<OsString>, String> {
-    let parts = ["read", "write", "env", "net"];
-    let optional = ["listen", "connectTcp", "bindTcp"];
-    let grant = object(grant, "a grant", &parts, &optional)?;
+    let grant = object(
+        grant,
+        "a grant",
+        &["read", "write", "env", "net"],
+        &["listen", "connectTcp", "bindTcp"],
+    )?;
     let mut flags = Vec::new();
     for part in ["read", "write"] {
         for raw_path in texts(grant.get(part).unwrap(), part)? {
@@ -235,8 +238,8 @@ fn granted(
             paths.push((part == "write", resolved));
         }
     }
-    for variable in texts(grant.get("env").unwrap(), "env")? {
-        flags.push(OsString::from(format!("--env={variable}")));
+    for var in texts(grant.get("env").unwrap(), "env")? {
+        flags.push(OsString::from(format!("--env={var}")));
     }
     let net = bool_opt(grant.get("net"), "net", false)?;
     let listen = bool_opt(grant.get("listen"), "listen", false)?;
@@ -250,22 +253,20 @@ fn granted(
     }
     flags.extend(net.then(|| OsString::from("--net")));
     flags.extend(listen.then(|| OsString::from("--listen")));
-    for port in connect_tcp {
-        flags.push(OsString::from(format!("--connect-tcp={port}")));
-    }
-    for port in bind_tcp {
-        flags.push(OsString::from(format!("--bind-tcp={port}")));
+    for (p, pre) in connect_tcp
+        .into_iter()
+        .map(|p| (p, "--connect-tcp="))
+        .chain(bind_tcp.into_iter().map(|p| (p, "--bind-tcp=")))
+    {
+        flags.push(OsString::from(format!("{pre}{p}")));
     }
     Ok(flags)
 }
 
 fn parse_restart(json: Option<&Json>, box_name: &str) -> Result<Option<RestartPolicy>, String> {
-    let Some(json) = json else {
+    let Some(json) = json.filter(|j| j.text() != Some("never")) else {
         return Ok(None);
     };
-    if json.text() == Some("never") {
-        return Ok(None);
-    }
     let spec = object(
         json,
         &format!("box {box_name} restart"),
@@ -311,20 +312,21 @@ fn parse_peer_grants(
     let mut grants = Vec::with_capacity(raw_peers.len());
     for entry in raw_peers {
         let grant = if let Some(pool_name) = entry.strip_suffix(":*") {
-            let idx = pool_names
-                .iter()
-                .position(|n| n == pool_name)
-                .ok_or_else(|| format!("{owner} names no pool {pool_name}"))?;
-            PeerGrant::Pool(idx)
+            PeerGrant::Pool(
+                pool_names
+                    .iter()
+                    .position(|n| n == pool_name)
+                    .ok_or_else(|| format!("{owner} names no pool {pool_name}"))?,
+            )
+        } else if entry.contains(':') {
+            return Err(format!("{owner} has invalid peer entry {entry}"));
         } else {
-            if entry.contains(':') {
-                return Err(format!("{owner} has invalid peer entry {entry}"));
-            }
-            let idx = process_names
-                .iter()
-                .position(|n| n == entry)
-                .ok_or_else(|| format!("{owner} names no peer process {entry}"))?;
-            PeerGrant::Static(idx)
+            PeerGrant::Static(
+                process_names
+                    .iter()
+                    .position(|n| n == entry)
+                    .ok_or_else(|| format!("{owner} names no peer process {entry}"))?,
+            )
         };
         if grants.contains(&grant) {
             return Err(format!("{owner} lists peer {entry} twice"));
@@ -345,14 +347,14 @@ fn parse_common_actor(
     let mut granted_http = Vec::new();
     if let Some(http_list) = found.get("http") {
         for wanted in texts(http_list, &format!("a {role}'s http"))? {
-            let index = http
+            let idx = http
                 .iter()
-                .position(|origin| origin.name == wanted)
+                .position(|o| o.name == wanted)
                 .ok_or_else(|| format!("{role} {name} names no http origin {wanted}"))?;
-            if granted_http.contains(&index) {
+            if granted_http.contains(&idx) {
                 return Err(format!("{role} {name} lists http origin {wanted} twice"));
             }
-            granted_http.push(index);
+            granted_http.push(idx);
         }
     }
     let raw_peers = found
@@ -371,9 +373,7 @@ fn parse_common_actor(
 }
 
 fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<String>, String> {
-    let Some(val) = val else {
-        return Ok(None);
-    };
+    let Some(val) = val else { return Ok(None) };
     let desc = text(val, &format!("process {name} description"))?;
     if desc.is_empty() || desc.len() > 512 {
         return Err(format!(
@@ -387,18 +387,20 @@ const MANIFEST_OPT_KEYS: [&str; 7] = [
     "boxes", "flags", "pools", "listen", "schedule", "http", "limits",
 ];
 
+fn load_manifest_json(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
 pub(crate) fn reload_listen_network_policies(
     path: &Path,
     listener_names: &[&str],
 ) -> Result<Vec<ListenerNetPolicy>, String> {
-    let content =
-        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let content = load_manifest_json(path)?;
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
     let json = object(&json, "the manifest", &["processes"], &MANIFEST_OPT_KEYS)?;
-    let items = match json.get("listen") {
-        Some(v) => list(v, "listen")?,
-        None => &[],
-    };
+    let items = json
+        .get("listen")
+        .map_or(Ok(&[][..]), |v| list(v, "listen"))?;
     let mut parsed = Vec::with_capacity(items.len());
     for found in items {
         let found = object(found, "a listen entry", &["name", "bind"], &LISTEN_OPT_KEYS)?;
@@ -425,36 +427,32 @@ pub fn read(file: &Path) -> Result<Manifest, String> {
 pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
     let file = real(file)?;
     let base = file.parent().unwrap();
-    let content =
-        fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let content = load_manifest_json(&file)?;
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
     let json = object(&json, "the manifest", &["processes"], &MANIFEST_OPT_KEYS)?;
-
     let flags = json
         .get("flags")
-        .map_or(Ok(Vec::new()), |flags| texts(flags, "flags"))?;
+        .map_or(Ok(Vec::new()), |f| texts(f, "flags"))?;
     let mut config = Config::default();
-    if let Some(odd) = flags.iter().find(|flag| config.set(flag).is_none()) {
+    if let Some(odd) = flags.iter().find(|f| config.set(f).is_none()) {
         return Err(format!("flags: {odd} is not a flag of tts run"));
     }
-    let limits = match json.get("limits") {
-        Some(limits) => {
-            let keys = [
-                "deadline",
-                "waiting",
-                "snapshotEvery",
-                "compactEvery",
-                "memory",
-                "tasks",
-                "cpuWeight",
-                "addressSpace",
-                "descriptors",
-            ];
-            Some(object(limits, "limits", &[], &keys)?)
-        }
-        None => None,
-    };
-    let of = |key: &str| limits.and_then(|limits| limits.get(key));
+    const LIMIT_KEYS: [&str; 9] = [
+        "deadline",
+        "waiting",
+        "snapshotEvery",
+        "compactEvery",
+        "memory",
+        "tasks",
+        "cpuWeight",
+        "addressSpace",
+        "descriptors",
+    ];
+    let limits = json
+        .get("limits")
+        .map(|l| object(l, "limits", &[], &LIMIT_KEYS))
+        .transpose()?;
+    let of = |key: &str| limits.and_then(|l| l.get(key));
     let deadline = count(of("deadline"), "limits.deadline", 5000)?;
     let waiting = count(of("waiting"), "limits.waiting", 64)?;
     let snapshot_every = count(of("snapshotEvery"), "limits.snapshotEvery", 500)?;
@@ -467,10 +465,11 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
     let bound = match of("addressSpace") {
         Some(space) => {
-            for conflict in ["memory", "tasks", "cpuWeight"] {
-                if of(conflict).is_some() {
-                    return Err(format!("limits names both {conflict} and addressSpace"));
-                }
+            if let Some(c) = ["memory", "tasks", "cpuWeight"]
+                .into_iter()
+                .find(|k| of(k).is_some())
+            {
+                return Err(format!("limits names both {c} and addressSpace"));
             }
             Bound::Space(whole(space, "limits.addressSpace")?)
         }
@@ -488,27 +487,24 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             }
         }
     };
-
-    let own = env::current_exe().map_err(|error| error.to_string())?;
+    let own = env::current_exe().map_err(|e| e.to_string())?;
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
     let http = parse_http_origins(json.get("http"), base, &mut guarded)?;
     if let Some(db) = db_file {
-        let cwd = env::current_dir().map_err(|error| error.to_string())?;
-        let joined = cwd.join(db);
+        let joined = env::current_dir().map_err(|e| e.to_string())?.join(db);
         for suffix in ["", "-wal", "-shm", "-journal"] {
-            let candidate = if suffix.is_empty() {
+            let cand = if suffix.is_empty() {
                 joined.clone()
             } else {
                 beside(&joined, suffix)
             };
-            guard_settled(&candidate, &mut guarded);
+            guard_settled(&cand, &mut guarded);
         }
     }
-    let listed = match json.get("boxes") {
-        Some(boxes_val) => list(boxes_val, "boxes")?,
-        None => &[],
-    };
+    let listed = json
+        .get("boxes")
+        .map_or(Ok(&[][..]), |v| list(v, "boxes"))?;
     check_boxes_supported(!listed.is_empty(), cfg!(target_os = "linux"))?;
     if !listed.is_empty() {
         guarded.extend(programs()?);
@@ -518,18 +514,19 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             guarded.extend(group::guarded()?);
         }
     }
-    let mut boxes = Vec::new();
-    let mut paths = Vec::new();
+    let (mut boxes, mut paths) = (Vec::new(), Vec::new());
     for found in listed {
-        let keys = ["name", "folder", "lockfile", "grant"];
-        let found = object(found, "a box", &keys, &["restart", "allowLabels"])?;
+        let found = object(
+            found,
+            "a box",
+            &["name", "folder", "lockfile", "grant"],
+            &["restart", "allowLabels"],
+        )?;
         let name = req_text(found, "name", "a box's name")?;
         let folder = real(&base.join(req_text(found, "folder", "folder")?))?;
         let stamp = beside(&folder, ".stamp");
         let approved = req_text(found, "lockfile", "lockfile")?;
-        let stamped =
-            fs::read_to_string(&stamp).map_err(|error| format!("{}: {error}", stamp.display()))?;
-        if stamped.strip_suffix('\n') != Some(approved.as_str()) {
+        if load_manifest_json(&stamp)?.strip_suffix('\n') != Some(approved.as_str()) {
             return Err(format!(
                 "box {name}: its stamp differs from the approved lockfile"
             ));
@@ -548,11 +545,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             allow_labels,
         });
     }
-    unique(boxes.iter().map(|held| &held.name), "boxes")?;
-
-    let mut processes = Vec::new();
-    let mut process_peer_raw = Vec::new();
-    let mut handed = Vec::new();
+    unique(boxes.iter().map(|h| &h.name), "boxes")?;
+    let (mut processes, mut process_peer_raw, mut handed) = (Vec::new(), Vec::new(), Vec::new());
     for found in list(json.get("processes").unwrap(), "processes")? {
         let found = object(
             found,
@@ -575,13 +569,15 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         let mut held = Vec::new();
         if let Some(boxes_list) = found.get("boxes") {
             for wanted in texts(boxes_list, "a process's boxes")? {
-                let index = boxes.iter().position(|held| held.name == wanted);
-                let index = index.ok_or_else(|| format!("process {name} names no box {wanted}"))?;
-                if handed.contains(&index) {
+                let idx = boxes
+                    .iter()
+                    .position(|h| h.name == wanted)
+                    .ok_or_else(|| format!("process {name} names no box {wanted}"))?;
+                if handed.contains(&idx) {
                     return Err(format!("box {wanted} is handed out more than once"));
                 }
-                handed.push(index);
-                held.push(index);
+                handed.push(idx);
+                held.push(idx);
             }
         }
         let (granted_http, raw_peers, timer, allow_labels, reply_labels) =
@@ -600,10 +596,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             reply_labels,
         });
     }
-    unique(processes.iter().map(|process| &process.name), "processes")?;
-
-    let mut pools = Vec::new();
-    let mut pool_peer_raw = Vec::new();
+    unique(processes.iter().map(|p| &p.name), "processes")?;
+    let (mut pools, mut pool_peer_raw) = (Vec::new(), Vec::new());
     if let Some(pools_json) = json.get("pools") {
         for found in list(pools_json, "pools")? {
             let found = object(
@@ -625,11 +619,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 return Err(format!("pool {name} shares a name with a process"));
             }
             let program = real(&base.join(req_text(found, "program", "program")?))?;
-            let file_name = program.file_name().unwrap().to_string_lossy();
-            let kind = file_name
-                .strip_suffix(".ts")
-                .unwrap_or(&file_name)
-                .to_string();
+            let fname = program.file_name().unwrap().to_string_lossy();
+            let kind = fname.strip_suffix(".ts").unwrap_or(&fname).to_string();
             let cap = found
                 .get("cap")
                 .map(|c| whole(c, "a pool's cap"))
@@ -651,50 +642,33 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             });
         }
     }
-    unique(pools.iter().map(|pool| &pool.name), "pools")?;
-
-    let process_names: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
-    let pool_names: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
-    let listen = parse_listen_entries(
-        json.get("listen"),
-        base,
-        &process_names,
-        config.line,
-        &mut guarded,
-    )?;
-    let schedule = parse_schedule_entries(json.get("schedule"), &process_names)?;
-
-    for (proc_def, raw) in processes.iter_mut().zip(process_peer_raw.iter()) {
-        proc_def.peers = parse_peer_grants(
-            raw,
-            &format!("process {}", proc_def.name),
-            &process_names,
-            &pool_names,
-        )?;
+    unique(pools.iter().map(|p| &p.name), "pools")?;
+    let pnames: Vec<String> = processes.iter().map(|p| p.name.clone()).collect();
+    let plnames: Vec<String> = pools.iter().map(|p| p.name.clone()).collect();
+    let listen =
+        parse_listen_entries(json.get("listen"), base, &pnames, config.line, &mut guarded)?;
+    let schedule = parse_schedule_entries(json.get("schedule"), &pnames)?;
+    for (p, raw) in processes.iter_mut().zip(&process_peer_raw) {
+        p.peers = parse_peer_grants(raw, &format!("process {}", p.name), &pnames, &plnames)?;
     }
-    for (pool_def, raw) in pools.iter_mut().zip(pool_peer_raw.iter()) {
-        pool_def.peers = parse_peer_grants(
-            raw,
-            &format!("pool {}", pool_def.name),
-            &process_names,
-            &pool_names,
-        )?;
+    for (p, raw) in pools.iter_mut().zip(&pool_peer_raw) {
+        p.peers = parse_peer_grants(raw, &format!("pool {}", p.name), &pnames, &plnames)?;
     }
-
-    let writes = paths.iter().filter(|(write, _)| *write);
-    for (_, write) in writes {
-        if let Some(kept) = guarded
+    for (_, write) in paths.iter().filter(|(w, _)| *w) {
+        if let Some(k) = guarded
             .iter()
-            .find(|kept| write.starts_with(kept) || kept.starts_with(write))
+            .find(|k| write.starts_with(k) || k.starts_with(write))
         {
             return Err(format!(
                 "the write path {} reaches {}",
                 write.display(),
-                kept.display()
+                k.display()
             ));
         }
-        let inside = |path: &PathBuf| path != write && path.starts_with(write);
-        if let Some((_, inner)) = paths.iter().find(|(_, path)| inside(path)) {
+        if let Some((_, inner)) = paths
+            .iter()
+            .find(|(_, p)| p != write && p.starts_with(write))
+        {
             return Err(format!(
                 "the write path {} holds the granted path {}",
                 write.display(),

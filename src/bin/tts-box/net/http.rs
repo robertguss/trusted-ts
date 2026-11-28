@@ -107,23 +107,16 @@ pub(crate) struct HttpOutcome {
 
 fn blocked_v4(ip: Ipv4Addr, allow_private: bool) -> bool {
     let [a, b, c, _] = ip.octets();
-    let always = a == 0 || (a == 169 && b == 254) || a >= 224;
-    if always {
+    if a == 0 || (a == 169 && b == 254) || a >= 224 {
         return true;
     }
-    if !allow_private {
-        let private_or_local = a == 127
-            || a == 10
+    !allow_private
+        && (matches!(a, 10 | 127)
             || (a == 172 && (16..=31).contains(&b))
             || (a == 192 && b == 168)
             || (a == 100 && (64..=127).contains(&b))
             || (a == 192 && b == 0 && c == 0)
-            || (a == 198 && (b == 18 || b == 19));
-        if private_or_local {
-            return true;
-        }
-    }
-    false
+            || (a == 198 && matches!(b, 18 | 19)))
 }
 
 pub fn is_blocked_ip(ip: IpAddr, allow_private: bool) -> bool {
@@ -133,40 +126,26 @@ pub fn is_blocked_ip(ip: IpAddr, allow_private: bool) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return blocked_v4(v4, allow_private);
             }
-            let segs = v6.segments();
-            // NAT64 well-known prefix 64:ff9b::/96 embedding IPv4
-            if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-                let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
-                return blocked_v4(v4, allow_private);
+            let s = v6.segments();
+            if s[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                return blocked_v4(
+                    Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32)),
+                    allow_private,
+                );
             }
-            // Deprecated IPv4-compatible ::a.b.c.d
-            if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
-                return true;
-            }
-            let always = v6.is_unspecified()
+            (s[0..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback())
+                || v6.is_unspecified()
                 || v6.is_multicast()
-                || (segs[0] & 0xffc0) == 0xfe80
-                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if always {
-                return true;
-            }
-            if !allow_private && (v6.is_loopback() || (segs[0] & 0xfe00) == 0xfc00) {
-                return true;
-            }
-            false
+                || (s[0] & 0xffc0) == 0xfe80
+                || s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || (!allow_private && (v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00))
         }
     }
 }
 
 pub fn check_resolved_ips(addrs: &[SocketAddr], allow_private: bool) -> Option<&[SocketAddr]> {
-    if addrs.is_empty()
-        || addrs
-            .iter()
-            .any(|addr| is_blocked_ip(addr.ip(), allow_private))
-    {
-        return None;
-    }
-    Some(addrs)
+    (!addrs.is_empty() && !addrs.iter().any(|a| is_blocked_ip(a.ip(), allow_private)))
+        .then_some(addrs)
 }
 
 pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
@@ -290,6 +269,12 @@ struct Reader<'r> {
 }
 
 impl Reader<'_> {
+    fn pull(&mut self, scratch: &mut [u8]) -> Result<usize, &'static str> {
+        self.stream
+            .read(scratch)
+            .map_err(|e| classify_io(&e, self.deadline))
+    }
+
     fn fill_until_initial(&mut self, needle: &[u8], cap: usize) -> Result<usize, ExchangeErr> {
         let mut scratch = [0u8; 4096];
         loop {
@@ -299,20 +284,14 @@ impl Reader<'_> {
             if self.buf.len() >= cap {
                 return Err(ExchangeErr::AfterStart("too_large"));
             }
-            let was_empty = self.buf.is_empty();
-            let mk_err = |code| {
-                if was_empty {
-                    ExchangeErr::PreStatus(code)
-                } else {
-                    ExchangeErr::AfterStart(code)
-                }
+            let wrap = if self.buf.is_empty() {
+                ExchangeErr::PreStatus
+            } else {
+                ExchangeErr::AfterStart
             };
-            let n = self
-                .stream
-                .read(&mut scratch)
-                .map_err(|e| mk_err(classify_io(&e, self.deadline)))?;
+            let n = self.pull(&mut scratch).map_err(wrap)?;
             if n == 0 {
-                return Err(mk_err("network_error"));
+                return Err(wrap("network_error"));
             }
             self.buf.extend_from_slice(&scratch[..n]);
         }
@@ -320,7 +299,7 @@ impl Reader<'_> {
 
     fn fill_until(&mut self, needle: &[u8], cap: usize) -> Result<usize, &'static str> {
         self.fill_until_initial(needle, cap)
-            .map_err(|(ExchangeErr::PreStatus(c) | ExchangeErr::AfterStart(c))| c)
+            .map_err(ExchangeErr::code)
     }
 
     fn read_exact_capped(&mut self, needed: usize, cap: usize) -> Result<Vec<u8>, &'static str> {
@@ -329,10 +308,7 @@ impl Reader<'_> {
         }
         let mut scratch = [0u8; 8192];
         while self.buf.len() < needed {
-            let n = self
-                .stream
-                .read(&mut scratch)
-                .map_err(|e| classify_io(&e, self.deadline))?;
+            let n = self.pull(&mut scratch)?;
             if n == 0 {
                 return Err("network_error");
             }
@@ -347,10 +323,7 @@ impl Reader<'_> {
         }
         let mut scratch = [0u8; 8192];
         loop {
-            let n = self
-                .stream
-                .read(&mut scratch)
-                .map_err(|e| classify_io(&e, self.deadline))?;
+            let n = self.pull(&mut scratch)?;
             if n == 0 {
                 return Ok(std::mem::take(&mut self.buf));
             }
@@ -364,21 +337,21 @@ impl Reader<'_> {
     fn read_chunked(&mut self, cap: usize) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();
         loop {
-            let line_end = self.fill_until(b"\r\n", 4096)?;
-            let line_bytes: Vec<u8> = self.buf.drain(..line_end + 2).collect();
-            let line = std::str::from_utf8(&line_bytes[..line_end]).map_err(|_| "network_error")?;
-            let size_hex = line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_hex, 16).map_err(|_| "network_error")?;
+            let end = self.fill_until(b"\r\n", 4096)?;
+            let raw: Vec<u8> = self.buf.drain(..end + 2).collect();
+            let line = std::str::from_utf8(&raw[..end]).map_err(|_| "network_error")?;
+            let hex = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).map_err(|_| "network_error")?;
             if size == 0 {
-                let mut trailer_bytes = 0usize;
+                let mut trailer = 0usize;
                 loop {
-                    let trailer_end = self.fill_until(b"\r\n", 16384)?;
-                    trailer_bytes = trailer_bytes.saturating_add(trailer_end + 2);
-                    if trailer_bytes > 16384 {
+                    let tend = self.fill_until(b"\r\n", 16384)?;
+                    trailer = trailer.saturating_add(tend + 2);
+                    if trailer > 16384 {
                         return Err("too_large");
                     }
-                    self.buf.drain(..trailer_end + 2);
-                    if trailer_end == 0 {
+                    self.buf.drain(..tend + 2);
+                    if tend == 0 {
                         return Ok(out);
                     }
                 }
@@ -386,11 +359,11 @@ impl Reader<'_> {
             if out.len().saturating_add(size) > cap {
                 return Err("too_large");
             }
-            let chunk_and_crlf = self.read_exact_capped(size + 2, cap + 2)?;
-            if &chunk_and_crlf[size..] != b"\r\n" {
+            let chunk = self.read_exact_capped(size + 2, cap + 2)?;
+            if &chunk[size..] != b"\r\n" {
                 return Err("network_error");
             }
-            out.extend_from_slice(&chunk_and_crlf[..size]);
+            out.extend_from_slice(&chunk[..size]);
         }
     }
 }
@@ -483,59 +456,41 @@ fn connect_fresh(
     spec: &HttpSpec,
     tls: Option<&Arc<rustls::ClientConfig>>,
 ) -> Result<PooledStream, &'static str> {
-    let Ok(addrs_iter) = (spec.host.as_str(), spec.port).to_socket_addrs() else {
-        return Err("blocked_address");
-    };
-    let addrs: Vec<SocketAddr> = addrs_iter.collect();
-    let Some(targets) = check_resolved_ips(&addrs, spec.allow_private) else {
-        return Err("blocked_address");
-    };
-    let mut connected: Option<TcpStream> = None;
-    let mut last_err: Option<io::Error> = None;
+    let addrs: Vec<SocketAddr> = (spec.host.as_str(), spec.port)
+        .to_socket_addrs()
+        .map_err(|_| "blocked_address")?
+        .collect();
+    let targets = check_resolved_ips(&addrs, spec.allow_private).ok_or("blocked_address")?;
+    let (mut connected, mut last_err) = (None, None);
     for target in targets {
-        let Some(connect_wait) = remaining(spec.deadline) else {
-            return Err("timeout");
-        };
-        match TcpStream::connect_timeout(target, connect_wait) {
+        let wait = remaining(spec.deadline).ok_or("timeout")?;
+        match TcpStream::connect_timeout(target, wait) {
             Ok(stream) => {
                 connected = Some(stream);
                 break;
             }
-            Err(error) => {
-                if Instant::now() >= spec.deadline {
-                    return Err("timeout");
-                }
-                last_err = Some(error);
-            }
+            Err(_e) if Instant::now() >= spec.deadline => return Err("timeout"),
+            Err(e) => last_err = Some(e),
         }
     }
-    let Some(tcp) = connected else {
-        let code = last_err
+    let tcp = connected.ok_or_else(|| {
+        last_err
             .as_ref()
-            .map_or("network_error", |err| classify_io(err, spec.deadline));
-        return Err(code);
-    };
-    let Some(io_wait) = remaining(spec.deadline) else {
-        return Err("timeout");
-    };
+            .map_or("network_error", |e| classify_io(e, spec.deadline))
+    })?;
+    let io_wait = remaining(spec.deadline).ok_or("timeout")?;
     let _ = tcp.set_read_timeout(Some(io_wait));
     let _ = tcp.set_write_timeout(Some(io_wait));
-    if spec.https {
-        let Some(tls_cfg) = tls else {
-            return Err("network_error");
-        };
-        let Ok(server_name) = ServerName::try_from(spec.host.clone()) else {
-            return Err("network_error");
-        };
-        let Ok(conn) = rustls::ClientConnection::new(Arc::clone(tls_cfg), server_name) else {
-            return Err("network_error");
-        };
-        Ok(PooledStream::Tls(Box::new(rustls::StreamOwned::new(
-            conn, tcp,
-        ))))
-    } else {
-        Ok(PooledStream::Plain(tcp))
+    if !spec.https {
+        return Ok(PooledStream::Plain(tcp));
     }
+    let tls_cfg = tls.ok_or("network_error")?;
+    let name = ServerName::try_from(spec.host.clone()).map_err(|_| "network_error")?;
+    let conn =
+        rustls::ClientConnection::new(Arc::clone(tls_cfg), name).map_err(|_| "network_error")?;
+    Ok(PooledStream::Tls(Box::new(rustls::StreamOwned::new(
+        conn, tcp,
+    ))))
 }
 
 fn execute_attempt(

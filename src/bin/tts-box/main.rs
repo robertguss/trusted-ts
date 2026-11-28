@@ -61,29 +61,29 @@ const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]...
 fn parse_host_args(
     args: &[OsString],
 ) -> Result<(PathBuf, Option<PathBuf>, LogFormat), &'static str> {
-    let mut db: Option<PathBuf> = None;
-    let mut log_fmt: Option<LogFormat> = None;
-    let mut manifest: Option<PathBuf> = None;
+    let (mut db, mut log_fmt, mut manifest) = (None, None, None);
     for arg in args {
         let s = arg.to_str().ok_or(USAGE)?;
-        if let Some(db_str) = s.strip_prefix("--db=") {
-            if db_str.is_empty() || db.is_some() {
+        if let Some(v) = s.strip_prefix("--db=") {
+            if v.is_empty() || db.replace(PathBuf::from(v)).is_some() {
                 return Err(USAGE);
             }
-            db = Some(PathBuf::from(db_str));
-        } else if let Some(fmt_str) = s.strip_prefix("--log-format=") {
-            if log_fmt.is_some() {
+        } else if let Some(v) = s.strip_prefix("--log-format=") {
+            if log_fmt
+                .replace(LogFormat::from_flag(v).ok_or(USAGE)?)
+                .is_some()
+            {
                 return Err(USAGE);
             }
-            log_fmt = Some(LogFormat::from_flag(fmt_str).ok_or(USAGE)?);
-        } else if s.starts_with("--") || manifest.is_some() {
+        } else if s.starts_with("--") || manifest.replace(PathBuf::from(s)).is_some() {
             return Err(USAGE);
-        } else {
-            manifest = Some(PathBuf::from(s));
         }
     }
-    let resolved_fmt = log_fmt.unwrap_or_else(LogFormat::default_from_env);
-    Ok((manifest.ok_or(USAGE)?, db, resolved_fmt))
+    Ok((
+        manifest.ok_or(USAGE)?,
+        db,
+        log_fmt.unwrap_or_else(LogFormat::default_from_env),
+    ))
 }
 
 #[cfg(target_os = "linux")]

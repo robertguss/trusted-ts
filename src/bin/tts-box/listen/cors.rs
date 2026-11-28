@@ -1,6 +1,6 @@
 //! Host-edge CORS configuration, preflight evaluation, and response header helpers (`contract/boxes.md` §5, §6.7).
 
-use super::super::json::{Json, list, object, opt_whole_range, text, texts};
+use super::super::json::{Json, object, opt_whole_range, texts};
 use super::super::net::http_util::{is_header_token, single_header_ci, validate_allowed_origin};
 
 const ALLOWED_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
@@ -55,34 +55,29 @@ pub(crate) fn parse_listen_cors(
     let allowed_methods = match obj.get("allowedMethods") {
         None => DEFAULT_METHODS.iter().map(|s| (*s).to_string()).collect(),
         Some(m_val) => {
-            let items = list(m_val, &format!("{place}.allowedMethods"))?;
+            let items = texts(m_val, &format!("{place}.allowedMethods"))?;
             if items.is_empty() {
                 return Err(format!("{place}.allowedMethods must not be empty"));
             }
-            let mut methods = Vec::with_capacity(items.len());
-            for item in items {
-                let m = text(item, &format!("{place}.allowedMethods"))?;
-                if !ALLOWED_METHODS.contains(&m.as_str()) {
-                    return Err(format!(
-                        "{place}.allowedMethods: unsupported HTTP method {m:?}"
-                    ));
-                }
-                methods.push(m);
+            if let Some(m) = items
+                .iter()
+                .find(|m| !ALLOWED_METHODS.contains(&m.as_str()))
+            {
+                return Err(format!(
+                    "{place}.allowedMethods: unsupported HTTP method {m:?}"
+                ));
             }
-            methods
+            items
         }
     };
-
-    let allowed_headers: Vec<String> = match obj.get("allowedHeaders") {
+    let allowed_headers = match obj.get("allowedHeaders") {
         None => DEFAULT_HEADERS.iter().map(|s| (*s).to_string()).collect(),
         Some(h_val) => {
             let hdrs = texts(h_val, &format!("{place}.allowedHeaders"))?;
-            for h in &hdrs {
-                if !is_header_token(h) {
-                    return Err(format!(
-                        "{place}.allowedHeaders: invalid HTTP header token {h:?}"
-                    ));
-                }
+            if let Some(h) = hdrs.iter().find(|h| !is_header_token(h)) {
+                return Err(format!(
+                    "{place}.allowedHeaders: invalid HTTP header token {h:?}"
+                ));
             }
             hdrs
         }
@@ -127,10 +122,9 @@ impl CorsSpec {
         let Some(origin) = self.match_origin(headers) else {
             return PreflightOutcome::Forbidden;
         };
-        let Some(req_method) = single_header_ci(headers, "access-control-request-method") else {
-            return PreflightOutcome::Forbidden;
-        };
-        if !self.allowed_methods.iter().any(|m| m == req_method) {
+        if single_header_ci(headers, "access-control-request-method")
+            .is_none_or(|m| !self.allowed_methods.iter().any(|a| a == m))
+        {
             return PreflightOutcome::Forbidden;
         }
         PreflightOutcome::Allow {
@@ -146,35 +140,25 @@ impl CorsSpec {
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .unwrap_or(buf.len().min(8192));
-        let head = std::str::from_utf8(&buf[..end]).ok()?;
-        let mut lines = head.split("\r\n");
-        let req_line = lines.next()?;
-        let is_options = req_line.starts_with("OPTIONS ");
-        let mut origin: Option<&str> = None;
-        let mut saw_acrm = false;
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
+        let mut lines = std::str::from_utf8(&buf[..end]).ok()?.split("\r\n");
+        let is_options = lines.next()?.starts_with("OPTIONS ");
+        let (mut origin, mut saw_acrm) = (None, false);
+        for line in lines.take_while(|l| !l.is_empty()) {
             let Some((k, v)) = line.split_once(':') else {
                 continue;
             };
             if k.eq_ignore_ascii_case("access-control-request-method") {
                 saw_acrm = true;
-            } else if k.eq_ignore_ascii_case("origin") {
-                if origin.is_some() {
-                    return None;
-                }
-                origin = Some(v.trim_matches([' ', '\t']));
+            } else if k.eq_ignore_ascii_case("origin")
+                && origin.replace(v.trim_matches([' ', '\t'])).is_some()
+            {
+                return None;
             }
         }
-        if is_options && saw_acrm {
-            return None;
-        }
-        let orig = origin?;
+        let orig = (!is_options || !saw_acrm).then_some(origin).flatten()?;
         self.allowed_origins
             .iter()
-            .any(|allowed| allowed == orig)
+            .any(|a| a == orig)
             .then(|| orig.to_string())
     }
 }
@@ -187,30 +171,23 @@ pub(crate) fn append_cors_headers(headers: &mut Vec<(String, String)>, origin: O
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
     {
-        headers.push((
-            "Access-Control-Allow-Origin".to_string(),
-            origin.to_string(),
-        ));
+        headers.push(("Access-Control-Allow-Origin".into(), origin.into()));
     }
-    let has_vary_origin = headers.iter().any(|(k, v)| {
+    let has_vary = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("vary")
-            && v.split(',').any(|tok| {
-                let t = tok.trim_matches([' ', '\t']);
+            && v.split(',').any(|t| {
+                let t = t.trim_matches([' ', '\t']);
                 t.eq_ignore_ascii_case("origin") || t == "*"
             })
     });
-    if !has_vary_origin {
-        if let Some((_, existing)) = headers
+    if !has_vary {
+        match headers
             .iter_mut()
             .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
         {
-            if existing.trim().is_empty() {
-                *existing = "Origin".to_string();
-            } else {
-                existing.push_str(", Origin");
-            }
-        } else {
-            headers.push(("Vary".to_string(), "Origin".to_string()));
+            Some((_, v)) if v.trim().is_empty() => *v = "Origin".into(),
+            Some((_, v)) => v.push_str(", Origin"),
+            None => headers.push(("Vary".into(), "Origin".into())),
         }
     }
 }

@@ -50,10 +50,8 @@ impl CompiledRegex {
 }
 
 pub fn encode_spec(pattern: &str, flags: &str) -> Result<(Box<[u16]>, bool), String> {
-    let (f, p): (Vec<u16>, Vec<u16>) = (
-        flags.encode_utf16().collect(),
-        pattern.encode_utf16().collect(),
-    );
+    let f: Vec<u16> = flags.encode_utf16().collect();
+    let p: Vec<u16> = pattern.encode_utf16().collect();
     let bits = parse_flags(&f)?;
     compile_units(&p, bits).map_err(str::to_string)?;
     Ok((
@@ -64,11 +62,11 @@ pub fn encode_spec(pattern: &str, flags: &str) -> Result<(Box<[u16]>, bool), Str
 
 fn parse_flags(units: &[u16]) -> Result<u8, String> {
     units.iter().try_fold(0u8, |bits, &u| {
-        let b = 1u8
-            << b"igms"
-                .iter()
-                .position(|&c| u == c as u16)
-                .ok_or("unsupported regex flag")?;
+        let pos = b"igms"
+            .iter()
+            .position(|&c| u == c as u16)
+            .ok_or("unsupported regex flag")?;
+        let b = 1u8 << pos;
         (bits & b == 0)
             .then_some(bits | b)
             .ok_or_else(|| "duplicate regex flag".into())
@@ -77,17 +75,18 @@ fn parse_flags(units: &[u16]) -> Result<u8, String> {
 
 type Res<T> = Result<T, &'static str>;
 
-#[derive(Default)]
-struct Compiler<'a> {
+struct Compiler<'a, const CAP: usize, const SUB: usize> {
     u: &'a [u16],
     p: usize,
     caps: u8,
     depth: u8,
-    insts: Vec<Inst>,
-    classes: Vec<CharClass>,
+    insts: [Inst; CAP],
+    inst_len: usize,
+    class_count: usize,
+    classes: Option<&'a mut Vec<CharClass>>,
 }
 
-impl<'a> Compiler<'a> {
+impl<'a, const CAP: usize, const SUB: usize> Compiler<'a, CAP, SUB> {
     fn peek(&self) -> Option<u16> {
         self.u.get(self.p).copied()
     }
@@ -102,19 +101,26 @@ impl<'a> Compiler<'a> {
         ok
     }
     fn emit(&mut self, inst: Inst) -> Res<u16> {
-        let pc = self.insts.len();
-        if pc >= 256 {
+        let pc = self.inst_len;
+        if pc >= CAP {
             return Err("regex exceeds 256 NFA states");
         }
-        self.insts.push(inst);
+        self.insts[pc] = inst;
+        self.inst_len = pc + 1;
         Ok(pc as u16)
     }
-    fn emit_shifted(&mut self, body: &[Inst], orig: usize, clear: Option<(u8, u8)>) -> Res<()> {
+    fn emit_shifted(
+        &mut self,
+        body: &[Inst; CAP],
+        start: usize,
+        end: usize,
+        clear: Option<(u8, u8)>,
+    ) -> Res<()> {
         if let Some((lo, hi)) = clear {
             self.emit(Inst::ClearCaps(lo, hi))?;
         }
-        let d = self.insts.len() as isize - orig as isize;
-        for &i in body {
+        let d = self.inst_len as isize - start as isize;
+        for &i in &body[start..end] {
             self.emit(match i {
                 Inst::Jump(t) => Inst::Jump((t as isize + d) as u16),
                 Inst::Split(a, b) => Inst::Split((a as isize + d) as u16, (b as isize + d) as u16),
@@ -125,25 +131,27 @@ impl<'a> Compiler<'a> {
     }
 
     fn parse_alt(&mut self) -> Res<bool> {
-        let (mut s, (fs, le)) = (self.insts.len(), self.parse_seq()?);
+        let (mut s, (fs, le)) = (self.inst_len, self.parse_seq()?);
         if !self.eat(0x7C) {
             return Ok(fs && le);
         }
-        let mut jumps = Vec::new();
+        let (mut jumps, mut nj) = ([0u16; SUB], 0usize);
         loop {
-            let body = self.insts.split_off(s);
+            let (body, end_s) = (self.insts, self.inst_len);
+            self.inst_len = s;
             let sp = self.emit(Inst::Split(0, 0))?;
-            self.emit_shifted(&body, s, None)?;
-            jumps.push(self.emit(Inst::Jump(0))?);
-            self.insts[sp as usize] = Inst::Split(sp + 1, self.insts.len() as u16);
-            s = self.insts.len();
+            self.emit_shifted(&body, s, end_s, None)?;
+            jumps[nj] = self.emit(Inst::Jump(0))?;
+            nj += 1;
+            self.insts[sp as usize] = Inst::Split(sp + 1, self.inst_len as u16);
+            s = self.inst_len;
             self.parse_seq()?;
             if !self.eat(0x7C) {
                 break;
             }
         }
-        let end = self.insts.len() as u16;
-        for j in jumps {
+        let end = self.inst_len as u16;
+        for &j in &jumps[..nj] {
             self.insts[j as usize] = Inst::Jump(end);
         }
         Ok(false)
@@ -152,49 +160,46 @@ impl<'a> Compiler<'a> {
     fn parse_seq(&mut self) -> Res<(bool, bool)> {
         let (mut fs, mut le, mut n) = (false, false, 0usize);
         while self.peek().is_some_and(|u| u != 0x7C && u != 0x29) {
-            let (cap0, start) = (self.caps, self.insts.len());
+            let (cap0, start) = (self.caps, self.inst_len);
             let ak = self.parse_atom()?;
             let caps = (self.caps > cap0).then_some((cap0 + 1, self.caps));
-            let quant = if let Some((min, max, lazy)) = self.try_quant()? {
+            let q = self.try_quant()?;
+            if let Some((min, max, lazy)) = q {
                 if ak.is_some() {
                     return Err("quantifier on assertion");
                 }
-                let body = self.insts.split_off(start);
-                let req = max.map_or_else(|| min.saturating_sub(1), |_| min);
-                for i in 0..req {
-                    self.emit_shifted(&body, start, (i > 0).then_some(caps).flatten())?;
+                let (body, end_s, long) = (self.insts, self.inst_len, self.u.len() >= 4);
+                self.inst_len = start;
+                if long {
+                    for i in 0..max.map_or_else(|| min.saturating_sub(1), |_| min) {
+                        self.emit_shifted(&body, start, end_s, (i > 0).then_some(caps).flatten())?;
+                    }
                 }
-                let (plus, iters) = (max.is_none() && min > 0, max.map_or(1, |m| m - min));
+                let plus = max.is_none() && min > 0;
+                let iters = if long { max.map_or(1, |m| m - min) } else { 1 };
                 for _ in 0..iters {
-                    let b_or_sp = if plus {
-                        let b = self.insts.len() as u16;
-                        self.emit_shifted(
-                            &body,
-                            start,
-                            (min > 1 || caps.is_some()).then_some(caps).flatten(),
-                        )?;
-                        let sp = self.emit(Inst::Split(0, 0))?;
-                        (sp, b, sp + 1)
+                    let sp0 = if plus {
+                        0
                     } else {
-                        let sp = self.emit(Inst::Split(0, 0))?;
-                        self.emit_shifted(&body, start, caps)?;
+                        self.emit(Inst::Split(0, 0))?
+                    };
+                    let b0 = self.inst_len as u16;
+                    self.emit_shifted(&body, start, end_s, caps)?;
+                    let (sp, a, b) = if plus {
+                        let s = self.emit(Inst::Split(0, 0))?;
+                        (s, b0, s + 1)
+                    } else {
                         if max.is_none() {
-                            self.emit(Inst::Jump(sp))?;
+                            self.emit(Inst::Jump(sp0))?;
                         }
-                        (sp, sp + 1, self.insts.len() as u16)
+                        (sp0, sp0 + 1, self.inst_len as u16)
                     };
-                    self.insts[b_or_sp.0 as usize] = if lazy {
-                        Inst::Split(b_or_sp.2, b_or_sp.1)
-                    } else {
-                        Inst::Split(b_or_sp.1, b_or_sp.2)
-                    };
+                    let (x, y) = if lazy { (b, a) } else { (a, b) };
+                    self.insts[sp as usize] = Inst::Split(x, y);
                 }
-                true
-            } else {
-                false
-            };
-            fs |= n == 0 && !quant && ak == Some(b'^');
-            le = !quant && ak == Some(b'$');
+            }
+            fs |= n == 0 && q.is_none() && ak == Some(b'^');
+            le = q.is_none() && ak == Some(b'$');
             n += 1;
         }
         Ok((fs, le))
@@ -212,10 +217,9 @@ impl<'a> Compiler<'a> {
             u => Inst::Char(u),
         };
         self.emit(inst)?;
-        Ok(if let Inst::Assert(a) = inst {
-            Some(a)
-        } else {
-            None
+        Ok(match inst {
+            Inst::Assert(a) => Some(a),
+            _ => None,
         })
     }
 
@@ -223,18 +227,18 @@ impl<'a> Compiler<'a> {
         if self.depth >= 64 {
             return Err("regex nesting depth exceeded");
         }
+        if (self.depth as usize) * 2 + 2 > self.u.len() {
+            return Err("unclosed '('");
+        }
         self.depth += 1;
         let cap = if self.eat(0x3F) {
             match self.bump() {
                 Some(0x3A) => None,
                 Some(0x3D | 0x21) => return Err("lookaround unsupported"),
-                Some(0x3C) => {
-                    return Err(if matches!(self.peek(), Some(0x3D | 0x21)) {
-                        "lookaround unsupported"
-                    } else {
-                        "named capture unsupported"
-                    });
+                Some(0x3C) if matches!(self.peek(), Some(0x3D | 0x21)) => {
+                    return Err("lookaround unsupported");
                 }
+                Some(0x3C) => return Err("named capture unsupported"),
                 _ => return Err("unsupported regex group"),
             }
         } else if self.caps < MAX_CAPTURES {
@@ -246,22 +250,45 @@ impl<'a> Compiler<'a> {
         if let Some(c) = cap {
             self.emit(Inst::Save(c * 2))?;
         }
-        self.parse_alt()?;
+        if !self.eat(0x29) {
+            if self.u.len() < 3 || self.p + 1 >= self.u.len() {
+                return Err("unclosed '('");
+            }
+            self.parse_alt()?;
+            if !self.eat(0x29) {
+                return Err("unclosed '('");
+            }
+        }
         if let Some(c) = cap {
             self.emit(Inst::Save(c * 2 + 1))?;
         }
         self.depth -= 1;
-        self.eat(0x29).then_some(()).ok_or("unclosed '('")
+        Ok(())
+    }
+
+    fn hex2(&mut self) -> Res<u16> {
+        let mut v = 0u16;
+        for _ in 0..2 {
+            let n = match self.bump().ok_or("bad hex")? {
+                x @ 0x30..=0x39 => x - 0x30,
+                x @ 0x61..=0x66 => x - 0x61 + 10,
+                x @ 0x41..=0x46 => x - 0x41 + 10,
+                _ => return Err("bad hex"),
+            };
+            v = (v << 4) | n;
+        }
+        Ok(v)
     }
 
     fn parse_escape(&mut self, in_class: bool) -> Res<Inst> {
         let u = self.bump().ok_or("trailing backslash")?;
-        if (in_class || u != 0x62)
-            && let Some(i) = b"bnrtfv".iter().position(|&b| u == b as u16)
-        {
-            return Ok(Inst::Char([8, 10, 13, 9, 12, 11][i]));
-        }
         Ok(match u {
+            0x62 if in_class => Inst::Char(8),
+            0x6E => Inst::Char(10),
+            0x72 => Inst::Char(13),
+            0x74 => Inst::Char(9),
+            0x66 => Inst::Char(12),
+            0x76 => Inst::Char(11),
             0x64 | 0x44 | 0x77 | 0x57 | 0x73 | 0x53 => Inst::Sh(u as u8),
             0x62 | 0x42 if !in_class => Inst::Assert(u as u8),
             0x30 if self.peek().is_some_and(|n| (0x30..=0x39).contains(&n)) => {
@@ -269,15 +296,9 @@ impl<'a> Compiler<'a> {
             }
             0x30 => Inst::Char(0),
             0x31..=0x39 | 0x6B | 0x70 | 0x50 => return Err("unsupported regex escape"),
-            0x78 | 0x75 => {
-                Inst::Char((0..if u == 0x78 { 2 } else { 4 }).try_fold(0u16, |v, _| {
-                    let d = self
-                        .bump()
-                        .and_then(|x| char::from_u32(x as u32)?.to_digit(16))
-                        .ok_or("bad hex")?;
-                    Ok((v << 4) | d as u16)
-                })?)
-            }
+            0x78 if self.u.len() >= 4 => Inst::Char(self.hex2()?),
+            0x75 if self.u.len() >= 6 => Inst::Char((self.hex2()? << 8) | self.hex2()?),
+            0x78 | 0x75 => return Err("bad hex"),
             c if c < 128 && (c as u8).is_ascii_alphabetic() => return Err("unsupported escape"),
             _ => Inst::Char(u),
         })
@@ -295,36 +316,51 @@ impl<'a> Compiler<'a> {
     }
 
     fn parse_class(&mut self) -> Res<()> {
-        let (negated, mut ranges, mut shorthands) = (self.eat(0x5E), Vec::new(), Vec::new());
+        if self.p >= self.u.len() || (self.depth as usize) * 2 + 2 > self.u.len() {
+            return Err("unclosed '['");
+        }
+        let negated = self.eat(0x5E);
+        let (mut rs, mut nr, mut shs, mut ns) = ([(0u16, 0u16); SUB], 0usize, [0u8; SUB], 0usize);
         while !self.eat(0x5D) {
+            if self.u.len() < 3 || self.p + 1 >= self.u.len() {
+                return Err("unclosed '['");
+            }
             match self.class_atom()? {
-                Err(sh) => shorthands.push(sh),
+                Err(sh) => {
+                    shs[ns] = sh;
+                    ns += 1;
+                }
                 Ok(lo) => {
+                    let mut hi = lo;
                     if self.peek() == Some(0x2D)
                         && self.u.get(self.p + 1).is_some_and(|&n| n != 0x5D)
                     {
                         let dash = self.p;
                         self.p += 1;
-                        if let Ok(hi) = self.class_atom()? {
-                            if lo > hi {
+                        if let Ok(h) = self.class_atom()? {
+                            if lo > h {
                                 return Err("out-of-order range");
                             }
-                            ranges.push((lo, hi));
-                            continue;
+                            hi = h;
+                        } else {
+                            self.p = dash;
                         }
-                        self.p = dash;
                     }
-                    ranges.push((lo, lo));
+                    rs[nr] = (lo, hi);
+                    nr += 1;
                 }
             }
         }
-        self.classes.push(CharClass {
-            negated,
-            ranges,
-            shorthands,
-        });
-        self.emit(Inst::Class(self.classes.len() as u16 - 1))
-            .map(|_| ())
+        if let Some(cs) = self.classes.as_deref_mut() {
+            cs.push(CharClass {
+                negated,
+                ranges: rs[..nr].to_vec(),
+                shorthands: shs[..ns].to_vec(),
+            });
+        }
+        let cid = self.class_count as u16;
+        self.class_count += 1;
+        self.emit(Inst::Class(cid)).map(|_| ())
     }
 
     fn read_num(&mut self) -> Option<usize> {
@@ -337,20 +373,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn try_quant(&mut self) -> Res<Option<(usize, Option<usize>, bool)>> {
-        let b = match self.peek() {
-            Some(0x2A) => {
-                self.p += 1;
-                (0, None)
-            }
-            Some(0x2B) => {
-                self.p += 1;
-                (1, None)
-            }
-            Some(0x3F) => {
-                self.p += 1;
-                (0, Some(1))
-            }
-            Some(0x7B) => {
+        let (min, max) = match self.peek() {
+            Some(0x2A) => (0, None),
+            Some(0x2B) => (1, None),
+            Some(0x3F) => (0, Some(1)),
+            Some(0x7B) if self.u.len() >= 4 && self.p + 2 < self.u.len() => {
                 let save = self.p;
                 self.p += 1;
                 let parsed = self.read_num().and_then(|min| {
@@ -370,32 +397,50 @@ impl<'a> Compiler<'a> {
                 if min > 256 || max.is_some_and(|hi| hi < min || hi > 256) {
                     return Err("invalid quantifier");
                 }
-                (min, max)
+                return Ok(Some((min, max, self.eat(0x3F))));
             }
             _ => return Ok(None),
         };
-        Ok(Some((b.0, b.1, self.eat(0x3F))))
+        self.p += 1;
+        Ok(Some((min, max, self.eat(0x3F))))
     }
 }
 
-fn compile_units(u: &[u16], flags: u8) -> Res<CompiledRegex> {
-    if u.len() > 256 {
+pub(crate) fn compile_units_raw<const CAP: usize, const SUB: usize>(
+    u: &[u16],
+    flags: u8,
+    classes: Option<&mut Vec<CharClass>>,
+) -> Res<([Inst; CAP], usize, usize, u8, bool)> {
+    if u.len() > SUB {
         return Err("regex exceeds 256 code units");
     }
-    let mut c = Compiler {
+    let mut c = Compiler::<CAP, SUB> {
         u,
-        ..Default::default()
+        p: 0,
+        caps: 0,
+        depth: 0,
+        insts: [Inst::Match; CAP],
+        inst_len: 0,
+        class_count: 0,
+        classes,
     };
     let anchored_full = c.parse_alt()? && flags & FLAG_M == 0;
     if c.p != u.len() {
         return Err("unmatched ')'");
     }
     c.emit(Inst::Match)?;
+    Ok((c.insts, c.inst_len, c.class_count, c.caps, anchored_full))
+}
+
+fn compile_units(u: &[u16], flags: u8) -> Res<CompiledRegex> {
+    let mut classes = Vec::new();
+    let (insts, len, _, num_captures, anchored_full) =
+        compile_units_raw::<256, 256>(u, flags, Some(&mut classes))?;
     Ok(CompiledRegex {
         flags,
-        num_captures: c.caps,
-        insts: c.insts,
-        classes: c.classes,
+        num_captures,
+        insts: insts[..len].to_vec(),
+        classes,
         anchored_full,
     })
 }
