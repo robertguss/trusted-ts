@@ -14,105 +14,20 @@ use super::super::diag::{
     AliasEntry, Allowed, MAX_NESTING, label_brand, refuse, refuse_kind, too_deep, unwrap_parens,
 };
 
-const REFUSED_PROPERTIES: &[&str] = &[
-    "__defineGetter__",
-    "__defineSetter__",
-    "__lookupGetter__",
-    "__lookupSetter__",
-    "__proto__",
-    "anchor",
-    "at",
-    "big",
-    "blink",
-    "bold",
-    "charAt",
-    "charCodeAt",
-    "codePointAt",
-    "concat",
-    "constructor",
-    "copyWithin",
-    "endsWith",
-    "entries",
-    "every",
-    "fill",
-    "filter",
-    "find",
-    "findIndex",
-    "findLast",
-    "findLastIndex",
-    "fixed",
-    "flat",
-    "flatMap",
-    "fontcolor",
-    "fontsize",
-    "forEach",
-    "fromEntries",
-    "hasOwnProperty",
-    "includes",
-    "indexOf",
-    "isPrototypeOf",
-    "isWellFormed",
-    "italics",
-    "join",
-    "keys",
-    "lastIndexOf",
-    "link",
-    "localeCompare",
-    "map",
-    "match",
-    "matchAll",
-    "normalize",
-    "padEnd",
-    "padStart",
-    "pop",
-    "propertyIsEnumerable",
-    "push",
-    "reduce",
-    "reduceRight",
-    "repeat",
-    "replace",
-    "replaceAll",
-    "reverse",
-    "search",
-    "shift",
-    "slice",
-    "small",
-    "some",
-    "sort",
-    "splice",
-    "split",
-    "startsWith",
-    "strike",
-    "sub",
-    "substr",
-    "substring",
-    "sup",
-    "toExponential",
-    "toFixed",
-    "toLocaleLowerCase",
-    "toLocaleString",
-    "toLocaleUpperCase",
-    "toLowerCase",
-    "toPrecision",
-    "toReversed",
-    "toSorted",
-    "toSpliced",
-    "toString",
-    "toUpperCase",
-    "toWellFormed",
-    "trim",
-    "trimEnd",
-    "trimLeft",
-    "trimRight",
-    "trimStart",
-    "unshift",
-    "valueOf",
-    "values",
-    "with",
-];
+const REFUSED_PROPERTIES: &str = "\
+__defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__ __proto__ \
+anchor at big blink bold charAt charCodeAt codePointAt concat constructor copyWithin \
+endsWith entries every fill filter find findIndex findLast findLastIndex fixed flat flatMap \
+fontcolor fontsize forEach fromEntries hasOwnProperty includes indexOf isPrototypeOf \
+isWellFormed italics join keys lastIndexOf link localeCompare map match matchAll normalize \
+padEnd padStart pop propertyIsEnumerable push reduce reduceRight repeat replace replaceAll \
+reverse search shift slice small some sort splice split startsWith strike sub substr \
+substring sup toExponential toFixed toLocaleLowerCase toLocaleString toLocaleUpperCase \
+toLowerCase toPrecision toReversed toSorted toSpliced toString toUpperCase toWellFormed \
+trim trimEnd trimLeft trimRight trimStart unshift valueOf values with";
 
 pub(crate) fn property(span: Span, name: &str) -> Allowed<()> {
-    if REFUSED_PROPERTIES.contains(&name) {
+    if REFUSED_PROPERTIES.split(' ').any(|p| p == name) {
         return refuse(span, format!("the property name {name} is not allowed"));
     }
     Ok(())
@@ -141,7 +56,7 @@ pub(crate) fn regex_const(re: &oxc_ast::ast::RegExpLiteral<'_>) -> Allowed<(Box<
             fallback.as_str()
         }
     };
-    super::regex_validate::encode_spec(re.regex.pattern.text.as_str(), flags).map_err(|msg| {
+    tts_kernel::regex_nfa::encode_spec(re.regex.pattern.text.as_str(), flags).map_err(|msg| {
         super::super::diag::Refused {
             at: re.span.start,
             what: msg,

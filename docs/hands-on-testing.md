@@ -1,6 +1,6 @@
-# 15-Minute Hands-On v0.21.0 Evaluation Playbook
+# 15-Minute Hands-On v0.22.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.21.0` (Slice 21 — Engine Contract v18 / Box Contract v21) capability in **15 minutes** on a Linux host (Steps 1–2 and all three `boxes: []` production reference services — `examples/payments-webhook`, `examples/tenant-mcp-hub`, and `examples/edge-tls-gateway` — also run natively on macOS; Steps 3–5 include Linux Landlock/seccomp npm boxes).
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.22.0` (Slice 22 — Engine Contract v19 / Box Contract v22: URI/Base64, linear-time ReDoS-proof `RegExp`, multi-dep + `app/*.ts` boxes, `parse: "base64"` & `bodyBase64` binary HTTP, and sandboxed Hono/Express reference services) capability in **15 minutes** on a Linux host (Steps 1–2 and all three `boxes: []` production reference services — `examples/payments-webhook`, `examples/tenant-mcp-hub`, and `examples/edge-tls-gateway` — also run natively on macOS; Steps 3–5 and `examples/hono-api` / `examples/express-app` include Linux Landlock/seccomp npm boxes).
 
 ## Prerequisites (1 min)
 
