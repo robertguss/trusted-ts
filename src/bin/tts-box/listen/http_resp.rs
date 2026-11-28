@@ -6,14 +6,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use tts_kernel::crypto::{decode_base64_strict, encode_base64};
+use tts_kernel::crypto::encode_base64;
 
-use super::super::json::{Json, Kind, quoted};
-use super::super::net::http_util::{is_header_token, is_header_value, single_header_ci};
+use super::super::json::{Json, quoted};
+use super::super::net::http_util::single_header_ci;
 use super::super::net::tls_load::LoadedTls;
 use super::auth::InboundAuth;
 use super::cidr::{CidrNet, resolve_client_ip};
-use super::cors::{CorsSpec, PreflightOutcome, append_cors_headers};
+use super::cors::{CorsSpec, PreflightOutcome};
 use super::rate_limit::{RateLimitSpec, RateLimiter};
 
 pub(crate) struct ListenHubConfig<'a> {
@@ -399,86 +399,10 @@ pub(super) fn rate_limited_response(
     )
 }
 
-fn is_forbidden_response_header(name: &str) -> bool {
+pub(super) fn is_forbidden_response_header(name: &str) -> bool {
     ["content-length", "transfer-encoding", "connection"]
         .iter()
         .any(|h| name.eq_ignore_ascii_case(h))
-}
-
-type ParsedActorReply = (u16, Vec<(String, String)>, Vec<u8>);
-
-fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedActorReply> {
-    let json = Json::parse(value_raw, depth)?;
-    const KEYS: [&str; 5] = ["status", "headers", "body", "json", "bodyBase64"];
-    if !matches!(json.kind, Kind::Object(_))
-        || json
-            .entries()
-            .iter()
-            .any(|(k, _)| !KEYS.contains(&k.as_str()))
-    {
-        return None;
-    }
-    let status = json
-        .get("status")
-        .and_then(Json::whole)
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|&s| (100..=599).contains(&s))?;
-    let mut headers = Vec::new();
-    if let Some(hdrs) = json.get("headers") {
-        for tuple in hdrs.items()? {
-            let [k, v] = tuple.items()? else { return None };
-            let (ks, vs) = (k.text()?, v.text()?);
-            if !is_header_token(ks) || !is_header_value(vs) || is_forbidden_response_header(ks) {
-                return None;
-            }
-            headers.push((ks.to_string(), vs.to_string()));
-        }
-    }
-    let (body_bytes, add_json_ct) =
-        match (json.get("body"), json.get("json"), json.get("bodyBase64")) {
-            (Some(b), None, None) => (b.text()?.as_bytes().to_vec(), false),
-            (None, Some(j), None) => (j.raw.as_bytes().to_vec(), true),
-            (None, None, Some(b64)) => (decode_base64_strict(b64.text()?)?, false),
-            (None, None, None) => (Vec::new(), false),
-            _ => return None,
-        };
-    if add_json_ct
-        && !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-    {
-        headers.push(("content-type".to_string(), "application/json".to_string()));
-    }
-    Some((status, headers, body_bytes))
-}
-
-pub(super) fn encode_actor_reply(
-    value_raw: &str,
-    request_id: &str,
-    depth: usize,
-    is_head: bool,
-    allow_keep_alive: bool,
-    cors_origin: Option<&str>,
-    hsts: Option<&str>,
-) -> (u16, bool, Vec<u8>) {
-    let Some((status, mut headers, body)) = parse_actor_reply(value_raw, depth) else {
-        return (
-            502,
-            false,
-            plain_response_cors(502, request_id, false, cors_origin, hsts),
-        );
-    };
-    append_cors_headers(&mut headers, cors_origin);
-    let ka = allow_keep_alive && !status_forces_close(status);
-    let refs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    (
-        status,
-        ka,
-        build_http_response(status, request_id, &refs, &body, ka, is_head, hsts),
-    )
 }
 
 pub(crate) fn compact_validated_json(raw: &str) -> String {
@@ -603,9 +527,8 @@ pub(super) fn format_listen_envelope(
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpDurationHistogram, ListenParse, build_http_response, encode_http_body,
-        extract_request_id, extract_traceparent, is_valid_request_id, is_valid_traceparent,
-        parse_actor_reply,
+        HttpDurationHistogram, ListenParse, encode_http_body, extract_request_id,
+        extract_traceparent, is_valid_request_id, is_valid_traceparent,
     };
 
     #[test]
@@ -681,32 +604,5 @@ mod tests {
             Ok("null".to_string())
         );
         assert_eq!(encode_http_body(ListenParse::Json, &png, 16), Err(400));
-
-        let (st, hdrs, body) = parse_actor_reply(
-            r#"{"status":200,"headers":[["set-cookie","a=1"],["set-cookie","b=2"]],"bodyBase64":"iVBORwD//g=="}"#,
-            16,
-        )
-        .unwrap();
-        assert_eq!(st, 200);
-        assert_eq!(body, png);
-        assert_eq!(hdrs.len(), 2);
-        let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let wire = String::from_utf8_lossy(&build_http_response(
-            st, "req-1", &refs, &body, true, false, None,
-        ))
-        .into_owned();
-        assert!(wire.contains("set-cookie: a=1\r\nset-cookie: b=2\r\n"));
-
-        for bad_reply in [
-            r#"{"status":200,"bodyBase64":"!!!bad!!!"}"#,
-            r#"{"status":200,"body":"hi","bodyBase64":"aGk="}"#,
-            r#"{"status":200,"json":1,"bodyBase64":"aGk="}"#,
-            r#"{"status":200,"bodyBase64":123}"#,
-        ] {
-            assert!(
-                parse_actor_reply(bad_reply, 16).is_none(),
-                "expected refusal for {bad_reply}"
-            );
-        }
     }
 }

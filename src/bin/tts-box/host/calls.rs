@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::super::json::{Json, Kind, fits, quoted};
 use super::super::listen;
+use super::super::listen::sse::{ParsedReply, StreamBoxSpec, parse_actor_reply, parse_sse_event};
 use super::super::net::http::{self, HttpOutcome, HttpResult, HttpSpec};
 use super::super::net::http_cb::CircuitTransition;
 use super::super::net::http_util::{
@@ -18,7 +19,7 @@ use super::super::router::{
     ActorId, Frame, FrameId, MAX_PEER_DEPTH, Origin, PeerReadiness, TargetSpec,
 };
 use super::super::supervise;
-use super::core::{Ask, EngineOp, Host, PendingHttp, spawn_box};
+use super::core::{Ask, EngineOp, Host, LiveStream, PendingHttp, spawn_box};
 use super::timer::MAX_TIMER_MS;
 
 pub(super) fn valid_tag(tag: &Json) -> bool {
@@ -145,13 +146,163 @@ impl Host {
         self.fail_frame_detail(frame_id, &detail, peer_code);
     }
 
+    fn finish_listen_reply(&mut self, actor_id: ActorId, conn_id: u64, value_raw: &str) {
+        match parse_actor_reply(value_raw, self.manifest.depth) {
+            None => self.listen.respond_status(conn_id, 502),
+            Some(ParsedReply::Buffered {
+                status,
+                headers,
+                body,
+            }) => self
+                .listen
+                .respond_buffered(conn_id, status, headers, &body),
+            Some(ParsedReply::Sse {
+                status,
+                headers,
+                events,
+            }) => self.listen.respond_sse(conn_id, status, &headers, &events),
+            Some(ParsedReply::StreamBox {
+                status,
+                headers,
+                spec,
+            }) => self.start_stream_box(actor_id, conn_id, status, &headers, spec),
+        }
+    }
+
+    fn start_stream_box(
+        &mut self,
+        actor_id: ActorId,
+        conn_id: u64,
+        status: u16,
+        headers: &[(String, String)],
+        spec: StreamBoxSpec,
+    ) {
+        let handed = self.router.actor_boxes(&self.manifest, actor_id);
+        let Some(&index) = handed
+            .iter()
+            .find(|i| self.manifest.boxes[**i].name == spec.box_name)
+        else {
+            return self.listen.respond_status(conn_id, 502);
+        };
+        let held = &self.boxes[index];
+        if !held.alive
+            || held.input.is_none()
+            || held.open.len() + held.streams.len() >= self.manifest.waiting
+        {
+            return self.listen.respond_status(conn_id, 502);
+        }
+        let call_id = self.next;
+        let call = format!(
+            r#"{{"id":{call_id},"fn":{},"args":{}}}"#,
+            quoted(&spec.fn_name),
+            spec.args_raw
+        );
+        if call.len() > self.manifest.line {
+            return self.listen.respond_status(conn_id, 502);
+        }
+        let Some(is_head) = self.listen.start_sse_stream(conn_id, status, headers) else {
+            return;
+        };
+        if is_head {
+            self.listen.finish_sse_stream(conn_id);
+            return;
+        }
+        let held = &mut self.boxes[index];
+        if let Some(input) = held.input.as_mut() {
+            input.push(&call);
+            held.streams.insert(
+                call_id,
+                LiveStream {
+                    conn_id,
+                    deadline: Instant::now() + self.manifest.deadline,
+                    closed: false,
+                },
+            );
+            self.next += 1;
+        }
+    }
+
+    pub(super) fn handle_stream_line(&mut self, index: usize, id: u64, json: &Json) -> bool {
+        if !self.boxes[index].streams.contains_key(&id) {
+            return false;
+        }
+        if json.entries().len() == 2
+            && json
+                .get("streamStart")
+                .is_some_and(|v| matches!(v.kind, Kind::Object(_)))
+        {
+            return true;
+        }
+        if json.entries().len() == 2
+            && let Some(chunk) = json.get("chunk")
+        {
+            let Some(ev) = parse_sse_event(chunk) else {
+                self.kill(index);
+                return true;
+            };
+            if let Some(live) = self.boxes[index].streams.get(&id)
+                && !live.closed
+                && !self.listen.push_sse_event(live.conn_id, &ev)
+                && let Some(live) = self.boxes[index].streams.get_mut(&id)
+            {
+                live.closed = true;
+            }
+            return true;
+        }
+        let is_done = json.entries().len() == 2
+            && matches!(json.get("done").map(|v| &v.kind), Some(Kind::Bool(true)));
+        let is_err = json.get("error").and_then(Json::text).is_some()
+            && json
+                .entries()
+                .iter()
+                .all(|(k, _)| matches!(k.as_str(), "id" | "error" | "text"))
+            && json.get("text").is_none_or(|t| t.text().is_some());
+        if is_done || is_err {
+            if let Some(live) = self.boxes[index].streams.remove(&id)
+                && !live.closed
+            {
+                self.listen.finish_sse_stream(live.conn_id);
+            }
+            return true;
+        }
+        self.kill(index);
+        true
+    }
+
+    fn close_box_streams(&mut self, index: usize) {
+        let streams = std::mem::take(&mut self.boxes[index].streams);
+        for live in streams.into_values() {
+            if !live.closed {
+                self.listen.finish_sse_stream(live.conn_id);
+            }
+        }
+    }
+
+    fn expire_box_streams(&mut self, now: Instant) {
+        for index in 0..self.boxes.len() {
+            let late: Vec<u64> = self.boxes[index]
+                .streams
+                .iter()
+                .filter(|(_, s)| s.deadline <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &late {
+                if let Some(live) = self.boxes[index].streams.remove(id)
+                    && !live.closed
+                {
+                    self.listen.finish_sse_stream(live.conn_id);
+                }
+            }
+            if !late.is_empty() {
+                self.kill(index);
+            }
+        }
+    }
+
     pub(super) fn finish_frame_reply(&mut self, frame: Frame, value_raw: &str) {
         match frame.origin {
             Origin::Caller(caller) => self.emit_reply(caller, value_raw),
-            Origin::Listen { conn_id } => {
-                self.listen
-                    .respond_actor(conn_id, value_raw, self.manifest.depth);
-            }
+            Origin::Listen { conn_id } => self.finish_listen_reply(frame.actor, conn_id, value_raw),
             Origin::McpHttp {
                 conn_id,
                 rpc_id,
@@ -390,6 +541,7 @@ impl Host {
         for ask in open.into_values() {
             self.answer(ask.frame, &ask.tag, r#""error":"box_dead""#, false);
         }
+        self.close_box_streams(index);
     }
 
     pub(super) fn restart_boxes(&mut self) {
@@ -466,6 +618,7 @@ impl Host {
             let envelope = format!(r#"{{"from":"timer","tag":{}}}"#, timer.tag);
             self.deliver(timer.frame, &envelope);
         }
+        self.expire_box_streams(now);
     }
 
     pub(super) fn next_schedule_due(&self) -> Option<Instant> {

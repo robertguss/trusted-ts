@@ -9,6 +9,7 @@ pub(crate) mod log;
 mod mcp_http;
 pub(crate) mod rate_limit;
 mod signals;
+pub(crate) mod sse;
 mod tls;
 
 use std::collections::BTreeMap;
@@ -20,13 +21,13 @@ use std::{env, fs};
 
 use auth::InboundAuth;
 use cidr::{CidrNet, cidr_list_allows, normalize_ip};
-use cors::CorsSpec;
+use cors::{CorsSpec, append_cors_headers};
 use http_resp::{
     BoundRoute, HstsSpec, HttpDurationHistogram, ListenParse, ListenTarget, ListenerNetPolicy,
-    RouteOverride, build_http_response, build_preflight_response, cors_headers, encode_actor_reply,
-    encode_http_body, extract_request_id, extract_traceparent, format_listen_envelope,
-    peek_effective_ip, peek_raw_request_id, peek_request_line, plain_response_cors,
-    rate_limited_response, status_forces_close, try_write_bytes,
+    RouteOverride, build_http_response, build_preflight_response, cors_headers, encode_http_body,
+    extract_request_id, extract_traceparent, format_listen_envelope, peek_effective_ip,
+    peek_raw_request_id, peek_request_line, plain_response_cors, rate_limited_response,
+    status_forces_close, try_write_bytes,
 };
 use http_wire::{
     ParseOutcome, ParsedRequest, parse_http_request_for_peer, read_plain_socket,
@@ -146,6 +147,7 @@ enum ConnPhase {
         close_notified: bool,
         leftover: Vec<u8>,
     },
+    Streaming(sse::StreamState),
     Draining,
 }
 
@@ -228,6 +230,7 @@ impl Conn {
                     }
             }
             (ConnPhase::WaitingActor { .. }, Some(t)) if t.wants_write() => libc::POLLOUT,
+            (ConnPhase::Streaming(s), t) => s.poll_events(t.as_ref()),
             (ConnPhase::Reading { .. } | ConnPhase::Draining, _) => libc::POLLIN,
             (ConnPhase::Writing { .. }, None) => libc::POLLOUT,
             (ConnPhase::WaitingActor { .. }, _) => 0,
@@ -257,6 +260,7 @@ struct HttpMetrics {
     auth_failures: u64,
     ip_denied: u64,
     rate_limited: u64,
+    sse_events: u64,
     duration: HttpDurationHistogram,
 }
 
@@ -590,7 +594,13 @@ impl ListenHub {
         }
     }
 
-    pub(crate) fn respond_actor(&mut self, conn_id: u64, value_raw: &str, depth: usize) {
+    pub(crate) fn respond_buffered(
+        &mut self,
+        conn_id: u64,
+        status: u16,
+        mut headers: Vec<(String, String)>,
+        body: &[u8],
+    ) {
         let Some((is_head, keep_alive, leftover)) = self.take_waiting(conn_id) else {
             return;
         };
@@ -598,15 +608,13 @@ impl ListenHub {
             return;
         };
         let hsts = self.listeners[c.listener_idx].hsts.as_deref();
-        let (status, ka, bytes) = encode_actor_reply(
-            value_raw,
-            &c.request_id,
-            depth,
-            is_head,
-            keep_alive && !self.draining,
-            c.req.cors_origin.as_deref(),
-            hsts,
-        );
+        let ka = keep_alive && !self.draining && !status_forces_close(status);
+        append_cors_headers(&mut headers, c.req.cors_origin.as_deref());
+        let refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let bytes = build_http_response(status, &c.request_id, &refs, body, ka, is_head, hsts);
         self.start_response(
             conn_id,
             status,
@@ -929,9 +937,10 @@ impl ListenHub {
                     let cors_orig = self.cors_origin_for(conn_id);
                     self.respond_plain_close(conn_id, 504, cors_orig.as_deref(), 1);
                 }
-                Some((ConnPhase::Writing { .. } | ConnPhase::Draining, _)) => {
-                    self.close_conn(conn_id)
-                }
+                Some((
+                    ConnPhase::Writing { .. } | ConnPhase::Streaming(_) | ConnPhase::Draining,
+                    _,
+                )) => self.close_conn(conn_id),
                 None => {}
             }
         }
@@ -967,6 +976,10 @@ impl ListenHub {
         match &mut conn.phase {
             ConnPhase::Writing { .. } => {
                 self.step_write(conn_id);
+                None
+            }
+            ConnPhase::Streaming(_) => {
+                self.step_stream(conn_id, true);
                 None
             }
             ConnPhase::Draining => {
