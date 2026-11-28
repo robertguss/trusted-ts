@@ -100,7 +100,7 @@ pub fn is_async_answer_member(mt: &MessageType, names: &Names, ty_id: u32) -> bo
             return false;
         }
         if !f.optional && units_eq_str(u, "from") {
-            from_ok = is_lit_text_in(mt, f.ty, &["box", "peer", "http", "timer"]);
+            from_ok = is_lit_text_in(mt, f.ty, &["box", "peer", "http", "timer", "kv", "crypto"]);
         } else if !f.optional && units_eq_str(u, "tag") {
             tag_str = matches!(mt.types.get(f.ty as usize), Some(Type::String));
         }
@@ -351,6 +351,20 @@ pub fn gen_capability_reply_envelope(
         }
         "timer" => format!(r#"{{"from":"timer","tag":{tag_json}}}"#),
         "peer" => format!(r#"{{"from":"peer","tag":{tag_json},"error":"peer_ended"}}"#),
+        "kv" => {
+            if rng.chance(1, 2) {
+                format!(r#"{{"from":"kv","tag":{tag_json},"ok":{{"value":null}}}}"#)
+            } else {
+                format!(r#"{{"from":"kv","tag":{tag_json},"error":"denied"}}"#)
+            }
+        }
+        "crypto" => {
+            if rng.chance(1, 2) {
+                format!(r#"{{"from":"crypto","tag":{tag_json},"ok":{{"valid":true}}}}"#)
+            } else {
+                format!(r#"{{"from":"crypto","tag":{tag_json},"error":"denied"}}"#)
+            }
+        }
         _ => return None,
     };
     Some(fault)

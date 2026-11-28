@@ -134,7 +134,9 @@ pub fn check_standalone_taint(actor_name: &str, meta: &ProgramMeta) -> ActorTain
             | CrossingEffect::HostReply { taint: t, .. }
             | CrossingEffect::HostAsk { taint: t, .. }
             | CrossingEffect::HostHttp { taint: t, .. }
-            | CrossingEffect::HostPeer { taint: t, .. } => t.all_labels(),
+            | CrossingEffect::HostPeer { taint: t, .. }
+            | CrossingEffect::HostKv { taint: t, .. }
+            | CrossingEffect::HostCrypto { taint: t, .. } => t.all_labels(),
             CrossingEffect::HostTimer => BTreeSet::new(),
         };
         sr.check("reply", carried, &empty, &mut violations);
@@ -227,6 +229,26 @@ pub fn check_manifest_actor_taint(
                     allowed_labels_for(to_name, &actor.peers, find_peer, |a| &a.allow_labels),
                 )
             }
+            CrossingEffect::HostKv { store_name, taint } => (
+                sink_name("kv", store_name),
+                taint,
+                allowed_labels_for(
+                    store_name,
+                    &actor.kv,
+                    |k| manifest.kv.get(k),
+                    |s| &s.allow_labels,
+                ),
+            ),
+            CrossingEffect::HostCrypto { key_name, taint } => (
+                sink_name("crypto", key_name),
+                taint,
+                allowed_labels_for(
+                    key_name,
+                    &actor.crypto,
+                    |k| manifest.crypto.get(k),
+                    |s| &s.allow_labels,
+                ),
+            ),
             CrossingEffect::HostTimer => continue,
         };
         sr.check(&sink, taint.all_labels(), &allowed, &mut violations);

@@ -210,6 +210,8 @@ fn extract_open_effect(reply_line: &str) -> Option<(&'static str, String)> {
         "http" => "http",
         "timer" => "timer",
         "peer" => "peer",
+        "kv" => "kv",
+        "crypto" => "crypto",
         _ => return None,
     };
     let tag_val = effect_val.get("tag")?;

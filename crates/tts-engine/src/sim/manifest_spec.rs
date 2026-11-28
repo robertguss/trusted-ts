@@ -18,9 +18,29 @@ pub struct ActorSpec {
     pub boxes: Vec<String>,
     pub http: Vec<String>,
     pub peers: Vec<String>,
+    pub kv: Vec<String>,
+    pub crypto: Vec<String>,
     pub timer: bool,
     pub allow_labels: Vec<String>,
     pub reply_labels: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct KvGrantSpec {
+    pub name: String,
+    pub max_keys: u64,
+    pub max_value_bytes: u64,
+    pub max_total_bytes: u64,
+    pub allow_labels: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CryptoGrantSpec {
+    pub name: String,
+    pub alg: String,
+    pub env: String,
+    pub prev_env: Option<String>,
+    pub allow_labels: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +90,8 @@ pub struct ManifestSpec {
     pub actors: Vec<ActorSpec>,
     pub boxes: BTreeMap<String, BoxGrantSpec>,
     pub http: BTreeMap<String, HttpGrantSpec>,
+    pub kv: BTreeMap<String, KvGrantSpec>,
+    pub crypto: BTreeMap<String, CryptoGrantSpec>,
     pub listen: Vec<ListenGrantSpec>,
     pub schedule: Vec<(String, String)>,
 }
@@ -390,13 +412,118 @@ fn validate_auth_spec(val: &JsonVal, listener: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_clean_name(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn checked_grant_list<T>(
+    val: Option<&JsonVal>,
+    known: &BTreeMap<String, T>,
+    place: &str,
+) -> Result<Vec<String>, String> {
+    let list = string_list(val, place)?;
+    let mut seen = HashSet::with_capacity(list.len());
+    for item in &list {
+        if !known.contains_key(item) {
+            return Err(format!("{place} names unknown entry {item}"));
+        }
+        if !seen.insert(item.as_str()) {
+            return Err(format!("{place} lists {item} twice"));
+        }
+    }
+    Ok(list)
+}
+
+fn validate_kv_spec(val: &JsonVal) -> Result<BTreeMap<String, KvGrantSpec>, String> {
+    let arr = val
+        .as_arr()
+        .filter(|a| a.len() <= 64)
+        .ok_or_else(|| "kv must hold 0 to 64 entries".to_string())?;
+    let mut out = BTreeMap::new();
+    for item in arr {
+        item.check_spec(
+            "name maxKeys maxValueBytes maxTotalBytes allowLabels",
+            "kv entry",
+            &[
+                ("maxKeys", false, 1..=1_000_000),
+                ("maxValueBytes", false, 1..=1_048_576),
+                ("maxTotalBytes", false, 1..=1_073_741_824),
+            ],
+            &[],
+            || "invalid kv entry".to_string(),
+        )?;
+        let name = item.req_str("name", "kv entry missing name")?;
+        if !is_clean_name(&name) {
+            return Err(format!("kv {name:?}: invalid kv store name"));
+        }
+        let u64_or = |k, def| item.get(k).and_then(JsonVal::as_u64).unwrap_or(def);
+        let spec = KvGrantSpec {
+            max_keys: u64_or("maxKeys", 10_000),
+            max_value_bytes: u64_or("maxValueBytes", 65_536),
+            max_total_bytes: u64_or("maxTotalBytes", 16_777_216),
+            allow_labels: label_list(item.get("allowLabels"), &format!("kv {name} allowLabels"))?,
+            name: name.clone(),
+        };
+        if out.insert(name, spec).is_some() {
+            return Err("duplicate kv store name in manifest".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn validate_crypto_spec(val: &JsonVal) -> Result<BTreeMap<String, CryptoGrantSpec>, String> {
+    let arr = val
+        .as_arr()
+        .filter(|a| a.len() <= 64)
+        .ok_or_else(|| "crypto must hold 0 to 64 entries".to_string())?;
+    let mut out = BTreeMap::new();
+    for item in arr {
+        item.check_keys("name alg env prevEnv allowLabels", "crypto entry")?;
+        let name = item.req_str("name", "crypto entry missing name")?;
+        let alg = item.req_str("alg", "crypto entry missing alg")?;
+        let env = item.req_str("env", "crypto entry missing env")?;
+        let prev_env = item
+            .get("prevEnv")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| is_clean_name(s) && *s != env)
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("crypto {name}: invalid prevEnv"))
+            })
+            .transpose()?;
+        if !is_clean_name(&name) || alg != "hmac-sha256" || !is_clean_name(&env) {
+            return Err(format!("crypto {name:?}: invalid crypto entry"));
+        }
+        let spec = CryptoGrantSpec {
+            alg,
+            env,
+            prev_env,
+            allow_labels: label_list(
+                item.get("allowLabels"),
+                &format!("crypto {name} allowLabels"),
+            )?,
+            name: name.clone(),
+        };
+        if out.insert(name, spec).is_some() {
+            return Err("duplicate crypto grant name in manifest".to_string());
+        }
+    }
+    Ok(out)
+}
+
+struct Grants<'a> {
+    boxes: &'a BTreeMap<String, BoxGrantSpec>,
+    http: &'a BTreeMap<String, HttpGrantSpec>,
+    kv: &'a BTreeMap<String, KvGrantSpec>,
+    crypto: &'a BTreeMap<String, CryptoGrantSpec>,
+}
+
 fn parse_actor_entry(
     name: String,
     p: &JsonVal,
     is_pool: bool,
     base: &Path,
-    boxes: &BTreeMap<String, BoxGrantSpec>,
-    http: &BTreeMap<String, HttpGrantSpec>,
+    grants: &Grants<'_>,
 ) -> Result<ActorSpec, String> {
     let role = if is_pool { "pool" } else { "process" };
     let program = base.join(p.req_str("program", &format!("a {role} is missing program"))?);
@@ -417,15 +544,21 @@ fn parse_actor_entry(
         Vec::new()
     } else {
         let bs = string_list(p.get("boxes"), "boxes")?;
-        if let Some(bx) = bs.iter().find(|bx| !boxes.contains_key(*bx)) {
+        if let Some(bx) = bs.iter().find(|bx| !grants.boxes.contains_key(*bx)) {
             return Err(format!("process {name} names unknown box {bx}"));
         }
         bs
     };
     let actor_http = string_list(p.get("http"), "http")?;
-    if let Some(ho) = actor_http.iter().find(|ho| !http.contains_key(*ho)) {
+    if let Some(ho) = actor_http.iter().find(|ho| !grants.http.contains_key(*ho)) {
         return Err(format!("{role} {name} names unknown http origin {ho}"));
     }
+    let actor_kv = checked_grant_list(p.get("kv"), grants.kv, &format!("{role} {name} kv"))?;
+    let actor_crypto = checked_grant_list(
+        p.get("crypto"),
+        grants.crypto,
+        &format!("{role} {name} crypto"),
+    )?;
     let timer = p.get("timer").map_or(Ok(false), |v| {
         v.as_bool()
             .ok_or_else(|| format!("{role} timer must be boolean"))
@@ -438,6 +571,8 @@ fn parse_actor_entry(
         boxes: actor_boxes,
         http: actor_http,
         peers: string_list(p.get("peers"), "peers")?,
+        kv: actor_kv,
+        crypto: actor_crypto,
         timer,
         allow_labels: label_list(p.get("allowLabels"), &format!("{role} {name} allowLabels"))?,
         reply_labels: label_list(p.get("replyLabels"), &format!("{role} {name} replyLabels"))?,
@@ -624,6 +759,16 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             return Err("duplicate http entry in manifest".to_string());
         }
     }
+    let kv = root
+        .get("kv")
+        .map(validate_kv_spec)
+        .transpose()?
+        .unwrap_or_default();
+    let crypto = root
+        .get("crypto")
+        .map(validate_crypto_spec)
+        .transpose()?
+        .unwrap_or_default();
 
     let procs_entries: Vec<(String, &JsonVal)> = match root.get("processes") {
         Some(JsonVal::Arr(arr)) => arr
@@ -636,16 +781,22 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     if procs_entries.is_empty() {
         return Err(format!("{}: processes must not be empty", path.display()));
     }
+    let grants = Grants {
+        boxes: &boxes,
+        http: &http,
+        kv: &kv,
+        crypto: &crypto,
+    };
     let (mut actors, mut seen_proc_names) = (Vec::new(), HashSet::new());
     for (name, p) in procs_entries {
         if !seen_proc_names.insert(name.clone()) {
             return Err(format!("two processes are named {name}"));
         }
-        actors.push(parse_actor_entry(name, p, false, base, &boxes, &http)?);
+        actors.push(parse_actor_entry(name, p, false, base, &grants)?);
     }
     for p in root.opt_arr("pools", || "pools must be an array".to_string())? {
         let name = p.req_str("name", "a pool is missing name")?;
-        actors.push(parse_actor_entry(name, p, true, base, &boxes, &http)?);
+        actors.push(parse_actor_entry(name, p, true, base, &grants)?);
     }
 
     let listen = root
@@ -667,6 +818,8 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         actors,
         boxes,
         http,
+        kv,
+        crypto,
         listen,
         schedule,
     })
@@ -677,9 +830,10 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        JsonVal, is_exact_origin_spec, parse_json, validate_cidr_list_spec,
-        validate_circuit_breaker_spec, validate_cors_spec, validate_hsts_spec, validate_retry_spec,
-        validate_routes_spec, validate_schedule_spec,
+        JsonVal, checked_grant_list, is_exact_origin_spec, parse_json, validate_cidr_list_spec,
+        validate_circuit_breaker_spec, validate_cors_spec, validate_crypto_spec,
+        validate_hsts_spec, validate_kv_spec, validate_retry_spec, validate_routes_spec,
+        validate_schedule_spec,
     };
 
     fn jp(s: &str) -> JsonVal {
@@ -844,6 +998,60 @@ mod tests {
             [{"name":"hb","to":"wh","everyMs":50,"startImmediately":1}]
             [{"name":"hb","to":"wh","everyMs":50,"unknown":true}]"#,
             |v| validate_schedule_spec(v, &procs),
+        );
+
+        let kv_map = validate_kv_spec(&jp(
+            r#"[{"name":"sessions"},{"name":"cache","maxKeys":500,"maxValueBytes":1024,"maxTotalBytes":65536,"allowLabels":["pii"]}]"#,
+        ))
+        .unwrap();
+        assert_eq!(kv_map["sessions"].max_keys, 10_000);
+        assert_eq!(kv_map["sessions"].max_value_bytes, 65_536);
+        assert_eq!(kv_map["sessions"].max_total_bytes, 16_777_216);
+        assert_eq!(kv_map["cache"].allow_labels, vec!["pii"]);
+        rejects(
+            r#"{}
+            [{"name":""}]
+            [{"name":"a\u001fb"}]
+            [{"name":"dup"},{"name":"dup"}]
+            [{"name":"s","maxKeys":0}]
+            [{"name":"s","maxKeys":1000001}]
+            [{"name":"s","maxValueBytes":0}]
+            [{"name":"s","maxValueBytes":1048577}]
+            [{"name":"s","maxTotalBytes":0}]
+            [{"name":"s","maxTotalBytes":1073741825}]
+            [{"name":"s","extra":1}]"#,
+            validate_kv_spec,
+        );
+
+        let cr_map = validate_crypto_spec(&jp(
+            r#"[{"name":"jwt","alg":"hmac-sha256","env":"JWT_SECRET","prevEnv":"JWT_PREV","allowLabels":["tok"]}]"#,
+        ))
+        .unwrap();
+        assert_eq!(cr_map["jwt"].prev_env.as_deref(), Some("JWT_PREV"));
+        assert_eq!(cr_map["jwt"].allow_labels, vec!["tok"]);
+        rejects(
+            r#"{}
+            [{"name":"","alg":"hmac-sha256","env":"S"}]
+            [{"name":"k","alg":"sha256","env":"S"}]
+            [{"name":"k","alg":"hmac-sha256","env":""}]
+            [{"name":"k","alg":"hmac-sha256","env":"S","prevEnv":"S"}]
+            [{"name":"k","alg":"hmac-sha256","env":"S","prevEnv":""}]
+            [{"name":"k","alg":"hmac-sha256","env":"S"},{"name":"k","alg":"hmac-sha256","env":"S2"}]
+            [{"name":"k","alg":"hmac-sha256","env":"S","extra":true}]"#,
+            validate_crypto_spec,
+        );
+        assert_eq!(
+            checked_grant_list(Some(&jp(r#"["sessions"]"#)), &kv_map, "process a kv").unwrap(),
+            vec!["sessions"]
+        );
+        assert!(checked_grant_list(Some(&jp(r#"["missing"]"#)), &kv_map, "process a kv").is_err());
+        assert!(
+            checked_grant_list(
+                Some(&jp(r#"["sessions","sessions"]"#)),
+                &kv_map,
+                "process a kv"
+            )
+            .is_err()
         );
     }
 }
