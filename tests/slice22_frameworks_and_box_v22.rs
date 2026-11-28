@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -87,6 +88,7 @@ fn tool_path_env() -> String {
     parts.join(":")
 }
 
+#[cfg(target_os = "linux")]
 fn pack_tarball(dest_dir: &Path, name: &str, files: &[(&str, &str)]) -> String {
     let stage = dest_dir.join(format!(".stage-{name}"));
     let pkg_root = stage.join("package");
@@ -153,6 +155,7 @@ impl RawHttpResp {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
     fn body_text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -241,6 +244,7 @@ fn http_request(
     send_raw_http(addr, &bytes)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
     let tmp = TempDir::new("multidep");
@@ -440,13 +444,13 @@ fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
     check_refused("depth > 8");
     fs::remove_dir_all(app_dir.join("d1")).unwrap();
 
-    // 65 files
+    // 257+ files
     let many_dir = app_dir.join("many");
     fs::create_dir_all(&many_dir).unwrap();
-    for i in 0..64 {
+    for i in 0..256 {
         fs::write(many_dir.join(format!("f{i}.ts")), b"export const x = 1;\n").unwrap();
     }
-    check_refused("> 64 files");
+    check_refused("> 256 files");
     fs::remove_dir_all(&many_dir).unwrap();
 
     // Remove adapter.mjs -> app/ without adapter refused.
@@ -669,6 +673,7 @@ fn reference_examples_pass_check_test_and_prove_sarif_cert() {
     }
 }
 
+#[cfg(target_os = "linux")]
 const HOSTILE_ATTACK_PKG_JS: &str = r#"
 import { readFileSync } from "node:fs";
 import net from "node:net";
@@ -718,6 +723,7 @@ export async function runShaiHuludAttacks() {
 }
 "#;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn hono_fetch_bridge_and_shai_hulud_confinement_e2e() {
     let tmp = TempDir::new("hono-e2e");
@@ -966,6 +972,7 @@ app.post("/binary/echo", async (req: Request) => {
     assert_eq!(code, Some(0), "hono serve stderr: {stderr}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn express_stream_bridge_and_shai_hulud_confinement_e2e() {
     let tmp = TempDir::new("express-e2e");

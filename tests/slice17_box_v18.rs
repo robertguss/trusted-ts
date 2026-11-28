@@ -601,6 +601,7 @@ fn outbound_http_retry_handles_idempotent_methods_non_retried_post_patch_keepali
             while !stop.load(Ordering::Relaxed) {
                 match up_listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).unwrap_or(0);
@@ -722,6 +723,7 @@ fn outbound_http_retry_handles_idempotent_methods_non_retried_post_patch_keepali
                 match ka_listener.accept() {
                     Ok((mut stream, _)) => {
                         ka_conns.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         while !stop.load(Ordering::Relaxed) {
                             let mut buf = [0u8; 2048];

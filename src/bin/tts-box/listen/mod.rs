@@ -509,6 +509,11 @@ impl ListenHub {
     }
 
     fn respond_plain_close(&mut self, id: u64, status: u16, cors: Option<&str>, dl: u64) {
+        if status == 413 {
+            let body =
+                br#"{"error":"payload_too_large","hint":"set limits.maxLine or listen[].maxBodyBytes"}"#;
+            return self.respond_json_err(id, 413, body, cors, None);
+        }
         let extra = cors_headers(&[], cors);
         self.respond_built(id, status, &extra, &[], None, dl);
     }

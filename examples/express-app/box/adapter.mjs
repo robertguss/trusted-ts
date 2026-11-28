@@ -161,3 +161,74 @@ export function handleHttp(input) {
     }
   });
 }
+
+// Live SSE streaming bridge for Express routes calling `res.write(...)` / `res.end()` via policy `streamBox`.
+export function streamHttp(input) {
+  const sock = new VirtualSocket();
+  const req = new IncomingMessage(sock);
+  req.method = input.method;
+  req.url = input.path;
+  req.httpVersion = "1.1";
+  req.httpVersionMajor = 1;
+  req.httpVersionMinor = 1;
+  req.rawHeaders = [];
+  req.headers = {};
+  for (const [k, v] of input.headers ?? []) {
+    const lower = k.toLowerCase();
+    req.rawHeaders.push(k, v);
+    req.headers[lower] = req.headers[lower] !== undefined ? `${req.headers[lower]}, ${v}` : v;
+  }
+
+  const res = new ServerResponse(req);
+  res.assignSocket(sock);
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+
+  const body = new ReadableStream({
+    start(controller) {
+      const enqueue = (chunk, encoding) => {
+        if (chunk === undefined || chunk === null || typeof chunk === "function") return;
+        if (Buffer.isBuffer(chunk)) controller.enqueue(new Uint8Array(chunk));
+        else if (chunk instanceof Uint8Array) controller.enqueue(chunk);
+        else if (typeof chunk === "string") {
+          controller.enqueue(new Uint8Array(Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8")));
+        }
+      };
+      res.write = (chunk, encoding, cb) => {
+        enqueue(chunk, encoding);
+        return origWrite(chunk, encoding, cb);
+      };
+      res.end = (chunk, encoding, cb) => {
+        enqueue(chunk, encoding);
+        return origEnd(chunk, encoding, cb);
+      };
+      res.on("finish", () => {
+        try {
+          controller.close();
+        } catch {}
+      });
+      res.on("error", (err) => controller.error(err));
+
+      const bodyBuf =
+        typeof input.bodyBase64 === "string" && input.bodyBase64.length > 0
+          ? Buffer.from(input.bodyBase64, "base64")
+          : typeof input.body === "string" && input.body.length > 0
+            ? Buffer.from(input.body, "utf8")
+            : null;
+      if (bodyBuf) req.push(bodyBuf);
+      req.complete = true;
+      req.push(null);
+
+      try {
+        app(req, res);
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  });
+}

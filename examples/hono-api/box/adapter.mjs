@@ -18,7 +18,7 @@ function isTextContentType(ct) {
   );
 }
 
-export async function handleHttp(input) {
+function toRequest(input) {
   const headers = new Headers();
   for (const [k, v] of input.headers ?? []) {
     headers.append(k, v);
@@ -31,9 +31,11 @@ export async function handleHttp(input) {
       init.body = input.body;
     }
   }
+  return new Request(`http://sandbox.local${input.path}`, init);
+}
 
-  const req = new Request(`http://sandbox.local${input.path}`, init);
-  const res = await app.fetch(req);
+export async function handleHttp(input) {
+  const res = await app.fetch(toRequest(input));
 
   const outHeaders = [];
   for (const [k, v] of res.headers.entries()) {
@@ -61,4 +63,9 @@ export async function handleHttp(input) {
     headers: outHeaders,
     bodyBase64: raw.toString("base64"),
   };
+}
+
+// Live SSE streaming bridge for Hono routes using `streamSSE(...)` via policy `streamBox`.
+export async function streamHttp(input) {
+  return await app.fetch(toRequest(input));
 }

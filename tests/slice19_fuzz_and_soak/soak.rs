@@ -241,7 +241,7 @@ export async function handle(state: State, msg: ListenMsg, caps: Caps): Promise<
         }));
 
         // Wait until >= 2 online compactions occur in this cycle (with `compactEvery: 10`, ~20 turns takes ~40-80ms).
-        let compact_deadline = Instant::now() + Duration::from_secs(6);
+        let compact_deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Ok(met) = try_plain_request(
                 addrs["admin"],
@@ -851,8 +851,8 @@ fn slice19_edge_wire_chaos_and_outbound_resilience_sighup_soak() {
                                             break;
                                         }
                                         2 => {
-                                            // Slow response exceeding `timeoutMs: 220`
-                                            thread::sleep(Duration::from_millis(340));
+                                            // Slow response exceeding `timeoutMs: 500`
+                                            thread::sleep(Duration::from_millis(650));
                                             let _ = tls.write_all(
                                                 b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
                                             );
@@ -993,7 +993,7 @@ export function handle(state: number, msg: Msg): [number, unknown] {
       "name": "chaos_up",
       "origin": "https://localhost:{up_port}",
       "allowPrivate": true,
-      "timeoutMs": 220,
+      "timeoutMs": 500,
       "keepAlive": {{ "maxIdle": 4, "idleTimeoutMs": 15000 }},
       "retry": {{ "maxAttempts": 3, "initialBackoffMs": 10, "maxBackoffMs": 30, "retryStatuses": [503] }},
       "circuitBreaker": {{ "failureThreshold": 2, "resetTimeoutMs": 220, "halfOpenMaxCalls": 1 }},

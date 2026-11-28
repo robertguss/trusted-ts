@@ -102,10 +102,23 @@ fn give(address: usize, bytes: usize) {
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn clear(address: usize, bytes: usize) {
-    // SAFETY: `address` and `bytes` designate a page-aligned subrange of an owned `Region` being
-    // retired; `MADV_DONTNEED` preserves the virtual mapping as zero-fill-on-demand RW memory.
-    let failed = unsafe { libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED) };
-    assert_eq!(failed, 0);
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `address` and `bytes` designate a page-aligned subrange of an owned `Region`
+        // being retired; on Linux `MADV_DONTNEED` preserves the virtual mapping as zero-fill RW.
+        let failed =
+            unsafe { libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED) };
+        assert_eq!(failed, 0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `address` and `bytes` designate a writable subrange of an owned `Region` being
+        // retired; macOS/BSD `MADV_DONTNEED` does not guarantee zero-fill, so zero explicitly.
+        unsafe {
+            ptr::write_bytes(address as *mut u8, 0, bytes);
+            let _ = libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED);
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -535,7 +548,19 @@ impl Region {
 impl Drop for Region {
     fn drop(&mut self) {
         let (base, bytes) = (self.base as usize, self.words * 8);
+        #[cfg(target_os = "linux")]
         clear(base, bytes);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let low = pages(self.heap * 8).min(bytes);
+            let high = pages(self.deepest * 8).min(bytes - low);
+            if low > 0 {
+                clear(base, low);
+            }
+            if high > 0 {
+                clear(base + bytes - high, high);
+            }
+        }
         give(base, bytes);
     }
 }

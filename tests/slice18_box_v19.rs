@@ -668,6 +668,7 @@ fn outbound_circuit_breaker_covers_5xx_network_error_half_open_retry_boundary_lo
             while !stop.load(Ordering::Relaxed) {
                 match svc_listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
                         if stream.read(&mut buf).unwrap_or(0) == 0 {
@@ -718,6 +719,7 @@ fn outbound_circuit_breaker_covers_5xx_network_error_half_open_retry_boundary_lo
             while !stop.load(Ordering::Relaxed) {
                 match retry_listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
                         if stream.read(&mut buf).unwrap_or(0) == 0 {
