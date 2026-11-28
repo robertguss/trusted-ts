@@ -30,7 +30,7 @@ pub(super) struct ParsedRequest {
     pub(super) method: String,
     pub(super) path: String,
     pub(super) headers: Vec<(String, String)>,
-    pub(super) body: String,
+    pub(super) body: Vec<u8>,
     pub(super) consumed: usize,
     pub(super) keep_alive: bool,
     pub(super) effective_ip: IpAddr,
@@ -55,7 +55,7 @@ fn decode_chunked_body(
     headers_end: usize,
     max_line: usize,
     max_body_bytes: Option<usize>,
-) -> Result<Option<(String, usize)>, ChunkErr> {
+) -> Result<Option<(Vec<u8>, usize)>, ChunkErr> {
     let next_crlf = |at: usize| -> Result<Option<usize>, ChunkErr> {
         let Some(rel) = buf[at..].windows(2).position(|w| w == b"\r\n") else {
             return if buf.len() > max_line {
@@ -144,9 +144,7 @@ fn decode_chunked_body(
         cursor = chunk_wire_end;
     }
 
-    String::from_utf8(decoded)
-        .map(|s| Some((s, cursor)))
-        .map_err(|_| ChunkErr::BadRequest)
+    Ok(Some((decoded, cursor)))
 }
 
 pub(super) fn parse_http_request_for_peer(
@@ -226,7 +224,7 @@ pub(super) fn parse_http_request_for_peer(
     let effective_ip = resolve_client_ip(socket_peer, &headers, trusted_proxies);
     let ip_denied = allow_cidrs.is_some_and(|cidrs| !cidr_list_allows(cidrs, effective_ip));
     let (body, consumed, keep_alive) = if ip_denied {
-        (String::new(), headers_end, false)
+        (Vec::new(), headers_end, false)
     } else if chunked {
         match decode_chunked_body(buf, headers_end, max_line, max_body_bytes) {
             Ok(Some((b, c))) => (b, c, connection_allows_keep_alive(version, &headers, false)),
@@ -248,11 +246,8 @@ pub(super) fn parse_http_request_for_peer(
         if buf.len() < total_needed {
             return ParseOutcome::NeedMore;
         }
-        let Ok(body) = std::str::from_utf8(&buf[headers_end..total_needed]) else {
-            return ParseOutcome::BadRequest;
-        };
         (
-            body.to_string(),
+            buf[headers_end..total_needed].to_vec(),
             total_needed,
             connection_allows_keep_alive(version, &headers, false),
         )
@@ -317,7 +312,7 @@ mod tests {
                     ("host".to_string(), "localhost".to_string()),
                     ("transfer-encoding".to_string(), "Chunked".to_string()),
                 ],
-                body: "hello\nworld!".to_string(),
+                body: b"hello\nworld!".to_vec(),
                 consumed: first_len,
                 keep_alive: true,
                 effective_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -343,7 +338,7 @@ mod tests {
                 method: "GET".to_string(),
                 path: "/next".to_string(),
                 headers: vec![],
-                body: String::new(),
+                body: Vec::new(),
                 consumed: b"GET /next HTTP/1.0\r\n\r\n".len(),
                 keep_alive: false,
                 effective_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -383,10 +378,17 @@ mod tests {
             &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\nhi\r\n0\r\n\r\n"[..],
             &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n"[..],
             &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nbad-trailer\r\n\r\n"[..],
-            &b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\xfe\r\n0\r\n\r\n"[..],
         ] {
             assert_eq!(parse_http_request(bad, 4096, None), ParseOutcome::BadRequest);
         }
+        assert!(matches!(
+            parse_http_request(
+                b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\xfe\r\n0\r\n\r\n",
+                4096,
+                None
+            ),
+            ParseOutcome::Ready(ParsedRequest { body, .. }) if body == vec![0xff, 0xfe]
+        ));
 
         assert_eq!(
             parse_http_request(

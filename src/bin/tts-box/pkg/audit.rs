@@ -10,7 +10,7 @@ use super::super::json::{DEPTH, Json, Kind, quoted};
 use super::super::net::http::{self, HttpResult, HttpSpec};
 use super::super::net::http_pool::HttpPool;
 use super::super::net::http_util::{parse_origin_url, valid_path};
-use super::lockfile::{Failed, check, optional_adapter, parsed, read_regular};
+use super::lockfile::{Failed, check, optional_adapter, optional_app, parsed, read_regular};
 
 const DEFAULT_OSV_URL: &str = "https://api.osv.dev/v1/querybatch";
 
@@ -262,10 +262,11 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
     let lock_path = source.join("package-lock.json");
     let pkg_bytes = unwrap_failed(read_regular(&pkg_path))?;
     let lock_bytes = unwrap_failed(read_regular(&lock_path))?;
-    let _ = unwrap_failed(optional_adapter(&source))?;
+    let adapter = unwrap_failed(optional_adapter(&source))?;
+    let _ = unwrap_failed(optional_app(&source, adapter.is_some()))?;
     let pkg_json = unwrap_failed(parsed(&pkg_path, &pkg_bytes))?;
     let lock_json = unwrap_failed(parsed(&lock_path, &lock_bytes))?;
-    check(&pkg_json, &lock_json, &source)?;
+    check(&pkg_json, &lock_json, &source, adapter.is_some())?;
 
     let Some(Kind::Object(packages)) = lock_json.get("packages").map(|p| &p.kind) else {
         return Err("package-lock.json names no packages".to_string());

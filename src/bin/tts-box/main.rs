@@ -37,7 +37,7 @@ usage: tts-box <command> [flags] [args]
 Commands:
   tts-box init <dir> [--template=basic|webhook|mcp]  Scaffold a strict TypeScript project
   tts-box doctor [--json] [<manifest>]               Run host and manifest preflight checks
-  tts-box add <source> <spec> [flags]                Resolve a npm package under the install lock
+  tts-box add <source> <spec> [<spec>...] [flags]    Resolve npm packages under the install lock
   tts-box install <source> <folder>                  Build a locked box folder from a lockfile
   tts-box audit <source> [flags]                     Audit lockfile packages against OSV advisories
   tts-box host [--db=<file>] [--log-format=plain|json] <manifest>
@@ -56,7 +56,7 @@ Commands:
   tts-box --help | -h                                Print this subcommand help summary
   tts-box --version                                  Print the 40-character build commit hash";
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp] | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box wal verify [--json] <manifest> <db> | tts-box status | tts-box --help | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [<spec>...] [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp] | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box wal verify [--json] <manifest> <db> | tts-box status | tts-box --help | tts-box --version";
 
 fn parse_host_args(
     args: &[OsString],

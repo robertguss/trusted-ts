@@ -1082,39 +1082,45 @@ impl ListenHub {
                 }
                 let path_only = req.path.split('?').next().unwrap_or(&req.path);
                 let route_idx = self.listeners[idx].match_route(path_only);
-                if let Some(www_auth) = self.listeners[idx].verify_auth(
-                    route_idx,
-                    &mut req.headers,
-                    req.body.as_bytes(),
-                ) {
+                let http_route_target = match &self.listeners[idx].kind {
+                    ListenerKind::Http { fallback, routes } => route_idx
+                        .map(|i| (routes[i].to, routes[i].parse))
+                        .or(*fallback),
+                    ListenerKind::Mcp(_) | ListenerKind::Admin => None,
+                };
+                if !matches!(http_route_target, Some((_, ListenParse::Base64)))
+                    && std::str::from_utf8(&req.body).is_err()
+                {
+                    self.respond_plain_close(conn_id, 400, cors_origin.as_deref(), 1);
+                    return None;
+                }
+                if let Some(www_auth) =
+                    self.listeners[idx].verify_auth(route_idx, &mut req.headers, &req.body)
+                {
                     self.http_auth_failures_total += 1;
                     let extra = cors_headers(www_auth.as_slice(), cors_origin.as_deref());
                     self.respond_built(conn_id, 401, &extra, &[], None, 1);
                     return None;
                 }
-                let http_target = match &self.listeners[idx].kind {
-                    ListenerKind::Http { fallback, routes } => {
-                        let Some(target) = route_idx
-                            .map(|i| (routes[i].to, routes[i].parse))
-                            .or(*fallback)
-                        else {
-                            let extra = cors_headers(
-                                &[("Content-Type", "application/json")],
-                                cors_origin.as_deref(),
-                            );
-                            self.respond_built(
-                                conn_id,
-                                404,
-                                &extra,
-                                br#"{"error":"not_found"}"#,
-                                allow_ka.then_some(leftover),
-                                1,
-                            );
-                            return None;
-                        };
-                        Some(target)
-                    }
-                    ListenerKind::Mcp(_) | ListenerKind::Admin => None,
+                let http_target = if matches!(self.listeners[idx].kind, ListenerKind::Http { .. }) {
+                    let Some(target) = http_route_target else {
+                        let extra = cors_headers(
+                            &[("Content-Type", "application/json")],
+                            cors_origin.as_deref(),
+                        );
+                        self.respond_built(
+                            conn_id,
+                            404,
+                            &extra,
+                            br#"{"error":"not_found"}"#,
+                            allow_ka.then_some(leftover),
+                            1,
+                        );
+                        return None;
+                    };
+                    Some(target)
+                } else {
+                    None
                 };
                 if let Some(retry_after) =
                     self.listeners[idx].check_rate_limit(route_idx, req.effective_ip, now)

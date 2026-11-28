@@ -152,36 +152,73 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn decode_base64_32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for c in chunks {
+        out.push(LUT[(c[0] >> 2) as usize] as char);
+        out.push(LUT[(((c[0] & 0x03) << 4) | (c[1] >> 4)) as usize] as char);
+        out.push(LUT[(((c[1] & 0x0f) << 2) | (c[2] >> 6)) as usize] as char);
+        out.push(LUT[(c[2] & 0x3f) as usize] as char);
+    }
+    match rem {
+        [b0] => {
+            out.push(LUT[(b0 >> 2) as usize] as char);
+            out.push(LUT[((b0 & 0x03) << 4) as usize] as char);
+            out.push_str("==");
+        }
+        [b0, b1] => {
+            out.push(LUT[(b0 >> 2) as usize] as char);
+            out.push(LUT[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(LUT[((b1 & 0x0f) << 2) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(crate) fn decode_base64_strict(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() != 44 || bytes[43] != b'=' {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    let mut out = [0u8; 32];
-    for group in 0..10 {
-        let base = group * 4;
-        let (v0, v1, v2, v3) = (
-            b64_val(bytes[base])?,
-            b64_val(bytes[base + 1])?,
-            b64_val(bytes[base + 2])?,
-            b64_val(bytes[base + 3])?,
-        );
-        let dst = group * 3;
-        out[dst] = (v0 << 2) | (v1 >> 4);
-        out[dst + 1] = (v1 << 4) | (v2 >> 2);
-        out[dst + 2] = (v2 << 6) | v3;
+    let chunks = bytes.as_chunks::<4>().0;
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let (v0, v1) = (b64_val(chunk[0])?, b64_val(chunk[1])?);
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (v1 & 0x0f) != 0 {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let v2 = b64_val(chunk[2])?;
+            if (v2 & 0x03) != 0 {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        } else {
+            let (v2, v3) = (b64_val(chunk[2])?, b64_val(chunk[3])?);
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
     }
-    let (v0, v1, v2) = (
-        b64_val(bytes[40])?,
-        b64_val(bytes[41])?,
-        b64_val(bytes[42])?,
-    );
-    if (v2 & 0x03) != 0 {
-        return None;
-    }
-    out[30] = (v0 << 2) | (v1 >> 4);
-    out[31] = (v1 << 4) | (v2 >> 2);
     Some(out)
+}
+
+pub(crate) fn decode_base64_32(s: &str) -> Option<[u8; 32]> {
+    decode_base64_strict(s)?.try_into().ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -420,7 +457,8 @@ pub(crate) fn parse_listen_auth(
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthEncoding, AuthKind, InboundAuth, ct_eq, decode_base64_32, decode_hex_32, hmac_sha256,
+        AuthEncoding, AuthKind, InboundAuth, ct_eq, decode_base64_32, decode_base64_strict,
+        decode_hex_32, encode_base64, hmac_sha256,
     };
 
     fn to_hex(bytes: &[u8]) -> String {
@@ -531,5 +569,22 @@ mod tests {
         b64_auth.strip_auth_headers(&mut b64_hdrs);
         assert_eq!(b64_hdrs.len(), 1);
         assert_eq!(format!("{b64_auth:?}"), "InboundAuth(..)");
+
+        // Strict RFC 4648 base64 round-trips & invalid inputs
+        for raw in [
+            &b""[..],
+            &b"f"[..],
+            &b"fo"[..],
+            &b"foo"[..],
+            &[
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe,
+            ],
+        ] {
+            let enc = encode_base64(raw);
+            assert_eq!(decode_base64_strict(&enc).as_deref(), Some(raw));
+        }
+        for bad in ["abc", "AA=A", "AA==AAAA", "AB==", "AAB=", "AA\n=", "!!!="] {
+            assert_eq!(decode_base64_strict(bad), None, "expected {bad:?} rejected");
+        }
     }
 }

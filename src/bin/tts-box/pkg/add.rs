@@ -1,4 +1,4 @@
-//! Locked single-package resolution and stamping (`contract/boxes.md` §3.5).
+//! Locked package resolution and stamping (`contract/boxes.md` §3.5).
 
 use std::ffi::OsString;
 use std::fs;
@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::super::sandbox::path::beside;
 use super::install::{clear, npm, place, run_npm, stamp};
 use super::lockfile::{
-    Failed, check, io, node, optional_adapter, parsed, read_regular, refused, regular_tarball_name,
+    Failed, MAX_DEPS, check, io, node, optional_adapter, optional_app, parsed, read_regular,
+    refused, regular_tarball_name,
 };
 
 const DEFAULT_COOLDOWN_DAYS: u64 = 7;
@@ -171,30 +172,38 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
         return Err(Failed::Refused(usage.to_string()));
     }
     let source_arg = Path::new(&arguments[0]);
-    let spec = arguments[1]
-        .to_str()
-        .ok_or_else(|| Failed::Refused("package spec is not valid UTF-8".to_string()))?;
 
+    let mut specs: Vec<&str> = Vec::new();
     let mut before_raw: Option<&str> = None;
     let mut adapter_arg: Option<&Path> = None;
-    for flag_os in &arguments[2..] {
-        let Some(flag_str) = flag_os.to_str() else {
-            return Err(Failed::Refused("flag is not valid UTF-8".to_string()));
+    for arg_os in &arguments[1..] {
+        let Some(arg_str) = arg_os.to_str() else {
+            return Err(Failed::Refused("argument is not valid UTF-8".to_string()));
         };
-        if let Some(value) = flag_str.strip_prefix("--before=") {
+        if let Some(value) = arg_str.strip_prefix("--before=") {
             if before_raw.replace(value).is_some() {
                 return Err(Failed::Refused("--before given twice".to_string()));
             }
-        } else if let Some(value) = flag_str.strip_prefix("--adapter=") {
+        } else if let Some(value) = arg_str.strip_prefix("--adapter=") {
             if value.is_empty() {
                 return Err(Failed::Refused("--adapter needs a path".to_string()));
             }
             if adapter_arg.replace(Path::new(value)).is_some() {
                 return Err(Failed::Refused("--adapter given twice".to_string()));
             }
+        } else if arg_str.starts_with('-') {
+            return Err(Failed::Refused(format!("unknown flag {arg_str}")));
         } else {
-            return Err(Failed::Refused(format!("unknown flag {flag_str}")));
+            specs.push(arg_str);
         }
+    }
+    if specs.is_empty() {
+        return Err(Failed::Refused(usage.to_string()));
+    }
+    if specs.len() > MAX_DEPS {
+        return Err(Failed::Refused(format!(
+            "at most {MAX_DEPS} package specs are allowed"
+        )));
     }
 
     let (source, exists) = resolve_source(source_arg)?;
@@ -207,8 +216,27 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
         None if exists => optional_adapter(&source)?,
         None => None,
     };
+    let has_adapter = final_adapter.is_some();
+    if specs.len() >= 2 && !has_adapter {
+        return Err(Failed::Refused(
+            "adding multiple packages requires --adapter=<file> or an existing adapter.mjs"
+                .to_string(),
+        ));
+    }
+    let app_files = if exists {
+        optional_app(&source, has_adapter)?
+    } else {
+        Vec::new()
+    };
 
-    let tarball = check_spec(spec, exists.then_some(source.as_path()))?;
+    let mut tarballs: Vec<String> = Vec::new();
+    for spec in &specs {
+        if let Some(tgz) = check_spec(spec, exists.then_some(source.as_path()))?
+            && !tarballs.contains(&tgz)
+        {
+            tarballs.push(tgz);
+        }
+    }
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -221,7 +249,7 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     let held = staging.join("box");
     clear(&staging).map_err(io(&staging))?;
     fs::create_dir_all(&held).map_err(io(&held))?;
-    if let Some(tgz_name) = &tarball {
+    for tgz_name in &tarballs {
         let bytes = read_regular(&source.join(tgz_name))?;
         place(&held.join(tgz_name), &bytes).map_err(io(&held))?;
     }
@@ -232,7 +260,9 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     .map_err(io(&held))?;
 
     let before_flag = cutoff.map(|ts| format!("--before={ts}"));
-    let mut npm_args = vec!["install", spec, "--save-exact", "--package-lock-only"];
+    let mut npm_args = vec!["install"];
+    npm_args.extend(specs.iter().copied());
+    npm_args.extend(["--save-exact", "--package-lock-only"]);
     if let Some(flag_str) = &before_flag {
         npm_args.push(flag_str.as_str());
     }
@@ -247,7 +277,7 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
         let lock_bytes = read_regular(&staged_lock)?;
         let pkg_json = parsed(&staged_pkg, &pkg_bytes)?;
         let lock_json = parsed(&staged_lock, &lock_bytes)?;
-        check(&pkg_json, &lock_json, &source).map_err(Failed::Refused)?;
+        check(&pkg_json, &lock_json, &source, has_adapter).map_err(Failed::Refused)?;
         Ok((pkg_bytes, lock_bytes))
     })();
     let (pkg_bytes, lock_bytes) = match checked {
@@ -258,13 +288,7 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
         }
     };
 
-    let mark_hash = match stamp(&lock_bytes, final_adapter.as_deref()) {
-        Ok(digits) => digits,
-        Err(error) => {
-            let _ = clear(&staging);
-            return Err(refused(Path::new("sha256sum"), error));
-        }
-    };
+    let mark_hash = stamp(&lock_bytes, final_adapter.as_deref(), &app_files);
 
     fs::create_dir_all(&source).map_err(io(&source))?;
     place(&source.join("package.json"), &pkg_bytes).map_err(io(&source))?;

@@ -280,7 +280,7 @@ impl McpEndpoint {
         method: &str,
         req_path: &str,
         headers: &[(String, String)],
-        body: &str,
+        body: &[u8],
         tools_json: &str,
         json_depth: usize,
     ) -> McpDispatch {
@@ -308,6 +308,9 @@ impl McpEndpoint {
             return McpDispatch::empty(415);
         }
 
+        let Ok(body) = std::str::from_utf8(body) else {
+            return McpDispatch::empty(400);
+        };
         let Some(json) = Json::parse(body, json_depth) else {
             return json_ok(None, mcp_error_json("null", -32700, "Parse error"));
         };

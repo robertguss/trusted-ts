@@ -1,12 +1,16 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, id};
 
 use super::super::json::Json;
+use super::super::listen::auth::sha256_pair;
 use super::super::sandbox::path::{beside, flag};
-use super::lockfile::{Failed, check, io, node, optional_adapter, parsed, refused, shipped};
+use super::lockfile::{
+    Failed, check, io, node, optional_adapter, optional_app, parsed, refused, shipped,
+};
 
 const ENTRY: &str = include_str!("../entry.mjs");
 const RESOLVER: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
@@ -30,33 +34,32 @@ pub(super) fn npm(node: &Path) -> Result<PathBuf, Failed> {
     }
 }
 
-fn hash(bytes: &[u8]) -> io::Result<String> {
-    let mut child = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    child.stdin.take().unwrap().write_all(bytes)?;
-    let output = child.wait_with_output()?;
-    let digits = String::from_utf8_lossy(&output.stdout);
-    let digits = digits.split(' ').next().unwrap_or("");
-    let lower_hex = digits
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if !output.status.success() || digits.len() != 64 || !lower_hex {
-        return Err(io::Error::other("sha256sum gave no hash"));
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256_pair(bytes, &[]);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
     }
-    Ok(digits.to_string())
+    hex
 }
 
-pub(super) fn stamp(lock: &[u8], adapter: Option<&[u8]>) -> io::Result<String> {
+pub(super) fn stamp(
+    lock: &[u8],
+    adapter: Option<&[u8]>,
+    app_files: &[(String, Vec<u8>)],
+) -> String {
+    let lock_hash = sha256_hex(lock);
     let Some(adapter_bytes) = adapter else {
-        return hash(lock);
+        return lock_hash;
     };
-    let lock_hash = hash(lock)?;
-    let adapter_hash = hash(adapter_bytes)?;
-    let combined = format!("{lock_hash}\n{adapter_hash}\n");
-    debug_assert_eq!(combined.len(), 130);
-    hash(combined.as_bytes())
+    let mut combined = format!("{lock_hash}\n{}\n", sha256_hex(adapter_bytes));
+    for (rel, bytes) in app_files {
+        combined.push_str(rel);
+        combined.push('\t');
+        combined.push_str(&sha256_hex(bytes));
+        combined.push('\n');
+    }
+    sha256_hex(combined.as_bytes())
 }
 
 pub(super) fn clear(path: &Path) -> io::Result<()> {
@@ -135,15 +138,17 @@ pub fn install(source: &Path, folder: &Path) -> Result<(), Failed> {
     let package = fs::read(&manifest).map_err(io(&manifest))?;
     let lock = fs::read(&lockfile).map_err(io(&lockfile))?;
     let adapter = optional_adapter(source)?;
+    let app_files = optional_app(source, adapter.is_some())?;
     check(
         &parsed(&manifest, &package)?,
         &parsed(&lockfile, &lock)?,
         source,
+        adapter.is_some(),
     )
     .map_err(Failed::Refused)?;
     let node = node().map_err(Failed::Refused)?;
     let npm = npm(&node)?;
-    let mark_hash = stamp(&lock, adapter.as_deref()).map_err(io(Path::new("sha256sum")))?;
+    let mark_hash = stamp(&lock, adapter.as_deref(), &app_files);
 
     let staging = beside(&folder, ".staging");
     let held = staging.join("box");
@@ -163,6 +168,14 @@ pub fn install(source: &Path, folder: &Path) -> Result<(), Failed> {
     match &adapter {
         Some(bytes) => place(&held.join("adapter.mjs"), bytes).map_err(io(&held))?,
         None => clear(&held.join("adapter.mjs")).map_err(io(&held))?,
+    }
+    clear(&held.join("app")).map_err(io(&held))?;
+    for (rel, bytes) in &app_files {
+        let dst = held.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(io(parent))?;
+        }
+        place(&dst, bytes).map_err(io(&dst))?;
     }
     let mark = beside(&folder, ".stamp");
     place(&mark, format!("{mark_hash}\n").as_bytes()).map_err(io(&mark))?;
