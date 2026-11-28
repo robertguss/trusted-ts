@@ -22,21 +22,20 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let mut config = Config::default();
     let flags = arguments
         .iter()
-        .take_while(|argument| argument.to_string_lossy().starts_with("--"))
+        .take_while(|a| a.to_string_lossy().starts_with("--"))
         .count();
     for flag in &arguments[..flags] {
-        let flag = flag.to_string_lossy();
+        let s = flag.to_string_lossy();
         config
-            .set(&flag)
-            .ok_or_else(|| format!("{flag}: not a flag of tts run"))?;
+            .set(&s)
+            .ok_or_else(|| format!("{s}: not a flag of tts run"))?;
     }
     if !region::reserved() {
         return Err(format!(
             "cannot reserve {RESERVE} bytes of address space for process memory"
         ));
     }
-    let mut names = Names::default();
-    let mut kinds: Vec<Kind> = Vec::new();
+    let (mut names, mut kinds) = (Names::default(), Vec::<Kind>::new());
     for file in &arguments[flags..] {
         let stem = Path::new(file)
             .file_name()
@@ -47,7 +46,7 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
             .unwrap_or(&stem)
             .encode_utf16()
             .collect();
-        if kinds.iter().any(|kind| kind.name == name) {
+        if kinds.iter().any(|k| k.name == name) {
             return Err(format!(
                 "{}: the kind {stem} is defined twice",
                 file.to_string_lossy()
@@ -66,29 +65,26 @@ fn check(files: &[OsString]) -> bool {
     let refused = files
         .iter()
         .filter_map(|file| {
-            let path = Path::new(file);
-            let is_test = path
+            let p = Path::new(file);
+            let test = p
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".test.ts"));
-            if is_test {
-                compile_test_file(path, &mut Names::default()).err()
+            if test {
+                compile_test_file(p, &mut Names::default()).err()
             } else {
                 load(file, &mut Names::default()).err()
             }
         })
-        .inspect(|message| eprintln!("{message}"))
+        .inspect(|m| eprintln!("{m}"))
         .count();
     typed && refused == 0
 }
 
 fn check_cli(arguments: &[OsString]) -> i32 {
-    let mut json = false;
-    let mut files: Vec<OsString> = Vec::new();
+    let (mut json, mut files) = (false, Vec::new());
     for arg in arguments {
-        if let Some(s) = arg.to_str()
-            && s.starts_with("--")
-        {
+        if let Some(s) = arg.to_str().filter(|s| s.starts_with("--")) {
             if s == "--json" {
                 json = true;
             } else {
@@ -116,22 +112,15 @@ fn check_cli(arguments: &[OsString]) -> i32 {
         };
     }
     for file in &files {
-        let path = Path::new(file);
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.is_file() => {
-                if let Err(e) = std::fs::File::open(path) {
-                    eprintln!("{}: {e}", path.display());
-                    return 2;
-                }
-            }
-            Ok(_) => {
-                eprintln!("{}: not a regular file", path.display());
-                return 2;
-            }
-            Err(e) => {
-                eprintln!("{}: {e}", path.display());
-                return 2;
-            }
+        let p = Path::new(file);
+        let err = match std::fs::metadata(p) {
+            Ok(m) if m.is_file() => std::fs::File::open(p).err().map(|e| e.to_string()),
+            Ok(_) => Some("not a regular file".into()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(e) = err {
+            eprintln!("{}: {e}", p.display());
+            return 2;
         }
     }
     i32::from(!check(&files))

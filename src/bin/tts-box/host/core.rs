@@ -252,7 +252,9 @@ impl Host {
 
     pub(super) fn finish(&mut self, status: i32) -> ! {
         self.listen.close_all();
-        listen::log::log_shutdown(self.log_format, status);
+        listen::log::emit(self.log_format, "info", "shutdown", || {
+            format!(r#""status":{status}"#)
+        });
         for child in self
             .boxes
             .iter_mut()
@@ -343,7 +345,9 @@ impl Host {
                 self.http_tls.extend(staged.http);
                 self.http_pool.clear_all();
                 self.reloads_total += 1;
-                listen::log::log_reload(self.log_format, count);
+                listen::log::emit(self.log_format, "info", "reload", || {
+                    format!(r#""listeners":{count}"#)
+                });
             }
             Err(err) => {
                 self.reload_failures_total += 1;
@@ -354,38 +358,36 @@ impl Host {
 }
 
 #[cfg(target_os = "linux")]
-fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
-    let mut cmd = match manifest.bound {
-        Bound::Group {
-            memory,
-            tasks,
-            cpu_weight,
-        } => group::scope(memory, tasks, cpu_weight, own),
-        Bound::Space(_) => Command::new(own),
-    };
-    cmd.args(["run", &id().to_string()])
-        .arg(&manifest.boxes[index].folder);
-    match manifest.bound {
+fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
+    let mut cmd = match m.bound {
         Bound::Group {
             memory,
             tasks,
             cpu_weight,
         } => {
-            cmd.args([
+            let mut c = group::scope(memory, tasks, cpu_weight, own);
+            c.args(["run", &id().to_string()])
+                .arg(&m.boxes[index].folder);
+            c.args([
                 format!("--memory={memory}"),
                 format!("--tasks={tasks}"),
                 format!("--cpu-weight={cpu_weight}"),
             ]);
+            c
         }
         Bound::Space(space) => {
-            cmd.arg(format!("--address-space={space}"));
+            let mut c = Command::new(own);
+            c.args(["run", &id().to_string()])
+                .arg(&m.boxes[index].folder)
+                .arg(format!("--address-space={space}"));
+            c
         }
-    }
-    cmd.arg(format!("--descriptors={}", manifest.descriptors));
-    for c in &manifest.crypto {
+    };
+    cmd.arg(format!("--descriptors={}", m.descriptors));
+    for c in &m.crypto {
         cmd.env_remove(&c.env_name);
-        if let Some(prev) = c.prev_env_name.as_deref() {
-            cmd.env_remove(prev);
+        if let Some(p) = c.prev_env_name.as_deref() {
+            cmd.env_remove(p);
         }
     }
     cmd
@@ -413,11 +415,11 @@ pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), 
 pub(super) fn spawn_box(
     own: &Path,
     node: &Path,
-    manifest: &Manifest,
-    index: usize,
+    m: &Manifest,
+    i: usize,
 ) -> io::Result<(Child, Writer, Lines, OwnedFd)> {
-    let held = &manifest.boxes[index];
-    let mut child = launcher(own, manifest, index)
+    let held = &m.boxes[i];
+    let mut child = launcher(own, m, i)
         .args(&held.flags)
         .arg("--")
         .arg(node)
@@ -441,15 +443,8 @@ pub(super) fn spawn_box(
         .take()
         .ok_or_else(|| io::Error::other("missing box stderr pipe"))?
         .into();
-    for fd in [&input, &output, &error] {
-        unblock(fd);
-    }
-    Ok((
-        child,
-        Writer::new(input),
-        Lines::new(output, manifest.line),
-        error,
-    ))
+    [&input, &output, &error].into_iter().for_each(unblock);
+    Ok((child, Writer::new(input), Lines::new(output, m.line), error))
 }
 
 #[cfg(not(target_os = "linux"))]

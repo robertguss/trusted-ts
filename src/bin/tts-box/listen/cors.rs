@@ -30,71 +30,61 @@ pub(crate) fn parse_listen_cors(
     val: Option<&Json>,
     listener: &str,
 ) -> Result<Option<CorsSpec>, String> {
-    let Some(val) = val else {
-        return Ok(None);
-    };
-    let place = format!("listen {listener} cors");
+    let Some(val) = val else { return Ok(None) };
+    let p = format!("listen {listener} cors");
     let obj = object(
         val,
-        &place,
+        &p,
         &["allowedOrigins"],
         &["allowedMethods", "allowedHeaders", "maxAgeSeconds"],
     )?;
-
-    let origins_raw = texts(
+    let origins = texts(
         obj.get("allowedOrigins").ok_or("missing allowedOrigins")?,
-        &format!("{place}.allowedOrigins"),
+        &format!("{p}.allowedOrigins"),
     )?;
-    if origins_raw.is_empty() {
-        return Err(format!("{place}.allowedOrigins must not be empty"));
+    if origins.is_empty() {
+        return Err(format!("{p}.allowedOrigins must not be empty"));
     }
-    for orig in &origins_raw {
-        validate_allowed_origin(orig, &format!("{place}.allowedOrigins"))?;
+    for o in &origins {
+        validate_allowed_origin(o, &format!("{p}.allowedOrigins"))?;
     }
-
-    let allowed_methods = match obj.get("allowedMethods") {
-        None => DEFAULT_METHODS.iter().map(|s| (*s).to_string()).collect(),
-        Some(m_val) => {
-            let items = texts(m_val, &format!("{place}.allowedMethods"))?;
+    let methods = match obj.get("allowedMethods") {
+        None => DEFAULT_METHODS.iter().map(|s| (*s).into()).collect(),
+        Some(v) => {
+            let items = texts(v, &format!("{p}.allowedMethods"))?;
             if items.is_empty() {
-                return Err(format!("{place}.allowedMethods must not be empty"));
+                return Err(format!("{p}.allowedMethods must not be empty"));
             }
             if let Some(m) = items
                 .iter()
                 .find(|m| !ALLOWED_METHODS.contains(&m.as_str()))
             {
-                return Err(format!(
-                    "{place}.allowedMethods: unsupported HTTP method {m:?}"
-                ));
+                return Err(format!("{p}.allowedMethods: unsupported HTTP method {m:?}"));
             }
             items
         }
     };
-    let allowed_headers = match obj.get("allowedHeaders") {
-        None => DEFAULT_HEADERS.iter().map(|s| (*s).to_string()).collect(),
-        Some(h_val) => {
-            let hdrs = texts(h_val, &format!("{place}.allowedHeaders"))?;
-            if let Some(h) = hdrs.iter().find(|h| !is_header_token(h)) {
+    let hdrs = match obj.get("allowedHeaders") {
+        None => DEFAULT_HEADERS.iter().map(|s| (*s).into()).collect(),
+        Some(v) => {
+            let hs = texts(v, &format!("{p}.allowedHeaders"))?;
+            if let Some(h) = hs.iter().find(|h| !is_header_token(h)) {
                 return Err(format!(
-                    "{place}.allowedHeaders: invalid HTTP header token {h:?}"
+                    "{p}.allowedHeaders: invalid HTTP header token {h:?}"
                 ));
             }
-            hdrs
+            hs
         }
     };
-
     let max_age_header = opt_whole_range(obj.get("maxAgeSeconds"), 0..=86_400, || {
-        format!("{place}.maxAgeSeconds must be a whole number from 0 to 86400")
+        format!("{p}.maxAgeSeconds must be a whole number from 0 to 86400")
     })?
     .map(|s| s.to_string());
-
-    let methods_header = allowed_methods.join(", ");
-    let headers_header = (!allowed_headers.is_empty()).then(|| allowed_headers.join(", "));
     Ok(Some(CorsSpec {
-        allowed_origins: origins_raw,
-        allowed_methods,
-        methods_header,
-        headers_header,
+        allowed_origins: origins,
+        methods_header: methods.join(", "),
+        allowed_methods: methods,
+        headers_header: (!hdrs.is_empty()).then(|| hdrs.join(", ")),
         max_age_header,
     }))
 }
@@ -111,7 +101,7 @@ impl CorsSpec {
         let orig = single_header_ci(headers, "origin")?;
         self.allowed_origins
             .iter()
-            .any(|allowed| allowed == orig)
+            .any(|a| a == orig)
             .then_some(orig)
     }
 
@@ -141,32 +131,30 @@ impl CorsSpec {
             .position(|w| w == b"\r\n\r\n")
             .unwrap_or(buf.len().min(8192));
         let mut lines = std::str::from_utf8(&buf[..end]).ok()?.split("\r\n");
-        let is_options = lines.next()?.starts_with("OPTIONS ");
-        let (mut origin, mut saw_acrm) = (None, false);
+        let is_opt = lines.next()?.starts_with("OPTIONS ");
+        let (mut origin, mut acrm) = (None, false);
         for line in lines.take_while(|l| !l.is_empty()) {
             let Some((k, v)) = line.split_once(':') else {
                 continue;
             };
             if k.eq_ignore_ascii_case("access-control-request-method") {
-                saw_acrm = true;
+                acrm = true;
             } else if k.eq_ignore_ascii_case("origin")
                 && origin.replace(v.trim_matches([' ', '\t'])).is_some()
             {
                 return None;
             }
         }
-        let orig = (!is_options || !saw_acrm).then_some(origin).flatten()?;
+        let orig = (!is_opt || !acrm).then_some(origin).flatten()?;
         self.allowed_origins
             .iter()
             .any(|a| a == orig)
-            .then(|| orig.to_string())
+            .then(|| orig.into())
     }
 }
 
 pub(crate) fn append_cors_headers(headers: &mut Vec<(String, String)>, origin: Option<&str>) {
-    let Some(origin) = origin else {
-        return;
-    };
+    let Some(origin) = origin else { return };
     if !headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))

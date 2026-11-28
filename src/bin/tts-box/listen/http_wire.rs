@@ -47,9 +47,9 @@ pub(super) enum ParseOutcome {
 
 fn decode_chunked_body(
     buf: &[u8],
-    headers_end: usize,
+    hdr_end: usize,
     max_line: usize,
-    max_body_bytes: Option<usize>,
+    max_body: Option<usize>,
 ) -> Result<Option<(Vec<u8>, usize)>, bool> {
     let next_crlf = |at: usize| -> Result<Option<usize>, bool> {
         let Some(rel) = buf[at..].windows(2).position(|w| w == b"\r\n") else {
@@ -65,51 +65,49 @@ fn decode_chunked_body(
             Ok(Some(rel))
         }
     };
-    let (mut cursor, mut decoded) = (headers_end, Vec::new());
+    let (mut cur, mut decoded) = (hdr_end, Vec::new());
     loop {
-        let Some(rel_crlf) = next_crlf(cursor)? else {
+        let Some(rel) = next_crlf(cur)? else {
             return Ok(None);
         };
-        let line_str = std::str::from_utf8(&buf[cursor..cursor + rel_crlf]).map_err(|_| false)?;
-        let (size_part, ext_part) = line_str
+        let line = std::str::from_utf8(&buf[cur..cur + rel]).map_err(|_| false)?;
+        let (sz, ext) = line
             .split_once(';')
-            .map_or((line_str, None), |(s, e)| (s, Some(e)));
-        let size_hex = size_part.trim_end_matches([' ', '\t']);
-        if ext_part.is_some_and(|e| !is_header_value(e))
-            || size_hex.is_empty()
-            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            .map_or((line, None), |(s, e)| (s, Some(e)));
+        let hex = sz.trim_end_matches([' ', '\t']);
+        if ext.is_some_and(|e| !is_header_value(e))
+            || hex.is_empty()
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(false);
         }
-        let size = usize::from_str_radix(size_hex, 16).map_err(|_| false)?;
-        cursor += rel_crlf + 2;
+        let size = usize::from_str_radix(hex, 16).map_err(|_| false)?;
+        cur += rel + 2;
         if size == 0 {
             loop {
-                let Some(line_end) = next_crlf(cursor)? else {
+                let Some(end) = next_crlf(cur)? else {
                     return Ok(None);
                 };
-                if line_end == 0 {
-                    return Ok(Some((decoded, cursor + 2)));
+                if end == 0 {
+                    return Ok(Some((decoded, cur + 2)));
                 }
-                let (tname, tval) = std::str::from_utf8(&buf[cursor..cursor + line_end])
+                let (k, v) = std::str::from_utf8(&buf[cur..cur + end])
                     .ok()
                     .and_then(|t| t.split_once(':'))
                     .ok_or(false)?;
-                if !is_header_token(tname) || !is_header_value(tval.trim_matches([' ', '\t'])) {
+                if !is_header_token(k) || !is_header_value(v.trim_matches([' ', '\t'])) {
                     return Err(false);
                 }
-                cursor += line_end + 2;
+                cur += end + 2;
             }
         }
-        let body_len = decoded.len().checked_add(size).ok_or(true)?;
-        if max_body_bytes.is_some_and(|m| body_len > m)
-            || headers_end
-                .checked_add(body_len)
-                .is_none_or(|n| n > max_line)
+        let blen = decoded.len().checked_add(size).ok_or(true)?;
+        if max_body.is_some_and(|m| blen > m)
+            || hdr_end.checked_add(blen).is_none_or(|n| n > max_line)
         {
             return Err(true);
         }
-        let end = cursor
+        let end = cur
             .checked_add(size)
             .and_then(|n| n.checked_add(2))
             .filter(|&n| n <= max_line)
@@ -117,21 +115,21 @@ fn decode_chunked_body(
         if buf.len() < end {
             return Ok(None);
         }
-        if &buf[cursor + size..end] != b"\r\n" {
+        if &buf[cur + size..end] != b"\r\n" {
             return Err(false);
         }
-        decoded.extend_from_slice(&buf[cursor..cursor + size]);
-        cursor = end;
+        decoded.extend_from_slice(&buf[cur..cur + size]);
+        cur = end;
     }
 }
 
 pub(super) fn parse_http_request_for_peer(
     buf: &[u8],
     max_line: usize,
-    max_body_bytes: Option<usize>,
-    socket_peer: IpAddr,
-    trusted_proxies: Option<&[CidrNet]>,
-    allow_cidrs: Option<&[CidrNet]>,
+    max_body: Option<usize>,
+    peer: IpAddr,
+    proxies: Option<&[CidrNet]>,
+    allow: Option<&[CidrNet]>,
 ) -> ParseOutcome {
     let Some(hdr_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if buf.len() > max_line {
@@ -140,19 +138,19 @@ pub(super) fn parse_http_request_for_peer(
             ParseOutcome::NeedMore
         };
     };
-    let headers_end = hdr_pos + 4;
-    if headers_end > max_line {
+    let hdr_end = hdr_pos + 4;
+    if hdr_end > max_line {
         return ParseOutcome::TooLarge;
     }
-    let Ok(head_str) = std::str::from_utf8(&buf[..hdr_pos]) else {
+    let Ok(head) = std::str::from_utf8(&buf[..hdr_pos]) else {
         return ParseOutcome::BadRequest;
     };
-    let mut lines = head_str.split("\r\n");
+    let mut lines = head.split("\r\n");
     let Some(req_line) = lines.next() else {
         return ParseOutcome::BadRequest;
     };
     let mut parts = req_line.split(' ');
-    let (Some(method), Some(path), Some(version), None) =
+    let (Some(method), Some(path), Some(ver), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return ParseOutcome::BadRequest;
@@ -160,79 +158,69 @@ pub(super) fn parse_http_request_for_peer(
     if !matches!(
         method,
         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-    ) || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    ) || !matches!(ver, "HTTP/1.1" | "HTTP/1.0")
         || !path.starts_with('/')
         || path.bytes().any(|b| b <= b' ' || b == 0x7f)
     {
         return ParseOutcome::BadRequest;
     }
-
-    let mut headers = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
+    let (mut headers, mut cl, mut chunked) = (Vec::new(), None::<usize>, false);
     for line in lines {
-        let Some((raw_name, raw_val)) = line.split_once(':') else {
+        let Some((rk, rv)) = line.split_once(':') else {
             return ParseOutcome::BadRequest;
         };
-        let val = raw_val.trim_matches([' ', '\t']);
-        if !is_header_token(raw_name) || !is_header_value(val) {
+        let val = rv.trim_matches([' ', '\t']);
+        if !is_header_token(rk) || !is_header_value(val) {
             return ParseOutcome::BadRequest;
         }
-        let lower = raw_name.to_ascii_lowercase();
+        let lower = rk.to_ascii_lowercase();
         if lower == "transfer-encoding" {
-            if chunked || content_length.is_some() || !val.eq_ignore_ascii_case("chunked") {
+            if chunked || cl.is_some() || !val.eq_ignore_ascii_case("chunked") {
                 return ParseOutcome::BadRequest;
             }
             chunked = true;
         } else if lower == "content-length" {
-            if chunked || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return ParseOutcome::BadRequest;
-            }
-            let Ok(parsed_len) = val.parse::<usize>() else {
+            let Ok(len) = val.parse::<usize>() else {
                 return ParseOutcome::BadRequest;
             };
-            if content_length.is_some_and(|prev| prev != parsed_len) {
+            if chunked || !val.bytes().all(|b| b.is_ascii_digit()) || cl.is_some_and(|p| p != len) {
                 return ParseOutcome::BadRequest;
             }
-            content_length = Some(parsed_len);
+            cl = Some(len);
         }
-        headers.push((lower, val.to_string()));
+        headers.push((lower, val.into()));
     }
-
-    let effective_ip = resolve_client_ip(socket_peer, &headers, trusted_proxies);
-    let ip_denied = allow_cidrs.is_some_and(|cidrs| !cidr_list_allows(cidrs, effective_ip));
+    let effective_ip = resolve_client_ip(peer, &headers, proxies);
+    let ip_denied = allow.is_some_and(|c| !cidr_list_allows(c, effective_ip));
     let (body, consumed, keep_alive) = if ip_denied {
-        (Vec::new(), headers_end, false)
+        (Vec::new(), hdr_end, false)
     } else if chunked {
-        match decode_chunked_body(buf, headers_end, max_line, max_body_bytes) {
-            Ok(Some((b, c))) => (b, c, connection_allows_keep_alive(version, &headers, false)),
+        match decode_chunked_body(buf, hdr_end, max_line, max_body) {
+            Ok(Some((b, c))) => (b, c, connection_allows_keep_alive(ver, &headers, false)),
             Ok(None) => return ParseOutcome::NeedMore,
             Err(true) => return ParseOutcome::TooLarge,
             Err(false) => return ParseOutcome::BadRequest,
         }
     } else {
-        let want_body = content_length.unwrap_or(0);
-        if max_body_bytes.is_some_and(|max_body| want_body > max_body) {
+        let want = cl.unwrap_or(0);
+        if max_body.is_some_and(|m| want > m) {
             return ParseOutcome::TooLarge;
         }
-        let Some(total_needed) = headers_end
-            .checked_add(want_body)
-            .filter(|&n| n <= max_line)
-        else {
+        let Some(total) = hdr_end.checked_add(want).filter(|&n| n <= max_line) else {
             return ParseOutcome::TooLarge;
         };
-        if buf.len() < total_needed {
+        if buf.len() < total {
             return ParseOutcome::NeedMore;
         }
         (
-            buf[headers_end..total_needed].to_vec(),
-            total_needed,
-            connection_allows_keep_alive(version, &headers, false),
+            buf[hdr_end..total].to_vec(),
+            total,
+            connection_allows_keep_alive(ver, &headers, false),
         )
     };
     ParseOutcome::Ready(ParsedRequest {
-        method: method.to_string(),
-        path: path.to_string(),
+        method: method.into(),
+        path: path.into(),
         headers,
         body,
         consumed,
@@ -242,13 +230,12 @@ pub(super) fn parse_http_request_for_peer(
     })
 }
 
-pub(super) fn route_prefix_matches(prefix: &str, path_only: &str) -> bool {
+pub(super) fn route_prefix_matches(prefix: &str, path: &str) -> bool {
     if prefix == "/" {
-        path_only.starts_with('/')
+        path.starts_with('/')
     } else {
-        path_only == prefix
-            || (path_only.starts_with(prefix)
-                && path_only.as_bytes().get(prefix.len()) == Some(&b'/'))
+        path == prefix
+            || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
     }
 }
 

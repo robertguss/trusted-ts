@@ -82,7 +82,7 @@ impl BoundListener {
             ListenerKind::Http { routes, .. } => routes
                 .iter()
                 .position(|r| route_prefix_matches(&r.prefix, path_only)),
-            ListenerKind::Mcp(_) | ListenerKind::Admin => None,
+            _ => None,
         }
     }
 
@@ -92,13 +92,13 @@ impl BoundListener {
         headers: &mut Vec<(String, String)>,
         body: &[u8],
     ) -> Option<Option<(&'static str, &'static str)>> {
-        let eff_auth = match (&self.kind, route_idx) {
+        let eff = match (&self.kind, route_idx) {
             (ListenerKind::Http { routes, .. }, Some(i)) => {
                 routes[i].auth.resolve(self.auth.as_ref())
             }
             _ => self.auth.as_ref(),
         };
-        eff_auth.and_then(|a| {
+        eff.and_then(|a| {
             if a.verify_request(headers, body) {
                 a.strip_auth_headers(headers);
                 None
@@ -114,7 +114,7 @@ impl BoundListener {
         ip: IpAddr,
         now: Instant,
     ) -> Option<u64> {
-        let eff_rl = match (&mut self.kind, route_idx) {
+        let eff = match (&mut self.kind, route_idx) {
             (ListenerKind::Http { routes, .. }, Some(i)) => match &mut routes[i].rate_limiter {
                 RouteOverride::Override(rl) => Some(rl),
                 RouteOverride::Disabled => None,
@@ -122,7 +122,7 @@ impl BoundListener {
             },
             _ => self.rate_limiter.as_mut(),
         };
-        eff_rl.and_then(|rl| rl.check_and_take(ip, now).err())
+        eff.and_then(|rl| rl.check_and_take(ip, now).err())
     }
 
     fn dec_open(&mut self) {
@@ -149,18 +149,6 @@ enum ConnPhase {
     },
     Streaming(sse::StreamState),
     Draining,
-}
-
-impl ConnPhase {
-    fn writing(buf: Vec<u8>, pos: usize, keep_alive: bool, leftover: Vec<u8>) -> Self {
-        Self::Writing {
-            buf,
-            pos,
-            keep_alive,
-            close_notified: false,
-            leftover,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -190,32 +178,6 @@ struct Conn {
 }
 
 impl Conn {
-    fn reading(
-        listener_idx: usize,
-        peer_ip: IpAddr,
-        fd: OwnedFd,
-        tls: Option<rustls::ServerConnection>,
-        request_id: String,
-        now: Instant,
-        deadline: Instant,
-    ) -> Self {
-        Self {
-            listener_idx,
-            peer_ip,
-            effective_ip: peer_ip,
-            fd,
-            tls,
-            request_id,
-            req_started_at: now,
-            deadline,
-            counted: true,
-            ready_buffered: false,
-            requests_handled: 0,
-            req: ReqMeta::default(),
-            phase: ConnPhase::Reading { buf: Vec::new() },
-        }
-    }
-
     fn poll_fd(&self) -> libc::pollfd {
         let events = match (&self.phase, &self.tls) {
             (ConnPhase::Reading { .. }, Some(t)) => {
@@ -285,20 +247,22 @@ impl ListenHub {
         log_format: LogFormat,
     ) -> Result<Self, String> {
         let now = Instant::now();
-        let mut listeners = Vec::with_capacity(cfg.listeners.len());
-        let mut bound_json = Vec::with_capacity(cfg.listeners.len());
-        for spec in cfg.listeners {
-            let err = |e| format!("listen {}: {e}", spec.name);
-            let listener = TcpListener::bind(spec.bind)
-                .map_err(|e| format!("listen {}: {}: {e}", spec.name, spec.bind))?;
+        let (mut listeners, mut bound_json) = (
+            Vec::with_capacity(cfg.listeners.len()),
+            Vec::with_capacity(cfg.listeners.len()),
+        );
+        for s in cfg.listeners {
+            let err = |e| format!("listen {}: {e}", s.name);
+            let listener = TcpListener::bind(s.bind)
+                .map_err(|e| format!("listen {}: {}: {e}", s.name, s.bind))?;
             listener.set_nonblocking(true).map_err(err)?;
             let local = listener.local_addr().map_err(err)?;
             bound_json.push(format!(
                 "{}:{}",
-                quoted(&spec.name),
+                quoted(&s.name),
                 quoted(&local.to_string())
             ));
-            let kind = match &spec.target {
+            let kind = match &s.target {
                 ListenTarget::Http { fallback, routes } => ListenerKind::Http {
                     fallback: *fallback,
                     routes: routes
@@ -316,28 +280,28 @@ impl ListenHub {
                 )),
                 ListenTarget::Admin => ListenerKind::Admin,
             };
-            let (tls_spec, tls) = spec.tls.as_ref().map_or((None, None), |l| {
+            let (tls_spec, tls) = s.tls.as_ref().map_or((None, None), |l| {
                 (Some(l.spec.clone()), Some(Arc::clone(&l.config)))
             });
             listeners.push(BoundListener {
-                name: spec.name.clone(),
+                name: s.name.clone(),
                 kind,
-                auth: spec.auth.clone(),
-                allow_cidrs: spec.allow_cidrs.clone(),
-                trusted_proxies: spec.trusted_proxies.clone(),
-                cors: spec.cors.clone(),
-                hsts: spec.hsts.map(HstsSpec::header_value),
-                rate_limiter: spec.rate_limit.map(|rl| RateLimiter::new(rl, now)),
-                max_body_bytes: spec.max_body_bytes,
+                auth: s.auth.clone(),
+                allow_cidrs: s.allow_cidrs.clone(),
+                trusted_proxies: s.trusted_proxies.clone(),
+                cors: s.cors.clone(),
+                hsts: s.hsts.map(HstsSpec::header_value),
+                rate_limiter: s.rate_limit.map(|rl| RateLimiter::new(rl, now)),
+                max_body_bytes: s.max_body_bytes,
                 tls_spec,
                 tls,
                 listener: Some(listener),
                 open: 0,
             });
         }
-        if let Some(path) = env::var_os("TTS_BOX_LISTEN_FILE").filter(|v| !v.is_empty()) {
-            fs::write(&path, format!("{{{}}}\n", bound_json.join(",")))
-                .map_err(|e| format!("{}: {e}", std::path::Path::new(&path).display()))?;
+        if let Some(p) = env::var_os("TTS_BOX_LISTEN_FILE").filter(|v| !v.is_empty()) {
+            fs::write(&p, format!("{{{}}}\n", bound_json.join(",")))
+                .map_err(|e| format!("{}: {e}", std::path::Path::new(&p).display()))?;
         }
         Ok(ListenHub {
             listeners,
@@ -347,7 +311,7 @@ impl ListenHub {
             max_line: cfg.max_line,
             json_depth: cfg.json_depth,
             deadline: cfg.deadline,
-            tools_json: tools_json.unwrap_or_else(|| "[]".to_string()),
+            tools_json: tools_json.unwrap_or_else(|| "[]".into()),
             draining: false,
             logger: Logger::new(log_format),
             metrics: HttpMetrics::default(),
@@ -361,43 +325,44 @@ impl ListenHub {
     pub(crate) fn stage_tls_reload(
         &self,
     ) -> Result<Vec<(usize, Arc<rustls::ServerConfig>)>, String> {
-        let mut staged = Vec::new();
-        for (idx, bound) in self.listeners.iter().enumerate() {
-            if let Some(spec) = &bound.tls_spec {
-                staged.push((idx, load_server_config(spec, &bound.name)?));
-            }
-        }
-        Ok(staged)
+        self.listeners
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                b.tls_spec
+                    .as_ref()
+                    .map(|sp| load_server_config(sp, &b.name).map(|c| (i, c)))
+            })
+            .collect()
     }
 
     pub(crate) fn commit_tls_reload(&mut self, staged: Vec<(usize, Arc<rustls::ServerConfig>)>) {
-        for (idx, cfg) in staged {
-            self.listeners[idx].tls = Some(cfg);
+        for (i, cfg) in staged {
+            self.listeners[i].tls = Some(cfg);
         }
     }
 
     pub(crate) fn commit_net_policies(&mut self, staged: Vec<ListenerNetPolicy>) {
-        for (bound, (allow_cidrs, trusted_proxies)) in self.listeners.iter_mut().zip(staged) {
-            bound.allow_cidrs = allow_cidrs;
-            bound.trusted_proxies = trusted_proxies;
+        for (b, (a, p)) in self.listeners.iter_mut().zip(staged) {
+            (b.allow_cidrs, b.trusted_proxies) = (a, p);
         }
     }
 
     pub(crate) fn stop_accepting(&mut self) {
         self.draining = true;
-        for bound in &mut self.listeners {
-            if !matches!(bound.kind, ListenerKind::Admin) {
-                bound.listener = None;
+        for b in &mut self.listeners {
+            if !matches!(b.kind, ListenerKind::Admin) {
+                b.listener = None;
             }
         }
         let idle: Vec<u64> = self
             .conns
             .iter()
             .filter_map(|(&id, c)| {
-                let is_admin = matches!(self.listeners[c.listener_idx].kind, ListenerKind::Admin);
-                let idle_read = matches!(&c.phase, ConnPhase::Reading { buf } if buf.is_empty())
-                    && (!is_admin || c.requests_handled > 0);
-                idle_read.then_some(id)
+                let admin = matches!(self.listeners[c.listener_idx].kind, ListenerKind::Admin);
+                (matches!(&c.phase, ConnPhase::Reading { buf } if buf.is_empty())
+                    && (!admin || c.requests_handled > 0))
+                    .then_some(id)
             })
             .collect();
         for id in idle {
@@ -406,31 +371,28 @@ impl ListenHub {
     }
 
     pub(crate) fn close_all(&mut self) {
-        for bound in &mut self.listeners {
-            bound.listener = None;
-        }
+        self.listeners.iter_mut().for_each(|b| b.listener = None);
     }
 
     pub(crate) fn active_traffic_conns(&self) -> usize {
         self.conns
             .values()
             .filter(|c| match self.listeners[c.listener_idx].kind {
-                ListenerKind::Http { .. } | ListenerKind::Mcp(_) => true,
                 ListenerKind::Admin => matches!(
                     c.phase,
                     ConnPhase::WaitingActor { .. } | ConnPhase::Writing { .. }
                 ),
+                _ => true,
             })
             .count()
     }
 
     pub(crate) fn push_pollfds(&self, fds: &mut Vec<libc::pollfd>) {
-        for bound in &self.listeners {
-            let fd = bound.listener.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-            let events = if fd >= 0 { libc::POLLIN } else { 0 };
+        for b in &self.listeners {
+            let fd = b.listener.as_ref().map_or(-1, AsRawFd::as_raw_fd);
             fds.push(libc::pollfd {
                 fd,
-                events,
+                events: if fd >= 0 { libc::POLLIN } else { 0 },
                 revents: 0,
             });
         }
@@ -470,38 +432,36 @@ impl ListenHub {
     }
 
     fn cors_origin_for(&self, conn_id: u64) -> Option<String> {
-        let conn = self.conns.get(&conn_id)?;
-        let listener = &self.listeners[conn.listener_idx];
-        let eff_ip = match &conn.phase {
+        let c = self.conns.get(&conn_id)?;
+        let l = &self.listeners[c.listener_idx];
+        let ip = match &c.phase {
             ConnPhase::Reading { buf } => {
-                peek_effective_ip(conn.peer_ip, buf, listener.trusted_proxies.as_deref())
+                peek_effective_ip(c.peer_ip, buf, l.trusted_proxies.as_deref())
             }
-            _ => conn.effective_ip,
+            _ => c.effective_ip,
         };
-        if listener
-            .allow_cidrs
+        if l.allow_cidrs
             .as_ref()
-            .is_some_and(|c| !cidr_list_allows(c, eff_ip))
+            .is_some_and(|a| !cidr_list_allows(a, ip))
         {
             return None;
         }
-        if let Some(ref orig) = conn.req.cors_origin {
-            return Some(orig.clone());
-        }
-        match (&conn.phase, &listener.cors) {
-            (ConnPhase::Reading { buf }, Some(cors)) => cors.peek_raw_origin(buf),
-            _ => None,
-        }
+        c.req
+            .cors_origin
+            .clone()
+            .or_else(|| match (&c.phase, &l.cors) {
+                (ConnPhase::Reading { buf }, Some(cors)) => cors.peek_raw_origin(buf),
+                _ => None,
+            })
     }
 
     fn log_conn_http(&mut self, conn_id: u64, event: &str, status: u16) {
         let Some(c) = self.conns.get_mut(&conn_id) else {
             return;
         };
-        if c.req.logged {
+        if std::mem::replace(&mut c.req.logged, true) {
             return;
         }
-        c.req.logged = true;
         let dur_ms = u64::try_from(c.req_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.logger.log_http(
             event,
@@ -517,62 +477,63 @@ impl ListenHub {
 
     fn respond_built(
         &mut self,
-        conn_id: u64,
+        id: u64,
         status: u16,
         extra: &[(&str, &str)],
         body: &[u8],
-        ka_leftover: Option<Vec<u8>>,
-        dl_secs: u64,
+        ka: Option<Vec<u8>>,
+        dl: u64,
     ) {
-        let Some(c) = self.conns.get(&conn_id) else {
-            return;
-        };
-        let ka = ka_leftover.is_some();
-        let is_head = c.req.method.as_deref() == Some("HEAD");
-        let hsts = self.listeners[c.listener_idx].hsts.as_deref();
-        let wire = build_http_response(status, &c.request_id, extra, body, ka, is_head, hsts);
+        let Some(c) = self.conns.get(&id) else { return };
+        let (is_head, hsts) = (
+            c.req.method.as_deref() == Some("HEAD"),
+            self.listeners[c.listener_idx].hsts.as_deref(),
+        );
+        let wire = build_http_response(
+            status,
+            &c.request_id,
+            extra,
+            body,
+            ka.is_some(),
+            is_head,
+            hsts,
+        );
         self.start_response(
-            conn_id,
+            id,
             status,
             wire,
-            ka,
-            ka_leftover.unwrap_or_default(),
-            Instant::now() + Duration::from_secs(dl_secs),
+            ka.is_some(),
+            ka.unwrap_or_default(),
+            Instant::now() + Duration::from_secs(dl),
         );
     }
 
-    fn respond_plain_close(
-        &mut self,
-        conn_id: u64,
-        status: u16,
-        cors_origin: Option<&str>,
-        dl_secs: u64,
-    ) {
-        let extra = cors_headers(&[], cors_origin);
-        self.respond_built(conn_id, status, &extra, &[], None, dl_secs);
+    fn respond_plain_close(&mut self, id: u64, status: u16, cors: Option<&str>, dl: u64) {
+        let extra = cors_headers(&[], cors);
+        self.respond_built(id, status, &extra, &[], None, dl);
     }
 
     fn respond_json_err(
         &mut self,
-        conn_id: u64,
+        id: u64,
         status: u16,
         body: &[u8],
-        cors_origin: Option<&str>,
-        ka_leftover: Option<Vec<u8>>,
+        cors: Option<&str>,
+        ka: Option<Vec<u8>>,
     ) {
-        let extra = cors_headers(&[("Content-Type", "application/json")], cors_origin);
-        self.respond_built(conn_id, status, &extra, body, ka_leftover, 1);
+        let extra = cors_headers(&[("Content-Type", "application/json")], cors);
+        self.respond_built(id, status, &extra, body, ka, 1);
     }
 
     fn set_waiting(
         &mut self,
-        conn_id: u64,
+        id: u64,
         is_head: bool,
         parse_json: bool,
         keep_alive: bool,
         leftover: Vec<u8>,
     ) {
-        if let Some(c) = self.conns.get_mut(&conn_id) {
+        if let Some(c) = self.conns.get_mut(&id) {
             c.phase = ConnPhase::WaitingActor {
                 is_head,
                 parse_json,
@@ -582,8 +543,8 @@ impl ListenHub {
         }
     }
 
-    fn take_waiting(&mut self, conn_id: u64) -> Option<(bool, bool, Vec<u8>)> {
-        match &mut self.conns.get_mut(&conn_id)?.phase {
+    fn take_waiting(&mut self, id: u64) -> Option<(bool, bool, Vec<u8>)> {
+        match &mut self.conns.get_mut(&id)?.phase {
             ConnPhase::WaitingActor {
                 is_head,
                 keep_alive,
@@ -594,29 +555,138 @@ impl ListenHub {
         }
     }
 
+    pub(crate) fn sse_metrics(&self) -> (u64, u64) {
+        let active = self
+            .conns
+            .values()
+            .filter(|c| matches!(c.phase, ConnPhase::Streaming(_)))
+            .count() as u64;
+        (active, self.metrics.sse_events)
+    }
+
+    pub(crate) fn is_stream_open(&self, id: u64) -> bool {
+        self.conns
+            .get(&id)
+            .is_some_and(|c| matches!(c.phase, ConnPhase::Streaming(ref s) if !s.done))
+    }
+
+    fn step_stream(&mut self, id: u64, check_read: bool) {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let ConnPhase::Streaming(st) = &mut c.phase else {
+            return;
+        };
+        if check_read && sse::StreamState::peer_closed(&c.fd, c.tls.as_mut()) {
+            return self.close_conn(id);
+        }
+        match st.step(&c.fd, c.tls.as_mut()) {
+            Ok(true) => self.begin_drain(id),
+            Ok(false) => {}
+            Err(()) => self.close_conn(id),
+        }
+    }
+
+    pub(crate) fn start_sse_stream(
+        &mut self,
+        id: u64,
+        status: u16,
+        headers: &[(String, String)],
+    ) -> Option<bool> {
+        let (is_head, _, _) = self.take_waiting(id)?;
+        let c = self.conns.get_mut(&id)?;
+        if !std::mem::replace(&mut c.req.observed, true) {
+            self.metrics
+                .duration
+                .observe(c.req_started_at.elapsed().as_secs_f64());
+        }
+        let hsts = self.listeners[c.listener_idx].hsts.as_deref();
+        let head = sse::build_sse_head(
+            status,
+            &c.request_id,
+            headers,
+            c.req.cors_origin.as_deref(),
+            hsts,
+        );
+        c.deadline = Instant::now() + self.deadline;
+        c.phase = ConnPhase::Streaming(sse::StreamState::new(head));
+        self.log_conn_http(id, "http_request", status);
+        self.step_stream(id, false);
+        self.is_stream_open(id).then_some(is_head)
+    }
+
+    pub(crate) fn push_sse_event(&mut self, id: u64, ev: &sse::SseEvent) -> bool {
+        let chunk = sse::encode_chunk(sse::format_sse_event(ev).as_bytes());
+        let max_buf = self.max_line.saturating_mul(4).max(262_144);
+        let Some(c) = self.conns.get_mut(&id) else {
+            return false;
+        };
+        let ok = match &mut c.phase {
+            ConnPhase::Streaming(st) => st.push(&chunk, max_buf),
+            _ => false,
+        };
+        if !ok {
+            self.close_conn(id);
+            return false;
+        }
+        self.metrics.sse_events += 1;
+        self.step_stream(id, false);
+        self.is_stream_open(id)
+    }
+
+    pub(crate) fn finish_sse_stream(&mut self, id: u64) {
+        if let Some(c) = self.conns.get_mut(&id)
+            && let ConnPhase::Streaming(st) = &mut c.phase
+        {
+            st.finish();
+            self.step_stream(id, false);
+        }
+    }
+
+    pub(crate) fn respond_sse(
+        &mut self,
+        id: u64,
+        status: u16,
+        headers: &[(String, String)],
+        events: &[sse::SseEvent],
+    ) {
+        let Some(is_head) = self.start_sse_stream(id, status, headers) else {
+            return;
+        };
+        if !is_head && events.iter().any(|ev| !self.push_sse_event(id, ev)) {
+            return;
+        }
+        self.finish_sse_stream(id);
+    }
+
     pub(crate) fn respond_buffered(
         &mut self,
-        conn_id: u64,
+        id: u64,
         status: u16,
         mut headers: Vec<(String, String)>,
         body: &[u8],
     ) {
-        let Some((is_head, keep_alive, leftover)) = self.take_waiting(conn_id) else {
+        let Some((is_head, ka, leftover)) = self.take_waiting(id) else {
             return;
         };
-        let Some(c) = self.conns.get(&conn_id) else {
-            return;
-        };
-        let hsts = self.listeners[c.listener_idx].hsts.as_deref();
-        let ka = keep_alive && !self.draining && !status_forces_close(status);
+        let Some(c) = self.conns.get(&id) else { return };
+        let ka = ka && !self.draining && !status_forces_close(status);
         append_cors_headers(&mut headers, c.req.cors_origin.as_deref());
         let refs: Vec<(&str, &str)> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let bytes = build_http_response(status, &c.request_id, &refs, body, ka, is_head, hsts);
+        let bytes = build_http_response(
+            status,
+            &c.request_id,
+            &refs,
+            body,
+            ka,
+            is_head,
+            self.listeners[c.listener_idx].hsts.as_deref(),
+        );
         self.start_response(
-            conn_id,
+            id,
             status,
             bytes,
             ka,
@@ -625,72 +695,56 @@ impl ListenHub {
         );
     }
 
-    pub(crate) fn respond_status(&mut self, conn_id: u64, status: u16) {
-        if self.take_waiting(conn_id).is_some() {
-            let cors_orig = self
-                .conns
-                .get(&conn_id)
-                .and_then(|c| c.req.cors_origin.clone());
-            self.respond_plain_close(conn_id, status, cors_orig.as_deref(), 2);
+    pub(crate) fn respond_status(&mut self, id: u64, status: u16) {
+        if self.take_waiting(id).is_some() {
+            let cors = self.conns.get(&id).and_then(|c| c.req.cors_origin.clone());
+            self.respond_plain_close(id, status, cors.as_deref(), 2);
         }
     }
 
-    pub(crate) fn respond_admin(
-        &mut self,
-        conn_id: u64,
-        status: u16,
-        content_type: &str,
-        body: &[u8],
-    ) {
-        let Some((_, keep_alive, leftover)) = self.take_waiting(conn_id) else {
+    pub(crate) fn respond_admin(&mut self, id: u64, status: u16, ct: &str, body: &[u8]) {
+        let Some((_, ka, leftover)) = self.take_waiting(id) else {
             return;
         };
-        let ka = (keep_alive && !self.draining && !status_forces_close(status)).then_some(leftover);
+        let ka = (ka && !self.draining && !status_forces_close(status)).then_some(leftover);
+        self.respond_built(id, status, &[("Content-Type", ct)], body, ka, 2);
+    }
+
+    pub(crate) fn respond_mcp_json(&mut self, id: u64, sid: Option<&str>, body: &str) {
+        let Some((_, ka, leftover)) = self.take_waiting(id) else {
+            return;
+        };
+        let mut hdrs = vec![("Content-Type", "application/json")];
+        if let Some(s) = sid {
+            hdrs.push(("Mcp-Session-Id", s));
+        }
         self.respond_built(
-            conn_id,
-            status,
-            &[("Content-Type", content_type)],
-            body,
-            ka,
+            id,
+            200,
+            &hdrs,
+            body.as_bytes(),
+            (ka && !self.draining).then_some(leftover),
             2,
         );
     }
 
-    pub(crate) fn respond_mcp_json(
-        &mut self,
-        conn_id: u64,
-        session_id: Option<&str>,
-        json_body: &str,
-    ) {
-        let Some((_, keep_alive, leftover)) = self.take_waiting(conn_id) else {
-            return;
-        };
-        let mut hdrs = vec![("Content-Type", "application/json")];
-        if let Some(sid) = session_id {
-            hdrs.push(("Mcp-Session-Id", sid));
-        }
-        let ka = (keep_alive && !self.draining).then_some(leftover);
-        self.respond_built(conn_id, 200, &hdrs, json_body.as_bytes(), ka, 2);
-    }
-
-    fn fail_parse(&mut self, conn_id: u64, status: u16) {
-        let cors_orig = self.cors_origin_for(conn_id);
-        if let Some(conn) = self.conns.get_mut(&conn_id)
-            && let ConnPhase::Reading { buf } = &conn.phase
+    fn fail_parse(&mut self, id: u64, status: u16) {
+        let cors = self.cors_origin_for(id);
+        if let Some(c) = self.conns.get_mut(&id)
+            && let ConnPhase::Reading { buf } = &c.phase
         {
             if let Some((m, p)) = peek_request_line(buf) {
-                conn.req.method = Some(m);
-                conn.req.path = Some(p);
+                (c.req.method, c.req.path) = (Some(m), Some(p));
             }
-            if let Some(id) = peek_raw_request_id(buf) {
-                conn.request_id = id;
+            if let Some(rid) = peek_raw_request_id(buf) {
+                c.request_id = rid;
             }
         }
-        self.respond_plain_close(conn_id, status, cors_orig.as_deref(), 1);
+        self.respond_plain_close(id, status, cors.as_deref(), 1);
     }
 
-    fn step_write(&mut self, conn_id: u64) {
-        let Some(conn) = self.conns.get_mut(&conn_id) else {
+    fn step_write(&mut self, id: u64) {
+        let Some(c) = self.conns.get_mut(&id) else {
             return;
         };
         let ConnPhase::Writing {
@@ -699,108 +753,108 @@ impl ListenHub {
             keep_alive,
             close_notified,
             leftover,
-        } = &mut conn.phase
+        } = &mut c.phase
         else {
             return;
         };
-        let done = if let Some(tls_conn) = conn.tls.as_mut() {
-            tls::advance_tls_write(tls_conn, &conn.fd, buf, pos, !*keep_alive, close_notified)
-        } else {
-            try_write_bytes(&conn.fd, &buf[*pos..]).map(|n| {
+        let done = match c.tls.as_mut() {
+            Some(t) => tls::advance_tls_write(t, &c.fd, buf, pos, !*keep_alive, close_notified),
+            None => try_write_bytes(&c.fd, &buf[*pos..]).map(|n| {
                 *pos += n;
                 *pos >= buf.len()
-            })
+            }),
         };
         match done {
             Ok(true) => {
                 let (ka, rem) = (*keep_alive, std::mem::take(leftover));
-                self.finish_response(conn_id, ka, rem);
+                self.finish_response(id, ka, rem);
             }
             Ok(false) => {}
-            Err(()) => self.close_conn(conn_id),
+            Err(()) => self.close_conn(id),
         }
     }
 
     fn start_response(
         &mut self,
-        conn_id: u64,
+        id: u64,
         status: u16,
-        bytes: Vec<u8>,
+        buf: Vec<u8>,
         keep_alive: bool,
         leftover: Vec<u8>,
-        write_deadline: Instant,
+        dl: Instant,
     ) {
-        if let Some(conn) = self.conns.get_mut(&conn_id) {
-            if !conn.req.observed {
-                conn.req.observed = true;
-                self.metrics
-                    .duration
-                    .observe(conn.req_started_at.elapsed().as_secs_f64());
+        if let Some(c) = self.conns.get_mut(&id) {
+            if !std::mem::replace(&mut c.req.observed, true) {
+                let secs = c.req_started_at.elapsed().as_secs_f64();
+                self.metrics.duration.observe(secs);
             }
-            conn.deadline = write_deadline;
-            conn.phase = ConnPhase::writing(bytes, 0, keep_alive, leftover);
-            self.log_conn_http(conn_id, "http_request", status);
-            self.step_write(conn_id);
+            c.deadline = dl;
+            c.phase = ConnPhase::Writing {
+                buf,
+                pos: 0,
+                keep_alive,
+                close_notified: false,
+                leftover,
+            };
+            self.log_conn_http(id, "http_request", status);
+            self.step_write(id);
         }
     }
 
-    fn finish_response(&mut self, conn_id: u64, keep_alive: bool, leftover: Vec<u8>) {
-        if keep_alive && !self.draining {
-            let next_req_id = self.logger.fresh_request_id();
-            if let Some(conn) = self.conns.get_mut(&conn_id) {
+    fn finish_response(&mut self, id: u64, ka: bool, leftover: Vec<u8>) {
+        if ka && !self.draining {
+            let rid = self.logger.fresh_request_id();
+            if let Some(c) = self.conns.get_mut(&id) {
                 let now = Instant::now();
-                conn.effective_ip = conn.peer_ip;
-                conn.request_id = next_req_id;
-                conn.req_started_at = now;
-                conn.deadline = now + self.deadline;
-                conn.req = ReqMeta::default();
-                let tls_buf = conn.tls.as_mut().is_some_and(tls::has_buffered_plaintext);
-                conn.ready_buffered = !leftover.is_empty() || tls_buf;
-                conn.phase = ConnPhase::Reading { buf: leftover };
+                (c.effective_ip, c.request_id, c.req_started_at, c.deadline) =
+                    (c.peer_ip, rid, now, now + self.deadline);
+                c.req = ReqMeta::default();
+                c.ready_buffered =
+                    !leftover.is_empty() || c.tls.as_mut().is_some_and(tls::has_buffered_plaintext);
+                c.phase = ConnPhase::Reading { buf: leftover };
                 return;
             }
         }
-        self.begin_drain(conn_id);
+        self.begin_drain(id);
     }
 
-    fn begin_drain(&mut self, conn_id: u64) {
-        let Some(conn) = self.conns.get_mut(&conn_id) else {
+    fn begin_drain(&mut self, id: u64) {
+        let Some(c) = self.conns.get_mut(&id) else {
             return;
         };
-        if conn.counted {
-            conn.counted = false;
-            self.listeners[conn.listener_idx].dec_open();
+        if std::mem::replace(&mut c.counted, false) {
+            self.listeners[c.listener_idx].dec_open();
         }
-        // SAFETY: `conn.fd` is a live `OwnedFd` socket descriptor owned by `self.conns`.
-        unsafe { libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR) };
-        if conn.drain_socket() {
-            conn.deadline = Instant::now() + Duration::from_millis(100);
-            conn.phase = ConnPhase::Draining;
+        // SAFETY: `c.fd` is a live `OwnedFd` socket descriptor owned by `self.conns`.
+        unsafe { libc::shutdown(c.fd.as_raw_fd(), libc::SHUT_WR) };
+        if c.drain_socket() {
+            c.deadline = Instant::now() + Duration::from_millis(100);
+            c.phase = ConnPhase::Draining;
             return;
         }
-        self.close_conn(conn_id);
+        self.close_conn(id);
     }
 
-    fn close_conn(&mut self, conn_id: u64) {
-        if let Some(conn) = self.conns.remove(&conn_id)
-            && conn.counted
+    fn close_conn(&mut self, id: u64) {
+        if let Some(c) = self.conns.remove(&id)
+            && c.counted
         {
-            self.listeners[conn.listener_idx].dec_open();
+            self.listeners[c.listener_idx].dec_open();
         }
     }
 
-    fn dispatch_mcp_request(
+    fn dispatch_mcp(
         &mut self,
-        conn_id: u64,
+        id: u64,
         idx: usize,
         req: &ParsedRequest,
-        allow_ka: bool,
+        ka: bool,
         leftover: Vec<u8>,
     ) -> Option<InboundEvent> {
-        let ListenerKind::Mcp(endpoint) = &mut self.listeners[idx].kind else {
+        let ListenerKind::Mcp(ep) = &mut self.listeners[idx].kind else {
             return None;
         };
-        match endpoint.handle_request(
+        match ep.handle_request(
             &req.method,
             &req.path,
             &req.headers,
@@ -813,9 +867,15 @@ impl ListenHub {
                 extra,
                 body,
             } => {
-                let ka = (allow_ka && !status_forces_close(status)).then_some(leftover);
                 let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                self.respond_built(conn_id, status, &refs, &body, ka, 2);
+                self.respond_built(
+                    id,
+                    status,
+                    &refs,
+                    &body,
+                    (ka && !status_forces_close(status)).then_some(leftover),
+                    2,
+                );
                 None
             }
             McpDispatch::ToolCall {
@@ -826,11 +886,11 @@ impl ListenHub {
             } => {
                 let (request_id, traceparent) = self
                     .conns
-                    .get(&conn_id)
+                    .get(&id)
                     .map(|c| (c.request_id.clone(), c.req.traceparent.clone()))?;
-                self.set_waiting(conn_id, false, false, allow_ka, leftover);
+                self.set_waiting(id, false, false, ka, leftover);
                 Some(InboundEvent::McpCall(InboundMcpCall {
-                    conn_id,
+                    conn_id: id,
                     request_id,
                     rpc_id,
                     session_id,
@@ -857,62 +917,36 @@ impl ListenHub {
                 },
                 None => None,
             };
-            let conn_id = self.next_conn;
+            let id = self.next_conn;
             self.next_conn += 1;
-            let request_id = self.logger.fresh_request_id();
-            let mut conn = Conn::reading(
-                idx,
-                normalize_ip(peer_addr.ip()),
+            let peer_ip = normalize_ip(peer_addr.ip());
+            let mut conn = Conn {
+                listener_idx: idx,
+                peer_ip,
+                effective_ip: peer_ip,
                 fd,
                 tls,
-                request_id,
-                now,
-                now + self.deadline,
-            );
+                request_id: self.logger.fresh_request_id(),
+                req_started_at: now,
+                deadline: now + self.deadline,
+                counted: true,
+                ready_buffered: false,
+                requests_handled: 0,
+                req: ReqMeta::default(),
+                phase: ConnPhase::Reading { buf: Vec::new() },
+            };
             if self.listeners[idx].open >= self.max_waiting {
-                self.logger.log_http(
-                    "http_request",
-                    &self.listeners[idx].name,
-                    "-",
-                    "-",
-                    503,
-                    0,
-                    &conn.request_id,
-                    None,
-                );
-                let resp = plain_response_cors(
-                    503,
-                    &conn.request_id,
-                    false,
-                    None,
-                    self.listeners[idx].hsts.as_deref(),
-                );
-                let needs_step = conn.tls.is_some();
-                let pos = if needs_step {
-                    0
-                } else {
-                    try_write_bytes(&conn.fd, &resp).unwrap_or(resp.len())
-                };
-                conn.counted = false;
-                conn.req.logged = true;
-                conn.req.observed = true;
-                conn.deadline = now + Duration::from_millis(200);
-                conn.phase = if pos < resp.len() {
-                    ConnPhase::writing(resp, pos, false, Vec::new())
-                } else {
-                    // SAFETY: `conn.fd` is a live accepted socket descriptor owned by `OwnedFd`.
-                    unsafe { libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR) };
-                    ConnPhase::Draining
-                };
-                self.conns.insert(conn_id, conn);
-                if needs_step {
-                    self.step_write(conn_id);
-                }
+                (conn.counted, conn.req.observed) = (false, true);
+                let hsts = self.listeners[idx].hsts.as_deref();
+                let resp = plain_response_cors(503, &conn.request_id, false, None, hsts);
+                self.conns.insert(id, conn);
+                let dl = now + Duration::from_millis(200);
+                self.start_response(id, 503, resp, false, Vec::new(), dl);
                 continue;
             }
             self.listeners[idx].open += 1;
-            self.conns.insert(conn_id, conn);
-            if let Some(ev) = self.advance_conn(conn_id, now) {
+            self.conns.insert(id, conn);
+            if let Some(ev) = self.advance_conn(id, now) {
                 events.push(ev);
             }
         }
@@ -924,23 +958,19 @@ impl ListenHub {
             .iter()
             .filter_map(|(&id, c)| (c.deadline <= now).then_some(id))
             .collect();
-        for conn_id in expired {
-            match self
-                .conns
-                .get(&conn_id)
-                .map(|c| (&c.phase, c.requests_handled))
-            {
+        for id in expired {
+            match self.conns.get(&id).map(|c| (&c.phase, c.requests_handled)) {
                 Some((ConnPhase::Reading { buf }, n)) if n > 0 && buf.is_empty() => {
-                    self.close_conn(conn_id)
+                    self.close_conn(id)
                 }
                 Some((ConnPhase::Reading { .. } | ConnPhase::WaitingActor { .. }, _)) => {
-                    let cors_orig = self.cors_origin_for(conn_id);
-                    self.respond_plain_close(conn_id, 504, cors_orig.as_deref(), 1);
+                    let cors = self.cors_origin_for(id);
+                    self.respond_plain_close(id, 504, cors.as_deref(), 1);
                 }
                 Some((
                     ConnPhase::Writing { .. } | ConnPhase::Streaming(_) | ConnPhase::Draining,
                     _,
-                )) => self.close_conn(conn_id),
+                )) => self.close_conn(id),
                 None => {}
             }
         }
@@ -948,242 +978,218 @@ impl ListenHub {
 
     pub(crate) fn drive(&mut self, pollfds: &[libc::pollfd], now: Instant) -> Vec<InboundEvent> {
         let mut events = Vec::new();
-        let num_listeners = self.listeners.len();
-        let conn_ids: Vec<u64> = self.conns.keys().copied().collect();
-        for (offset, conn_id) in conn_ids.into_iter().enumerate() {
-            let revents = pollfds.get(num_listeners + offset).map_or(0, |p| p.revents);
-            if (revents != 0 || self.conns.get(&conn_id).is_some_and(|c| c.ready_buffered))
-                && let Some(ev) = self.advance_conn(conn_id, now)
+        let n_l = self.listeners.len();
+        let ids: Vec<u64> = self.conns.keys().copied().collect();
+        for (off, id) in ids.into_iter().enumerate() {
+            let rev = pollfds.get(n_l + off).map_or(0, |p| p.revents);
+            if (rev != 0 || self.conns.get(&id).is_some_and(|c| c.ready_buffered))
+                && let Some(ev) = self.advance_conn(id, now)
             {
                 events.push(ev);
             }
         }
-        for idx in 0..num_listeners {
-            if pollfds.get(idx).is_some_and(|p| p.revents != 0)
-                && self.listeners[idx].listener.is_some()
+        for i in 0..n_l {
+            if pollfds.get(i).is_some_and(|p| p.revents != 0)
+                && self.listeners[i].listener.is_some()
             {
-                self.accept_listener(idx, now, &mut events);
+                self.accept_listener(i, now, &mut events);
             }
         }
         self.expire_conns(now);
         events
     }
 
-    fn advance_conn(&mut self, conn_id: u64, now: Instant) -> Option<InboundEvent> {
-        let conn = self.conns.get_mut(&conn_id)?;
-        conn.ready_buffered = false;
-        let idx = conn.listener_idx;
-        match &mut conn.phase {
+    fn advance_conn(&mut self, id: u64, now: Instant) -> Option<InboundEvent> {
+        let c = self.conns.get_mut(&id)?;
+        c.ready_buffered = false;
+        let idx = c.listener_idx;
+        let (req, leftover) = match &mut c.phase {
             ConnPhase::Writing { .. } => {
-                self.step_write(conn_id);
-                None
+                self.step_write(id);
+                return None;
             }
             ConnPhase::Streaming(_) => {
-                self.step_stream(conn_id, true);
-                None
+                self.step_stream(id, true);
+                return None;
             }
             ConnPhase::Draining => {
-                if !conn.drain_socket() {
-                    self.close_conn(conn_id);
+                if !c.drain_socket() {
+                    self.close_conn(id);
                 }
-                None
+                return None;
             }
-            ConnPhase::WaitingActor { .. } => None,
+            ConnPhase::WaitingActor { .. } => return None,
             ConnPhase::Reading { buf } => {
                 let was_empty = buf.is_empty();
-                let saw_eof = if let Some(tls_conn) = conn.tls.as_mut() {
-                    match tls::pump_tls_read(tls_conn, &conn.fd, buf, self.max_line) {
+                let saw_eof = match c.tls.as_mut() {
+                    Some(t) => match tls::pump_tls_read(t, &c.fd, buf, self.max_line) {
                         tls::TlsReadStep::Ok { saw_eof } => saw_eof,
                         tls::TlsReadStep::Fatal => {
-                            self.begin_drain(conn_id);
+                            self.begin_drain(id);
                             return None;
                         }
-                    }
-                } else {
-                    read_plain_socket(&conn.fd, buf, self.max_line)
+                    },
+                    None => read_plain_socket(&c.fd, buf, self.max_line),
                 };
                 if was_empty && !buf.is_empty() {
-                    conn.req_started_at = now;
-                    conn.deadline = now + self.deadline;
+                    (c.req_started_at, c.deadline) = (now, now + self.deadline);
                 }
-                let mut req = match parse_http_request_for_peer(
+                let l = &self.listeners[idx];
+                match parse_http_request_for_peer(
                     buf,
                     self.max_line,
-                    self.listeners[idx].max_body_bytes,
-                    conn.peer_ip,
-                    self.listeners[idx].trusted_proxies.as_deref(),
-                    self.listeners[idx].allow_cidrs.as_deref(),
+                    l.max_body_bytes,
+                    c.peer_ip,
+                    l.trusted_proxies.as_deref(),
+                    l.allow_cidrs.as_deref(),
                 ) {
                     ParseOutcome::NeedMore => {
                         if saw_eof {
-                            self.close_conn(conn_id);
+                            self.close_conn(id);
                         }
                         return None;
                     }
                     ParseOutcome::BadRequest => {
-                        self.fail_parse(conn_id, 400);
+                        self.fail_parse(id, 400);
                         return None;
                     }
                     ParseOutcome::TooLarge => {
-                        self.fail_parse(conn_id, 413);
+                        self.fail_parse(id, 413);
                         return None;
                     }
-                    ParseOutcome::Ready(r) => r,
-                };
-                let leftover = buf[req.consumed..].to_vec();
-                conn.effective_ip = req.effective_ip;
-                if let Some(id) = extract_request_id(&req.headers) {
-                    conn.request_id = id.to_string();
+                    ParseOutcome::Ready(r) => {
+                        let rem = buf[r.consumed..].to_vec();
+                        (r, rem)
+                    }
                 }
-                let traceparent = (!matches!(self.listeners[idx].kind, ListenerKind::Admin))
-                    .then(|| extract_traceparent(&req.headers).map(str::to_string))
-                    .flatten();
-                conn.req.traceparent = traceparent.clone();
-                let req_id = conn.request_id.clone();
-                conn.requests_handled += 1;
-                conn.deadline = now + self.deadline;
-                conn.req.method = Some(req.method.clone());
-                conn.req.path = Some(req.path.clone());
-                self.metrics.requests += 1;
-                let allow_ka =
-                    req.keep_alive && conn.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
-                let hsts = self.listeners[idx].hsts.clone();
-                let short_dl = now + Duration::from_secs(1);
-                let is_head = req.method == "HEAD";
-                if req.ip_denied {
-                    self.metrics.ip_denied += 1;
-                    self.log_conn_http(conn_id, "ip_denied", 403);
-                    self.respond_json_err(conn_id, 403, br#"{"error":"ip_denied"}"#, None, None);
-                    return None;
+            }
+        };
+        self.handle_parsed(id, idx, now, req, leftover)
+    }
+
+    fn handle_parsed(
+        &mut self,
+        id: u64,
+        idx: usize,
+        now: Instant,
+        mut req: ParsedRequest,
+        leftover: Vec<u8>,
+    ) -> Option<InboundEvent> {
+        let c = self.conns.get_mut(&id)?;
+        let l = &self.listeners[idx];
+        c.effective_ip = req.effective_ip;
+        if let Some(rid) = extract_request_id(&req.headers) {
+            c.request_id = rid.into();
+        }
+        let tp = (!matches!(l.kind, ListenerKind::Admin))
+            .then(|| extract_traceparent(&req.headers).map(str::to_string))
+            .flatten();
+        c.req.traceparent = tp.clone();
+        let req_id = c.request_id.clone();
+        c.requests_handled += 1;
+        c.deadline = now + self.deadline;
+        (c.req.method, c.req.path) = (Some(req.method.clone()), Some(req.path.clone()));
+        self.metrics.requests += 1;
+        let ka = req.keep_alive && c.requests_handled < MAX_KEEP_ALIVE_REQS && !self.draining;
+        let (hsts, short_dl, is_head) = (
+            l.hsts.clone(),
+            now + Duration::from_secs(1),
+            req.method == "HEAD",
+        );
+        if req.ip_denied {
+            self.metrics.ip_denied += 1;
+            self.log_conn_http(id, "ip_denied", 403);
+            self.respond_json_err(id, 403, br#"{"error":"ip_denied"}"#, None, None);
+            return None;
+        }
+        let mut cors_orig = None;
+        if let Some(cors) = &self.listeners[idx].cors {
+            if CorsSpec::is_preflight(&req.method, &req.headers) {
+                let (st, k, w) =
+                    build_preflight_response(cors, &req.headers, &req_id, ka, hsts.as_deref());
+                let rem = if k { leftover } else { Vec::new() };
+                self.start_response(id, st, w, k, rem, short_dl);
+                return None;
+            }
+            cors_orig = cors.match_origin(&req.headers).map(str::to_string);
+            if let Some(c) = self.conns.get_mut(&id) {
+                c.req.cors_origin = cors_orig.clone();
+            }
+        }
+        let co = cors_orig.as_deref();
+        let path_only = req.path.split('?').next().unwrap_or(&req.path);
+        let ridx = self.listeners[idx].match_route(path_only);
+        let target = match &self.listeners[idx].kind {
+            ListenerKind::Http { fallback, routes } => {
+                ridx.map(|i| (routes[i].to, routes[i].parse)).or(*fallback)
+            }
+            _ => None,
+        };
+        if !matches!(target, Some((_, ListenParse::Base64)))
+            && std::str::from_utf8(&req.body).is_err()
+        {
+            self.respond_plain_close(id, 400, co, 1);
+            return None;
+        }
+        if let Some(www) = self.listeners[idx].verify_auth(ridx, &mut req.headers, &req.body) {
+            self.metrics.auth_failures += 1;
+            let extra = cors_headers(www.as_slice(), co);
+            self.respond_built(id, 401, &extra, &[], None, 1);
+            return None;
+        }
+        let is_http = matches!(self.listeners[idx].kind, ListenerKind::Http { .. });
+        if is_http && target.is_none() {
+            let kal = ka.then_some(leftover);
+            self.respond_json_err(id, 404, br#"{"error":"not_found"}"#, co, kal);
+            return None;
+        }
+        if let Some(ra) = self.listeners[idx].check_rate_limit(ridx, req.effective_ip, now) {
+            self.metrics.rate_limited += 1;
+            self.log_conn_http(id, "rate_limited", 429);
+            let wire = rate_limited_response(&req_id, ra, ka, is_head, co, hsts.as_deref());
+            self.start_response(id, 429, wire, ka, leftover, short_dl);
+            return None;
+        }
+        if let Some((to, mode)) = target.filter(|_| is_http) {
+            return match encode_http_body(mode, &req.body, self.json_depth) {
+                Err(st) => {
+                    self.respond_plain_close(id, st, co, 1);
+                    None
                 }
-                let mut cors_origin = None;
-                if let Some(cors) = &self.listeners[idx].cors {
-                    if CorsSpec::is_preflight(&req.method, &req.headers) {
-                        let (status, ka, wire) = build_preflight_response(
-                            cors,
-                            &req.headers,
-                            &req_id,
-                            allow_ka,
-                            hsts.as_deref(),
-                        );
-                        self.start_response(
-                            conn_id,
-                            status,
-                            wire,
-                            ka,
-                            if ka { leftover } else { Vec::new() },
-                            short_dl,
-                        );
+                Ok(body) => {
+                    let lname = &self.listeners[idx].name;
+                    let env =
+                        format_listen_envelope(lname, &req.method, &req.path, &req.headers, &body);
+                    self.set_waiting(id, is_head, mode == ListenParse::Json, ka, leftover);
+                    Some(InboundEvent::Http(InboundRequest {
+                        conn_id: id,
+                        to_process: to,
+                        envelope: env,
+                        traceparent: tp,
+                    }))
+                }
+            };
+        }
+        match &self.listeners[idx].kind {
+            ListenerKind::Http { .. } => unreachable!(),
+            ListenerKind::Mcp(_) => self.dispatch_mcp(id, idx, &req, ka, leftover),
+            ListenerKind::Admin => {
+                let kal = ka.then_some(leftover);
+                let route = match path_only {
+                    "/healthz" => AdminRoute::Healthz,
+                    "/readyz" => AdminRoute::Readyz,
+                    "/metrics" => AdminRoute::Metrics,
+                    _ => {
+                        self.respond_built(id, 404, &[], &[], kal, 1);
                         return None;
                     }
-                    cors_origin = cors.match_origin(&req.headers).map(str::to_string);
-                    if let Some(c) = self.conns.get_mut(&conn_id) {
-                        c.req.cors_origin = cors_origin.clone();
-                    }
-                }
-                let path_only = req.path.split('?').next().unwrap_or(&req.path);
-                let route_idx = self.listeners[idx].match_route(path_only);
-                let http_route_target = match &self.listeners[idx].kind {
-                    ListenerKind::Http { fallback, routes } => route_idx
-                        .map(|i| (routes[i].to, routes[i].parse))
-                        .or(*fallback),
-                    ListenerKind::Mcp(_) | ListenerKind::Admin => None,
                 };
-                if !matches!(http_route_target, Some((_, ListenParse::Base64)))
-                    && std::str::from_utf8(&req.body).is_err()
-                {
-                    self.respond_plain_close(conn_id, 400, cors_origin.as_deref(), 1);
+                if req.method != "GET" {
+                    self.respond_built(id, 405, &[("Allow", "GET")], &[], kal, 1);
                     return None;
                 }
-                if let Some(www_auth) =
-                    self.listeners[idx].verify_auth(route_idx, &mut req.headers, &req.body)
-                {
-                    self.metrics.auth_failures += 1;
-                    let extra = cors_headers(www_auth.as_slice(), cors_origin.as_deref());
-                    self.respond_built(conn_id, 401, &extra, &[], None, 1);
-                    return None;
-                }
-                let is_http = matches!(self.listeners[idx].kind, ListenerKind::Http { .. });
-                if is_http && http_route_target.is_none() {
-                    self.respond_json_err(
-                        conn_id,
-                        404,
-                        br#"{"error":"not_found"}"#,
-                        cors_origin.as_deref(),
-                        allow_ka.then_some(leftover),
-                    );
-                    return None;
-                }
-                if let Some(retry_after) =
-                    self.listeners[idx].check_rate_limit(route_idx, req.effective_ip, now)
-                {
-                    self.metrics.rate_limited += 1;
-                    self.log_conn_http(conn_id, "rate_limited", 429);
-                    let wire = rate_limited_response(
-                        &req_id,
-                        retry_after,
-                        allow_ka,
-                        is_head,
-                        cors_origin.as_deref(),
-                        hsts.as_deref(),
-                    );
-                    self.start_response(conn_id, 429, wire, allow_ka, leftover, short_dl);
-                    return None;
-                }
-                if let Some((to, parse_mode)) = http_route_target.filter(|_| is_http) {
-                    return match encode_http_body(parse_mode, &req.body, self.json_depth) {
-                        Err(st) => {
-                            self.respond_plain_close(conn_id, st, cors_origin.as_deref(), 1);
-                            None
-                        }
-                        Ok(body_json) => {
-                            let envelope = format_listen_envelope(
-                                &self.listeners[idx].name,
-                                &req.method,
-                                &req.path,
-                                &req.headers,
-                                &body_json,
-                            );
-                            self.set_waiting(
-                                conn_id,
-                                is_head,
-                                parse_mode == ListenParse::Json,
-                                allow_ka,
-                                leftover,
-                            );
-                            Some(InboundEvent::Http(InboundRequest {
-                                conn_id,
-                                to_process: to,
-                                envelope,
-                                traceparent,
-                            }))
-                        }
-                    };
-                }
-                match &self.listeners[idx].kind {
-                    ListenerKind::Http { .. } => unreachable!(),
-                    ListenerKind::Mcp(_) => {
-                        self.dispatch_mcp_request(conn_id, idx, &req, allow_ka, leftover)
-                    }
-                    ListenerKind::Admin => {
-                        let ka = allow_ka.then_some(leftover);
-                        let route = match path_only {
-                            "/healthz" => AdminRoute::Healthz,
-                            "/readyz" => AdminRoute::Readyz,
-                            "/metrics" => AdminRoute::Metrics,
-                            _ => {
-                                self.respond_built(conn_id, 404, &[], &[], ka, 1);
-                                return None;
-                            }
-                        };
-                        if req.method != "GET" {
-                            self.respond_built(conn_id, 405, &[("Allow", "GET")], &[], ka, 1);
-                            return None;
-                        }
-                        self.set_waiting(conn_id, false, false, allow_ka, ka.unwrap_or_default());
-                        Some(InboundEvent::Admin { conn_id, route })
-                    }
-                }
+                self.set_waiting(id, false, false, ka, kal.unwrap_or_default());
+                Some(InboundEvent::Admin { conn_id: id, route })
             }
         }
     }

@@ -235,12 +235,15 @@ impl McpEndpoint {
         }
         let session_hdr = single_exact_hdr(headers, "mcp-session-id");
         if method == "DELETE" {
-            let ok = matches!(session_hdr, Ok(Some(sid)) if self
-                .sessions
-                .iter()
-                .position(|s| s == sid)
-                .and_then(|p| self.sessions.remove(p))
-                .is_some());
+            let ok = match session_hdr {
+                Ok(Some(sid)) => self
+                    .sessions
+                    .iter()
+                    .position(|s| s == sid)
+                    .and_then(|p| self.sessions.remove(p))
+                    .is_some(),
+                _ => false,
+            };
             return McpDispatch::empty(if ok { 204 } else { 404 });
         }
         if method != "POST" {
@@ -281,33 +284,33 @@ impl McpEndpoint {
         let active_sid = match session_hdr {
             Ok(None) => None,
             Ok(Some(sid)) if !sid.is_empty() && self.sessions.iter().any(|s| s == sid) => {
-                Some(sid.to_string())
+                Some(sid.into())
             }
             _ => return McpDispatch::empty(404),
         };
-        let Some(id_raw) = rpc_id else {
+        let Some(id) = rpc_id else {
             return McpDispatch::empty(202);
         };
         let sid = active_sid.as_deref();
         match rpc_method {
             "ping" => json_ok(
                 sid,
-                format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
             ),
             "tools/list" => json_ok(
                 sid,
-                format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"tools":{tools_json}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":{tools_json}}}}}"#),
             ),
             "tools/call" => match parse_mcp_tool_call(&json) {
-                Some((name, args)) => McpDispatch::ToolCall {
-                    rpc_id: id_raw.into(),
+                Some((n, a)) => McpDispatch::ToolCall {
+                    rpc_id: id.into(),
                     session_id: active_sid,
-                    tool_name: name.into(),
-                    arguments_raw: args.into(),
+                    tool_name: n.into(),
+                    arguments_raw: a.into(),
                 },
-                None => json_ok(sid, mcp_error_json(id_raw, -32602, "Invalid params")),
+                None => json_ok(sid, mcp_error_json(id, -32602, "Invalid params")),
             },
-            _ => json_ok(sid, mcp_error_json(id_raw, -32601, "Method not found")),
+            _ => json_ok(sid, mcp_error_json(id, -32601, "Method not found")),
         }
     }
 }

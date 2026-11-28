@@ -15,29 +15,28 @@ use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync
 use super::super::wal::{SnapshotRow, TurnRow};
 
 fn parse_verify_args(args: &[OsString]) -> Result<(bool, PathBuf, PathBuf), String> {
-    let mut json_mode = false;
-    let mut positional: Vec<PathBuf> = Vec::new();
+    let (mut json_mode, mut pos) = (false, Vec::new());
     for arg in args {
-        let s = arg
-            .to_str()
-            .ok_or_else(|| "invalid UTF-8 argument".to_string())?;
+        let s = arg.to_str().ok_or("invalid UTF-8 argument")?;
         if s == "--json" {
-            if json_mode {
-                return Err("--json given more than once".to_string());
+            if std::mem::replace(&mut json_mode, true) {
+                return Err("--json given more than once".into());
             }
-            json_mode = true;
         } else if s.is_empty() || s.starts_with('-') {
             return Err(format!("unknown wal verify flag {s:?}"));
         } else {
-            positional.push(PathBuf::from(s));
+            pos.push(PathBuf::from(s));
         }
     }
-    if positional.len() != 2 {
-        return Err("usage: tts-box wal verify [--json] <manifest> <db>".to_string());
+    if pos.len() != 2 {
+        return Err("usage: tts-box wal verify [--json] <manifest> <db>".into());
     }
-    let db = positional.pop().expect("two positional args checked");
-    let manifest = positional.pop().expect("two positional args checked");
-    Ok((json_mode, manifest, db))
+    let db = pos.pop().expect("two positional args checked");
+    Ok((
+        json_mode,
+        pos.pop().expect("two positional args checked"),
+        db,
+    ))
 }
 
 fn json_eq(a: &Json<'_>, b: &Json<'_>) -> bool {
@@ -47,7 +46,7 @@ fn json_eq(a: &Json<'_>, b: &Json<'_>) -> bool {
         (Kind::Number(x), Kind::Number(y)) => x == y,
         (Kind::String(x), Kind::String(y)) => x == y,
         (Kind::Array(xs), Kind::Array(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| json_eq(x, y))
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| json_eq(x, y))
         }
         (Kind::Object(xs), Kind::Object(ys)) => {
             xs.len() == ys.len()
@@ -61,55 +60,37 @@ fn json_eq(a: &Json<'_>, b: &Json<'_>) -> bool {
     }
 }
 
-fn emit_verify_report(
-    json_mode: bool,
-    integrity: &str,
-    turns: u64,
-    snapshots: u64,
-    verified: u64,
-    errors: &[String],
-) -> i32 {
+fn emit_report(json: bool, integrity: &str, counts: (u64, u64, u64), errors: &[String]) -> i32 {
+    let (turns, snaps, verified) = counts;
     let ok = integrity == "ok" && errors.is_empty();
-    if json_mode {
+    if json {
         let errs = errors
             .iter()
             .map(|e| quoted(e))
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            r#"{{"ok":{ok},"integrity":{},"turns":{turns},"snapshots":{snapshots},"verifiedSnapshots":{verified},"errors":[{errs}]}}"#,
+            r#"{{"ok":{ok},"integrity":{},"turns":{turns},"snapshots":{snaps},"verifiedSnapshots":{verified},"errors":[{errs}]}}"#,
             quoted(integrity)
         );
     } else {
         let tag = if ok { "ok" } else { "FAILED" };
         println!(
-            "tts-box wal verify: {tag} (integrity={integrity}, turns={turns}, snapshots={snapshots}, verifiedSnapshots={verified})"
+            "tts-box wal verify: {tag} (integrity={integrity}, turns={turns}, snapshots={snaps}, verifiedSnapshots={verified})"
         );
-        for err in errors {
-            println!("  error: {err}");
-        }
+        errors.iter().for_each(|e| println!("  error: {e}"));
     }
     i32::from(!ok)
 }
 
-fn query_integrity_check(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
-    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
-    stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
-}
-
-fn expected_actor_spec(manifest: &Manifest, process: &str) -> Option<(String, Option<u64>, bool)> {
+fn expected_actor_spec(m: &Manifest, process: &str) -> Option<(String, Option<u64>)> {
     if let Some((pool_name, key)) = process.split_once(':') {
-        let pool =
-            (!key.is_empty()).then(|| manifest.pools.iter().find(|p| p.name == pool_name))??;
-        Some((pool.kind.clone(), pool.cap, true))
+        let p = (!key.is_empty()).then(|| m.pools.iter().find(|p| p.name == pool_name))??;
+        Some((p.kind.clone(), p.cap))
     } else {
-        let proc_def = manifest.processes.iter().find(|p| p.name == process)?;
-        let file = proc_def.program.file_name()?.to_string_lossy();
-        Some((
-            file.strip_suffix(".ts").unwrap_or(&file).to_string(),
-            None,
-            false,
-        ))
+        let p = m.processes.iter().find(|p| p.name == process)?;
+        let f = p.program.file_name()?.to_string_lossy();
+        Some((f.strip_suffix(".ts").unwrap_or(&f).into(), None))
     }
 }
 
@@ -127,22 +108,6 @@ struct VerifyEngine<'a> {
 }
 
 impl<'a> VerifyEngine<'a> {
-    fn start(manifest: &'a Manifest) -> Result<Self, String> {
-        let (engine, input, output) = start_pure_engine(manifest)?;
-        Ok(Self {
-            manifest,
-            engine,
-            input,
-            output,
-            req_id: 1,
-            alive: HashMap::new(),
-            verified: 0,
-            visited: BTreeSet::new(),
-            pending_snaps: BTreeMap::new(),
-            errors: Vec::new(),
-        })
-    }
-
     fn call_op(&mut self, body: &str) -> Result<String, String> {
         let id = self.req_id;
         self.req_id += 1;
@@ -156,73 +121,68 @@ impl<'a> VerifyEngine<'a> {
         )
     }
 
-    fn is_alive(&self, proc_name: &str) -> bool {
-        self.alive.get(proc_name) == Some(&true)
+    fn alive(&self, name: &str) -> bool {
+        self.alive.get(name) == Some(&true)
     }
 
-    fn spawn_actor(
+    fn stop(&mut self, name: &str) -> Result<(), String> {
+        let _ = self.call_op(&format!(r#""op":"stop","name":{}"#, quoted(name)))?;
+        self.alive.insert(name.into(), false);
+        Ok(())
+    }
+
+    fn spawn(
         &mut self,
-        proc_name: &str,
+        name: &str,
         kind: &str,
         cap: Option<u64>,
-        state_json: Option<&str>,
+        state: Option<&str>,
     ) -> Result<(), String> {
-        if self.is_alive(proc_name) {
-            self.stop_actor(proc_name)?;
+        if self.alive(name) {
+            self.stop(name)?;
         }
-        let resp = self.call_op(&format_spawn_body(kind, proc_name, cap, state_json))?;
+        let resp = self.call_op(&format_spawn_body(kind, name, cap, state))?;
         let ok = engine_ok(&resp, self.manifest.depth);
-        self.alive.insert(proc_name.to_string(), ok);
-        if ok {
+        self.alive.insert(name.into(), ok);
+        ok.then_some(())
+            .ok_or_else(|| format!("spawn {name:?} failed: {resp}"))
+    }
+
+    fn check_snap(&mut self, s: &SnapshotRow, prefix: Result<(), String>) {
+        let res = prefix.and_then(|()| {
+            let ctx = format!("snapshot for {:?} at seq {}", s.process, s.snap_seq);
+            if !self.alive(&s.process) {
+                return Err(format!("{ctx}: process is not live at that sequence"));
+            }
+            let d = self.manifest.depth;
+            let stored = Json::parse(&s.state_json, d)
+                .ok_or_else(|| format!("{ctx}: invalid stored JSON state"))?;
+            let resp =
+                self.call_op(&format!(r#""op":"snapshot","name":{}"#, quoted(&s.process)))?;
+            let parsed =
+                Json::parse(&resp, d).ok_or_else(|| format!("{ctx}: malformed engine reply"))?;
+            if let Some(err) = parsed.get("error").and_then(Json::text) {
+                return Err(format!("{ctx}: engine returned error {err}"));
+            }
+            let live = parsed
+                .get("state")
+                .ok_or_else(|| format!("{ctx}: missing state in engine reply"))?;
+            if !json_eq(live, &stored) {
+                return Err(format!(
+                    "snapshot mismatch for {:?} at seq {}: replayed {} != stored {}",
+                    s.process, s.snap_seq, live.raw, s.state_json
+                ));
+            }
             Ok(())
-        } else {
-            Err(format!("spawn {proc_name:?} failed: {resp}"))
-        }
-    }
-
-    fn stop_actor(&mut self, proc_name: &str) -> Result<(), String> {
-        let _ = self.call_op(&format!(r#""op":"stop","name":{}"#, quoted(proc_name)))?;
-        self.alive.insert(proc_name.to_string(), false);
-        Ok(())
-    }
-
-    fn check_snapshot(&mut self, snap: &SnapshotRow) -> Result<(), String> {
-        let ctx = format!("snapshot for {:?} at seq {}", snap.process, snap.snap_seq);
-        if !self.is_alive(&snap.process) {
-            return Err(format!("{ctx}: process is not live at that sequence"));
-        }
-        let stored = Json::parse(&snap.state_json, self.manifest.depth)
-            .ok_or_else(|| format!("{ctx}: invalid stored JSON state"))?;
-        let resp = self.call_op(&format!(
-            r#""op":"snapshot","name":{}"#,
-            quoted(&snap.process)
-        ))?;
-        let parsed = Json::parse(&resp, self.manifest.depth)
-            .ok_or_else(|| format!("{ctx}: malformed engine reply"))?;
-        if let Some(err) = parsed.get("error").and_then(Json::text) {
-            return Err(format!("{ctx}: engine returned error {err}"));
-        }
-        let live = parsed
-            .get("state")
-            .ok_or_else(|| format!("{ctx}: missing state in engine reply"))?;
-        if !json_eq(live, &stored) {
-            return Err(format!(
-                "snapshot mismatch for {:?} at seq {}: replayed {} != stored {}",
-                snap.process, snap.snap_seq, live.raw, snap.state_json
-            ));
-        }
-        Ok(())
-    }
-
-    fn record_snap_check(&mut self, snap: &SnapshotRow, prefix: Result<(), String>) {
-        match prefix.and_then(|()| self.check_snapshot(snap)) {
+        });
+        match res {
             Ok(()) => self.verified += 1,
             Err(e) => self.errors.push(e),
         }
-        self.visited.insert((snap.process.clone(), snap.snap_seq));
+        self.visited.insert((s.process.clone(), s.snap_seq));
     }
 
-    fn drain_pending_snaps(&mut self, max_seq: u64, inclusive: bool) {
+    fn drain_snaps(&mut self, max_seq: u64, inclusive: bool) {
         let keys: Vec<_> = self
             .pending_snaps
             .keys()
@@ -235,166 +195,134 @@ impl<'a> VerifyEngine<'a> {
             })
             .cloned()
             .collect();
-        for key in keys {
-            if let Some(snap) = self.pending_snaps.remove(&key) {
-                self.record_snap_check(&snap, Ok(()));
+        for k in keys {
+            if let Some(s) = self.pending_snaps.remove(&k) {
+                self.check_snap(&s, Ok(()));
             }
         }
+    }
+
+    fn replay_turn(&mut self, t: &TurnRow) -> bool {
+        let ctx = format!("turn seq {} on {:?}", t.seq, t.process);
+        if !self.alive(&t.process)
+            && let Err(e) = self.spawn(&t.process, &t.kind, t.cap, None)
+        {
+            self.errors.push(format!("turn seq {}: {e}", t.seq));
+            return true;
+        }
+        let body = format!(
+            r#""op":"send","to":{},"msg":{}"#,
+            quoted(&t.process),
+            t.envelope_json
+        );
+        let resp = match self.call_op(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                self.errors.push(format!("{ctx}: {e}"));
+                return false;
+            }
+        };
+        let Some(parsed) = Json::parse(&resp, self.manifest.depth) else {
+            self.errors.push(format!("{ctx}: malformed engine reply"));
+            return false;
+        };
+        if let Some(code) = parsed.get("error").map(|v| v.text().unwrap_or("unknown")) {
+            if code == "ended" {
+                let reason = parsed.get("reason").and_then(Json::text).unwrap_or("error");
+                let _ = self.stop(&t.process);
+                if t.effect_kind != "ended" || t.effect_json != reason {
+                    self.errors
+                        .push(format!("{ctx}: unexpected actor ended ({reason})"));
+                }
+            } else {
+                self.errors
+                    .push(format!("{ctx}: unexpected replay error {code} ({resp})"));
+            }
+        } else if let [(ek, ev)] = parsed.get("reply").map_or(&[][..], Json::entries) {
+            if ek != &t.effect_kind {
+                self.errors.push(format!(
+                    "{ctx}: replayed effect {ek:?} != recorded {:?}",
+                    t.effect_kind
+                ));
+            } else if Json::parse(&t.effect_json, self.manifest.depth)
+                .is_some_and(|e| !json_eq(ev, &e))
+            {
+                self.errors.push(format!(
+                    "{ctx}: replayed effect payload {} != recorded {}",
+                    ev.raw, t.effect_json
+                ));
+            }
+            if ek == "stop" {
+                let _ = self.stop(&t.process);
+            }
+        } else {
+            self.errors
+                .push(format!("{ctx}: unexpected engine response {resp}"));
+        }
+        true
     }
 
     fn verify_replay(
         &mut self,
         turns: &[TurnRow],
-        first_turn_seq: &HashMap<String, u64>,
-        snaps_by_proc: &BTreeMap<String, Vec<&SnapshotRow>>,
+        first_seq: &HashMap<String, u64>,
+        snaps: &BTreeMap<String, Vec<&SnapshotRow>>,
     ) {
-        for proc_def in &self.manifest.processes {
-            let file = proc_def
+        for p in &self.manifest.processes {
+            let f = p
                 .program
                 .file_name()
                 .expect("program file name")
                 .to_string_lossy();
-            let kind = file.strip_suffix(".ts").unwrap_or(&file);
-            if let Err(e) = self.spawn_actor(&proc_def.name, kind, None, None) {
+            if let Err(e) = self.spawn(&p.name, f.strip_suffix(".ts").unwrap_or(&f), None, None) {
                 self.errors.push(e);
             }
         }
-        for (proc_name, proc_snaps) in snaps_by_proc {
-            let first_seq = first_turn_seq.get(proc_name).copied();
-            for &snap in proc_snaps {
-                if snap.snap_seq == 0 {
-                    let p = if self.is_alive(proc_name) {
+        for (proc_name, list) in snaps {
+            let ft = first_seq.get(proc_name).copied();
+            for &s in list {
+                if s.snap_seq == 0 {
+                    let r = if self.alive(proc_name) {
                         Ok(())
                     } else {
-                        self.spawn_actor(proc_name, &snap.kind, snap.cap, None)
+                        self.spawn(proc_name, &s.kind, s.cap, None)
                     };
-                    self.record_snap_check(snap, p);
-                } else if first_seq.is_none_or(|ft| snap.snap_seq < ft) {
-                    let p =
-                        self.spawn_actor(proc_name, &snap.kind, snap.cap, Some(&snap.state_json));
-                    self.record_snap_check(snap, p);
+                    self.check_snap(s, r);
+                } else if ft.is_none_or(|f| s.snap_seq < f) {
+                    let r = self.spawn(proc_name, &s.kind, s.cap, Some(&s.state_json));
+                    self.check_snap(s, r);
                 } else {
                     self.pending_snaps
-                        .insert((snap.snap_seq, proc_name.clone()), snap.clone());
+                        .insert((s.snap_seq, proc_name.clone()), s.clone());
                 }
             }
         }
-        let max_turn_seq = turns.last().map_or(0, |t| t.seq);
-        for turn in turns {
-            self.drain_pending_snaps(turn.seq, false);
-            let ctx = format!("turn seq {} on {:?}", turn.seq, turn.process);
-            if !self.is_alive(&turn.process)
-                && let Err(e) = self.spawn_actor(&turn.process, &turn.kind, turn.cap, None)
-            {
-                self.errors.push(format!("turn seq {}: {e}", turn.seq));
-                continue;
-            }
-            let body = format!(
-                r#""op":"send","to":{},"msg":{}"#,
-                quoted(&turn.process),
-                turn.envelope_json
-            );
-            let resp = match self.call_op(&body) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.errors.push(format!("{ctx}: {e}"));
-                    break;
-                }
-            };
-            let Some(parsed) = Json::parse(&resp, self.manifest.depth) else {
-                self.errors.push(format!("{ctx}: malformed engine reply"));
+        let max_seq = turns.last().map_or(0, |t| t.seq);
+        for t in turns {
+            self.drain_snaps(t.seq, false);
+            if !self.replay_turn(t) {
                 break;
-            };
-            if let Some(code) = parsed.get("error").map(|v| v.text().unwrap_or("unknown")) {
-                if code == "ended" {
-                    let reason = parsed.get("reason").and_then(Json::text).unwrap_or("error");
-                    let _ = self.stop_actor(&turn.process);
-                    if turn.effect_kind != "ended" || turn.effect_json != reason {
-                        self.errors
-                            .push(format!("{ctx}: unexpected actor ended ({reason})"));
-                    }
-                } else {
-                    self.errors
-                        .push(format!("{ctx}: unexpected replay error {code} ({resp})"));
-                }
-            } else if let [(eff_key, eff_val)] = parsed.get("reply").map_or(&[][..], Json::entries)
-            {
-                if eff_key != &turn.effect_kind {
-                    self.errors.push(format!(
-                        "{ctx}: replayed effect {eff_key:?} != recorded {:?}",
-                        turn.effect_kind
-                    ));
-                } else if Json::parse(&turn.effect_json, self.manifest.depth)
-                    .is_some_and(|e| !json_eq(eff_val, &e))
-                {
-                    self.errors.push(format!(
-                        "{ctx}: replayed effect payload {} != recorded {}",
-                        eff_val.raw, turn.effect_json
-                    ));
-                }
-                if eff_key == "stop" {
-                    let _ = self.stop_actor(&turn.process);
-                }
-            } else {
-                self.errors
-                    .push(format!("{ctx}: unexpected engine response {resp}"));
             }
-            self.drain_pending_snaps(turn.seq, true);
+            self.drain_snaps(t.seq, true);
         }
-        for ((s_seq, _), snap) in std::mem::take(&mut self.pending_snaps) {
-            if self.visited.contains(&(snap.process.clone(), s_seq)) {
+        for ((s_seq, _), s) in std::mem::take(&mut self.pending_snaps) {
+            if self.visited.contains(&(s.process.clone(), s_seq)) {
                 continue;
             }
-            if s_seq > max_turn_seq {
+            if s_seq > max_seq {
                 self.errors.push(format!(
-                    "snapshot for {:?} at seq {s_seq} exceeds latest WAL turn seq {max_turn_seq}",
-                    snap.process
+                    "snapshot for {:?} at seq {s_seq} exceeds latest WAL turn seq {max_seq}",
+                    s.process
                 ));
             } else {
-                self.record_snap_check(&snap, Ok(()));
+                self.check_snap(&s, Ok(()));
             }
         }
     }
-
-    fn finish(mut self, errors: &mut Vec<String>) -> u64 {
-        errors.extend(self.errors);
-        let _ = self.engine.kill();
-        let _ = self.engine.wait();
-        self.verified
-    }
 }
 
-fn query_rows<T>(
-    conn: &Connection,
-    table: &str,
-    sql: &str,
-    errors: &mut Vec<String>,
-    map_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Vec<T> {
-    let mut out = Vec::new();
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(e) => {
-            errors.push(format!("failed preparing {table} query: {e}"));
-            return out;
-        }
-    };
-    match stmt.query_map([], map_row) {
-        Ok(rows) => {
-            for row in rows {
-                match row {
-                    Ok(item) => out.push(item),
-                    Err(e) => errors.push(format!("failed reading {table} row: {e}")),
-                }
-            }
-        }
-        Err(e) => errors.push(format!("failed querying {table}: {e}")),
-    }
-    out
-}
-
-fn check_opt_cap(raw_cap: Option<i64>, ctx: &str, errors: &mut Vec<String>) -> Option<u64> {
-    match raw_cap {
+fn check_opt_cap(raw: Option<i64>, ctx: &str, errors: &mut Vec<String>) -> Option<u64> {
+    match raw {
         None => None,
         Some(c) if c >= 1 => Some(c as u64),
         Some(c) => {
@@ -404,144 +332,164 @@ fn check_opt_cap(raw_cap: Option<i64>, ctx: &str, errors: &mut Vec<String>) -> O
     }
 }
 
+fn read_table(
+    conn: &Connection,
+    table: &str,
+    sql: &str,
+    errors: &mut Vec<String>,
+    mut on_row: impl FnMut(&rusqlite::Row<'_>, &mut Vec<String>) -> rusqlite::Result<()>,
+) {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => return errors.push(format!("failed preparing {table} query: {e}")),
+    };
+    let mut rows = match stmt.query([]) {
+        Ok(r) => r,
+        Err(e) => return errors.push(format!("failed querying {table}: {e}")),
+    };
+    loop {
+        match rows.next() {
+            Ok(Some(r)) => {
+                if let Err(e) = on_row(r, errors) {
+                    errors.push(format!("failed reading {table} row: {e}"));
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                errors.push(format!("failed reading {table} row: {e}"));
+                break;
+            }
+        }
+    }
+}
+
 fn read_turns_and_snapshots(
     conn: &Connection,
     errors: &mut Vec<String>,
 ) -> (Vec<TurnRow>, Vec<SnapshotRow>) {
-    let raw_turns = query_rows(
+    let (mut turns, mut prev_seq, mut snaps) = (Vec::new(), 0u64, Vec::new());
+    read_table(
         conn,
         "wal_turns",
         "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns ORDER BY rowid ASC",
         errors,
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-            ))
+        |r, errs| {
+            let (raw_seq, raw_wf): (i64, i64) = (r.get(0)?, r.get(1)?);
+            let (process, kind, raw_cap): (String, String, Option<i64>) =
+                (r.get(2)?, r.get(3)?, r.get(4)?);
+            let (envelope_json, effect_kind, effect_json) = (r.get(5)?, r.get(6)?, r.get(7)?);
+            if raw_seq < 1 {
+                errs.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
+                return Ok(());
+            }
+            let seq = raw_seq as u64;
+            if seq <= prev_seq {
+                errs.push(format!(
+                    "non-monotonic wal_turns.seq {seq} after {prev_seq}"
+                ));
+            } else {
+                prev_seq = seq;
+            }
+            if raw_wf < 1 {
+                errs.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
+            }
+            let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errs);
+            turns.push(TurnRow {
+                seq,
+                workflow_id: raw_wf.max(0) as u64,
+                process,
+                kind,
+                cap,
+                envelope_json,
+                effect_kind,
+                effect_json,
+            });
+            Ok(())
         },
     );
-    let mut turns = Vec::new();
-    let mut prev_seq: u64 = 0;
-    for (raw_seq, raw_wf, process, kind, raw_cap, envelope_json, effect_kind, effect_json) in
-        raw_turns
-    {
-        if raw_seq < 1 {
-            errors.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
-            continue;
-        }
-        let seq = raw_seq as u64;
-        if seq <= prev_seq {
-            errors.push(format!(
-                "non-monotonic wal_turns.seq {seq} after {prev_seq}"
-            ));
-        } else {
-            prev_seq = seq;
-        }
-        if raw_wf < 1 {
-            errors.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
-        }
-        let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errors);
-        turns.push(TurnRow {
-            seq,
-            workflow_id: raw_wf.max(0) as u64,
-            process,
-            kind,
-            cap,
-            envelope_json,
-            effect_kind,
-            effect_json,
-        });
-    }
-
-    let raw_snaps = query_rows(
+    read_table(
         conn,
         "wal_snapshots",
         "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC",
         errors,
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, String>(4)?,
-            ))
+        |r, errs| {
+            let (process, raw_seq, kind, raw_cap, state_json): (
+                String,
+                i64,
+                String,
+                Option<i64>,
+                String,
+            ) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            if raw_seq < 0 {
+                errs.push(format!(
+                    "snapshot for {process:?} has negative snap_seq {raw_seq}"
+                ));
+                return Ok(());
+            }
+            let cap = check_opt_cap(
+                raw_cap,
+                &format!("snapshot for {process:?} at seq {raw_seq}"),
+                errs,
+            );
+            snaps.push(SnapshotRow {
+                process,
+                snap_seq: raw_seq as u64,
+                kind,
+                cap,
+                state_json,
+            });
+            Ok(())
         },
     );
-    let mut snapshots = Vec::new();
-    for (process, raw_seq, kind, raw_cap, state_json) in raw_snaps {
-        if raw_seq < 0 {
-            errors.push(format!(
-                "snapshot for {process:?} has negative snap_seq {raw_seq}"
-            ));
-            continue;
-        }
-        let cap = check_opt_cap(
-            raw_cap,
-            &format!("snapshot for {process:?} at seq {raw_seq}"),
-            errors,
-        );
-        snapshots.push(SnapshotRow {
-            process,
-            snap_seq: raw_seq as u64,
-            kind,
-            cap,
-            state_json,
-        });
-    }
-    (turns, snapshots)
+    (turns, snaps)
 }
 
-fn check_actor_spec(
-    manifest: &Manifest,
+fn check_spec(
+    m: &Manifest,
     process: &str,
     kind: &str,
     cap: Option<u64>,
-    label: &str,
+    lbl: &str,
     seq: u64,
     errors: &mut Vec<String>,
 ) {
-    match expected_actor_spec(manifest, process) {
-        Some((ek, ec, _)) if ek == kind && ec == cap => {}
-        Some((ek, ec, _)) => errors.push(format!(
-            "{label}: recorded kind/cap ({kind:?}, {cap:?}) != manifest ({ek:?}, {ec:?})"
+    match expected_actor_spec(m, process) {
+        Some((ek, ec)) if ek == kind && ec == cap => {}
+        Some((ek, ec)) => errors.push(format!(
+            "{lbl}: recorded kind/cap ({kind:?}, {cap:?}) != manifest ({ek:?}, {ec:?})"
         )),
-        None => errors.push(format!(
-            "{} at seq {seq}: unknown process {process:?} in manifest",
-            if label.starts_with("turn") {
+        None => {
+            let w = if lbl.starts_with("turn") {
                 "turn"
             } else {
                 "snapshot"
-            }
-        )),
+            };
+            errors.push(format!(
+                "{w} at seq {seq}: unknown process {process:?} in manifest"
+            ));
+        }
     }
 }
 
 fn replay_and_verify(
-    manifest: &Manifest,
+    m: &Manifest,
     turns: &[TurnRow],
-    snapshots: &[SnapshotRow],
+    snaps: &[SnapshotRow],
     errors: &mut Vec<String>,
 ) -> u64 {
-    let mut first_turn_seq: HashMap<String, u64> = HashMap::new();
+    let mut first_seq: HashMap<String, u64> = HashMap::new();
     for t in turns {
         let lbl = format!("turn seq {} on {:?}", t.seq, t.process);
-        first_turn_seq
+        first_seq
             .entry(t.process.clone())
             .and_modify(|c| *c = (*c).min(t.seq))
             .or_insert(t.seq);
-        if Json::parse(&t.envelope_json, manifest.depth).is_none() {
+        if Json::parse(&t.envelope_json, m.depth).is_none() {
             errors.push(format!("{lbl}: invalid JSON in envelope_json"));
         }
         match t.effect_kind.as_str() {
             "reply" | "stop" | "ask" | "peer" | "http" | "timer" | "kv" | "crypto" => {
-                if Json::parse(&t.effect_json, manifest.depth).is_none() {
+                if Json::parse(&t.effect_json, m.depth).is_none() {
                     errors.push(format!("{lbl}: invalid JSON in effect_json"));
                 }
             }
@@ -551,37 +499,48 @@ fn replay_and_verify(
             "ended" => {}
             other => errors.push(format!("{lbl}: unknown effect_kind {other:?}")),
         }
-        check_actor_spec(manifest, &t.process, &t.kind, t.cap, &lbl, t.seq, errors);
+        check_spec(m, &t.process, &t.kind, t.cap, &lbl, t.seq, errors);
     }
-
-    let mut snaps_by_proc: BTreeMap<String, Vec<&SnapshotRow>> = BTreeMap::new();
-    for s in snapshots {
+    let mut by_proc: BTreeMap<String, Vec<&SnapshotRow>> = BTreeMap::new();
+    for s in snaps {
         let lbl = format!("snapshot for {:?} at seq {}", s.process, s.snap_seq);
-        if Json::parse(&s.state_json, manifest.depth).is_none() {
+        if Json::parse(&s.state_json, m.depth).is_none() {
             errors.push(format!("{lbl}: state_json is not valid JSON"));
         }
-        check_actor_spec(
-            manifest, &s.process, &s.kind, s.cap, &lbl, s.snap_seq, errors,
-        );
-        snaps_by_proc.entry(s.process.clone()).or_default().push(s);
+        check_spec(m, &s.process, &s.kind, s.cap, &lbl, s.snap_seq, errors);
+        by_proc.entry(s.process.clone()).or_default().push(s);
     }
     if !errors.is_empty() {
         return 0;
     }
-    let mut runner = match VerifyEngine::start(manifest) {
-        Ok(r) => r,
+    let (engine, input, output) = match start_pure_engine(m) {
+        Ok(e) => e,
         Err(e) => {
             errors.push(format!("failed starting tts run for verification: {e}"));
             return 0;
         }
     };
-    runner.verify_replay(turns, &first_turn_seq, &snaps_by_proc);
-    runner.finish(errors)
+    let mut v = VerifyEngine {
+        manifest: m,
+        engine,
+        input,
+        output,
+        req_id: 1,
+        alive: HashMap::new(),
+        verified: 0,
+        visited: BTreeSet::new(),
+        pending_snaps: BTreeMap::new(),
+        errors: Vec::new(),
+    };
+    v.verify_replay(turns, &first_seq, &by_proc);
+    errors.extend(v.errors);
+    let _ = (v.engine.kill(), v.engine.wait());
+    v.verified
 }
 
 pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
-    let (json_mode, manifest_path, db_path) = parse_verify_args(args)?;
-    let manifest = config::read_with_db(&manifest_path, Some(&db_path))?;
+    let (json, m_path, db_path) = parse_verify_args(args)?;
+    let manifest = config::read_with_db(&m_path, Some(&db_path))?;
     if !db_path.is_file() {
         return Err(format!(
             "{}: database file does not exist",
@@ -594,13 +553,15 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("{}: {e}", db_path.display()))?;
-
-    let mut errors: Vec<String> = Vec::new();
-    let integrity = match query_integrity_check(&conn) {
+    let mut errors = Vec::new();
+    let check_res: Result<Vec<String>, _> = conn
+        .prepare("PRAGMA integrity_check")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect());
+    let integrity = match check_res {
         Ok(rows) if rows.len() == 1 && rows[0] == "ok" => "ok".to_string(),
         Ok(rows) => {
             let msg = if rows.is_empty() {
-                "empty integrity_check result".to_string()
+                "empty integrity_check result".into()
             } else {
                 rows.join("; ")
             };
@@ -616,11 +577,10 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
             }
             let msg = e.to_string();
             errors.push(format!("SQLite integrity_check error: {msg}"));
-            return Ok(emit_verify_report(json_mode, &msg, 0, 0, 0, &errors));
+            return Ok(emit_report(json, &msg, (0, 0, 0), &errors));
         }
     };
-
-    let table_count: i64 = match conn.query_row(
+    let tables: i64 = match conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('wal_turns', 'wal_snapshots')",
         [],
         |r| r.get(0),
@@ -628,32 +588,26 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
         Ok(n) => n,
         Err(e) => {
             errors.push(format!("failed reading sqlite_master: {e}"));
-            return Ok(emit_verify_report(json_mode, &integrity, 0, 0, 0, &errors));
+            return Ok(emit_report(json, &integrity, (0, 0, 0), &errors));
         }
     };
-    if table_count != 2 {
+    if tables != 2 {
         errors.push(format!(
             "{}: missing wal_turns or wal_snapshots table",
             db_path.display()
         ));
-        return Ok(emit_verify_report(json_mode, &integrity, 0, 0, 0, &errors));
+        return Ok(emit_report(json, &integrity, (0, 0, 0), &errors));
     }
-
-    let (turns, snapshots) = read_turns_and_snapshots(&conn, &mut errors);
-    let turns_count = turns.len() as u64;
-    let snaps_count = snapshots.len() as u64;
+    let (turns, snaps) = read_turns_and_snapshots(&conn, &mut errors);
     let verified = if integrity == "ok" {
-        replay_and_verify(&manifest, &turns, &snapshots, &mut errors)
+        replay_and_verify(&manifest, &turns, &snaps, &mut errors)
     } else {
         0
     };
-
-    Ok(emit_verify_report(
-        json_mode,
+    Ok(emit_report(
+        json,
         &integrity,
-        turns_count,
-        snaps_count,
-        verified,
+        (turns.len() as u64, snaps.len() as u64, verified),
         &errors,
     ))
 }

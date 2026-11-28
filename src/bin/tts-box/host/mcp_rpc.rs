@@ -319,12 +319,14 @@ impl Host {
 
     fn dispatch_mcp_http(&mut self, call: InboundMcpCall) {
         self.mcp_calls_total += 1;
-        listen::log::log_mcp_call(
-            self.log_format,
-            &call.tool_name,
-            &call.request_id,
-            call.traceparent.as_deref(),
-        );
+        listen::log::emit(self.log_format, "info", "mcp_call", || {
+            format!(
+                r#""tool":{},"requestId":{}{}"#,
+                quoted(&call.tool_name),
+                quoted(&call.request_id),
+                listen::log::traceparent_field(call.traceparent.as_deref())
+            )
+        });
         let Some(actor_id) = self.router.lookup_static(&call.tool_name) else {
             let body = mcp_error_json(&call.rpc_id, -32602, "Unknown tool");
             return self
@@ -389,71 +391,63 @@ impl Host {
                     .count() as u64;
                 let wal_bytes = self.wal.as_ref().map_or(0, |w| w.disk_bytes());
                 let mut body = String::with_capacity(2048);
-                let write_metrics = |out: &mut String, rows: &[(&str, bool, u64)]| {
-                    for &(suffix, is_counter, val) in rows {
-                        let kind = if is_counter { "counter" } else { "gauge" };
-                        let _ = writeln!(
-                            out,
-                            "# TYPE tts_box_{suffix} {kind}\ntts_box_{suffix} {val}"
-                        );
+                let write_metrics = |out: &mut String, rows: &[(&str, u64)]| {
+                    for &(suffix, val) in rows {
+                        let k = if suffix.ends_with("_total") {
+                            "counter"
+                        } else {
+                            "gauge"
+                        };
+                        let _ =
+                            writeln!(out, "# TYPE tts_box_{suffix} {k}\ntts_box_{suffix} {val}");
                     }
                 };
                 write_metrics(
                     &mut body,
                     &[
-                        ("http_requests_total", true, reqs),
-                        ("http_auth_failures_total", true, auth_err),
-                        ("http_ip_denied_total", true, ip_den),
-                        ("http_rate_limited_total", true, rate_lim),
+                        ("http_requests_total", reqs),
+                        ("http_auth_failures_total", auth_err),
+                        ("http_ip_denied_total", ip_den),
+                        ("http_rate_limited_total", rate_lim),
                     ],
                 );
                 self.listen.write_duration_prometheus(&mut body);
+                let h = &*self;
                 write_metrics(
                     &mut body,
                     &[
                         (
                             "http_outbound_requests_total",
-                            true,
-                            self.http_outbound_requests_total,
+                            h.http_outbound_requests_total,
                         ),
-                        (
-                            "http_outbound_errors_total",
-                            true,
-                            self.http_outbound_errors_total,
-                        ),
+                        ("http_outbound_errors_total", h.http_outbound_errors_total),
                         (
                             "http_outbound_pool_reuses_total",
-                            true,
-                            self.http_outbound_pool_reuses_total,
+                            h.http_outbound_pool_reuses_total,
                         ),
-                        (
-                            "http_outbound_retries_total",
-                            true,
-                            self.http_outbound_retries_total,
-                        ),
+                        ("http_outbound_retries_total", h.http_outbound_retries_total),
                         (
                             "http_outbound_circuit_open_total",
-                            true,
-                            self.http_outbound_circuit_open_total,
+                            h.http_outbound_circuit_open_total,
                         ),
-                        ("http_outbound_circuits_open", false, cb_open),
-                        ("mcp_calls_total", true, self.mcp_calls_total),
-                        ("schedule_ticks_total", true, self.schedule_ticks_total),
-                        ("kv_ops_total", true, self.kv_ops_total),
-                        ("kv_bytes", false, self.kv_bytes),
-                        ("crypto_ops_total", true, self.crypto_ops_total),
-                        ("sse_streams_active", false, sse_active),
-                        ("sse_events_total", true, sse_events),
-                        ("actors_live", false, live_actors as u64),
-                        ("actors_ended", false, ended_actors as u64),
-                        ("box_restarts_total", true, self.box_restarts_total),
-                        ("pending_workflows", false, pending_workflows as u64),
-                        ("wal_turns", false, wal_turns),
-                        ("wal_snapshots", false, wal_snapshots),
-                        ("wal_bytes", false, wal_bytes),
-                        ("wal_compactions_total", true, self.wal_compactions_total),
-                        ("reloads_total", true, self.reloads_total),
-                        ("reload_failures_total", true, self.reload_failures_total),
+                        ("http_outbound_circuits_open", cb_open),
+                        ("mcp_calls_total", h.mcp_calls_total),
+                        ("schedule_ticks_total", h.schedule_ticks_total),
+                        ("kv_ops_total", h.kv_ops_total),
+                        ("kv_bytes", h.kv_bytes),
+                        ("crypto_ops_total", h.crypto_ops_total),
+                        ("sse_streams_active", sse_active),
+                        ("sse_events_total", sse_events),
+                        ("actors_live", live_actors as u64),
+                        ("actors_ended", ended_actors as u64),
+                        ("box_restarts_total", h.box_restarts_total),
+                        ("pending_workflows", pending_workflows as u64),
+                        ("wal_turns", wal_turns),
+                        ("wal_snapshots", wal_snapshots),
+                        ("wal_bytes", wal_bytes),
+                        ("wal_compactions_total", h.wal_compactions_total),
+                        ("reloads_total", h.reloads_total),
+                        ("reload_failures_total", h.reload_failures_total),
                     ],
                 );
                 self.listen.respond_admin(
@@ -551,7 +545,9 @@ impl Host {
                 let caller = *next_caller;
                 *next_caller += 1;
                 let req_id = format!("req-{caller}");
-                listen::log::log_mcp_call(self.log_format, name, &req_id, None);
+                listen::log::emit(self.log_format, "info", "mcp_call", || {
+                    format!(r#""tool":{},"requestId":{}"#, quoted(name), quoted(&req_id))
+                });
                 if self.router.lookup_static(name).is_none() {
                     return mcp_error(rpc_id, -32602, "Unknown tool");
                 }
@@ -573,7 +569,7 @@ impl Host {
         let now = Instant::now();
         let deadline = *drain_until.get_or_insert_with(|| {
             self.listen.stop_accepting();
-            listen::log::log_drain(self.log_format);
+            listen::log::emit(self.log_format, "info", "drain", String::new);
             now + self.manifest.deadline
         });
         if (self.listen.active_traffic_conns() == 0

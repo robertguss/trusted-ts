@@ -160,14 +160,15 @@ pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
 }
 
 fn remaining(deadline: Instant) -> Option<Duration> {
-    let left = deadline.checked_duration_since(Instant::now())?;
-    (!left.is_zero()).then_some(left)
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
 }
 
-fn classify_io(error: &io::Error, deadline: Instant) -> &'static str {
+fn classify_io(e: &io::Error, deadline: Instant) -> &'static str {
     if Instant::now() >= deadline
         || matches!(
-            error.kind(),
+            e.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         )
     {
@@ -179,87 +180,48 @@ fn classify_io(error: &io::Error, deadline: Instant) -> &'static str {
 
 fn build_request_wire(spec: &HttpSpec) -> Vec<u8> {
     let mut wire = Vec::with_capacity(256 + spec.body.as_ref().map_or(0, Vec::len));
-    let conn_hdr = if spec.keep_alive.is_some() {
+    let conn = if spec.keep_alive.is_some() {
         "keep-alive"
     } else {
         "close"
     };
     let _ = write!(
         wire,
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: {conn}\r\n",
         spec.method, spec.path, spec.host_header
     );
-    let has_header = |target: &str| {
+    let has = |t: &str| {
         spec.headers
             .iter()
-            .chain(spec.secret_headers.iter())
-            .any(|(k, _)| k.eq_ignore_ascii_case(target))
+            .chain(&spec.secret_headers)
+            .any(|(k, _)| k.eq_ignore_ascii_case(t))
     };
-    if !has_header("accept-encoding") {
+    if !has("accept-encoding") {
         wire.extend_from_slice(b"Accept-Encoding: identity\r\n");
     }
-    if spec.default_json_ct && !has_header("content-type") {
+    if spec.default_json_ct && !has("content-type") {
         wire.extend_from_slice(b"Content-Type: application/json\r\n");
     }
-    for (k, v) in &spec.headers {
+    for (k, v) in spec.headers.iter().chain(&spec.secret_headers) {
         let _ = write!(wire, "{k}: {v}\r\n");
     }
-    for (k, v) in &spec.secret_headers {
-        let _ = write!(wire, "{k}: {v}\r\n");
-    }
-    if let Some(body) = &spec.body {
-        let _ = write!(wire, "Content-Length: {}\r\n", body.len());
+    if let Some(b) = &spec.body {
+        let _ = write!(wire, "Content-Length: {}\r\n", b.len());
     } else if matches!(spec.method.as_str(), "POST" | "PUT" | "PATCH") {
         wire.extend_from_slice(b"Content-Length: 0\r\n");
     }
     wire.extend_from_slice(b"\r\n");
-    if let Some(body) = &spec.body {
-        wire.extend_from_slice(body);
+    if let Some(b) = &spec.body {
+        wire.extend_from_slice(b);
     }
     wire
 }
 
-enum ExchangeErr {
-    PreStatus(&'static str),
-    AfterStart(&'static str),
-}
+type ExchangeErr = (bool, &'static str);
+type ExchangeOk = (HttpResult, bool);
 
-impl ExchangeErr {
-    fn code(self) -> &'static str {
-        match self {
-            Self::PreStatus(c) | Self::AfterStart(c) => c,
-        }
-    }
-}
-
-struct ExchangeOk {
-    status: u16,
-    headers: HeaderPairs,
-    body: String,
-    can_pool: bool,
-}
-
-impl ExchangeOk {
-    fn into_result(self) -> HttpResult {
-        HttpResult::Ok {
-            status: self.status,
-            headers: self.headers,
-            body: self.body,
-        }
-    }
-}
-
-fn response_allows_reuse(
-    version: &str,
-    headers: &[(String, String)],
-    explicit_framing: bool,
-    leftover_empty: bool,
-) -> bool {
-    explicit_framing && leftover_empty && connection_allows_keep_alive(version, headers, true)
-}
-
-fn is_idempotent_method(method: &str) -> bool {
-    matches!(method, "GET" | "HEAD" | "PUT" | "DELETE")
+fn is_idempotent(m: &str) -> bool {
+    matches!(m, "GET" | "HEAD" | "PUT" | "DELETE")
 }
 
 struct Reader<'r> {
@@ -275,31 +237,22 @@ impl Reader<'_> {
             .map_err(|e| classify_io(&e, self.deadline))
     }
 
-    fn fill_until_initial(&mut self, needle: &[u8], cap: usize) -> Result<usize, ExchangeErr> {
+    fn fill_until(&mut self, needle: &[u8], cap: usize) -> Result<usize, ExchangeErr> {
         let mut scratch = [0u8; 4096];
         loop {
             if let Some(pos) = self.buf.windows(needle.len()).position(|w| w == needle) {
                 return Ok(pos);
             }
             if self.buf.len() >= cap {
-                return Err(ExchangeErr::AfterStart("too_large"));
+                return Err((false, "too_large"));
             }
-            let wrap = if self.buf.is_empty() {
-                ExchangeErr::PreStatus
-            } else {
-                ExchangeErr::AfterStart
-            };
-            let n = self.pull(&mut scratch).map_err(wrap)?;
+            let pre = self.buf.is_empty();
+            let n = self.pull(&mut scratch).map_err(|c| (pre, c))?;
             if n == 0 {
-                return Err(wrap("network_error"));
+                return Err((pre, "network_error"));
             }
             self.buf.extend_from_slice(&scratch[..n]);
         }
-    }
-
-    fn fill_until(&mut self, needle: &[u8], cap: usize) -> Result<usize, &'static str> {
-        self.fill_until_initial(needle, cap)
-            .map_err(ExchangeErr::code)
     }
 
     fn read_exact_capped(&mut self, needed: usize, cap: usize) -> Result<Vec<u8>, &'static str> {
@@ -337,15 +290,15 @@ impl Reader<'_> {
     fn read_chunked(&mut self, cap: usize) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();
         loop {
-            let end = self.fill_until(b"\r\n", 4096)?;
+            let end = self.fill_until(b"\r\n", 4096).map_err(|e| e.1)?;
             let raw: Vec<u8> = self.buf.drain(..end + 2).collect();
             let line = std::str::from_utf8(&raw[..end]).map_err(|_| "network_error")?;
-            let hex = line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(hex, 16).map_err(|_| "network_error")?;
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| "network_error")?;
             if size == 0 {
                 let mut trailer = 0usize;
                 loop {
-                    let tend = self.fill_until(b"\r\n", 16384)?;
+                    let tend = self.fill_until(b"\r\n", 16384).map_err(|e| e.1)?;
                     trailer = trailer.saturating_add(tend + 2);
                     if trailer > 16384 {
                         return Err("too_large");
@@ -371,37 +324,37 @@ impl Reader<'_> {
 fn parse_response_head(
     header_bytes: &[u8],
 ) -> Result<(u16, &str, HeaderPairs, Option<usize>, bool), &'static str> {
-    let header_text = std::str::from_utf8(header_bytes).map_err(|_| "network_error")?;
-    let mut lines = header_text.split("\r\n");
+    let mut lines = std::str::from_utf8(header_bytes)
+        .map_err(|_| "network_error")?
+        .split("\r\n");
     let mut parts = lines.next().ok_or("network_error")?.split_whitespace();
-    let version = parts.next().ok_or("network_error")?;
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err("network_error");
-    }
+    let version = parts
+        .next()
+        .filter(|&v| v == "HTTP/1.1" || v == "HTTP/1.0")
+        .ok_or("network_error")?;
     let status: u16 = parts
         .next()
-        .and_then(|code| code.parse().ok())
-        .filter(|code| (100..=599).contains(code))
+        .and_then(|c| c.parse().ok())
+        .filter(|c| (100..=599).contains(c))
         .ok_or("network_error")?;
-
-    let mut headers = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
+    let (mut headers, mut content_length, mut chunked) = (Vec::new(), None, false);
     for line in lines {
-        let (raw_name, raw_value) = line.split_once(':').ok_or("network_error")?;
-        let name = raw_name.to_ascii_lowercase();
-        let value = raw_value.trim_matches([' ', '\t']).to_string();
+        let (rk, rv) = line.split_once(':').ok_or("network_error")?;
+        let (name, value) = (
+            rk.to_ascii_lowercase(),
+            rv.trim_matches([' ', '\t']).to_string(),
+        );
         if !is_header_token(&name) || !is_header_value(&value) {
             return Err("network_error");
         }
         if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
             chunked = true;
         } else if name == "content-length" {
-            let parsed_len: usize = value.parse().map_err(|_| "network_error")?;
-            if content_length.is_some_and(|prev| prev != parsed_len) {
+            let len: usize = value.parse().map_err(|_| "network_error")?;
+            if content_length.is_some_and(|p| p != len) {
                 return Err("network_error");
             }
-            content_length = Some(parsed_len);
+            content_length = Some(len);
         }
         headers.push((name, value));
     }
@@ -416,40 +369,40 @@ fn exchange(
     stream
         .write_all(wire)
         .and_then(|()| stream.flush())
-        .map_err(|e| ExchangeErr::PreStatus(classify_io(&e, spec.deadline)))?;
-
+        .map_err(|e| (true, classify_io(&e, spec.deadline)))?;
     let mut reader = Reader {
         stream,
         buf: Vec::new(),
         deadline: spec.deadline,
     };
-    let header_end = reader.fill_until_initial(b"\r\n\r\n", 65536)?;
-    let header_block: Vec<u8> = reader.buf.drain(..header_end + 4).collect();
-    let (status, version, headers, content_length, chunked) =
-        parse_response_head(&header_block[..header_end]).map_err(ExchangeErr::AfterStart)?;
-
+    let head_end = reader.fill_until(b"\r\n\r\n", 65536)?;
+    let head_blk: Vec<u8> = reader.buf.drain(..head_end + 4).collect();
+    let (status, ver, headers, cl, chunked) =
+        parse_response_head(&head_blk[..head_end]).map_err(|c| (false, c))?;
     let bodyless =
         spec.method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304;
-    let explicit_framing = bodyless || chunked || content_length.is_some();
     let body_bytes = if bodyless {
         Ok(Vec::new())
     } else if chunked {
         reader.read_chunked(spec.max_body)
-    } else if let Some(len) = content_length {
+    } else if let Some(len) = cl {
         reader.read_exact_capped(len, spec.max_body)
     } else {
         reader.read_to_eof_capped(spec.max_body)
     }
-    .map_err(ExchangeErr::AfterStart)?;
-    let can_pool =
-        response_allows_reuse(version, &headers, explicit_framing, reader.buf.is_empty());
-    let body = String::from_utf8(body_bytes).map_err(|_| ExchangeErr::AfterStart("too_large"))?;
-    Ok(ExchangeOk {
-        status,
-        headers,
-        body,
+    .map_err(|c| (false, c))?;
+    let can_pool = (bodyless || chunked || cl.is_some())
+        && reader.buf.is_empty()
+        && connection_allows_keep_alive(ver, &headers, true);
+    let body = String::from_utf8(body_bytes).map_err(|_| (false, "too_large"))?;
+    Ok((
+        HttpResult::Ok {
+            status,
+            headers,
+            body,
+        },
         can_pool,
-    })
+    ))
 }
 
 fn connect_fresh(
@@ -462,14 +415,14 @@ fn connect_fresh(
         .collect();
     let targets = check_resolved_ips(&addrs, spec.allow_private).ok_or("blocked_address")?;
     let (mut connected, mut last_err) = (None, None);
-    for target in targets {
+    for t in targets {
         let wait = remaining(spec.deadline).ok_or("timeout")?;
-        match TcpStream::connect_timeout(target, wait) {
-            Ok(stream) => {
-                connected = Some(stream);
+        match TcpStream::connect_timeout(t, wait) {
+            Ok(s) => {
+                connected = Some(s);
                 break;
             }
-            Err(_e) if Instant::now() >= spec.deadline => return Err("timeout"),
+            Err(_) if Instant::now() >= spec.deadline => return Err("timeout"),
             Err(e) => last_err = Some(e),
         }
     }
@@ -478,16 +431,17 @@ fn connect_fresh(
             .as_ref()
             .map_or("network_error", |e| classify_io(e, spec.deadline))
     })?;
-    let io_wait = remaining(spec.deadline).ok_or("timeout")?;
-    let _ = tcp.set_read_timeout(Some(io_wait));
-    let _ = tcp.set_write_timeout(Some(io_wait));
+    let wait = remaining(spec.deadline).ok_or("timeout")?;
+    let _ = (
+        tcp.set_read_timeout(Some(wait)),
+        tcp.set_write_timeout(Some(wait)),
+    );
     if !spec.https {
         return Ok(PooledStream::Plain(tcp));
     }
-    let tls_cfg = tls.ok_or("network_error")?;
     let name = ServerName::try_from(spec.host.clone()).map_err(|_| "network_error")?;
-    let conn =
-        rustls::ClientConnection::new(Arc::clone(tls_cfg), name).map_err(|_| "network_error")?;
+    let conn = rustls::ClientConnection::new(Arc::clone(tls.ok_or("network_error")?), name)
+        .map_err(|_| "network_error")?;
     Ok(PooledStream::Tls(Box::new(rustls::StreamOwned::new(
         conn, tcp,
     ))))
@@ -503,42 +457,39 @@ fn execute_attempt(
         return (HttpResult::Err("timeout"), false);
     }
     if let Some(ka) = spec.keep_alive
-        && let (start_gen, Some(mut pooled)) = pool.take(spec.origin_idx, ka, Instant::now())
+        && let (sgen, Some(mut pooled)) = pool.take(spec.origin_idx, ka, Instant::now())
     {
-        let Some(io_wait) = remaining(spec.deadline) else {
+        let Some(wait) = remaining(spec.deadline) else {
             return (HttpResult::Err("timeout"), false);
         };
-        pooled.set_timeouts(io_wait);
+        pooled.set_timeouts(wait);
         match exchange(&mut pooled, spec, wire) {
-            Ok(ok) => {
-                if ok.can_pool {
-                    pool.put(spec.origin_idx, start_gen, ka, pooled, Instant::now());
+            Ok((res, can_pool)) => {
+                if can_pool {
+                    pool.put(spec.origin_idx, sgen, ka, pooled, Instant::now());
                 }
-                return (ok.into_result(), true);
+                return (res, true);
             }
-            Err(ExchangeErr::PreStatus(_))
-                if is_idempotent_method(&spec.method) && Instant::now() < spec.deadline =>
-            {
-                drop(pooled);
+            Err((true, _)) if is_idempotent(&spec.method) && Instant::now() < spec.deadline => {
+                drop(pooled)
             }
-            Err(e) => return (HttpResult::Err(e.code()), false),
+            Err((_, c)) => return (HttpResult::Err(c), false),
         }
     }
-
     let mut fresh = match connect_fresh(spec, tls) {
         Ok(s) => s,
-        Err(code) => return (HttpResult::Err(code), false),
+        Err(c) => return (HttpResult::Err(c), false),
     };
     match exchange(&mut fresh, spec, wire) {
-        Ok(ok) => {
+        Ok((res, can_pool)) => {
             if let Some(ka) = spec.keep_alive
-                && ok.can_pool
+                && can_pool
             {
                 pool.put(spec.origin_idx, spec.tls_gen, ka, fresh, Instant::now());
             }
-            (ok.into_result(), false)
+            (res, false)
         }
-        Err(e) => (HttpResult::Err(e.code()), false),
+        Err((_, c)) => (HttpResult::Err(c), false),
     }
 }
 
@@ -555,33 +506,26 @@ pub(crate) fn execute(
         };
     }
     let wire = build_request_wire(&spec);
-    let retry_cfg = spec.retry.filter(|_| is_idempotent_method(&spec.method));
-    let max_attempts = retry_cfg.map_or(1, |r| r.max_attempts);
-    let mut pool_reuses = 0u64;
-    let mut retries = 0u64;
-    let mut attempt = 1u8;
-
+    let rcfg = spec.retry.filter(|_| is_idempotent(&spec.method));
+    let (max_attempts, mut pool_reuses, mut retries, mut attempt) =
+        (rcfg.map_or(1, |r| r.max_attempts), 0u64, 0u64, 1u8);
     loop {
         let (result, reused) = execute_attempt(&spec, &wire, tls, pool);
-        if reused {
-            pool_reuses += 1;
-        }
-        let should_retry = attempt < max_attempts
-            && retry_cfg.is_some_and(|rcfg| match &result {
+        pool_reuses += u64::from(reused);
+        let retry = attempt < max_attempts
+            && rcfg.is_some_and(|r| match &result {
                 HttpResult::Err("network_error") => true,
-                HttpResult::Ok { status, .. } => rcfg.contains_status(*status),
+                HttpResult::Ok { status, .. } => r.contains_status(*status),
                 HttpResult::Err(_) => false,
             });
-        if !should_retry {
+        if !retry {
             return HttpOutcome {
                 result,
                 pool_reuses,
                 retries,
             };
         }
-        let backoff = retry_cfg
-            .expect("retry_cfg checked above")
-            .backoff_for_attempt(attempt);
+        let backoff = rcfg.expect("checked").backoff_for_attempt(attempt);
         let timed_out = match remaining(spec.deadline) {
             None => true,
             Some(rem) if backoff >= rem => {

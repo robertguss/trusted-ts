@@ -36,16 +36,16 @@ pub(crate) struct LoadedOutboundTls {
     pub(crate) config: Arc<rustls::ClientConfig>,
 }
 
-fn describe_pem_error(err: &PemError) -> String {
+fn pem_err(err: &PemError) -> String {
     match err {
-        PemError::Io(io_err) => format!("I/O error: {io_err}"),
-        PemError::NoItemsFound => "no PEM items found".to_string(),
-        PemError::Base64Decode(_) => "invalid PEM base64 encoding".to_string(),
+        PemError::Io(e) => format!("I/O error: {e}"),
+        PemError::NoItemsFound => "no PEM items found".into(),
+        PemError::Base64Decode(_) => "invalid PEM base64 encoding".into(),
         PemError::MissingSectionEnd { .. } | PemError::IllegalSectionStart { .. } => {
-            "malformed PEM section framing".to_string()
+            "malformed PEM section framing".into()
         }
-        PemError::SectionTooLarge => "PEM section exceeds maximum size".to_string(),
-        _ => "invalid PEM data".to_string(),
+        PemError::SectionTooLarge => "PEM section exceeds maximum size".into(),
+        _ => "invalid PEM data".into(),
     }
 }
 
@@ -53,15 +53,12 @@ fn tls_err(scope: &str, role: &str, path: &Path, detail: impl std::fmt::Display)
     format!("{scope}: TLS {role} {}: {detail}", path.display())
 }
 
-fn open_regular_nofollow(
-    path: &Path,
-    scope: &str,
-    role: &str,
-    forbid_world_read: bool,
-) -> Result<File, String> {
+fn open_nofollow(path: &Path, scope: &str, role: &str, no_world: bool) -> Result<File, String> {
     let not_reg = || tls_err(scope, role, path, "must be a regular non-symlink file");
-    let meta = fs::symlink_metadata(path).map_err(|e| tls_err(scope, role, path, e))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let ft = fs::symlink_metadata(path)
+        .map_err(|e| tls_err(scope, role, path, e))?
+        .file_type();
+    if ft.is_symlink() || !ft.is_file() {
         return Err(not_reg());
     }
     let mut opts = OpenOptions::new();
@@ -74,7 +71,7 @@ fn open_regular_nofollow(
         return Err(not_reg());
     }
     #[cfg(unix)]
-    if forbid_world_read && (fmeta.mode() & 0o004 != 0) {
+    if no_world && (fmeta.mode() & 0o004 != 0) {
         return Err(format!(
             "{scope}: TLS private key {} must not be world-readable (mode {:04o})",
             path.display(),
@@ -82,46 +79,38 @@ fn open_regular_nofollow(
         ));
     }
     #[cfg(not(unix))]
-    let _ = forbid_world_read;
+    let _ = no_world;
     Ok(file)
 }
 
-fn load_ca_roots(ca_path: &Path, scope: &str, role: &str) -> Result<rustls::RootCertStore, String> {
-    let ca_file = open_regular_nofollow(ca_path, scope, role, false)?;
+fn load_ca_roots(ca: &Path, scope: &str, role: &str) -> Result<rustls::RootCertStore, String> {
     let mut roots = rustls::RootCertStore::empty();
-    for item in CertificateDer::pem_reader_iter(ca_file) {
-        let cert = item.map_err(|e| tls_err(scope, role, ca_path, describe_pem_error(&e)))?;
+    for item in CertificateDer::pem_reader_iter(open_nofollow(ca, scope, role, false)?) {
+        let cert = item.map_err(|e| tls_err(scope, role, ca, pem_err(&e)))?;
         roots
             .add(cert)
-            .map_err(|e| tls_err(scope, role, ca_path, format!("invalid CA certificate: {e}")))?;
+            .map_err(|e| tls_err(scope, role, ca, format!("invalid CA certificate: {e}")))?;
     }
     if roots.is_empty() {
-        return Err(tls_err(scope, role, ca_path, "no CA certificates found"));
+        return Err(tls_err(scope, role, ca, "no CA certificates found"));
     }
     Ok(roots)
 }
 
 fn load_cert_and_key(
-    cert_path: &Path,
-    key_path: &Path,
+    cert: &Path,
+    key: &Path,
     scope: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
-    let cert_file = open_regular_nofollow(cert_path, scope, "cert", false)?;
-    let key_file = open_regular_nofollow(key_path, scope, "key", true)?;
-    let certs: Vec<_> = CertificateDer::pem_reader_iter(cert_file)
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(open_nofollow(cert, scope, "cert", false)?)
         .collect::<Result<_, _>>()
-        .map_err(|e| tls_err(scope, "cert", cert_path, describe_pem_error(&e)))?;
+        .map_err(|e| tls_err(scope, "cert", cert, pem_err(&e)))?;
     if certs.is_empty() {
-        return Err(tls_err(
-            scope,
-            "cert",
-            cert_path,
-            "no X.509 certificates found",
-        ));
+        return Err(tls_err(scope, "cert", cert, "no X.509 certificates found"));
     }
-    let key = PrivateKeyDer::from_pem_reader(key_file)
-        .map_err(|e| tls_err(scope, "key", key_path, describe_pem_error(&e)))?;
-    Ok((certs, key))
+    let k = PrivateKeyDer::from_pem_reader(open_nofollow(key, scope, "key", true)?)
+        .map_err(|e| tls_err(scope, "key", key, pem_err(&e)))?;
+    Ok((certs, k))
 }
 
 fn pair_err(scope: &str, cert: &Path, key: &Path, e: impl std::fmt::Display) -> String {
@@ -138,27 +127,24 @@ pub(crate) fn load_server_config(
 ) -> Result<Arc<rustls::ServerConfig>, String> {
     let scope = format!("listen {listener}");
     let (certs, key) = load_cert_and_key(&spec.cert, &spec.key, &scope)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+    let prov = Arc::new(rustls::crypto::ring::default_provider());
+    let b = rustls::ServerConfig::builder_with_provider(Arc::clone(&prov))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("{scope}: TLS protocol setup failed: {e}"))?;
-    let want_cert = match &spec.client_ca {
-        Some(ca_path) => {
-            let roots = load_ca_roots(ca_path, &scope, "clientCa")?;
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                Arc::clone(&provider),
-            )
-            .build()
-            .map_err(|e| tls_err(&scope, "clientCa", ca_path, e))?;
-            builder.with_client_cert_verifier(verifier)
+    let wc = match &spec.client_ca {
+        Some(ca) => {
+            let roots = Arc::new(load_ca_roots(ca, &scope, "clientCa")?);
+            let v = rustls::server::WebPkiClientVerifier::builder_with_provider(roots, prov)
+                .build()
+                .map_err(|e| tls_err(&scope, "clientCa", ca, e))?;
+            b.with_client_cert_verifier(v)
         }
-        None => builder.with_no_client_auth(),
+        None => b.with_no_client_auth(),
     };
-    let cfg = want_cert
-        .with_single_cert(certs, key)
-        .map_err(|e| pair_err(&scope, &spec.cert, &spec.key, e))?;
-    Ok(Arc::new(cfg))
+    Ok(Arc::new(
+        wc.with_single_cert(certs, key)
+            .map_err(|e| pair_err(&scope, &spec.cert, &spec.key, e))?,
+    ))
 }
 
 pub(crate) fn load_client_config(
@@ -167,22 +153,22 @@ pub(crate) fn load_client_config(
 ) -> Result<Arc<rustls::ClientConfig>, String> {
     let scope = format!("http {origin}");
     let roots = match &spec.ca {
-        Some(ca_path) => load_ca_roots(ca_path, &scope, "ca")?,
+        Some(ca) => load_ca_roots(ca, &scope, "ca")?,
         None => load_default_roots()?,
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("{scope}: TLS protocol setup failed: {e}"))?
-        .with_root_certificates(roots);
+    let b = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("{scope}: TLS protocol setup failed: {e}"))?
+    .with_root_certificates(roots);
     let cfg = match &spec.identity {
-        Some((cert_path, key_path)) => {
-            let (certs, key) = load_cert_and_key(cert_path, key_path, &scope)?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| pair_err(&scope, cert_path, key_path, e))?
+        Some((c, k)) => {
+            let (certs, key) = load_cert_and_key(c, k, &scope)?;
+            b.with_client_auth_cert(certs, key)
+                .map_err(|e| pair_err(&scope, c, k, e))?
         }
-        None => builder.with_no_client_auth(),
+        None => b.with_no_client_auth(),
     };
     Ok(Arc::new(cfg))
 }
