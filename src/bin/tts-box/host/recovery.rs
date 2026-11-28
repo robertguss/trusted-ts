@@ -90,6 +90,8 @@ impl Host {
                 "http" => self.http_call(top_frame, &effect_json),
                 "timer" => self.timer_call(top_frame, &effect_json),
                 "peer" => self.peer_call(top_frame, &effect_json),
+                "kv" => self.kv_call(top_frame, &effect_json),
+                "crypto" => self.crypto_call(top_frame, &effect_json),
                 _ => {}
             }
         }
@@ -374,6 +376,10 @@ pub(super) fn build_host(
             in_flight: false,
         })
         .collect();
+    let kv_bytes = match wal.as_ref() {
+        Some(w) => w.kv_total_bytes()?,
+        None => 0,
+    };
     let mut host = Host {
         manifest_path,
         manifest,
@@ -385,6 +391,8 @@ pub(super) fn build_host(
         timers: TimerWheel::default(),
         schedules,
         wal,
+        mem_kv: BTreeMap::new(),
+        kv_bytes,
         engine,
         input,
         output,
@@ -414,6 +422,8 @@ pub(super) fn build_host(
         deferred_frames: Vec::new(),
         mcp_calls_total: 0,
         schedule_ticks_total: 0,
+        kv_ops_total: 0,
+        crypto_ops_total: 0,
         box_restarts_total: 0,
         reloads_total: 0,
         reload_failures_total: 0,

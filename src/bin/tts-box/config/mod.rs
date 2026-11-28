@@ -10,8 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use net::{
-    LISTEN_OPT_KEYS, ScheduleEntry, label_tags, parse_http_origins, parse_listen_entries,
-    parse_listen_name_and_cidrs, parse_schedule_entries,
+    CryptoGrant, KvStoreSpec, LISTEN_OPT_KEYS, ScheduleEntry, label_tags, parse_crypto_entries,
+    parse_http_origins, parse_kv_entries, parse_listen_entries, parse_listen_name_and_cidrs,
+    parse_schedule_entries,
 };
 use tts::runtime::Config;
 
@@ -66,6 +67,8 @@ pub struct Process {
     pub description: Option<String>,
     pub boxes: Vec<usize>,
     pub http: Vec<usize>,
+    pub kv: Vec<usize>,
+    pub crypto: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
     #[allow(dead_code)]
@@ -80,6 +83,8 @@ pub struct Pool {
     pub program: PathBuf,
     pub cap: Option<u64>,
     pub http: Vec<usize>,
+    pub kv: Vec<usize>,
+    pub crypto: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
     #[allow(dead_code)]
@@ -117,6 +122,8 @@ pub struct Manifest {
     pub(crate) schedule: Vec<ScheduleEntry>,
     pub boxes: Vec<Boxed>,
     pub http: Vec<HttpOrigin>,
+    pub(crate) kv: Vec<KvStoreSpec>,
+    pub(crate) crypto: Vec<CryptoGrant>,
     pub deadline: Duration,
     pub waiting: usize,
     pub snapshot_every: u64,
@@ -336,27 +343,75 @@ fn parse_peer_grants(
     Ok(grants)
 }
 
-type CommonActorFields = (Vec<usize>, Vec<String>, bool, Vec<String>, Vec<String>);
+fn parse_named_grants<'a>(
+    val: Option<&Json>,
+    role: &str,
+    owner: &str,
+    field: &str,
+    kind: &str,
+    names: impl Fn(usize) -> &'a str,
+    len: usize,
+) -> Result<Vec<usize>, String> {
+    let mut granted = Vec::new();
+    if let Some(list_val) = val {
+        for wanted in texts(list_val, &format!("a {role}'s {field}"))? {
+            let idx = (0..len)
+                .find(|&i| names(i) == wanted)
+                .ok_or_else(|| format!("{role} {owner} names no {kind} {wanted}"))?;
+            if granted.contains(&idx) {
+                return Err(format!("{role} {owner} lists {kind} {wanted} twice"));
+            }
+            granted.push(idx);
+        }
+    }
+    Ok(granted)
+}
+
+struct CommonActorFields {
+    http: Vec<usize>,
+    kv: Vec<usize>,
+    crypto: Vec<usize>,
+    raw_peers: Vec<String>,
+    timer: bool,
+    allow_labels: Vec<String>,
+    reply_labels: Vec<String>,
+}
 
 fn parse_common_actor(
     found: &Json,
     role: &str,
     name: &str,
     http: &[HttpOrigin],
+    kv: &[KvStoreSpec],
+    crypto: &[CryptoGrant],
 ) -> Result<CommonActorFields, String> {
-    let mut granted_http = Vec::new();
-    if let Some(http_list) = found.get("http") {
-        for wanted in texts(http_list, &format!("a {role}'s http"))? {
-            let idx = http
-                .iter()
-                .position(|o| o.name == wanted)
-                .ok_or_else(|| format!("{role} {name} names no http origin {wanted}"))?;
-            if granted_http.contains(&idx) {
-                return Err(format!("{role} {name} lists http origin {wanted} twice"));
-            }
-            granted_http.push(idx);
-        }
-    }
+    let granted_http = parse_named_grants(
+        found.get("http"),
+        role,
+        name,
+        "http",
+        "http origin",
+        |i| http[i].name.as_str(),
+        http.len(),
+    )?;
+    let granted_kv = parse_named_grants(
+        found.get("kv"),
+        role,
+        name,
+        "kv",
+        "kv store",
+        |i| kv[i].name.as_str(),
+        kv.len(),
+    )?;
+    let granted_crypto = parse_named_grants(
+        found.get("crypto"),
+        role,
+        name,
+        "crypto",
+        "crypto grant",
+        |i| crypto[i].name.as_str(),
+        crypto.len(),
+    )?;
     let raw_peers = found
         .get("peers")
         .map_or(Ok(Vec::new()), |p| texts(p, &format!("a {role}'s peers")))?;
@@ -369,7 +424,15 @@ fn parse_common_actor(
         found.get("replyLabels"),
         &format!("{role} {name} replyLabels"),
     )?;
-    Ok((granted_http, raw_peers, timer, allow_labels, reply_labels))
+    Ok(CommonActorFields {
+        http: granted_http,
+        kv: granted_kv,
+        crypto: granted_crypto,
+        raw_peers,
+        timer,
+        allow_labels,
+        reply_labels,
+    })
 }
 
 fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<String>, String> {
@@ -383,8 +446,8 @@ fn parse_process_description(val: Option<&Json>, name: &str) -> Result<Option<St
     Ok(Some(desc))
 }
 
-const MANIFEST_OPT_KEYS: [&str; 7] = [
-    "boxes", "flags", "pools", "listen", "schedule", "http", "limits",
+const MANIFEST_OPT_KEYS: [&str; 9] = [
+    "boxes", "flags", "pools", "listen", "schedule", "http", "kv", "crypto", "limits",
 ];
 
 fn load_manifest_json(path: &Path) -> Result<String, String> {
@@ -491,6 +554,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let tts = real(&own.with_file_name("tts"))?;
     let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
     let http = parse_http_origins(json.get("http"), base, &mut guarded)?;
+    let kv = parse_kv_entries(json.get("kv"))?;
+    let crypto = parse_crypto_entries(json.get("crypto"))?;
     if let Some(db) = db_file {
         let joined = env::current_dir().map_err(|e| e.to_string())?.join(db);
         for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -556,6 +621,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 "description",
                 "boxes",
                 "http",
+                "kv",
+                "crypto",
                 "peers",
                 "timer",
                 "allowLabels",
@@ -580,20 +647,21 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 held.push(idx);
             }
         }
-        let (granted_http, raw_peers, timer, allow_labels, reply_labels) =
-            parse_common_actor(found, "process", &name, &http)?;
-        process_peer_raw.push(raw_peers);
+        let common = parse_common_actor(found, "process", &name, &http, &kv, &crypto)?;
+        process_peer_raw.push(common.raw_peers);
         guarded.push(program.clone());
         processes.push(Process {
             name,
             program,
             description,
             boxes: held,
-            http: granted_http,
+            http: common.http,
+            kv: common.kv,
+            crypto: common.crypto,
             peers: Vec::new(),
-            timer,
-            allow_labels,
-            reply_labels,
+            timer: common.timer,
+            allow_labels: common.allow_labels,
+            reply_labels: common.reply_labels,
         });
     }
     unique(processes.iter().map(|p| &p.name), "processes")?;
@@ -607,6 +675,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 &[
                     "cap",
                     "http",
+                    "kv",
+                    "crypto",
                     "peers",
                     "timer",
                     "allowLabels",
@@ -625,20 +695,21 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                 .get("cap")
                 .map(|c| whole(c, "a pool's cap"))
                 .transpose()?;
-            let (granted_http, raw_peers, timer, allow_labels, reply_labels) =
-                parse_common_actor(found, "pool", &name, &http)?;
-            pool_peer_raw.push(raw_peers);
+            let common = parse_common_actor(found, "pool", &name, &http, &kv, &crypto)?;
+            pool_peer_raw.push(common.raw_peers);
             guarded.push(program.clone());
             pools.push(Pool {
                 name,
                 kind,
                 program,
                 cap,
-                http: granted_http,
+                http: common.http,
+                kv: common.kv,
+                crypto: common.crypto,
                 peers: Vec::new(),
-                timer,
-                allow_labels,
-                reply_labels,
+                timer: common.timer,
+                allow_labels: common.allow_labels,
+                reply_labels: common.reply_labels,
             });
         }
     }
@@ -687,6 +758,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         schedule,
         boxes,
         http,
+        kv,
+        crypto,
         deadline: Duration::from_millis(deadline),
         waiting: waiting as usize,
         snapshot_every,
@@ -702,9 +775,9 @@ mod tests {
     use super::super::listen::http_resp::{ListenParse, RouteOverride};
     use super::super::listen::rate_limit::{RateLimitKey, RateLimitSpec};
     use super::net::{
-        is_valid_route_prefix, parse_http_circuit_breaker, parse_listen_allow_cidrs,
-        parse_listen_cidr_list, parse_listen_mode, parse_listen_rate_limit, parse_listen_routes,
-        parse_schedule_entries,
+        CryptoGrant, is_valid_route_prefix, parse_http_circuit_breaker, parse_kv_entries,
+        parse_listen_allow_cidrs, parse_listen_cidr_list, parse_listen_mode,
+        parse_listen_rate_limit, parse_listen_routes, parse_schedule_entries,
     };
     use super::{parse_process_description, reload_listen_network_policies};
 
@@ -921,5 +994,21 @@ mod tests {
                 "{bad_sched}"
             );
         }
+
+        let kv_ok = Json::parse(r#"[{"name":"s"}]"#, DEPTH).unwrap();
+        let parsed_kv = parse_kv_entries(Some(&kv_ok)).unwrap();
+        assert_eq!(parsed_kv.len(), 1);
+        assert_eq!(parsed_kv[0].max_keys, 10_000);
+        assert_eq!(parsed_kv[0].max_value_bytes, 65_536);
+        assert_eq!(parsed_kv[0].max_total_bytes, 16_777_216);
+        let redacted = CryptoGrant {
+            name: "k".to_string(),
+            env_name: "E".to_string(),
+            secret: "super-secret-value".to_string(),
+            prev_env_name: None,
+            prev_secret: None,
+            allow_labels: Vec::new(),
+        };
+        assert_eq!(format!("{redacted:?}"), "CryptoGrant(..)");
     }
 }

@@ -89,6 +89,13 @@ CREATE TABLE IF NOT EXISTS wal_meta (
     k              TEXT PRIMARY KEY,
     v              TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS wal_kv (
+    store          TEXT NOT NULL,
+    k              TEXT NOT NULL,
+    v              TEXT NOT NULL,
+    PRIMARY KEY (store, k)
+);
 ";
 
 fn map_snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRow> {
@@ -531,6 +538,157 @@ impl WalStore {
             retained_snapshots,
         ))
     }
+
+    pub(crate) fn kv_total_bytes(&self) -> Result<u64, String> {
+        let bytes: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + LENGTH(CAST(v AS BLOB))), 0) FROM wal_kv",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("wal kv bytes query failed: {e}"))?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    pub(crate) fn kv_get(&self, store: &str, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT v FROM wal_kv WHERE store = ?1 AND k = ?2",
+                params![store, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("wal kv get failed: {e}"))
+    }
+
+    pub(crate) fn kv_put(
+        &mut self,
+        store: &str,
+        key: &str,
+        value: &str,
+        max_keys: u64,
+        max_total_bytes: u64,
+    ) -> Result<Result<(bool, u64, u64), &'static str>, String> {
+        let err = |e: rusqlite::Error| format!("wal kv put failed: {e}");
+        let tx = self.conn.transaction().map_err(err)?;
+        let old_v_len: Option<i64> = tx
+            .query_row(
+                "SELECT LENGTH(CAST(v AS BLOB)) FROM wal_kv WHERE store = ?1 AND k = ?2",
+                params![store, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        let (store_count, store_bytes): (i64, i64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + LENGTH(CAST(v AS BLOB))), 0)
+                 FROM wal_kv WHERE store = ?1",
+                params![store],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(err)?;
+        let existed = old_v_len.is_some();
+        if !existed && (store_count.max(0) as u64) >= max_keys {
+            return Ok(Err("quota_exceeded"));
+        }
+        let key_bytes = key.len() as u64;
+        let old_entry = old_v_len.map_or(0, |v| key_bytes + v.max(0) as u64);
+        let new_entry = key_bytes + value.len() as u64;
+        let new_store_bytes = (store_bytes.max(0) as u64)
+            .saturating_sub(old_entry)
+            .saturating_add(new_entry);
+        if new_store_bytes > max_total_bytes {
+            return Ok(Err("quota_exceeded"));
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO wal_kv (store, k, v) VALUES (?1, ?2, ?3)",
+            params![store, key, value],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(Ok((existed, old_entry, new_entry)))
+    }
+
+    pub(crate) fn kv_delete(&mut self, store: &str, key: &str) -> Result<Option<u64>, String> {
+        let err = |e: rusqlite::Error| format!("wal kv delete failed: {e}");
+        let tx = self.conn.transaction().map_err(err)?;
+        let old_v_len: Option<i64> = tx
+            .query_row(
+                "SELECT LENGTH(CAST(v AS BLOB)) FROM wal_kv WHERE store = ?1 AND k = ?2",
+                params![store, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        let Some(old_v) = old_v_len else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM wal_kv WHERE store = ?1 AND k = ?2",
+            params![store, key],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(Some(key.len() as u64 + old_v.max(0) as u64))
+    }
+
+    pub(crate) fn kv_list(
+        &self,
+        store: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, String> {
+        let err = |e: rusqlite::Error| format!("wal kv list failed: {e}");
+        let lim = limit as i64;
+        if prefix.is_empty() {
+            let mut st = self
+                .conn
+                .prepare("SELECT k FROM wal_kv WHERE store = ?1 ORDER BY k ASC LIMIT ?2")
+                .map_err(err)?;
+            st.query_map(params![store, lim], |r| r.get::<_, String>(0))
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)
+        } else if let Some(upper) = prefix_upper_bound(prefix) {
+            let mut st = self
+                .conn
+                .prepare(
+                    "SELECT k FROM wal_kv WHERE store = ?1 AND k >= ?2 AND k < ?3 ORDER BY k ASC LIMIT ?4",
+                )
+                .map_err(err)?;
+            st.query_map(params![store, prefix, upper, lim], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)
+        } else {
+            let mut st = self
+                .conn
+                .prepare(
+                    "SELECT k FROM wal_kv WHERE store = ?1 AND k >= ?2 ORDER BY k ASC LIMIT ?3",
+                )
+                .map_err(err)?;
+            st.query_map(params![store, prefix, lim], |r| r.get::<_, String>(0))
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)
+        }
+    }
+}
+
+pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let code = u32::from(c);
+        let next = if code == 0xD7FF { 0xE000 } else { code + 1 };
+        if let Some(ch) = char::from_u32(next) {
+            chars.push(ch);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 pub(crate) fn compute_pending_workflows(all_turns: &[TurnRow]) -> Vec<PendingWorkflow> {
@@ -551,7 +709,7 @@ pub(crate) fn compute_pending_workflows(all_turns: &[TurnRow]) -> Vec<PendingWor
                         stack.pop();
                     }
                 }
-                "ask" | "http" | "timer" | "peer" => {
+                "ask" | "http" | "timer" | "peer" | "kv" | "crypto" => {
                     if let Some(top) = stack.last_mut().filter(|t| t.process == turn.process) {
                         top.effect_kind = turn.effect_kind.clone();
                         top.effect_json = turn.effect_json.clone();
@@ -901,5 +1059,19 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefix_upper_bound_handles_ascii_surrogate_gap_and_max_scalar() {
+        assert_eq!(super::prefix_upper_bound("u:").as_deref(), Some("u;"));
+        assert_eq!(
+            super::prefix_upper_bound("a\u{D7FF}").as_deref(),
+            Some("a\u{E000}")
+        );
+        assert_eq!(
+            super::prefix_upper_bound("a\u{10FFFF}").as_deref(),
+            Some("b")
+        );
+        assert_eq!(super::prefix_upper_bound("\u{10FFFF}"), None);
     }
 }

@@ -35,6 +35,33 @@ pub(crate) struct ScheduleEntry {
     pub(crate) start_immediately: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KvStoreSpec {
+    pub(crate) name: String,
+    pub(crate) max_keys: u64,
+    pub(crate) max_value_bytes: usize,
+    pub(crate) max_total_bytes: u64,
+    #[allow(dead_code)]
+    pub(crate) allow_labels: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CryptoGrant {
+    pub(crate) name: String,
+    pub(crate) env_name: String,
+    pub(crate) secret: String,
+    pub(crate) prev_env_name: Option<String>,
+    pub(crate) prev_secret: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) allow_labels: Vec<String>,
+}
+
+impl std::fmt::Debug for CryptoGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CryptoGrant(..)")
+    }
+}
+
 pub(crate) fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>, String> {
     let Some(json) = json else {
         return Ok(Vec::new());
@@ -865,5 +892,135 @@ pub(crate) fn parse_schedule_entries(
         });
     }
     unique(entries.iter().map(|e| &e.name), "schedule entries")?;
+    Ok(entries)
+}
+
+fn valid_entry_name(name: &str, scope: &str) -> Result<(), String> {
+    if name.is_empty() || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(format!(
+            "{scope} {name:?}: name must be non-empty and hold no control characters"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_kv_entries(val: Option<&Json>) -> Result<Vec<KvStoreSpec>, String> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    let items = list(val, "kv")?;
+    if items.len() > 64 {
+        return Err("kv must hold at most 64 entries".to_string());
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let item = object(
+            item,
+            "a kv entry",
+            &["name"],
+            &["maxKeys", "maxValueBytes", "maxTotalBytes", "allowLabels"],
+        )?;
+        let name = req_text(item, "name", "a kv entry's name")?;
+        valid_entry_name(&name, "kv")?;
+        let scope = format!("kv {name}");
+        let max_keys =
+            whole_range(item, "maxKeys", &scope, "maxKeys", 1..=1_000_000)?.unwrap_or(10_000);
+        let max_value_bytes = whole_range(
+            item,
+            "maxValueBytes",
+            &scope,
+            "maxValueBytes",
+            1..=1_048_576,
+        )?
+        .unwrap_or(65_536) as usize;
+        let max_total_bytes = whole_range(
+            item,
+            "maxTotalBytes",
+            &scope,
+            "maxTotalBytes",
+            1..=1_073_741_824,
+        )?
+        .unwrap_or(16_777_216);
+        let allow_labels = label_tags(item.get("allowLabels"), &format!("{scope} allowLabels"))?;
+        entries.push(KvStoreSpec {
+            name,
+            max_keys,
+            max_value_bytes,
+            max_total_bytes,
+            allow_labels,
+        });
+    }
+    unique(entries.iter().map(|e| &e.name), "kv entries")?;
+    Ok(entries)
+}
+
+fn read_crypto_env(env_name: &str, grant_name: &str, field: &str) -> Result<String, String> {
+    if env_name.is_empty() {
+        return Err(format!("crypto {grant_name}: {field} must not be empty"));
+    }
+    env::var(env_name)
+        .ok()
+        .filter(|v| !v.is_empty() && !v.bytes().any(|b| b <= 0x1f || b == 0x7f))
+        .ok_or_else(|| {
+            format!(
+                "crypto {grant_name}: secret environment variable {env_name} is unset, empty or holds control characters"
+            )
+        })
+}
+
+pub(crate) fn parse_crypto_entries(val: Option<&Json>) -> Result<Vec<CryptoGrant>, String> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    let items = list(val, "crypto")?;
+    if items.len() > 64 {
+        return Err("crypto must hold at most 64 entries".to_string());
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let item = object(
+            item,
+            "a crypto entry",
+            &["name", "alg", "env"],
+            &["prevEnv", "allowLabels"],
+        )?;
+        let name = req_text(item, "name", "a crypto entry's name")?;
+        valid_entry_name(&name, "crypto")?;
+        let alg = req_text(item, "alg", &format!("crypto {name} alg"))?;
+        if alg != "hmac-sha256" {
+            return Err(format!("crypto {name}: alg must be \"hmac-sha256\""));
+        }
+        let env_name = req_text(item, "env", &format!("crypto {name} env"))?;
+        let secret = read_crypto_env(&env_name, &name, "env")?;
+        let (prev_env_name, prev_secret) = match item.get("prevEnv") {
+            None => (None, None),
+            Some(v) => {
+                let prev = text(v, &format!("crypto {name} prevEnv"))?;
+                if prev.is_empty() {
+                    return Err(format!("crypto {name}: prevEnv must not be empty"));
+                }
+                if prev == env_name {
+                    return Err(format!(
+                        "crypto {name}: prevEnv {prev} must differ from env"
+                    ));
+                }
+                let prev_val = read_crypto_env(&prev, &name, "prevEnv")?;
+                (Some(prev), Some(prev_val))
+            }
+        };
+        let allow_labels = label_tags(
+            item.get("allowLabels"),
+            &format!("crypto {name} allowLabels"),
+        )?;
+        entries.push(CryptoGrant {
+            name,
+            env_name,
+            secret,
+            prev_env_name,
+            prev_secret,
+            allow_labels,
+        });
+    }
+    unique(entries.iter().map(|e| &e.name), "crypto entries")?;
     Ok(entries)
 }

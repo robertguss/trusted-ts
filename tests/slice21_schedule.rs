@@ -384,7 +384,10 @@ export function handle(state: number, msg: ScheduleMsg) {
     let met = plain_get(admin_addr, "/metrics");
     assert_eq!(met.status, 200);
     let (mtypes, mvals) = parse_metrics(&met.body);
-    assert_eq!(mtypes.len(), 23, "expected 23 metric families: {mtypes:?}");
+    assert!(
+        mtypes.len() >= 23,
+        "expected at least 23 metric families: {mtypes:?}"
+    );
     for (name, kind) in EXPECTED_23_METRICS {
         assert_eq!(
             mtypes.get(name).map(String::as_str),

@@ -21,7 +21,7 @@ use super::super::supervise;
 use super::core::{Ask, EngineOp, Host, PendingHttp, spawn_box};
 use super::timer::MAX_TIMER_MS;
 
-fn valid_tag(tag: &Json) -> bool {
+pub(super) fn valid_tag(tag: &Json) -> bool {
     match &tag.kind {
         Kind::Number(_) => true,
         Kind::String(text) => text.encode_utf16().count() <= 64,

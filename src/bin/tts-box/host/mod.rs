@@ -2,6 +2,7 @@
 
 mod calls;
 mod core;
+mod kv_crypto;
 mod mcp_rpc;
 mod recovery;
 mod timer;

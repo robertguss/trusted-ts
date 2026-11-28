@@ -239,7 +239,7 @@ impl Host {
         };
         if !matches!(
             key.as_str(),
-            "reply" | "stop" | "ask" | "peer" | "http" | "timer"
+            "reply" | "stop" | "ask" | "peer" | "http" | "timer" | "kv" | "crypto"
         ) {
             return self.fail_frame(frame_id, "bad_return");
         }
@@ -265,6 +265,8 @@ impl Host {
             "peer" => self.peer_call(frame_id, value),
             "http" => self.http_call(frame_id, value),
             "timer" => self.timer_call(frame_id, value),
+            "kv" => self.kv_call(frame_id, value),
+            "crypto" => self.crypto_call(frame_id, value),
             _ => unreachable!(),
         }
         let _ = self.start_online_compact_if_due();
@@ -430,6 +432,9 @@ impl Host {
                         ("http_outbound_circuits_open", false, cb_open),
                         ("mcp_calls_total", true, self.mcp_calls_total),
                         ("schedule_ticks_total", true, self.schedule_ticks_total),
+                        ("kv_ops_total", true, self.kv_ops_total),
+                        ("kv_bytes", false, self.kv_bytes),
+                        ("crypto_ops_total", true, self.crypto_ops_total),
                         ("actors_live", false, live_actors as u64),
                         ("actors_ended", false, ended_actors as u64),
                         ("box_restarts_total", true, self.box_restarts_total),
