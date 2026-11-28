@@ -28,32 +28,10 @@ use super::sandbox::group;
 use super::sandbox::path::{beside, flag, guard_settled, real, settled};
 use super::supervise::RestartPolicy;
 
-const FORBIDDEN_COMPONENTS: [&str; 5] = [".git", ".github", ".ssh", ".npmrc", "CLAUDE.md"];
-const HOME_GUARDED: [&str; 13] = [
-    ".ssh",
-    ".npmrc",
-    ".gnupg",
-    ".aws",
-    ".kube",
-    ".docker",
-    ".netrc",
-    ".git-credentials",
-    ".gitconfig",
-    ".bashrc",
-    ".bash_profile",
-    ".profile",
-    ".zshrc",
-];
-const REPO_GUARDED: [&str; 8] = [
-    ".git",
-    ".github",
-    ".claude",
-    ".agents",
-    "CLAUDE.md",
-    "AGENTS.md",
-    "package.json",
-    "package-lock.json",
-];
+const FORBIDDEN_COMPONENTS: &str = ".git .github .ssh .npmrc CLAUDE.md";
+const HOME_GUARDED: &str = ".ssh .npmrc .gnupg .aws .kube .docker .netrc .git-credentials .gitconfig .bashrc .bash_profile .profile .zshrc";
+const REPO_GUARDED: &str =
+    ".git .github .claude .agents CLAUDE.md AGENTS.md package.json package-lock.json";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PeerGrant {
@@ -179,7 +157,7 @@ fn forbidden_component(path: &Path) -> Option<&'static str> {
     for comp in path.components() {
         if let Component::Normal(name) = comp
             && let Some(text) = name.to_str()
-            && let Some(&hit) = FORBIDDEN_COMPONENTS.iter().find(|&&bad| bad == text)
+            && let Some(hit) = FORBIDDEN_COMPONENTS.split(' ').find(|&bad| bad == text)
         {
             return Some(hit);
         }
@@ -188,24 +166,20 @@ fn forbidden_component(path: &Path) -> Option<&'static str> {
 }
 
 fn home_and_workspace(manifest_file: &Path) -> Result<Vec<PathBuf>, String> {
-    let cwd = env::current_dir().map_err(|error| error.to_string())?;
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
     let mut candidates = Vec::new();
-    if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
-        let home_dir = cwd.join(home);
-        for entry in HOME_GUARDED {
-            candidates.push(home_dir.join(entry));
-        }
+    if let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let dir = cwd.join(home);
+        candidates.extend(HOME_GUARDED.split(' ').map(|e| dir.join(e)));
     }
     let settled_cwd = settled(&cwd);
     let mut seen_roots = HashSet::new();
     for start in [manifest_file, cwd.as_path(), settled_cwd.as_path()] {
-        for ancestor in start.ancestors() {
-            if fs::symlink_metadata(ancestor.join(".git")).is_ok()
-                && seen_roots.insert(ancestor.to_path_buf())
+        for anc in start.ancestors() {
+            if fs::symlink_metadata(anc.join(".git")).is_ok()
+                && seen_roots.insert(anc.to_path_buf())
             {
-                for entry in REPO_GUARDED {
-                    candidates.push(ancestor.join(entry));
-                }
+                candidates.extend(REPO_GUARDED.split(' ').map(|e| anc.join(e)));
             }
         }
     }
@@ -345,14 +319,14 @@ fn parse_peer_grants(
 
 fn parse_named_grants<'a>(
     val: Option<&Json>,
-    role: &str,
-    owner: &str,
+    ctx: (&str, &str),
     field: &str,
     kind: &str,
     names: impl Fn(usize) -> &'a str,
     len: usize,
 ) -> Result<Vec<usize>, String> {
     let mut granted = Vec::new();
+    let (role, owner) = ctx;
     if let Some(list_val) = val {
         for wanted in texts(list_val, &format!("a {role}'s {field}"))? {
             let idx = (0..len)
@@ -378,60 +352,38 @@ struct CommonActorFields {
 }
 
 fn parse_common_actor(
-    found: &Json,
+    f: &Json,
     role: &str,
     name: &str,
     http: &[HttpOrigin],
     kv: &[KvStoreSpec],
     crypto: &[CryptoGrant],
 ) -> Result<CommonActorFields, String> {
-    let granted_http = parse_named_grants(
-        found.get("http"),
-        role,
-        name,
-        "http",
-        "http origin",
-        |i| http[i].name.as_str(),
-        http.len(),
-    )?;
-    let granted_kv = parse_named_grants(
-        found.get("kv"),
-        role,
-        name,
-        "kv",
-        "kv store",
-        |i| kv[i].name.as_str(),
-        kv.len(),
-    )?;
-    let granted_crypto = parse_named_grants(
-        found.get("crypto"),
-        role,
-        name,
-        "crypto",
-        "crypto grant",
-        |i| crypto[i].name.as_str(),
-        crypto.len(),
-    )?;
-    let raw_peers = found
-        .get("peers")
-        .map_or(Ok(Vec::new()), |p| texts(p, &format!("a {role}'s peers")))?;
-    let timer = bool_opt(found.get("timer"), &format!("{role} {name} timer"), false)?;
-    let allow_labels = label_tags(
-        found.get("allowLabels"),
-        &format!("{role} {name} allowLabels"),
-    )?;
-    let reply_labels = label_tags(
-        found.get("replyLabels"),
-        &format!("{role} {name} replyLabels"),
-    )?;
+    let c = (role, name);
     Ok(CommonActorFields {
-        http: granted_http,
-        kv: granted_kv,
-        crypto: granted_crypto,
-        raw_peers,
-        timer,
-        allow_labels,
-        reply_labels,
+        http: parse_named_grants(
+            f.get("http"),
+            c,
+            "http",
+            "http origin",
+            |i| &http[i].name,
+            http.len(),
+        )?,
+        kv: parse_named_grants(f.get("kv"), c, "kv", "kv store", |i| &kv[i].name, kv.len())?,
+        crypto: parse_named_grants(
+            f.get("crypto"),
+            c,
+            "crypto",
+            "crypto grant",
+            |i| &crypto[i].name,
+            crypto.len(),
+        )?,
+        raw_peers: f
+            .get("peers")
+            .map_or(Ok(Vec::new()), |p| texts(p, &format!("a {role}'s peers")))?,
+        timer: bool_opt(f.get("timer"), &format!("{role} {name} timer"), false)?,
+        allow_labels: label_tags(f.get("allowLabels"), &format!("{role} {name} allowLabels"))?,
+        reply_labels: label_tags(f.get("replyLabels"), &format!("{role} {name} replyLabels"))?,
     })
 }
 
@@ -500,32 +452,40 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     if let Some(odd) = flags.iter().find(|f| config.set(f).is_none()) {
         return Err(format!("flags: {odd} is not a flag of tts run"));
     }
-    const LIMIT_KEYS: [&str; 9] = [
-        "deadline",
-        "waiting",
-        "snapshotEvery",
-        "compactEvery",
-        "memory",
-        "tasks",
-        "cpuWeight",
-        "addressSpace",
-        "descriptors",
-    ];
     let limits = json
         .get("limits")
-        .map(|l| object(l, "limits", &[], &LIMIT_KEYS))
+        .map(|l| {
+            object(
+                l,
+                "limits",
+                &[],
+                &[
+                    "deadline",
+                    "waiting",
+                    "snapshotEvery",
+                    "compactEvery",
+                    "memory",
+                    "tasks",
+                    "cpuWeight",
+                    "addressSpace",
+                    "descriptors",
+                ],
+            )
+        })
         .transpose()?;
-    let of = |key: &str| limits.and_then(|l| l.get(key));
-    let deadline = count(of("deadline"), "limits.deadline", 5000)?;
-    let waiting = count(of("waiting"), "limits.waiting", 64)?;
+    let of = |k: &str| limits.and_then(|l| l.get(k));
+    let (deadline, waiting, descriptors) = (
+        count(of("deadline"), "limits.deadline", 5000)?,
+        count(of("waiting"), "limits.waiting", 64)?,
+        count(of("descriptors"), "limits.descriptors", 64)?,
+    );
     let snapshot_every = count(of("snapshotEvery"), "limits.snapshotEvery", 500)?;
     if snapshot_every > 1_000_000 {
-        return Err("limits.snapshotEvery must be at most 1000000".to_string());
+        return Err("limits.snapshotEvery must be at most 1000000".into());
     }
     let compact_every = opt_whole_range(of("compactEvery"), 10..=1_000_000, || {
-        "limits.compactEvery must be from 10 to 1000000".to_string()
+        "limits.compactEvery must be from 10 to 1000000".into()
     })?;
-    let descriptors = count(of("descriptors"), "limits.descriptors", 64)?;
     let bound = match of("addressSpace") {
         Some(space) => {
             if let Some(c) = ["memory", "tasks", "cpuWeight"]
@@ -541,7 +501,7 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
             let tasks = count(of("tasks"), "limits.tasks", 64)?;
             let cpu_weight = count(of("cpuWeight"), "limits.cpuWeight", 100)?;
             if cpu_weight > 10_000 {
-                return Err("limits.cpuWeight must be at most 10000".to_string());
+                return Err("limits.cpuWeight must be at most 10000".into());
             }
             Bound::Group {
                 memory,

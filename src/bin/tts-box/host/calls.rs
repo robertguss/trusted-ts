@@ -49,39 +49,35 @@ fn parse_http_call<'a>(call: &'a Json<'a>) -> Option<ParsedHttpCall<'a>> {
         || call
             .entries()
             .iter()
-            .any(|(key, _)| !ALLOWED.contains(&key.as_str()))
+            .any(|(k, _)| !ALLOWED.contains(&k.as_str()))
     {
         return None;
     }
-    let origin_name = call.get("origin")?.text()?;
-    let method = call.get("method")?.text()?;
-    let path = call.get("path")?.text()?;
-    let tag = call.get("tag").filter(|t| valid_tag(t))?;
+    let (origin_name, method, path) = (
+        call.get("origin")?.text()?,
+        call.get("method")?.text()?,
+        call.get("path")?.text()?,
+    );
+    let tag_raw = call.get("tag").filter(|t| valid_tag(t))?.raw;
     if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return None;
     }
-    let parse_json = match call.get("parse") {
-        None => false,
-        Some(v) => match v.text()? {
-            "text" => false,
-            "json" => true,
-            _ => return None,
-        },
+    let parse_json = match call.get("parse").map(Json::text) {
+        None | Some(Some("text")) => false,
+        Some(Some("json")) => true,
+        _ => return None,
     };
     let mut req_headers = Vec::new();
     if let Some(hdrs) = call.get("headers") {
         for tuple in hdrs.items()? {
-            let [k, v] = tuple.items()? else {
-                return None;
-            };
-            req_headers.push((k.text()?.to_string(), v.text()?.to_string()));
+            let [k, v] = tuple.items()? else { return None };
+            req_headers.push((k.text()?.into(), v.text()?.into()));
         }
     }
-    let has_body_method = !matches!(method, "GET" | "HEAD");
+    let has_body = !matches!(method, "GET" | "HEAD");
     let (payload, default_json_ct) = match (call.get("body"), call.get("json")) {
-        (Some(_), Some(_)) => return None,
-        (Some(b), None) if has_body_method => (Some(b.text()?.as_bytes().to_vec()), false),
-        (None, Some(j)) if has_body_method => (Some(j.raw.as_bytes().to_vec()), true),
+        (Some(b), None) if has_body => (Some(b.text()?.as_bytes().to_vec()), false),
+        (None, Some(j)) if has_body => (Some(j.raw.as_bytes().to_vec()), true),
         (None, None) => (None, false),
         _ => return None,
     };
@@ -89,7 +85,7 @@ fn parse_http_call<'a>(call: &'a Json<'a>) -> Option<ParsedHttpCall<'a>> {
         origin_name,
         method,
         path,
-        tag_raw: tag.raw,
+        tag_raw,
         parse_json,
         req_headers,
         payload,
@@ -146,8 +142,8 @@ impl Host {
         self.fail_frame_detail(frame_id, &detail, peer_code);
     }
 
-    fn finish_listen_reply(&mut self, actor_id: ActorId, conn_id: u64, value_raw: &str) {
-        match parse_actor_reply(value_raw, self.manifest.depth) {
+    fn finish_listen_reply(&mut self, actor: ActorId, conn_id: u64, raw: &str) {
+        match parse_actor_reply(raw, self.manifest.depth) {
             None => self.listen.respond_status(conn_id, 502),
             Some(ParsedReply::Buffered {
                 status,
@@ -165,56 +161,55 @@ impl Host {
                 status,
                 headers,
                 spec,
-            }) => self.start_stream_box(actor_id, conn_id, status, &headers, spec),
+            }) => self.start_stream_box(actor, conn_id, status, &headers, spec),
         }
     }
 
     fn start_stream_box(
         &mut self,
-        actor_id: ActorId,
+        actor: ActorId,
         conn_id: u64,
         status: u16,
         headers: &[(String, String)],
         spec: StreamBoxSpec,
     ) {
-        let handed = self.router.actor_boxes(&self.manifest, actor_id);
-        let Some(&index) = handed
+        let Some(&index) = self
+            .router
+            .actor_boxes(&self.manifest, actor)
             .iter()
             .find(|i| self.manifest.boxes[**i].name == spec.box_name)
         else {
             return self.listen.respond_status(conn_id, 502);
         };
         let held = &self.boxes[index];
-        if !held.alive
-            || held.input.is_none()
-            || held.open.len() + held.streams.len() >= self.manifest.waiting
-        {
-            return self.listen.respond_status(conn_id, 502);
-        }
         let call_id = self.next;
         let call = format!(
             r#"{{"id":{call_id},"fn":{},"args":{}}}"#,
             quoted(&spec.fn_name),
             spec.args_raw
         );
-        if call.len() > self.manifest.line {
+        if !held.alive
+            || held.input.is_none()
+            || held.open.len() + held.streams.len() >= self.manifest.waiting
+            || call.len() > self.manifest.line
+        {
             return self.listen.respond_status(conn_id, 502);
         }
         let Some(is_head) = self.listen.start_sse_stream(conn_id, status, headers) else {
             return;
         };
         if is_head {
-            self.listen.finish_sse_stream(conn_id);
-            return;
+            return self.listen.finish_sse_stream(conn_id);
         }
         let held = &mut self.boxes[index];
         if let Some(input) = held.input.as_mut() {
             input.push(&call);
+            let deadline = Instant::now() + self.manifest.deadline;
             held.streams.insert(
                 call_id,
                 LiveStream {
                     conn_id,
-                    deadline: Instant::now() + self.manifest.deadline,
+                    deadline,
                     closed: false,
                 },
             );
@@ -226,14 +221,15 @@ impl Host {
         if !self.boxes[index].streams.contains_key(&id) {
             return false;
         }
-        if json.entries().len() == 2
+        let n = json.entries().len();
+        if n == 2
             && json
                 .get("streamStart")
                 .is_some_and(|v| matches!(v.kind, Kind::Object(_)))
         {
             return true;
         }
-        if json.entries().len() == 2
+        if n == 2
             && let Some(chunk) = json.get("chunk")
         {
             let Some(ev) = parse_sse_event(chunk) else {
@@ -249,15 +245,14 @@ impl Host {
             }
             return true;
         }
-        let is_done = json.entries().len() == 2
-            && matches!(json.get("done").map(|v| &v.kind), Some(Kind::Bool(true)));
-        let is_err = json.get("error").and_then(Json::text).is_some()
+        let done = n == 2 && matches!(json.get("done").map(|v| &v.kind), Some(Kind::Bool(true)));
+        let err = json.get("error").and_then(Json::text).is_some()
             && json
                 .entries()
                 .iter()
                 .all(|(k, _)| matches!(k.as_str(), "id" | "error" | "text"))
             && json.get("text").is_none_or(|t| t.text().is_some());
-        if is_done || is_err {
+        if done || err {
             if let Some(live) = self.boxes[index].streams.remove(&id)
                 && !live.closed
             {
@@ -270,8 +265,7 @@ impl Host {
     }
 
     fn close_box_streams(&mut self, index: usize) {
-        let streams = std::mem::take(&mut self.boxes[index].streams);
-        for live in streams.into_values() {
+        for live in std::mem::take(&mut self.boxes[index].streams).into_values() {
             if !live.closed {
                 self.listen.finish_sse_stream(live.conn_id);
             }
@@ -279,22 +273,22 @@ impl Host {
     }
 
     fn expire_box_streams(&mut self, now: Instant) {
-        for index in 0..self.boxes.len() {
-            let late: Vec<u64> = self.boxes[index]
+        for i in 0..self.boxes.len() {
+            let late: Vec<u64> = self.boxes[i]
                 .streams
                 .iter()
                 .filter(|(_, s)| s.deadline <= now)
                 .map(|(id, _)| *id)
                 .collect();
             for id in &late {
-                if let Some(live) = self.boxes[index].streams.remove(id)
+                if let Some(live) = self.boxes[i].streams.remove(id)
                     && !live.closed
                 {
                     self.listen.finish_sse_stream(live.conn_id);
                 }
             }
             if !late.is_empty() {
-                self.kill(index);
+                self.kill(i);
             }
         }
     }
@@ -353,15 +347,13 @@ impl Host {
         self.compact_armed = false;
         if let Some(wal) = self.wal.as_mut() {
             match wal.prune_online() {
-                Ok((c_turns, c_snaps, r_turns, r_snaps)) => {
+                Ok((ct, cs, rt, rs)) => {
                     self.wal_compactions_total += 1;
-                    listen::log::log_wal_compact(
-                        self.log_format,
-                        c_turns,
-                        c_snaps,
-                        r_turns,
-                        r_snaps,
-                    );
+                    listen::log::emit(self.log_format, "info", "wal_compact", || {
+                        format!(
+                            r#""compactedTurns":{ct},"compactedSnapshots":{cs},"retainedTurns":{rt},"retainedSnapshots":{rs}"#
+                        )
+                    });
                 }
                 Err(err) => {
                     eprintln!("tts-box: {err}");
@@ -482,11 +474,15 @@ impl Host {
 
     fn apply_breaker_transition(&self, origin_idx: usize, tr: Option<CircuitTransition>) {
         if let Some(tr) = tr {
-            listen::log::log_circuit(
-                self.log_format,
-                matches!(tr, CircuitTransition::Opened),
-                &self.manifest.http[origin_idx].name,
-            );
+            let (lvl, ev) = if matches!(tr, CircuitTransition::Opened) {
+                ("warn", "circuit_open")
+            } else {
+                ("info", "circuit_closed")
+            };
+            let origin = &self.manifest.http[origin_idx].name;
+            listen::log::emit(self.log_format, lvl, ev, || {
+                format!(r#""origin":{}"#, quoted(origin))
+            });
         }
     }
 
@@ -648,7 +644,13 @@ impl Host {
             let frame = self.router.open_schedule_frame(idx, actor_id, wf_id);
             let sched_name = self.manifest.schedule[idx].name.clone();
             let proc_name = &self.manifest.processes[actor_id].name;
-            listen::log::log_schedule_tick(self.log_format, &sched_name, proc_name, tick);
+            listen::log::emit(self.log_format, "info", "schedule_tick", || {
+                format!(
+                    r#""schedule":{},"to":{},"tick":{tick}"#,
+                    quoted(&sched_name),
+                    quoted(proc_name)
+                )
+            });
             let envelope = format!(
                 r#"{{"from":"schedule","name":{},"tick":{tick}}}"#,
                 quoted(&sched_name)
@@ -872,75 +874,70 @@ impl Host {
         else {
             return self.fail_frame(frame, "bad_return");
         };
-
         self.http_outbound_requests_total += 1;
-        let granted = self.router.actor_http(&self.manifest, actor_id);
-        let found = granted
+        let Some(&oid) = self
+            .router
+            .actor_http(&self.manifest, actor_id)
             .iter()
-            .find(|&&idx| self.manifest.http[idx].name == origin_name);
-        let Some(&origin_idx) = found else {
+            .find(|&&i| self.manifest.http[i].name == origin_name)
+        else {
             return self.http_answer(frame, tag_raw, r#""error":"no_origin""#, false);
         };
         if !valid_path(path) {
             return self.http_answer(frame, tag_raw, r#""error":"bad_path""#, false);
         }
-        let origin = &self.manifest.http[origin_idx];
-        let bad_hdr = req_headers.iter().any(|(k, v)| {
+        let origin = &self.manifest.http[oid];
+        if req_headers.iter().any(|(k, v)| {
             !is_header_token(k)
                 || !is_header_value(v)
                 || is_reserved_header(k)
                 || origin
                     .secret_headers
                     .iter()
-                    .any(|(sec_k, _)| sec_k.eq_ignore_ascii_case(k))
-        });
-        if bad_hdr {
+                    .any(|(sk, _)| sk.eq_ignore_ascii_case(k))
+        }) {
             return self.http_answer(frame, tag_raw, r#""error":"forbidden_header""#, false);
         }
         if let Some(tp) = traceparent
             && !req_headers
                 .iter()
-                .chain(origin.secret_headers.iter())
+                .chain(&origin.secret_headers)
                 .any(|(k, _)| k.eq_ignore_ascii_case("traceparent"))
         {
-            req_headers.push(("traceparent".to_string(), tp));
+            req_headers.push(("traceparent".into(), tp));
         }
-        if self.http_counts[origin_idx] >= self.manifest.waiting {
+        if self.http_counts[oid] >= self.manifest.waiting {
             return self.http_answer(frame, tag_raw, r#""error":"http_busy""#, false);
         }
         let now = Instant::now();
-        if let Some(cb) = self.http_breakers[origin_idx].as_mut()
+        if let Some(cb) = self.http_breakers[oid].as_mut()
             && !cb.allow(now)
         {
             self.http_outbound_circuit_open_total += 1;
             return self.http_answer(frame, tag_raw, r#""error":"circuit_open""#, false);
         }
-
         let call_id = self.next;
         self.next += 1;
-        let timeout = origin.timeout.unwrap_or(self.manifest.deadline);
-        let deadline = now + timeout;
-        self.http_counts[origin_idx] += 1;
+        let deadline = now + origin.timeout.unwrap_or(self.manifest.deadline);
+        self.http_counts[oid] += 1;
         self.http_open.insert(
             call_id,
             PendingHttp {
                 frame,
-                origin: origin_idx,
-                tag: tag_raw.to_string(),
+                origin: oid,
+                tag: tag_raw.into(),
                 deadline,
                 parse_json,
             },
         );
-
         let tls = self
             .http_tls
-            .get(&origin_idx)
+            .get(&oid)
             .cloned()
             .or_else(|| self.tls.clone());
-        let tls_gen = self.http_pool.generation();
         let spec = HttpSpec {
-            origin_idx,
-            tls_gen,
+            origin_idx: oid,
+            tls_gen: self.http_pool.generation(),
             https: origin.https,
             host: origin.host.clone(),
             port: origin.port,
@@ -948,8 +945,8 @@ impl Host {
             allow_private: origin.allow_private,
             keep_alive: origin.keep_alive,
             retry: origin.retry,
-            method: method.to_string(),
-            path: path.to_string(),
+            method: method.into(),
+            path: path.into(),
             headers: req_headers,
             secret_headers: origin.secret_headers.clone(),
             body: payload,
@@ -957,9 +954,11 @@ impl Host {
             deadline,
             max_body: self.manifest.line,
         };
-        let pool = Arc::clone(&self.http_pool);
-        let done = Arc::clone(&self.http_done);
-        let wake = Arc::clone(&self.http_tx);
+        let (pool, done, wake) = (
+            Arc::clone(&self.http_pool),
+            Arc::clone(&self.http_done),
+            Arc::clone(&self.http_tx),
+        );
         let spawned = thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -972,8 +971,8 @@ impl Host {
             });
         if spawned.is_err() {
             self.http_open.remove(&call_id);
-            self.http_counts[origin_idx] -= 1;
-            self.record_http_failure(origin_idx, Instant::now());
+            self.http_counts[oid] -= 1;
+            self.record_http_failure(oid, Instant::now());
             self.http_answer(frame, tag_raw, r#""error":"network_error""#, false);
         }
     }
@@ -981,48 +980,47 @@ impl Host {
     pub(super) fn http_answered(&mut self, call_id: u64, outcome: HttpOutcome) {
         self.http_outbound_pool_reuses_total += outcome.pool_reuses;
         self.http_outbound_retries_total += outcome.retries;
-        let Some(pending) = self.http_open.remove(&call_id) else {
+        let Some(p) = self.http_open.remove(&call_id) else {
             return;
         };
-        self.http_counts[pending.origin] -= 1;
-        let tr = self.http_breakers[pending.origin]
+        self.http_counts[p.origin] -= 1;
+        let tr = self.http_breakers[p.origin]
             .as_mut()
             .and_then(|cb| cb.on_result(outcome.result.circuit_outcome(), Instant::now()));
-        self.apply_breaker_transition(pending.origin, tr);
+        self.apply_breaker_transition(p.origin, tr);
         match outcome.result {
-            HttpResult::Err(code) => {
-                let err = format!(r#""error":"{code}""#);
-                self.http_answer(pending.frame, &pending.tag, &err, false);
+            HttpResult::Err(c) => {
+                self.http_answer(p.frame, &p.tag, &format!(r#""error":"{c}""#), false)
             }
             HttpResult::Ok {
                 status,
                 headers,
                 body,
             } => {
-                let hdrs: Vec<String> = headers
+                let hdrs: Vec<_> = headers
                     .iter()
                     .map(|(k, v)| format!("[{},{}]", quoted(k), quoted(v)))
                     .collect();
-                let body_json = if pending.parse_json {
+                let body_json = if p.parse_json {
                     match Json::parse(&body, self.manifest.depth) {
-                        Some(parsed_body) => parsed_body.raw.to_string(),
+                        Some(j) => j.raw.to_string(),
                         None => {
                             let err = if Json::parse(&body, 1024).is_some() {
                                 r#""error":"too_large""#
                             } else {
                                 r#""error":"bad_json""#
                             };
-                            return self.http_answer(pending.frame, &pending.tag, err, false);
+                            return self.http_answer(p.frame, &p.tag, err, false);
                         }
                     }
                 } else {
                     quoted(&body)
                 };
-                let ok_part = format!(
+                let ok = format!(
                     r#""ok":{{"status":{status},"headers":[{}],"body":{body_json}}}"#,
                     hdrs.join(",")
                 );
-                self.http_answer(pending.frame, &pending.tag, &ok_part, true);
+                self.http_answer(p.frame, &p.tag, &ok, true);
             }
         }
     }
@@ -1031,41 +1029,30 @@ impl Host {
         if !self.router.is_occupied(actor) {
             return;
         }
-        let ok = matches!(json.get("ok").map(|v| &v.kind), Some(Kind::Bool(true)));
-        if ok {
-            let queued = self.router.finish_spawning(actor);
-            for (child_frame, envelope) in queued {
-                let Some(tag) = self
-                    .router
-                    .frame(child_frame)
-                    .and_then(|f| match &f.origin {
-                        Origin::Peer { tag, .. } => Some(tag.clone()),
-                        _ => None,
-                    })
-                else {
-                    continue;
-                };
-                if let Err(child_frame) =
-                    self.send(child_frame, &envelope, Some(("peer_call", tag)))
+        if matches!(json.get("ok").map(|v| &v.kind), Some(Kind::Bool(true))) {
+            for (child, env) in self.router.finish_spawning(actor) {
+                if let Some(Origin::Peer { tag, .. }) =
+                    self.router.frame(child).map(|f| &f.origin).cloned()
+                    && let Err(child) = self.send(child, &env, Some(("peer_call", tag)))
                 {
-                    self.fail_frame_detail(child_frame, r#""error":"too_large""#, "too_large");
+                    self.fail_frame_detail(child, r#""error":"too_large""#, "too_large");
                 }
             }
         } else {
-            let err_code = json
+            let (detail, peer_err) = match json
                 .get("error")
                 .and_then(Json::text)
-                .unwrap_or("peer_ended");
-            let (caller_detail, peer_err) = match err_code {
+                .unwrap_or("peer_ended")
+            {
                 "no_memory" => (r#""error":"no_memory""#, "no_memory"),
                 "invariant_violated" => (r#""error":"invariant_violated""#, "invariant_violated"),
                 _ => (r#""error":"no_memory""#, "peer_ended"),
             };
             let frames = self.router.take_frames_of_actor(actor);
             self.router.reclaim_pool_actor(actor);
-            for frame in frames {
-                self.propagate_frame_failure(frame, caller_detail, peer_err);
-            }
+            frames
+                .into_iter()
+                .for_each(|f| self.propagate_frame_failure(f, detail, peer_err));
         }
     }
 }

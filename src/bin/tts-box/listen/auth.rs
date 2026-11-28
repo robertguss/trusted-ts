@@ -52,23 +52,20 @@ impl InboundAuth {
             .then_some(("WWW-Authenticate", "Bearer"))
     }
 
-    pub(crate) fn verify_request(&self, headers: &[(String, String)], raw_body: &[u8]) -> bool {
-        let Some(token) = single_header_ci(headers, &self.header)
-            .and_then(|raw_val| raw_val.strip_prefix(self.prefix.as_str()))
+    pub(crate) fn verify_request(&self, headers: &[(String, String)], body: &[u8]) -> bool {
+        let Some(tok) =
+            single_header_ci(headers, &self.header).and_then(|v| v.strip_prefix(&self.prefix))
         else {
             return false;
         };
-        let check = |expected: &str| match self.kind {
-            AuthKind::Bearer => Some(ct_eq(token.as_bytes(), expected.as_bytes())),
+        let check = |exp: &str| match self.kind {
+            AuthKind::Bearer => Some(ct_eq(tok.as_bytes(), exp.as_bytes())),
             AuthKind::HmacSha256(enc) => {
-                let provided = match enc {
-                    AuthEncoding::Hex => decode_hex_32(token),
-                    AuthEncoding::Base64 => decode_base64_32(token),
+                let p = match enc {
+                    AuthEncoding::Hex => decode_hex_32(tok),
+                    AuthEncoding::Base64 => decode_base64_32(tok),
                 }?;
-                Some(ct_eq(
-                    &provided,
-                    &hmac_sha256(expected.as_bytes(), raw_body),
-                ))
+                Some(ct_eq(&p, &hmac_sha256(exp.as_bytes(), body)))
             }
         };
         let Some(ok_cur) = check(&self.secret) else {
@@ -85,38 +82,37 @@ impl InboundAuth {
     }
 }
 
-fn read_secret_env(env_name: &str, listener: &str) -> Result<String, String> {
+fn read_secret_env(env_name: &str, scope: &str, field: &str) -> Result<String, String> {
     if env_name.is_empty() {
-        return Err(format!("listen {listener}: auth env must not be empty"));
+        return Err(format!("{scope}: auth {field} must not be empty"));
     }
     env::var(env_name)
         .ok()
         .filter(|v| !v.is_empty() && !v.bytes().any(|b| b <= 0x1f || b == 0x7f))
-        .ok_or_else(|| format!("listen {listener}: auth secret environment variable {env_name} is unset, empty or holds control characters"))
+        .ok_or_else(|| format!("{scope}: auth secret environment variable {env_name} is unset, empty or holds control characters"))
 }
 
 pub(crate) fn parse_listen_auth(
     json: Option<&Json>,
     listener: &str,
 ) -> Result<Option<InboundAuth>, String> {
-    let Some(json) = json else {
-        return Ok(None);
-    };
+    let Some(json) = json else { return Ok(None) };
+    let s = format!("listen {listener}");
     if !matches!(json.kind, Kind::Object(_)) {
-        return Err(format!("listen {listener}: auth must be an object"));
+        return Err(format!("{s}: auth must be an object"));
     }
     let kind = json
         .get("type")
         .and_then(Json::text)
-        .ok_or_else(|| format!("listen {listener}: auth requires string type"))?;
+        .ok_or_else(|| format!("{s}: auth requires string type"))?;
     let env_name = json
         .get("env")
         .and_then(Json::text)
-        .ok_or_else(|| format!("listen {listener}: auth requires string env"))?
+        .ok_or_else(|| format!("{s}: auth requires string env"))?
         .to_string();
     let strip_header = bool_opt(
         json.get("stripHeader"),
-        &format!("listen {listener}: auth stripHeader"),
+        &format!("{s}: auth stripHeader"),
         true,
     )?;
     let (allowed, def_hdr, def_pfx): (&[&str], Option<&str>, &str) = match kind {
@@ -140,7 +136,7 @@ pub(crate) fn parse_listen_auth(
         ),
         _ => {
             return Err(format!(
-                "listen {listener}: auth type must be \"bearer\" or \"hmac-sha256\""
+                "{s}: auth type must be \"bearer\" or \"hmac-sha256\""
             ));
         }
     };
@@ -149,58 +145,44 @@ pub(crate) fn parse_listen_auth(
         .iter()
         .find(|(k, _)| !allowed.contains(&k.as_str()))
     {
-        return Err(format!("listen {listener} auth has unknown key {bad}"));
+        return Err(format!("{s} auth has unknown key {bad}"));
     }
     let header = match (json.get("header"), def_hdr) {
-        (Some(v), _) => text(v, &format!("listen {listener}: auth header"))?,
-        (None, Some(d)) => d.to_string(),
-        (None, None) => {
-            return Err(format!(
-                "listen {listener}: hmac-sha256 auth requires header"
-            ));
-        }
+        (Some(v), _) => text(v, &format!("{s}: auth header"))?,
+        (None, Some(d)) => d.into(),
+        (None, None) => return Err(format!("{s}: hmac-sha256 auth requires header")),
     };
     if !is_header_token(&header) {
-        return Err(format!("listen {listener}: invalid auth header {header}"));
+        return Err(format!("{s}: invalid auth header {header}"));
     }
-    let prefix = match json.get("prefix") {
-        None => def_pfx.to_string(),
-        Some(v) => text(v, &format!("listen {listener}: auth prefix"))?,
-    };
+    let prefix = json.get("prefix").map_or(Ok(def_pfx.into()), |v| {
+        text(v, &format!("{s}: auth prefix"))
+    })?;
     if prefix.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
-        return Err(format!("listen {listener}: invalid auth prefix"));
+        return Err(format!("{s}: invalid auth prefix"));
     }
-    let secret = read_secret_env(&env_name, listener)?;
+    let secret = read_secret_env(&env_name, &s, "env")?;
     let (prev_secret, prev_env_name) = match json.get("prevEnv") {
         None => (None, None),
         Some(v) => {
-            let prev = text(v, &format!("listen {listener}: auth prevEnv"))?;
-            if prev.is_empty() {
-                return Err(format!("listen {listener}: auth prevEnv must not be empty"));
-            }
+            let prev = text(v, &format!("{s}: auth prevEnv"))?;
             if prev == env_name {
-                return Err(format!(
-                    "listen {listener}: auth prevEnv {prev} must differ from env"
-                ));
+                return Err(format!("{s}: auth prevEnv {prev} must differ from env"));
             }
-            (Some(read_secret_env(&prev, listener)?), Some(prev))
+            (Some(read_secret_env(&prev, &s, "prevEnv")?), Some(prev))
         }
     };
-    let auth_kind = if kind == "bearer" {
+    let kind = if kind == "bearer" {
         AuthKind::Bearer
     } else {
         AuthKind::HmacSha256(match json.get("encoding").map(Json::text) {
             None | Some(Some("hex")) => AuthEncoding::Hex,
             Some(Some("base64")) => AuthEncoding::Base64,
-            _ => {
-                return Err(format!(
-                    "listen {listener}: auth encoding must be \"hex\" or \"base64\""
-                ));
-            }
+            _ => return Err(format!("{s}: auth encoding must be \"hex\" or \"base64\"")),
         })
     };
     Ok(Some(InboundAuth {
-        kind: auth_kind,
+        kind,
         header,
         prefix,
         secret,

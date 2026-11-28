@@ -34,7 +34,7 @@ pub(super) fn npm(node: &Path) -> Result<PathBuf, Failed> {
     }
 }
 
-pub(super) fn stamp(
+pub(crate) fn stamp(
     lock: &[u8],
     adapter: Option<&[u8]>,
     app_files: &[(String, Vec<u8>)],
@@ -85,36 +85,46 @@ pub(super) fn run_npm(
     held: &Path,
     npm_args: &[&str],
 ) -> io::Result<Option<Vec<u8>>> {
-    let mut command = Command::new(env::current_exe()?);
-    command.arg("run").arg(id().to_string()).arg(held);
-    command.arg("--install").arg(flag("--write=", staging));
-    command.arg(flag("--read=", npm)).arg("--env=HOME");
-    let resolver = RESOLVER.iter().map(Path::new).filter(|file| file.exists());
-    command.args(resolver.map(|file| flag("--read=", file)));
-    command.arg("--").arg(node).arg(npm.join("bin/npm-cli.js"));
-    command.args(npm_args);
-    command.args([
-        "--ignore-scripts",
-        "--no-bin-links",
-        "--allow-git=none",
-        "--allow-remote=none",
-        "--no-audit",
-        "--no-fund",
-        "--no-update-notifier",
-    ]);
-    command.arg(flag("--cache=", &staging.join("cache")));
-    command.arg(flag("--userconfig=", &staging.join("npmrc")));
-    command.arg(flag("--globalconfig=", &staging.join("npmrc-global")));
-    command.env("HOME", staging).stdin(Stdio::null());
-    let output = command.output()?;
-    Ok((!output.status.success()).then_some(output.stderr))
+    let mut cmd = Command::new(env::current_exe()?);
+    cmd.args(["run", &id().to_string()])
+        .arg(held)
+        .arg("--install")
+        .arg(flag("--write=", staging))
+        .arg(flag("--read=", npm))
+        .arg("--env=HOME");
+    for f in RESOLVER.iter().map(Path::new).filter(|f| f.exists()) {
+        cmd.arg(flag("--read=", f));
+    }
+    cmd.arg("--")
+        .arg(node)
+        .arg(npm.join("bin/npm-cli.js"))
+        .args(npm_args)
+        .args([
+            "--ignore-scripts",
+            "--no-bin-links",
+            "--allow-git=none",
+            "--allow-remote=none",
+            "--no-audit",
+            "--no-fund",
+            "--no-update-notifier",
+        ]);
+    for (k, v) in [
+        ("--cache=", "cache"),
+        ("--userconfig=", "npmrc"),
+        ("--globalconfig=", "npmrc-global"),
+    ] {
+        cmd.arg(flag(k, &staging.join(v)));
+    }
+    let out = cmd.env("HOME", staging).stdin(Stdio::null()).output()?;
+    Ok((!out.status.success()).then_some(out.stderr))
 }
 
 pub fn install(source: &Path, folder: &Path) -> Result<(), Failed> {
     let parent = folder
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let parent = parent.unwrap_or(Path::new(".")).canonicalize();
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize();
     let name = folder
         .file_name()
         .ok_or_else(|| refused(folder, "not a folder name"))?;
@@ -126,8 +136,10 @@ pub fn install(source: &Path, folder: &Path) -> Result<(), Failed> {
         source.join("package.json"),
         source.join("package-lock.json"),
     );
-    let package = fs::read(&manifest).map_err(io(&manifest))?;
-    let lock = fs::read(&lockfile).map_err(io(&lockfile))?;
+    let (package, lock) = (
+        fs::read(&manifest).map_err(io(&manifest))?,
+        fs::read(&lockfile).map_err(io(&lockfile))?,
+    );
     let adapter = optional_adapter(source)?;
     let app_files = optional_app(source, adapter.is_some())?;
     check(
@@ -140,9 +152,10 @@ pub fn install(source: &Path, folder: &Path) -> Result<(), Failed> {
     let node = node().map_err(Failed::Refused)?;
     let npm = npm(&node)?;
     let mark_hash = stamp(&lock, adapter.as_deref(), &app_files);
-
-    let staging = beside(&folder, ".staging");
-    let held = staging.join("box");
+    let (staging, held) = (
+        beside(&folder, ".staging"),
+        beside(&folder, ".staging").join("box"),
+    );
     clear(&staging).map_err(io(&staging))?;
     fs::create_dir_all(&held).map_err(io(&held))?;
     fs::write(held.join("package.json"), &package).map_err(io(&held))?;

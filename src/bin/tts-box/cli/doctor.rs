@@ -45,10 +45,9 @@ fn parse_doctor_args(args: &[OsString]) -> Result<(bool, Option<PathBuf>), Strin
     for arg in args {
         let s = arg.to_str().ok_or("invalid UTF-8 argument")?;
         if s == "--json" {
-            if json_mode {
-                return Err("--json given more than once".to_string());
+            if std::mem::replace(&mut json_mode, true) {
+                return Err("--json given more than once".into());
             }
-            json_mode = true;
         } else if s.is_empty() || s.starts_with('-') {
             return Err(format!("unknown doctor flag {s:?}"));
         } else if manifest_path.replace(PathBuf::from(s)).is_some() {

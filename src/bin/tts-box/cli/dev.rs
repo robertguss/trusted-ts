@@ -12,6 +12,11 @@ use super::super::json::{DEPTH, Json, quoted};
 use super::super::listen::log::LogFormat;
 use super::super::listen::{install_signal_handlers, stop_count};
 #[cfg(target_os = "linux")]
+use super::super::pkg::{
+    install::stamp,
+    lockfile::{Failed, optional_adapter, optional_app},
+};
+#[cfg(target_os = "linux")]
 use super::super::sandbox::path::beside;
 use super::super::sandbox::path::real;
 
@@ -169,24 +174,6 @@ fn run_cmd(bin: &Path, args: &[&OsStr]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn stage_app(s: &Path, d: &Path, r: &str, h: &mut Vec<(String, String)>) -> Result<(), String> {
-    fs::create_dir_all(d).map_err(|e| ioe(d, e))?;
-    for e in fs::read_dir(s).map_err(|e| ioe(s, e))? {
-        let e = e.map_err(|e| ioe(s, e))?;
-        let (sp, dp) = (e.path(), d.join(e.file_name()));
-        let next = format!("{r}/{}", e.file_name().to_string_lossy());
-        if fs::symlink_metadata(&sp).map_err(|e| ioe(&sp, e))?.is_dir() {
-            stage_app(&sp, &dp, &next, h)?;
-        } else {
-            let b = fs::read(&sp).map_err(|e| ioe(&sp, e))?;
-            fs::write(&dp, &b).map_err(|e| ioe(&dp, e))?;
-            h.push((next, sha256_hex(&b)));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 fn sync_box(
     exe: &Path,
     b: &WatchBox,
@@ -210,18 +197,15 @@ fn sync_box(
         ],
     )?;
     if is_lock {
-        let (tmp, st) = (
-            beside(folder, ".dev-i"),
-            beside(&beside(folder, ".dev-i"), ".stamp"),
-        );
+        let tmp = beside(folder, ".dev-i");
+        let st = beside(&tmp, ".stamp");
         let _ = (fs::remove_dir_all(&tmp), fs::remove_file(&st));
-        let res = run_cmd(
+        if let Err(e) = run_cmd(
             exe,
             &[OsStr::new("install"), src.as_os_str(), tmp.as_os_str()],
-        );
-        if res.is_err() {
+        ) {
             let _ = (fs::remove_dir_all(&tmp), fs::remove_file(&st));
-            res?;
+            return Err(e);
         }
         let raw = fs::read_to_string(&st).map_err(|e| ioe(&st, e))?;
         stop_child(child);
@@ -231,24 +215,26 @@ fn sync_box(
         return Ok(raw.trim().into());
     }
     let lock = fs::read(src.join("package-lock.json")).map_err(|e| ioe(src, e))?;
-    let ad = fs::read(src.join("adapter.mjs")).ok();
-    let (dst_app, staged, mut hashes) = (folder.join("app"), beside(folder, ".dev-a"), Vec::new());
+    let ad = optional_adapter(src).map_err(Failed::into_msg)?;
+    let app = optional_app(src, ad.is_some()).map_err(Failed::into_msg)?;
+    let (dst_app, staged) = (folder.join("app"), beside(folder, ".dev-a"));
     let _ = (fs::remove_dir_all(&staged), fs::remove_dir_all(&dst_app));
-    if src.join("app").is_dir() {
-        stage_app(&src.join("app"), &staged, "app", &mut hashes)?;
-        hashes.sort();
+    if !app.is_empty() {
+        for (rel, bytes) in &app {
+            let dst = staged.join(rel.strip_prefix("app/").unwrap_or(rel));
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p).map_err(|e| ioe(p, e))?;
+            }
+            fs::write(&dst, bytes).map_err(|e| ioe(&dst, e))?;
+        }
         mv(&staged, &dst_app)?;
     }
-    let mut lh = sha256_hex(&lock);
-    if let Some(b) = &ad {
-        let mut s = format!("{lh}\n{}\n", sha256_hex(b));
-        for (r, h) in &hashes {
-            s.push_str(&format!("{r}\t{h}\n"));
+    let lh = stamp(&lock, ad.as_deref(), &app);
+    match &ad {
+        Some(b) => put(&folder.join("adapter.mjs"), b)?,
+        None => {
+            let _ = fs::remove_file(folder.join("adapter.mjs"));
         }
-        lh = sha256_hex(s.as_bytes());
-        put(&folder.join("adapter.mjs"), b)?;
-    } else {
-        let _ = fs::remove_file(folder.join("adapter.mjs"));
     }
     put(&beside(folder, ".stamp"), format!("{lh}\n").as_bytes())?;
     Ok(lh)

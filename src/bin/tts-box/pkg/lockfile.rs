@@ -29,6 +29,15 @@ pub enum Failed {
     Npm(Vec<u8>),
 }
 
+impl Failed {
+    pub(crate) fn into_msg(self) -> String {
+        match self {
+            Self::Refused(m) => m,
+            Self::Npm(b) => String::from_utf8_lossy(&b).into_owned(),
+        }
+    }
+}
+
 pub(crate) fn linux_only_refusal(subject: &str) -> String {
     format!("{subject} requires Linux (Landlock + seccomp)")
 }
@@ -50,22 +59,22 @@ pub(super) fn io(path: &Path) -> impl Fn(io::Error) -> Failed + '_ {
 }
 
 pub(super) fn parsed<'a>(path: &Path, bytes: &'a [u8]) -> Result<Json<'a>, Failed> {
-    let text = std::str::from_utf8(bytes).ok();
-    let json = text.and_then(|text| Json::parse(text, DEPTH));
-    json.ok_or_else(|| refused(path, "not valid JSON"))
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|t| Json::parse(t, DEPTH))
+        .ok_or_else(|| refused(path, "not valid JSON"))
 }
 
 fn here() -> Result<PathBuf, String> {
-    env::current_dir().map_err(|error| error.to_string())
+    env::current_dir().map_err(|e| e.to_string())
 }
 
 fn named() -> Result<PathBuf, String> {
     let here = here()?;
-    let folders = env::var_os("PATH").unwrap_or_default();
-    let found = env::split_paths(&folders)
-        .map(|folder| here.join(folder).join("node"))
-        .find(|file| file.is_file());
-    found.ok_or_else(|| "no node on PATH".to_string())
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|f| here.join(f).join("node"))
+        .find(|f| f.is_file())
+        .ok_or_else(|| "no node on PATH".into())
 }
 
 pub fn node() -> Result<PathBuf, String> {
@@ -73,8 +82,10 @@ pub fn node() -> Result<PathBuf, String> {
 }
 
 pub(super) fn shipped(node: &Path) -> PathBuf {
-    let prefix = node.ancestors().nth(2).unwrap_or(node);
-    prefix.join("lib/node_modules/npm")
+    node.ancestors()
+        .nth(2)
+        .unwrap_or(node)
+        .join("lib/node_modules/npm")
 }
 
 pub fn programs() -> Result<Vec<PathBuf>, String> {
@@ -86,27 +97,24 @@ pub fn programs() -> Result<Vec<PathBuf>, String> {
         }
     }
     let mut kept = Vec::new();
-    for path in found {
-        guard_settled(&path, &mut kept);
-    }
+    found.iter().for_each(|p| guard_settled(p, &mut kept));
     Ok(kept)
 }
 
 pub(super) fn regular_tarball_name(tarball: &str) -> bool {
-    let Some(stem) = tarball.strip_suffix(".tgz") else {
-        return false;
-    };
-    !stem.is_empty()
-        && !stem.contains('/')
-        && !stem.contains('\\')
-        && !stem.contains("..")
-        && !stem.contains('\0')
+    tarball.strip_suffix(".tgz").is_some_and(|s| {
+        !s.is_empty()
+            && !s.contains('/')
+            && !s.contains('\\')
+            && !s.contains("..")
+            && !s.contains('\0')
+    })
 }
 
 fn valid_resolved(resolved: &str, source: &Path) -> bool {
     if let Some(rest) = resolved.strip_prefix(REGISTRY) {
         return rest.ends_with(".tgz")
-            && rest.len() > ".tgz".len()
+            && rest.len() > 4
             && !rest
                 .bytes()
                 .any(|b| b <= b' ' || matches!(b, b'\\' | b'?' | b'#'))
@@ -114,13 +122,12 @@ fn valid_resolved(resolved: &str, source: &Path) -> bool {
                 .split('/')
                 .any(|seg| seg.is_empty() || seg == "." || seg == "..");
     }
-    if let Some(tarball) = resolved.strip_prefix("file:")
-        && regular_tarball_name(tarball)
-    {
-        return fs::symlink_metadata(source.join(tarball))
-            .is_ok_and(|meta| meta.file_type().is_file());
-    }
-    false
+    resolved
+        .strip_prefix("file:")
+        .filter(|t| regular_tarball_name(t))
+        .is_some_and(|t| {
+            fs::symlink_metadata(source.join(t)).is_ok_and(|m| m.file_type().is_file())
+        })
 }
 
 pub(super) fn check(
@@ -132,9 +139,7 @@ pub(super) fn check(
     let deps = package.get("dependencies").map_or(&[][..], Json::entries);
     if !has_adapter {
         if deps.len() != 1 || deps[0].1.text().is_none() {
-            return Err(
-                "package.json must name exactly one package under dependencies".to_string(),
-            );
+            return Err("package.json must name exactly one package under dependencies".into());
         }
     } else if deps.is_empty()
         || deps.len() > MAX_DEPS
@@ -144,18 +149,18 @@ pub(super) fn check(
             "package.json must name 1 to {MAX_DEPS} packages under dependencies"
         ));
     }
-    if let Some(key) = UNWANTED.iter().find(|key| package.get(key).is_some()) {
+    if let Some(key) = UNWANTED.iter().find(|k| package.get(k).is_some()) {
         return Err(format!("package.json may not have {key}"));
     }
     if lock.get("lockfileVersion").and_then(Json::whole) != Some(3) {
-        return Err("package-lock.json must have lockfileVersion 3".to_string());
+        return Err("package-lock.json must have lockfileVersion 3".into());
     }
     let Some(Kind::Object(packages)) = lock.get("packages").map(|p| &p.kind) else {
-        return Err("package-lock.json names no packages".to_string());
+        return Err("package-lock.json names no packages".into());
     };
     let non_root: Vec<_> = packages.iter().filter(|(n, _)| !n.is_empty()).collect();
     if non_root.is_empty() {
-        return Err("package-lock.json names no packages".to_string());
+        return Err("package-lock.json names no packages".into());
     }
     for (name, entry) in non_root {
         let integrity = entry.get("integrity").and_then(Json::text).unwrap_or("");
@@ -205,7 +210,7 @@ pub(super) fn read_regular(path: &Path) -> Result<Vec<u8>, Failed> {
     Ok(bytes)
 }
 
-pub(super) fn optional_adapter(source: &Path) -> Result<Option<Vec<u8>>, Failed> {
+pub(crate) fn optional_adapter(source: &Path) -> Result<Option<Vec<u8>>, Failed> {
     let path = source.join("adapter.mjs");
     match fs::symlink_metadata(&path) {
         Ok(_) => read_regular(&path).map(Some),
@@ -269,22 +274,21 @@ fn walk_app(
     Ok(())
 }
 
-pub(super) fn optional_app(
+pub(crate) fn optional_app(
     source: &Path,
     has_adapter: bool,
 ) -> Result<Vec<(String, Vec<u8>)>, Failed> {
     let root = source.join("app");
     match fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(refused(&root, error)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(refused(&root, e)),
         Ok(_) => {}
     }
     if !has_adapter {
         return Err(refused(&root, "app/ requires adapter.mjs"));
     }
-    let mut files = Vec::new();
-    let mut total_bytes = 0usize;
-    walk_app(&root, "app", 0, &mut total_bytes, &mut files)?;
+    let (mut files, mut total) = (Vec::new(), 0usize);
+    walk_app(&root, "app", 0, &mut total, &mut files)?;
     if files.is_empty() {
         return Err(refused(&root, "app/ contains no files"));
     }

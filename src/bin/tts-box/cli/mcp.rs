@@ -92,21 +92,16 @@ fn find_cycles(
         | Type::Undefined
         | Type::Literal(_) => {}
         Type::Array(elem) => find_cycles(mt, *elem, visiting, visited, heads),
-        Type::Tuple(elems) => {
-            for &elem in elems.iter() {
-                find_cycles(mt, elem, visiting, visited, heads);
-            }
-        }
-        Type::Object(obj) => {
-            for field in obj.fields.iter() {
-                find_cycles(mt, field.ty, visiting, visited, heads);
-            }
-        }
-        Type::Union(members) => {
-            for member in members.iter() {
-                find_cycles(mt, member.ty, visiting, visited, heads);
-            }
-        }
+        Type::Tuple(elems) => elems
+            .iter()
+            .for_each(|&e| find_cycles(mt, e, visiting, visited, heads)),
+        Type::Object(obj) => obj
+            .fields
+            .iter()
+            .for_each(|f| find_cycles(mt, f.ty, visiting, visited, heads)),
+        Type::Union(members) => members
+            .iter()
+            .for_each(|m| find_cycles(mt, m.ty, visiting, visited, heads)),
     }
     visiting.remove(&ty_id);
 }
@@ -137,13 +132,13 @@ fn render_literal(lit: &Literal) -> String {
         Literal::Number(n) if n.is_finite() => {
             format!(r#"{{"const":{}}}"#, tts::engine::number::format_f64(*n))
         }
-        Literal::Number(_) => r#"{"not":{}}"#.to_string(),
-        Literal::Text(units) => {
-            let text = String::from_utf16_lossy(units);
-            format!(r#"{{"const":{}}}"#, quoted(&text))
-        }
+        Literal::Number(_) => r#"{"not":{}}"#.into(),
+        Literal::Text(units) => format!(
+            r#"{{"const":{}}}"#,
+            quoted(&String::from_utf16_lossy(units))
+        ),
         Literal::Bool(b) => format!(r#"{{"const":{b}}}"#),
-        Literal::Null => r#"{"type":"null"}"#.to_string(),
+        Literal::Null => r#"{"type":"null"}"#.into(),
     }
 }
 
@@ -155,7 +150,7 @@ fn render_union(
     tail: &str,
     is_root: bool,
 ) -> String {
-    let parts: Vec<String> = many
+    let parts: Vec<_> = many
         .iter()
         .map(|&id| render_type(mt, names, defs, id, None, None, false))
         .collect();
@@ -197,39 +192,38 @@ fn render_type(
         Type::Undefined => format!(r#"{{"not":{{}}{tail}}}"#),
         Type::Literal(lit) => {
             let base = render_literal(lit);
-            match extra_tail {
-                Some(t) => format!("{},{t}}}", &base[..base.len() - 1]),
-                None => base,
-            }
+            extra_tail.map_or(base.clone(), |t| {
+                format!("{},{t}}}", &base[..base.len() - 1])
+            })
         }
-        Type::Array(elem) => {
-            let item = render_type(mt, names, defs, *elem, None, None, false);
-            format!(r#"{{"type":"array","items":{item}{tail}}}"#)
+        Type::Array(elem) => format!(
+            r#"{{"type":"array","items":{}{tail}}}"#,
+            render_type(mt, names, defs, *elem, None, None, false)
+        ),
+        Type::Tuple(elems) if elems.is_empty() => {
+            format!(r#"{{"type":"array","minItems":0,"maxItems":0{tail}}}"#)
         }
         Type::Tuple(elems) => {
-            if elems.is_empty() {
-                format!(r#"{{"type":"array","minItems":0,"maxItems":0{tail}}}"#)
-            } else {
-                let items: Vec<String> = elems
-                    .iter()
-                    .map(|&e| render_type(mt, names, defs, e, None, None, false))
-                    .collect();
-                let n = elems.len();
-                format!(
-                    r#"{{"type":"array","prefixItems":[{}],"items":false,"minItems":{n},"maxItems":{n}{tail}}}"#,
-                    items.join(",")
-                )
-            }
+            let items: Vec<_> = elems
+                .iter()
+                .map(|&e| render_type(mt, names, defs, e, None, None, false))
+                .collect();
+            let n = elems.len();
+            format!(
+                r#"{{"type":"array","prefixItems":[{}],"items":false,"minItems":{n},"maxItems":{n}{tail}}}"#,
+                items.join(",")
+            )
         }
         Type::Object(obj) => {
-            let mut props = Vec::with_capacity(obj.fields.len());
-            let mut req = Vec::new();
-            for field in obj.fields.iter() {
-                let key = String::from_utf16_lossy(names.units(field.key));
-                let val = render_type(mt, names, defs, field.ty, None, None, false);
-                props.push(format!("{}:{val}", quoted(&key)));
-                if !field.optional {
-                    req.push(quoted(&key));
+            let (mut props, mut req) = (Vec::with_capacity(obj.fields.len()), Vec::new());
+            for f in obj.fields.iter() {
+                let key = quoted(&String::from_utf16_lossy(names.units(f.key)));
+                props.push(format!(
+                    "{key}:{}",
+                    render_type(mt, names, defs, f.ty, None, None, false)
+                ));
+                if !f.optional {
+                    req.push(key);
                 }
             }
             format!(

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -79,11 +80,11 @@ pub(crate) fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>
     Ok(tags)
 }
 
-fn find_process(process_names: &[String], to_name: &str, ctx: &str) -> Result<usize, String> {
-    process_names
+fn find_process(procs: &[String], to: &str, ctx: &str) -> Result<usize, String> {
+    procs
         .iter()
-        .position(|p| p == to_name)
-        .ok_or_else(|| format!("{ctx} names no process {to_name}"))
+        .position(|p| p == to)
+        .ok_or_else(|| format!("{ctx} names no process {to}"))
 }
 
 fn is_clean_path(path: &str) -> bool {
@@ -92,6 +93,15 @@ fn is_clean_path(path: &str) -> bool {
             .bytes()
             .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
         && !path.chars().any(char::is_whitespace)
+}
+
+fn valid_entry_name(name: &str, scope: &str) -> Result<(), String> {
+    if name.is_empty() || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(format!(
+            "{scope} {name:?}: name must be non-empty and hold no control characters"
+        ));
+    }
+    Ok(())
 }
 
 fn refuse_keys(
@@ -126,34 +136,51 @@ pub(super) const LISTEN_OPT_KEYS: [&str; 14] = [
     "maxBodyBytes",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ListenMode {
-    Http,
-    Mcp,
-    Admin,
-}
-
-fn whole_range(
+fn wr(
     obj: &Json,
     key: &str,
     scope: &str,
-    label: &str,
-    range: std::ops::RangeInclusive<u64>,
+    pfx: &str,
+    r: RangeInclusive<u64>,
 ) -> Result<Option<u64>, String> {
-    let (lo, hi) = (*range.start(), *range.end());
-    opt_whole_range(obj.get(key), range, || {
-        format!("{scope}: {label} must be a whole number from {lo} to {hi}")
+    let (lo, hi) = (*r.start(), *r.end());
+    opt_whole_range(obj.get(key), r, || {
+        format!("{scope}: {pfx}{key} must be a whole number from {lo} to {hi}")
     })
 }
 
+fn wr_d(
+    obj: &Json,
+    key: &str,
+    scope: &str,
+    pfx: &str,
+    r: RangeInclusive<u64>,
+    def: u64,
+) -> Result<u64, String> {
+    Ok(wr(obj, key, scope, pfx, r)?.unwrap_or(def))
+}
+
+fn capped_list<'a>(
+    val: Option<&'a Json<'a>>,
+    key: &str,
+    max: usize,
+) -> Result<&'a [Json<'a>], String> {
+    let Some(val) = val else { return Ok(&[]) };
+    let items = list(val, key)?;
+    if items.len() > max {
+        return Err(format!("{key} must hold at most {max} entries"));
+    }
+    Ok(items)
+}
+
 fn opt_tls_path(
-    tls_obj: &Json,
+    tls: &Json,
     key: &str,
     base: &Path,
     scope: &str,
     name: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(v) = tls_obj.get(key) else {
+    let Some(v) = tls.get(key) else {
         return Ok(None);
     };
     let raw = text(v, &format!("{scope} {name} tls.{key}"))?;
@@ -211,7 +238,7 @@ pub(crate) fn parse_http_keep_alive(
     name: &str,
 ) -> Result<Option<KeepAliveSpec>, String> {
     let Some(val) = val else { return Ok(None) };
-    let scope = format!("http {name}");
+    let s = format!("http {name}");
     match &val.kind {
         Kind::Bool(false) => Ok(None),
         Kind::Bool(true) => Ok(Some(KeepAliveSpec {
@@ -221,28 +248,25 @@ pub(crate) fn parse_http_keep_alive(
         Kind::Object(_) => {
             let ka = object(
                 val,
-                &format!("{scope} keepAlive"),
+                &format!("{s} keepAlive"),
                 &[],
                 &["maxIdle", "idleTimeoutMs"],
             )?;
-            let max_idle = whole_range(ka, "maxIdle", &scope, "keepAlive.maxIdle", 1..=32)?
-                .unwrap_or(4) as usize;
-            let idle_ms = whole_range(
+            let max_idle = wr_d(ka, "maxIdle", &s, "keepAlive.", 1..=32, 4)? as usize;
+            let ms = wr_d(
                 ka,
                 "idleTimeoutMs",
-                &scope,
-                "keepAlive.idleTimeoutMs",
+                &s,
+                "keepAlive.",
                 1000..=300_000,
-            )?
-            .unwrap_or(30_000);
+                30_000,
+            )?;
             Ok(Some(KeepAliveSpec {
                 max_idle,
-                idle_timeout: Duration::from_millis(idle_ms),
+                idle_timeout: Duration::from_millis(ms),
             }))
         }
-        _ => Err(format!(
-            "{scope}: keepAlive must be true, false, or an object"
-        )),
+        _ => Err(format!("{s}: keepAlive must be true, false, or an object")),
     }
 }
 
@@ -251,34 +275,19 @@ pub(crate) fn parse_http_retry(
     name: &str,
 ) -> Result<Option<RetrySpec>, String> {
     let Some(val) = val else { return Ok(None) };
-    let scope = format!("http {name}");
+    let s = format!("http {name}");
     let obj = object(
         val,
-        &format!("{scope} retry"),
+        &format!("{s} retry"),
         &["maxAttempts"],
         &["initialBackoffMs", "maxBackoffMs", "retryStatuses"],
     )?;
-    let max_attempts =
-        whole_range(obj, "maxAttempts", &scope, "retry.maxAttempts", 2..=5)?.unwrap() as u8;
-    let initial_backoff_ms = whole_range(
-        obj,
-        "initialBackoffMs",
-        &scope,
-        "retry.initialBackoffMs",
-        10..=5000,
-    )?
-    .unwrap_or(50);
-    let max_backoff_ms = whole_range(
-        obj,
-        "maxBackoffMs",
-        &scope,
-        "retry.maxBackoffMs",
-        10..=30_000,
-    )?
-    .unwrap_or(2000);
+    let max_attempts = wr_d(obj, "maxAttempts", &s, "retry.", 2..=5, 0)? as u8;
+    let initial_backoff_ms = wr_d(obj, "initialBackoffMs", &s, "retry.", 10..=5000, 50)?;
+    let max_backoff_ms = wr_d(obj, "maxBackoffMs", &s, "retry.", 10..=30_000, 2000)?;
     if initial_backoff_ms > max_backoff_ms {
         return Err(format!(
-            "{scope}: retry.initialBackoffMs must be at most retry.maxBackoffMs"
+            "{s}: retry.initialBackoffMs must be at most retry.maxBackoffMs"
         ));
     }
     let mut statuses = [0u16; 6];
@@ -288,9 +297,9 @@ pub(crate) fn parse_http_retry(
             4u8
         }
         Some(st_val) => {
-            let items = list(st_val, &format!("{scope} retry.retryStatuses"))?;
+            let items = list(st_val, &format!("{s} retry.retryStatuses"))?;
             if items.is_empty() {
-                return Err(format!("{scope}: retry.retryStatuses must not be empty"));
+                return Err(format!("{s}: retry.retryStatuses must not be empty"));
             }
             let mut len = 0usize;
             for item in items {
@@ -298,10 +307,10 @@ pub(crate) fn parse_http_retry(
                     .whole()
                     .and_then(|n| u16::try_from(n).ok())
                     .filter(|&c| matches!(c, 408 | 429 | 500 | 502 | 503 | 504))
-                    .ok_or_else(|| format!("{scope}: retry.retryStatuses must hold statuses in {{408, 429, 500, 502, 503, 504}}"))?;
+                    .ok_or_else(|| format!("{s}: retry.retryStatuses must hold statuses in {{408, 429, 500, 502, 503, 504}}"))?;
                 if statuses[..len].contains(&code) {
                     return Err(format!(
-                        "{scope}: retry.retryStatuses lists status {code} twice"
+                        "{s}: retry.retryStatuses lists status {code} twice"
                     ));
                 }
                 statuses[len] = code;
@@ -324,37 +333,24 @@ pub(crate) fn parse_http_circuit_breaker(
     name: &str,
 ) -> Result<Option<CircuitBreakerSpec>, String> {
     let Some(val) = val else { return Ok(None) };
-    let scope = format!("http {name}");
+    let s = format!("http {name}");
     let cb = object(
         val,
-        &format!("{scope} circuitBreaker"),
+        &format!("{s} circuitBreaker"),
         &["failureThreshold", "resetTimeoutMs"],
         &["halfOpenMaxCalls"],
     )?;
-    let failure_threshold = whole_range(
-        cb,
-        "failureThreshold",
-        &scope,
-        "circuitBreaker.failureThreshold",
-        1..=100,
-    )?
-    .unwrap() as u32;
-    let reset_ms = whole_range(
+    let failure_threshold = wr_d(cb, "failureThreshold", &s, "circuitBreaker.", 1..=100, 0)? as u32;
+    let reset_ms = wr_d(
         cb,
         "resetTimeoutMs",
-        &scope,
-        "circuitBreaker.resetTimeoutMs",
+        &s,
+        "circuitBreaker.",
         100..=300_000,
-    )?
-    .unwrap();
-    let half_open_max_calls = whole_range(
-        cb,
-        "halfOpenMaxCalls",
-        &scope,
-        "circuitBreaker.halfOpenMaxCalls",
-        1..=10,
-    )?
-    .unwrap_or(1) as u32;
+        0,
+    )?;
+    let half_open_max_calls =
+        wr_d(cb, "halfOpenMaxCalls", &s, "circuitBreaker.", 1..=10, 1)? as u32;
     Ok(Some(CircuitBreakerSpec {
         failure_threshold,
         reset_timeout: Duration::from_millis(reset_ms),
@@ -370,90 +366,80 @@ pub(crate) fn parse_http_origins(
     let Some(json) = json else {
         return Ok(Vec::new());
     };
+    const OPT: [&str; 8] = [
+        "headers",
+        "allowPrivate",
+        "timeoutMs",
+        "keepAlive",
+        "retry",
+        "circuitBreaker",
+        "tls",
+        "allowLabels",
+    ];
     let mut origins = Vec::new();
     for item in list(json, "http")? {
-        let item = object(
-            item,
-            "an http entry",
-            &["name", "origin"],
-            &[
-                "headers",
-                "allowPrivate",
-                "timeoutMs",
-                "keepAlive",
-                "retry",
-                "circuitBreaker",
-                "tls",
-                "allowLabels",
-            ],
-        )?;
+        let item = object(item, "an http entry", &["name", "origin"], &OPT)?;
         let name = req_text(item, "name", "an http entry's name")?;
+        let s = format!("http {name}");
         let allow_private = bool_opt(item.get("allowPrivate"), "allowPrivate", false)?;
         let origin_raw = req_text(item, "origin", "origin")?;
-        let (https, host, port, host_header) = parse_origin_url(&origin_raw, allow_private)
-            .map_err(|reason| format!("http {name}: {reason}"))?;
-
-        let timeout = opt_whole_range(item.get("timeoutMs"), 100..=300_000, || {
-            format!("http {name}: timeoutMs must be a whole number from 100 to 300000")
-        })?
-        .map(Duration::from_millis);
-
+        let (https, host, port, host_header) =
+            parse_origin_url(&origin_raw, allow_private).map_err(|r| format!("{s}: {r}"))?;
+        let timeout = wr(item, "timeoutMs", &s, "", 100..=300_000)?.map(Duration::from_millis);
         let keep_alive = parse_http_keep_alive(item.get("keepAlive"), &name)?;
         let retry = parse_http_retry(item.get("retry"), &name)?;
         let circuit_breaker = parse_http_circuit_breaker(item.get("circuitBreaker"), &name)?;
         let tls = parse_http_tls(item.get("tls"), https, base, &name)?;
-        if let Some(ref loaded) = tls {
-            for p in loaded.spec.ca.iter().chain(
-                loaded
-                    .spec
-                    .identity
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|(c, k)| [c, k]),
-            ) {
+        if let Some(ref l) = tls {
+            let id = l
+                .spec
+                .identity
+                .as_ref()
+                .into_iter()
+                .flat_map(|(c, k)| [c, k]);
+            for p in l.spec.ca.iter().chain(id) {
                 guard_settled(p, guarded);
             }
         }
-
-        let mut secret_headers = Vec::new();
-        let mut secret_envs = Vec::new();
-        if let Some(headers_obj) = item.get("headers") {
-            if !matches!(headers_obj.kind, Kind::Object(_)) {
-                return Err(format!("http {name}: headers must be an object"));
+        let (mut secret_headers, mut secret_envs) = (Vec::new(), Vec::new());
+        if let Some(hobj) = item.get("headers") {
+            if !matches!(hobj.kind, Kind::Object(_)) {
+                return Err(format!("{s}: headers must be an object"));
             }
-            let mut seen_lower = HashSet::new();
-            for (hname, spec) in headers_obj.entries() {
+            let mut seen = HashSet::new();
+            for (hname, spec) in hobj.entries() {
                 if !is_header_token(hname) || is_reserved_header(hname) {
-                    return Err(format!(
-                        "http {name}: invalid or reserved secret header {hname}"
-                    ));
+                    return Err(format!("{s}: invalid or reserved secret header {hname}"));
                 }
-                if !seen_lower.insert(hname.to_ascii_lowercase()) {
-                    return Err(format!("http {name}: duplicate secret header {hname}"));
+                if !seen.insert(hname.to_ascii_lowercase()) {
+                    return Err(format!("{s}: duplicate secret header {hname}"));
                 }
                 let spec = object(spec, "a secret header", &["env"], &["prefix"])?;
                 let env_name = req_text(spec, "env", "a secret header's env")?;
                 if env_name.is_empty() {
-                    return Err(format!("http {name}: secret header env must not be empty"));
+                    return Err(format!("{s}: secret header env must not be empty"));
                 }
                 let prefix = spec
                     .get("prefix")
                     .map_or(Ok(String::new()), |p| text(p, "a secret header's prefix"))?;
                 if !is_header_value(&prefix) {
-                    return Err(format!("http {name}: invalid prefix for header {hname}"));
+                    return Err(format!("{s}: invalid prefix for header {hname}"));
                 }
                 let secret = env::var(&env_name)
                     .ok()
                     .filter(|v| !v.is_empty() && is_header_value(v))
-                    .ok_or_else(|| format!("http {name}: secret environment variable {env_name} is unset, empty or invalid"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{s}: secret environment variable {env_name} is unset, empty or invalid"
+                        )
+                    })?;
                 secret_headers.push((hname.clone(), format!("{prefix}{secret}")));
                 if !secret_envs.contains(&env_name) {
                     secret_envs.push(env_name);
                 }
             }
         }
-        let allow_labels =
-            label_tags(item.get("allowLabels"), &format!("http {name} allowLabels"))?;
+        let allow_labels = label_tags(item.get("allowLabels"), &format!("{s} allowLabels"))?;
         origins.push(HttpOrigin {
             name,
             https,
@@ -491,35 +477,30 @@ pub(crate) fn parse_listen_rate_limit(
     name: &str,
 ) -> Result<Option<RateLimitSpec>, String> {
     let Some(val) = val else { return Ok(None) };
-    let scope = format!("listen {name}");
+    let s = format!("listen {name}");
     let rl = object(
         val,
-        &format!("{scope} rateLimit"),
+        &format!("{s} rateLimit"),
         &["requestsPerSecond", "burst"],
         &["key", "maxKeys"],
     )?;
     let requests_per_second = req_whole(
         rl,
         "requestsPerSecond",
-        &format!("{scope} rateLimit.requestsPerSecond"),
+        &format!("{s} rateLimit.requestsPerSecond"),
     )?;
-    let burst = req_whole(rl, "burst", &format!("{scope} rateLimit.burst"))?;
+    let burst = req_whole(rl, "burst", &format!("{s} rateLimit.burst"))?;
     let is_ip = match rl.get("key").map(Json::text) {
         None | Some(Some("global")) => false,
         Some(Some("ip")) => true,
-        _ => {
-            return Err(format!(
-                "{scope}: rateLimit.key must be \"global\" or \"ip\""
-            ));
-        }
+        _ => return Err(format!("{s}: rateLimit.key must be \"global\" or \"ip\"")),
     };
     let key = if is_ip {
-        let max_keys = whole_range(rl, "maxKeys", &scope, "rateLimit.maxKeys", 16..=65_536)?
-            .unwrap_or(4096) as usize;
+        let max_keys = wr(rl, "maxKeys", &s, "rateLimit.", 16..=65_536)?.unwrap_or(4096) as usize;
         RateLimitKey::Ip { max_keys }
     } else if rl.get("maxKeys").is_some() {
         return Err(format!(
-            "{scope}: rateLimit.maxKeys requires rateLimit.key: \"ip\""
+            "{s}: rateLimit.maxKeys requires rateLimit.key: \"ip\""
         ));
     } else {
         RateLimitKey::Global
@@ -554,7 +535,7 @@ fn parse_route_override<T>(
 pub(crate) fn parse_listen_routes(
     val: Option<&Json>,
     default_parse: ListenParse,
-    process_names: &[String],
+    procs: &[String],
     name: &str,
 ) -> Result<Vec<ListenRoute>, String> {
     let Some(val) = val else {
@@ -566,8 +547,10 @@ pub(crate) fn parse_listen_routes(
             "listen {name}: routes must hold 1 to 64 route entries"
         ));
     }
-    let mut seen = HashSet::with_capacity(items.len());
-    let mut routes = Vec::with_capacity(items.len());
+    let (mut seen, mut routes) = (
+        HashSet::with_capacity(items.len()),
+        Vec::with_capacity(items.len()),
+    );
     for item in items {
         let item = object(
             item,
@@ -583,11 +566,7 @@ pub(crate) fn parse_listen_routes(
             return Err(format!("listen {name}: duplicate route prefix {prefix:?}"));
         }
         let to_name = req_text(item, "to", &format!("listen {name} route.to"))?;
-        let to = find_process(
-            process_names,
-            &to_name,
-            &format!("listen {name} route {prefix:?}"),
-        )?;
+        let to = find_process(procs, &to_name, &format!("listen {name} route {prefix:?}"))?;
         let parse = item
             .get("parse")
             .map_or(Ok(default_parse), |p| parse_listen_mode(Some(p), name))?;
@@ -619,7 +598,7 @@ pub(crate) fn parse_listen_cidr_list(
         ));
     }
     raw.iter()
-        .map(|r| CidrNet::parse(r).map_err(|reason| format!("listen {name} {field}: {reason}")))
+        .map(|r| CidrNet::parse(r).map_err(|e| format!("listen {name} {field}: {e}")))
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
 }
@@ -664,7 +643,7 @@ pub(crate) fn parse_listen_hsts(
     if !has_tls {
         return Err(format!("listen {name}: hsts requires tls"));
     }
-    let scope = format!("listen {name}");
+    let s = format!("listen {name}");
     match &val.kind {
         Kind::Bool(false) => Ok(None),
         Kind::Bool(true) => Ok(Some(HstsSpec {
@@ -674,21 +653,14 @@ pub(crate) fn parse_listen_hsts(
         Kind::Object(_) => {
             let obj = object(
                 val,
-                &format!("{scope} hsts"),
+                &format!("{s} hsts"),
                 &["maxAgeSeconds"],
                 &["includeSubDomains"],
             )?;
-            let max_age_seconds = whole_range(
-                obj,
-                "maxAgeSeconds",
-                &scope,
-                "hsts.maxAgeSeconds",
-                0..=63_072_000,
-            )?
-            .unwrap();
+            let max_age_seconds = wr(obj, "maxAgeSeconds", &s, "hsts.", 0..=63_072_000)?.unwrap();
             let include_sub_domains = bool_opt(
                 obj.get("includeSubDomains"),
-                &format!("{scope}: hsts.includeSubDomains"),
+                &format!("{s}: hsts.includeSubDomains"),
                 false,
             )?;
             Ok(Some(HstsSpec {
@@ -696,7 +668,7 @@ pub(crate) fn parse_listen_hsts(
                 include_sub_domains,
             }))
         }
-        _ => Err(format!("{scope}: hsts must be true, false, or an object")),
+        _ => Err(format!("{s}: hsts must be true, false, or an object")),
     }
 }
 
@@ -715,14 +687,24 @@ pub(super) fn parse_listen_name_and_cidrs(
 pub(crate) fn parse_listen_entries(
     listen_json: Option<&Json>,
     base: &Path,
-    process_names: &[String],
+    procs: &[String],
     max_line: usize,
     guarded: &mut Vec<PathBuf>,
 ) -> Result<Vec<Listener>, String> {
-    let mut listen = Vec::new();
     let Some(listen_json) = listen_json else {
-        return Ok(listen);
+        return Ok(Vec::new());
     };
+    const ADMIN_BAN: [&str; 8] = [
+        "to",
+        "routes",
+        "parse",
+        "path",
+        "allowedOrigins",
+        "cors",
+        "rateLimit",
+        "maxBodyBytes",
+    ];
+    let mut listen = Vec::new();
     for found in list(listen_json, "listen")? {
         let found = object(found, "a listen entry", &["name", "bind"], &LISTEN_OPT_KEYS)?;
         let (name, (allow_cidrs, trusted_proxies)) = parse_listen_name_and_cidrs(found)?;
@@ -730,21 +712,18 @@ pub(crate) fn parse_listen_entries(
         let bind: SocketAddr = bind_raw
             .parse()
             .map_err(|_| format!("listen {name}: invalid bind address {bind_raw:?}"))?;
-        let mode = match found.get("mode") {
-            None => ListenMode::Http,
-            Some(v) => match v.text() {
-                Some("http") => ListenMode::Http,
-                Some("mcp") => ListenMode::Mcp,
-                Some("admin") => ListenMode::Admin,
-                _ => {
-                    return Err(format!(
-                        "listen {name}: mode must be \"http\", \"mcp\" or \"admin\""
-                    ));
-                }
-            },
+        let mode = match found.get("mode").map(Json::text) {
+            None | Some(Some("http")) => "http",
+            Some(Some("mcp")) => "mcp",
+            Some(Some("admin")) => "admin",
+            _ => {
+                return Err(format!(
+                    "listen {name}: mode must be \"http\", \"mcp\" or \"admin\""
+                ));
+            }
         };
         let target = match mode {
-            ListenMode::Http => {
+            "http" => {
                 refuse_keys(
                     found,
                     &["path", "allowedOrigins"],
@@ -753,22 +732,23 @@ pub(crate) fn parse_listen_entries(
                     "path and allowedOrigins",
                 )?;
                 let default_parse = parse_listen_mode(found.get("parse"), &name)?;
-                let fallback = match found.get("to") {
-                    None => None,
-                    Some(to_val) => {
-                        let to_name = text(to_val, "a listen entry's to")?;
-                        let to = find_process(process_names, &to_name, &format!("listen {name}"))?;
-                        Some((to, default_parse))
-                    }
-                };
-                let routes =
-                    parse_listen_routes(found.get("routes"), default_parse, process_names, &name)?;
+                let fallback = found
+                    .get("to")
+                    .map(|v| {
+                        let to_name = text(v, "a listen entry's to")?;
+                        Ok::<_, String>((
+                            find_process(procs, &to_name, &format!("listen {name}"))?,
+                            default_parse,
+                        ))
+                    })
+                    .transpose()?;
+                let routes = parse_listen_routes(found.get("routes"), default_parse, procs, &name)?;
                 if fallback.is_none() && routes.is_empty() {
                     return Err(format!("listen {name} has no to or routes"));
                 }
                 ListenTarget::Http { fallback, routes }
             }
-            ListenMode::Mcp => {
+            "mcp" => {
                 refuse_keys(
                     found,
                     &["to", "routes", "parse", "cors"],
@@ -776,17 +756,16 @@ pub(crate) fn parse_listen_entries(
                     "mcp",
                     "to, routes, parse and cors",
                 )?;
-                let path = match found.get("path") {
-                    None => "/mcp".to_string(),
-                    Some(v) => text(v, &format!("listen {name} path"))?,
-                };
+                let path = found.get("path").map_or(Ok("/mcp".to_string()), |v| {
+                    text(v, &format!("listen {name} path"))
+                })?;
                 if !is_clean_path(&path) {
                     return Err(format!("listen {name}: invalid mcp path {path:?}"));
                 }
                 let mut allowed_origins = Vec::new();
-                if let Some(origins_val) = found.get("allowedOrigins") {
+                if let Some(ov) = found.get("allowedOrigins") {
                     let place = format!("listen {name} allowedOrigins");
-                    for orig in texts(origins_val, &place)? {
+                    for orig in texts(ov, &place)? {
                         validate_allowed_origin(&orig, &place)?;
                         allowed_origins.push(orig);
                     }
@@ -796,19 +775,10 @@ pub(crate) fn parse_listen_entries(
                     allowed_origins,
                 }
             }
-            ListenMode::Admin => {
+            _ => {
                 refuse_keys(
                     found,
-                    &[
-                        "to",
-                        "routes",
-                        "parse",
-                        "path",
-                        "allowedOrigins",
-                        "cors",
-                        "rateLimit",
-                        "maxBodyBytes",
-                    ],
+                    &ADMIN_BAN,
                     &name,
                     "admin",
                     "to, routes, parse, path, allowedOrigins, cors, rateLimit and maxBodyBytes",
@@ -816,20 +786,23 @@ pub(crate) fn parse_listen_entries(
                 ListenTarget::Admin
             }
         };
-        let max_body_bytes =
-            opt_whole_range(found.get("maxBodyBytes"), 1..=(max_line as u64), || {
-                format!("listen {name}: maxBodyBytes must be a whole number from 1 to {max_line}")
-            })?
-            .map(|n| n as usize);
+        let max_body_bytes = wr(
+            found,
+            "maxBodyBytes",
+            &format!("listen {name}"),
+            "",
+            1..=(max_line as u64),
+        )?
+        .map(|n| n as usize);
         let auth = parse_listen_auth(found.get("auth"), &name)?;
         let cors = parse_listen_cors(found.get("cors"), &name)?;
         let rate_limit = parse_listen_rate_limit(found.get("rateLimit"), &name)?;
         let tls = parse_listen_tls(found.get("tls"), base, &name)?;
         let hsts = parse_listen_hsts(found.get("hsts"), tls.is_some(), &name)?;
-        if let Some(ref loaded) = tls {
-            for p in [&loaded.spec.cert, &loaded.spec.key]
+        if let Some(ref l) = tls {
+            for p in [&l.spec.cert, &l.spec.key]
                 .into_iter()
-                .chain(loaded.spec.client_ca.as_ref())
+                .chain(l.spec.client_ca.as_ref())
             {
                 guard_settled(p, guarded);
             }
@@ -854,15 +827,9 @@ pub(crate) fn parse_listen_entries(
 
 pub(crate) fn parse_schedule_entries(
     val: Option<&Json>,
-    process_names: &[String],
+    procs: &[String],
 ) -> Result<Vec<ScheduleEntry>, String> {
-    let Some(val) = val else {
-        return Ok(Vec::new());
-    };
-    let items = list(val, "schedule")?;
-    if items.len() > 64 {
-        return Err("schedule must hold at most 64 entries".to_string());
-    }
+    let items = capped_list(val, "schedule", 64)?;
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let item = object(
@@ -872,17 +839,10 @@ pub(crate) fn parse_schedule_entries(
             &["startImmediately"],
         )?;
         let name = req_text(item, "name", "name")?;
-        if name.is_empty() || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-            return Err(format!(
-                "schedule {name:?}: name must be non-empty and hold no control characters"
-            ));
-        }
-        let to_name = req_text(item, "to", "to")?;
-        let to = find_process(process_names, &to_name, &format!("schedule {name}"))?;
-        let every_ms = opt_whole_range(item.get("everyMs"), 50..=86_400_000, || {
-            format!("schedule {name}: everyMs must be a whole number from 50 to 86400000")
-        })?
-        .expect("everyMs required key checked");
+        valid_entry_name(&name, "schedule")?;
+        let s = format!("schedule {name}");
+        let to = find_process(procs, &req_text(item, "to", "to")?, &s)?;
+        let every_ms = wr_d(item, "everyMs", &s, "", 50..=86_400_000, 0)?;
         let start_immediately = bool_opt(item.get("startImmediately"), "startImmediately", false)?;
         entries.push(ScheduleEntry {
             name,
@@ -895,23 +855,8 @@ pub(crate) fn parse_schedule_entries(
     Ok(entries)
 }
 
-fn valid_entry_name(name: &str, scope: &str) -> Result<(), String> {
-    if name.is_empty() || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return Err(format!(
-            "{scope} {name:?}: name must be non-empty and hold no control characters"
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn parse_kv_entries(val: Option<&Json>) -> Result<Vec<KvStoreSpec>, String> {
-    let Some(val) = val else {
-        return Ok(Vec::new());
-    };
-    let items = list(val, "kv")?;
-    if items.len() > 64 {
-        return Err("kv must hold at most 64 entries".to_string());
-    }
+    let items = capped_list(val, "kv", 64)?;
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let item = object(
@@ -922,26 +867,11 @@ pub(crate) fn parse_kv_entries(val: Option<&Json>) -> Result<Vec<KvStoreSpec>, S
         )?;
         let name = req_text(item, "name", "a kv entry's name")?;
         valid_entry_name(&name, "kv")?;
-        let scope = format!("kv {name}");
-        let max_keys =
-            whole_range(item, "maxKeys", &scope, "maxKeys", 1..=1_000_000)?.unwrap_or(10_000);
-        let max_value_bytes = whole_range(
-            item,
-            "maxValueBytes",
-            &scope,
-            "maxValueBytes",
-            1..=1_048_576,
-        )?
-        .unwrap_or(65_536) as usize;
-        let max_total_bytes = whole_range(
-            item,
-            "maxTotalBytes",
-            &scope,
-            "maxTotalBytes",
-            1..=1_073_741_824,
-        )?
-        .unwrap_or(16_777_216);
-        let allow_labels = label_tags(item.get("allowLabels"), &format!("{scope} allowLabels"))?;
+        let s = format!("kv {name}");
+        let max_keys = wr_d(item, "maxKeys", &s, "", 1..=1_000_000, 10_000)?;
+        let max_value_bytes = wr_d(item, "maxValueBytes", &s, "", 1..=1_048_576, 65_536)? as usize;
+        let max_total_bytes = wr_d(item, "maxTotalBytes", &s, "", 1..=1_073_741_824, 16_777_216)?;
+        let allow_labels = label_tags(item.get("allowLabels"), &format!("{s} allowLabels"))?;
         entries.push(KvStoreSpec {
             name,
             max_keys,
@@ -969,13 +899,7 @@ fn read_crypto_env(env_name: &str, grant_name: &str, field: &str) -> Result<Stri
 }
 
 pub(crate) fn parse_crypto_entries(val: Option<&Json>) -> Result<Vec<CryptoGrant>, String> {
-    let Some(val) = val else {
-        return Ok(Vec::new());
-    };
-    let items = list(val, "crypto")?;
-    if items.len() > 64 {
-        return Err("crypto must hold at most 64 entries".to_string());
-    }
+    let items = capped_list(val, "crypto", 64)?;
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let item = object(
@@ -986,8 +910,7 @@ pub(crate) fn parse_crypto_entries(val: Option<&Json>) -> Result<Vec<CryptoGrant
         )?;
         let name = req_text(item, "name", "a crypto entry's name")?;
         valid_entry_name(&name, "crypto")?;
-        let alg = req_text(item, "alg", &format!("crypto {name} alg"))?;
-        if alg != "hmac-sha256" {
+        if req_text(item, "alg", &format!("crypto {name} alg"))? != "hmac-sha256" {
             return Err(format!("crypto {name}: alg must be \"hmac-sha256\""));
         }
         let env_name = req_text(item, "env", &format!("crypto {name} env"))?;
@@ -996,9 +919,6 @@ pub(crate) fn parse_crypto_entries(val: Option<&Json>) -> Result<Vec<CryptoGrant
             None => (None, None),
             Some(v) => {
                 let prev = text(v, &format!("crypto {name} prevEnv"))?;
-                if prev.is_empty() {
-                    return Err(format!("crypto {name}: prevEnv must not be empty"));
-                }
                 if prev == env_name {
                     return Err(format!(
                         "crypto {name}: prevEnv {prev} must differ from env"

@@ -4,6 +4,23 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.25.0] - 2026-11-28
+
+**Slice 25 — Box Contract v24: `init` Framework Templates (`hono`/`express`), `tts-box dev` Watch Supervisor & HTTP SSE Streaming (`sse` + `streamBox`) (Pre-1.0)**
+
+Engine Contract v20 (`contract/contract.md`) is unchanged (`41` VM opcodes, `0` new `Builtin` variants, `0` new Cargo dependencies, `0` `.config/architecture.toml` cap edits, `0` `.deslop-please.allow` additions, `0` `.rs` edits in `crates/`).
+
+### Added
+
+- **`tts-box init --template=hono|express` & `tts-box dev` checked watch-reload supervisor (`#89`)**:
+  - Extended `tts-box init <dir> [--template=basic|webhook|mcp|hono|express]` (`src/bin/tts-box/cli/init.rs` + `cli/templates/`) with verified 6-file `hono` and `express` project scaffolds (`policy.ts`, `policy.test.ts`, `manifest.json`, `box/adapter.mjs`, `box/app/{routes,server}.ts`, `README.md`) embedded directly from `examples/hono-api/` and `examples/express-app/` while preserving byte-identical 4-file output for `basic`, `webhook`, and `mcp`.
+  - Added `tts-box dev [--db=<file>] [--log-format=plain|json] [--box-src=<name>=<dir>]... <manifest>` (`src/bin/tts-box/cli/dev.rs`): validates all manifest actors via `tts check` before initial start and every edit reload (keeping the previous live server running on syntax/type errors), preserves `--db` SQLite WAL state across reloads, supports Linux fast-sync of box `adapter.mjs` / `app/**` edits via `audit --offline` + atomic staging + `.stamp` recomputation without re-running `npm ci` (falling back to full `tts-box install` on `package-lock.json` changes), and cleanly shuts down its child on `SIGINT`/`SIGTERM`.
+- **HTTP Server-Sent Events (`text/event-stream`) streaming & 28-family `/metrics` (`#88`)**:
+  - Added declarative actor SSE replies (`{ status, headers?, sse: [{ event?, id?, retry?, data }] }`) and live sandboxed box streaming relay (`{ status, headers?, streamBox: { box, fn, args } }`) across `src/bin/tts-box/{listen/sse.rs, listen/mod.rs, entry.mjs, host/}`, enforcing WHATWG `text/event-stream` chunked framing, `: keep-alive` comments, `HEAD` header-only semantics, CORS & `X-Request-Id` propagation, strict mutual-exclusion and CR/LF validation (`502` on malformed replies or unauthorized boxes), early client-disconnect abort without crashing the box or host, mid-stream box error/crash cleanup, and bounded event/byte/duration limits.
+  - Extended `entry.mjs` to stream both `async function*` generators and Web `Response(ReadableStream, { headers: { "content-type": "text/event-stream" } })` over bounded NDJSON `stream`/`chunk`/`end` frames inside Landlock + seccomp `net: false` boxes.
+  - Expanded read-only `GET /metrics` from `26` to **`28`** typed Prometheus metric families (`tts_box_sse_streams_active` gauge, `tts_box_sse_events_total` counter).
+- **Reproducible `v0.25.0` benchmarks, verbatim Box Contract v24 sync & CI gates**: Synced `contract/boxes.md` verbatim with `trusted-ts-checks` (`82386d3c3b2f35e5c8217c314ec7845a5db53097`, **`48/48`** `slices/25/conformance.mjs`), published `docs/benchmarks-v0.25.0.md`, and wired `slice25_init_and_dev` and `slice25_sse_streaming` into `.github/workflows/ci.yml` (`49,002 / 50,500` core token-lines, `1,498` headroom, `tts <= 15,000`, `91.83%` line coverage, `deslop-please: ok`, Verus `143`, Lean 4 `0 sorryAx`, Kani `18/18`, `@tsmodel` `6/6`).
+
 ## [0.24.0] - 2026-11-28
 
 **Slice 24 — Engine Contract v20 & Box Contract v23: Durable `Caps.kv` WAL Stores & Edge-Isolated `Caps.crypto` (Pre-1.0)**

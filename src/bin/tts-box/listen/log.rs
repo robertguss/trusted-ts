@@ -58,7 +58,7 @@ fn emit_stderr_line(line: &str) {
     let _ = writeln!(stderr().lock(), "{line}");
 }
 
-fn traceparent_field(tp: Option<&str>) -> String {
+pub(crate) fn traceparent_field(tp: Option<&str>) -> String {
     tp.map_or_else(String::new, |t| format!(r#","traceparent":{}"#, quoted(t)))
 }
 
@@ -70,7 +70,7 @@ fn format_event(ts: &str, level: &str, event: &str, fields: &str) -> String {
     )
 }
 
-fn emit_event(format: LogFormat, level: &str, event: &str, fields: impl FnOnce() -> String) {
+pub(crate) fn emit(format: LogFormat, level: &str, event: &str, fields: impl FnOnce() -> String) {
     if format == LogFormat::Json {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -158,7 +158,7 @@ impl Logger {
                 400.. => "warn",
                 _ => "info",
             };
-            emit_event(self.format, level, event, || {
+            emit(self.format, level, event, || {
                 format!(
                     r#""listener":{},"method":{},"path":{},"status":{status},"durationMs":{duration_ms},"requestId":{}{}"#,
                     quoted(listener),
@@ -176,47 +176,9 @@ impl Logger {
     }
 }
 
-pub(crate) fn log_circuit(format: LogFormat, opened: bool, origin: &str) {
-    let (lvl, ev) = if opened {
-        ("warn", "circuit_open")
-    } else {
-        ("info", "circuit_closed")
-    };
-    emit_event(format, lvl, ev, || {
-        format!(r#""origin":{}"#, quoted(origin))
-    });
-}
-
-pub(crate) fn log_mcp_call(format: LogFormat, tool: &str, req_id: &str, tp: Option<&str>) {
-    emit_event(format, "info", "mcp_call", || {
-        format!(
-            r#""tool":{},"requestId":{}{}"#,
-            quoted(tool),
-            quoted(req_id),
-            traceparent_field(tp)
-        )
-    });
-}
-
-pub(crate) fn log_schedule_tick(format: LogFormat, schedule: &str, to: &str, tick: u64) {
-    emit_event(format, "info", "schedule_tick", || {
-        format!(
-            r#""schedule":{},"to":{},"tick":{tick}"#,
-            quoted(schedule),
-            quoted(to)
-        )
-    });
-}
-
-pub(crate) fn log_reload(format: LogFormat, listeners: usize) {
-    emit_event(format, "info", "reload", || {
-        format!(r#""listeners":{listeners}"#)
-    });
-}
-
 pub(crate) fn log_reload_error(format: LogFormat, detail: &str) {
     if format == LogFormat::Json {
-        emit_event(format, "error", "reload_error", || {
+        emit(format, "error", "reload_error", || {
             format!(r#""detail":{}"#, quoted(detail))
         });
     } else {
@@ -225,26 +187,8 @@ pub(crate) fn log_reload_error(format: LogFormat, detail: &str) {
 }
 
 pub(crate) fn log_box_restart(format: LogFormat, box_name: &str) {
-    emit_event(format, "warn", "box_restart", || {
+    emit(format, "warn", "box_restart", || {
         format!(r#""box":{}"#, quoted(box_name))
-    });
-}
-
-pub(crate) fn log_wal_compact(format: LogFormat, ct: u64, cs: u64, rt: u64, rs: u64) {
-    emit_event(format, "info", "wal_compact", || {
-        format!(
-            r#""compactedTurns":{ct},"compactedSnapshots":{cs},"retainedTurns":{rt},"retainedSnapshots":{rs}"#
-        )
-    });
-}
-
-pub(crate) fn log_drain(format: LogFormat) {
-    emit_event(format, "info", "drain", String::new);
-}
-
-pub(crate) fn log_shutdown(format: LogFormat, status: i32) {
-    emit_event(format, "info", "shutdown", || {
-        format!(r#""status":{status}"#)
     });
 }
 

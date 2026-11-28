@@ -203,3 +203,5 @@ jobs:
       - run: cargo test --test slice23_v022_fuzz_and_redteam
       - run: cargo test --test slice24_engine_v20
       - run: cargo test --test slice24_box_v23_kv_crypto
+      - run: cargo test --test slice25_init_and_dev
+      - run: cargo test --test slice25_sse_streaming

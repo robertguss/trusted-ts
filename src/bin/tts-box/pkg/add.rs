@@ -132,44 +132,37 @@ fn valid_timestamp(ts: &str) -> bool {
         && digits(&ts[17..19]).is_some_and(|s| s <= 59)
 }
 
-fn parse_cutoff(raw: Option<&str>, now_secs: u64) -> Result<Option<String>, Failed> {
+fn parse_cutoff(raw: Option<&str>, now: u64) -> Result<Option<String>, Failed> {
     let Some(raw) = raw else {
         return Ok(Some(format_utc(
-            now_secs.saturating_sub(DEFAULT_COOLDOWN_DAYS * 86_400),
+            now.saturating_sub(DEFAULT_COOLDOWN_DAYS * 86_400),
         )));
     };
     for (sfx, unit) in [('d', 86_400u64), ('h', 3_600)] {
-        if let Some(s) = raw
-            .strip_suffix(sfx)
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            && let Ok(n) = s.parse::<u64>()
-        {
+        if let Some(n) = raw.strip_suffix(sfx).and_then(|s| s.parse::<u64>().ok()) {
             if n == 0 {
                 return Ok(None);
             }
-            let delta = n
+            let d = n
                 .checked_mul(unit)
                 .ok_or_else(|| Failed::Refused(format!("--before={raw}: out of range")))?;
-            let cut = now_secs
-                .checked_sub(delta)
+            let cut = now
+                .checked_sub(d)
                 .ok_or_else(|| Failed::Refused(format!("--before={raw}: precedes 1970-01-01")))?;
             return Ok(Some(format_utc(cut)));
         }
     }
     if valid_date(raw) || valid_timestamp(raw) {
-        return Ok(Some(raw.to_string()));
+        return Ok(Some(raw.into()));
     }
     Err(Failed::Refused(format!("--before={raw}: invalid cutoff")))
 }
 
 pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
-    if arguments.len() < 2 {
-        return Err(Failed::Refused(usage.to_string()));
-    }
     let (mut specs, mut before_raw, mut adapter_arg) = (Vec::new(), None, None);
-    let refused = |m: String| Failed::Refused(m);
-    for arg_os in &arguments[1..] {
-        let s = arg_os
+    let refused = Failed::Refused;
+    for arg in arguments.get(1..).ok_or_else(|| refused(usage.into()))? {
+        let s = arg
             .to_str()
             .ok_or_else(|| refused("argument is not valid UTF-8".into()))?;
         if let Some(v) = s.strip_prefix("--before=") {
@@ -200,7 +193,7 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     let (source, exists) = resolve_source(Path::new(&arguments[0]))?;
     let new_adapter = adapter_arg.map(read_regular).transpose()?;
     let final_adapter = match &new_adapter {
-        Some(bytes) => Some(bytes.clone()),
+        Some(b) => Some(b.clone()),
         None if exists => optional_adapter(&source)?,
         None => None,
     };
@@ -223,11 +216,11 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
             tarballs.push(tgz);
         }
     }
-    let now_secs = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let cutoff = parse_cutoff(before_raw, now_secs)?;
+    let before_flag = parse_cutoff(before_raw, now)?.map(|ts| format!("--before={ts}"));
     let node = node().map_err(refused)?;
     let npm = npm(&node)?;
     let staging = beside(&source, ".staging");
@@ -242,7 +235,6 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
         br#"{"name":"box","private":true}"#,
     )
     .map_err(io(&held))?;
-    let before_flag = cutoff.map(|ts| format!("--before={ts}"));
     let mut npm_args = vec!["install"];
     npm_args.extend(specs.iter().copied());
     npm_args.extend(["--save-exact", "--package-lock-only"]);
@@ -251,12 +243,12 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
         clear(&staging).map_err(io(&staging))?;
         return Err(Failed::Npm(error));
     }
-    let (staged_pkg, staged_lock) = (held.join("package.json"), held.join("package-lock.json"));
-    let (pkg_bytes, lock_bytes) = (|| -> Result<(Vec<u8>, Vec<u8>), Failed> {
-        let (pb, lb) = (read_regular(&staged_pkg)?, read_regular(&staged_lock)?);
+    let (spkg, slock) = (held.join("package.json"), held.join("package-lock.json"));
+    let (pb, lb) = (|| -> Result<(Vec<u8>, Vec<u8>), Failed> {
+        let (pb, lb) = (read_regular(&spkg)?, read_regular(&slock)?);
         check(
-            &parsed(&staged_pkg, &pb)?,
-            &parsed(&staged_lock, &lb)?,
+            &parsed(&spkg, &pb)?,
+            &parsed(&slock, &lb)?,
             &source,
             has_adapter,
         )
@@ -266,13 +258,13 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     .inspect_err(|_| {
         let _ = clear(&staging);
     })?;
-    let mark_hash = stamp(&lock_bytes, final_adapter.as_deref(), &app_files);
+    let mark = stamp(&lb, final_adapter.as_deref(), &app_files);
     fs::create_dir_all(&source).map_err(io(&source))?;
-    place(&source.join("package.json"), &pkg_bytes).map_err(io(&source))?;
-    place(&source.join("package-lock.json"), &lock_bytes).map_err(io(&source))?;
+    place(&source.join("package.json"), &pb).map_err(io(&source))?;
+    place(&source.join("package-lock.json"), &lb).map_err(io(&source))?;
     if let Some(bytes) = &new_adapter {
         place(&source.join("adapter.mjs"), bytes).map_err(io(&source))?;
     }
     clear(&staging).map_err(io(&staging))?;
-    Ok(mark_hash)
+    Ok(mark)
 }

@@ -315,37 +315,45 @@ pub(super) fn peek_effective_ip(
     peek_raw_headers(buf, false).map_or(peer_ip, |h| resolve_client_ip(peer_ip, &h, Some(proxies)))
 }
 
-pub(super) fn build_http_response(
+pub(super) fn write_response_head(
+    out: &mut Vec<u8>,
     status: u16,
-    request_id: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-    keep_alive: bool,
-    is_head: bool,
+    req_id: &str,
+    extra: &[(&str, &str)],
     hsts: Option<&str>,
-) -> Vec<u8> {
+) {
     use std::io::Write as _;
-    let no_cl = (100..200).contains(&status) || status == 204;
-    let omit_body = is_head || no_cl || status == 304;
-    let content_len = if no_cl { 0 } else { body.len() };
-    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-    let mut out = Vec::with_capacity(192 + body.len());
     let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason_phrase(status));
-    for &(k, v) in extra_headers {
+    for &(k, v) in extra {
         if !k.eq_ignore_ascii_case("x-request-id")
             && !(hsts.is_some() && k.eq_ignore_ascii_case("strict-transport-security"))
         {
             let _ = write!(out, "{k}: {v}\r\n");
         }
     }
-    if let Some(hsts_val) = hsts {
-        let _ = write!(out, "Strict-Transport-Security: {hsts_val}\r\n");
+    if let Some(v) = hsts {
+        let _ = write!(out, "Strict-Transport-Security: {v}\r\n");
     }
-    let _ = write!(
-        out,
-        "X-Request-Id: {request_id}\r\nContent-Length: {content_len}\r\nConnection: {conn_hdr}\r\n\r\n"
-    );
-    if !omit_body {
+    let _ = write!(out, "X-Request-Id: {req_id}\r\n");
+}
+
+pub(super) fn build_http_response(
+    status: u16,
+    req_id: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+    ka: bool,
+    is_head: bool,
+    hsts: Option<&str>,
+) -> Vec<u8> {
+    use std::io::Write as _;
+    let no_cl = (100..200).contains(&status) || status == 204;
+    let cl = if no_cl { 0 } else { body.len() };
+    let conn = if ka { "keep-alive" } else { "close" };
+    let mut out = Vec::with_capacity(192 + body.len());
+    write_response_head(&mut out, status, req_id, extra, hsts);
+    let _ = write!(out, "Content-Length: {cl}\r\nConnection: {conn}\r\n\r\n");
+    if !(is_head || no_cl || status == 304) {
         out.extend_from_slice(body);
     }
     out
@@ -353,47 +361,49 @@ pub(super) fn build_http_response(
 
 pub(super) fn cors_headers<'a>(
     base: &[(&'a str, &'a str)],
-    cors_origin: Option<&'a str>,
+    orig: Option<&'a str>,
 ) -> Vec<(&'a str, &'a str)> {
     let mut out = base.to_vec();
-    if let Some(orig) = cors_origin {
-        out.extend([("Access-Control-Allow-Origin", orig), ("Vary", "Origin")]);
+    if let Some(o) = orig {
+        out.extend([("Access-Control-Allow-Origin", o), ("Vary", "Origin")]);
     }
     out
 }
 
 pub(super) fn plain_response_cors(
     status: u16,
-    request_id: &str,
-    keep_alive: bool,
-    cors_origin: Option<&str>,
+    req_id: &str,
+    ka: bool,
+    orig: Option<&str>,
     hsts: Option<&str>,
 ) -> Vec<u8> {
-    let extra = cors_headers(&[], cors_origin);
-    let ka = keep_alive && !status_forces_close(status);
-    build_http_response(status, request_id, &extra, &[], ka, false, hsts)
+    let extra = cors_headers(&[], orig);
+    let ka = ka && !status_forces_close(status);
+    build_http_response(status, req_id, &extra, &[], ka, false, hsts)
 }
 
 pub(super) fn rate_limited_response(
-    request_id: &str,
-    retry_after_secs: u64,
-    keep_alive: bool,
+    req_id: &str,
+    retry_secs: u64,
+    ka: bool,
     is_head: bool,
-    cors_origin: Option<&str>,
+    orig: Option<&str>,
     hsts: Option<&str>,
 ) -> Vec<u8> {
-    let retry = retry_after_secs.max(1).to_string();
-    let base = [
-        ("Content-Type", "application/json"),
-        ("Retry-After", retry.as_str()),
-    ];
-    let extra = cors_headers(&base, cors_origin);
+    let retry = retry_secs.max(1).to_string();
+    let extra = cors_headers(
+        &[
+            ("Content-Type", "application/json"),
+            ("Retry-After", &retry),
+        ],
+        orig,
+    );
     build_http_response(
         429,
-        request_id,
+        req_id,
         &extra,
         br#"{"error":"rate_limited"}"#,
-        keep_alive,
+        ka,
         is_head,
         hsts,
     )
@@ -406,21 +416,16 @@ pub(super) fn is_forbidden_response_header(name: &str) -> bool {
 }
 
 pub(crate) fn compact_validated_json(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_string = false;
-    let mut escaped = false;
+    let (mut out, mut in_str, mut esc) = (String::with_capacity(raw.len()), false, false);
     for ch in raw.chars() {
-        if in_string {
+        if in_str {
             out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
+            esc = !esc && ch == '\\';
+            if !esc && ch == '"' {
+                in_str = false;
             }
         } else if ch == '"' {
-            in_string = true;
+            in_str = true;
             out.push(ch);
         } else if !matches!(ch, ' ' | '\t' | '\r' | '\n') {
             out.push(ch);
@@ -432,7 +437,7 @@ pub(crate) fn compact_validated_json(raw: &str) -> String {
 pub(crate) fn is_body_bad_message(json: &Json) -> bool {
     json.get("at")
         .and_then(Json::items)
-        .and_then(|items| items.first())
+        .and_then(|i| i.first())
         .and_then(Json::text)
         == Some("body")
 }
@@ -443,8 +448,10 @@ pub(super) fn try_write_bytes(fd: &OwnedFd, buf: &[u8]) -> Result<usize, ()> {
     if n >= 0 {
         return Ok(n as usize);
     }
-    let err = std::io::Error::last_os_error();
-    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+    if matches!(
+        std::io::Error::last_os_error().kind(),
+        ErrorKind::WouldBlock | ErrorKind::Interrupted
+    ) {
         Ok(0)
     } else {
         Err(())
@@ -455,7 +462,7 @@ pub(super) fn build_preflight_response(
     cors: &CorsSpec,
     headers: &[(String, String)],
     req_id: &str,
-    allow_ka: bool,
+    ka: bool,
     hsts: Option<&str>,
 ) -> (u16, bool, Vec<u8>) {
     match cors.evaluate_preflight(headers) {
@@ -469,15 +476,14 @@ pub(super) fn build_preflight_response(
                 ("Access-Control-Allow-Origin", origin),
                 ("Access-Control-Allow-Methods", methods),
             ];
-            if let Some(h) = headers {
-                extra.push(("Access-Control-Allow-Headers", h));
-            }
-            if let Some(age) = max_age {
-                extra.push(("Access-Control-Max-Age", age));
-            }
+            extra.extend(headers.map(|h| ("Access-Control-Allow-Headers", h)));
+            extra.extend(max_age.map(|a| ("Access-Control-Max-Age", a)));
             extra.push(("Vary", "Origin"));
-            let w = build_http_response(204, req_id, &extra, &[], allow_ka, false, hsts);
-            (204, allow_ka, w)
+            (
+                204,
+                ka,
+                build_http_response(204, req_id, &extra, &[], ka, false, hsts),
+            )
         }
         PreflightOutcome::Forbidden => (
             403,

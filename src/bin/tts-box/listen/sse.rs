@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::os::fd::OwnedFd;
-use std::time::Instant;
 
 use tts_kernel::crypto::decode_base64_strict;
 
@@ -11,8 +10,8 @@ use super::super::json::{Json, Kind};
 use super::super::net::http_util::{is_header_token, is_header_value};
 use super::super::peer::read;
 use super::cors::append_cors_headers;
-use super::http_resp::{is_forbidden_response_header, reason_phrase, try_write_bytes};
-use super::{ConnPhase, ListenHub, tls};
+use super::http_resp::{is_forbidden_response_header, try_write_bytes, write_response_head};
+use super::tls;
 
 const MAX_SSE_EVENTS: usize = 1024;
 const MAX_SSE_RETRY_MS: u64 = 86_400_000;
@@ -52,7 +51,6 @@ pub(crate) enum ParsedReply {
 }
 
 pub(crate) fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedReply> {
-    let json = Json::parse(value_raw, depth)?;
     const KEYS: [&str; 7] = [
         "status",
         "headers",
@@ -62,6 +60,7 @@ pub(crate) fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedR
         "sse",
         "streamBox",
     ];
+    let json = Json::parse(value_raw, depth)?;
     if !matches!(json.kind, Kind::Object(_))
         || json
             .entries()
@@ -83,7 +82,7 @@ pub(crate) fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedR
             if !is_header_token(ks) || !is_header_value(vs) || is_forbidden_response_header(ks) {
                 return None;
             }
-            headers.push((ks.to_string(), vs.to_string()));
+            headers.push((ks.into(), vs.into()));
         }
     }
     match (
@@ -103,7 +102,7 @@ pub(crate) fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedR
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             {
-                headers.push(("content-type".to_string(), "application/json".to_string()));
+                headers.push(("content-type".into(), "application/json".into()));
             }
             Some(ParsedReply::Buffered {
                 status,
@@ -135,8 +134,14 @@ pub(crate) fn parse_actor_reply(value_raw: &str, depth: usize) -> Option<ParsedR
     }
 }
 
-fn no_ctrl(s: &str) -> bool {
-    !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+fn opt_clean(obj: &Json, k: &str) -> Option<Option<String>> {
+    match obj.get(k) {
+        None => Some(None),
+        Some(v) => v
+            .text()
+            .filter(|s| !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')))
+            .map(|s| Some(s.to_string())),
+    }
 }
 
 pub(crate) fn parse_sse_event(obj: &Json) -> Option<SseEvent> {
@@ -150,14 +155,8 @@ pub(crate) fn parse_sse_event(obj: &Json) -> Option<SseEvent> {
         return None;
     }
     let data = obj.get("data")?.text()?.to_string();
-    let event = match obj.get("event") {
-        None => None,
-        Some(v) => Some(v.text().filter(|s| no_ctrl(s))?.to_string()),
-    };
-    let id = match obj.get("id") {
-        None => None,
-        Some(v) => Some(v.text().filter(|s| no_ctrl(s))?.to_string()),
-    };
+    let event = opt_clean(obj, "event")?;
+    let id = opt_clean(obj, "id")?;
     let retry = match obj.get("retry") {
         None => None,
         Some(v) => Some(v.whole().filter(|&r| r <= MAX_SSE_RETRY_MS)?),
@@ -172,61 +171,43 @@ pub(crate) fn parse_sse_event(obj: &Json) -> Option<SseEvent> {
 
 pub(crate) fn parse_sse_events(arr: &Json) -> Option<Vec<SseEvent>> {
     let items = arr.items()?;
-    if items.len() > MAX_SSE_EVENTS {
-        return None;
-    }
-    items.iter().map(parse_sse_event).collect()
+    (items.len() <= MAX_SSE_EVENTS).then(|| items.iter().map(parse_sse_event).collect())?
 }
 
 pub(crate) fn parse_stream_box(obj: &Json) -> Option<StreamBoxSpec> {
     if !matches!(obj.kind, Kind::Object(_)) || obj.entries().len() != 3 {
         return None;
     }
-    let box_name = obj.get("box")?.text()?.to_string();
-    let fn_name = obj.get("fn")?.text()?.to_string();
-    let args = obj.get("args").filter(|v| v.items().is_some())?;
     Some(StreamBoxSpec {
-        box_name,
-        fn_name,
-        args_raw: args.raw.to_string(),
+        box_name: obj.get("box")?.text()?.into(),
+        fn_name: obj.get("fn")?.text()?.into(),
+        args_raw: obj.get("args").filter(|v| v.items().is_some())?.raw.into(),
     })
 }
 
 pub(crate) fn format_sse_event(ev: &SseEvent) -> String {
     let mut out = String::with_capacity(ev.data.len() + 32);
-    if let Some(event) = &ev.event {
-        let _ = writeln!(out, "event: {event}");
+    if let Some(e) = &ev.event {
+        let _ = writeln!(out, "event: {e}");
     }
     if let Some(id) = &ev.id {
         let _ = writeln!(out, "id: {id}");
     }
-    if let Some(retry) = ev.retry {
-        let _ = writeln!(out, "retry: {retry}");
+    if let Some(r) = ev.retry {
+        let _ = writeln!(out, "retry: {r}");
     }
-    let bytes = ev.data.as_bytes();
+    let b = ev.data.as_bytes();
     let (mut start, mut i) = (0, 0);
-    loop {
-        if i >= bytes.len() {
-            out.push_str("data: ");
-            out.push_str(&ev.data[start..]);
-            out.push('\n');
-            break;
-        }
-        if bytes[i] == b'\r' || bytes[i] == b'\n' {
-            out.push_str("data: ");
-            out.push_str(&ev.data[start..i]);
-            out.push('\n');
-            i += if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                2
-            } else {
-                1
-            };
+    while i < b.len() {
+        if b[i] == b'\r' || b[i] == b'\n' {
+            let _ = writeln!(out, "data: {}", &ev.data[start..i]);
+            i += usize::from(b[i] == b'\r' && b.get(i + 1) == Some(&b'\n')) + 1;
             start = i;
         } else {
             i += 1;
         }
     }
-    out.push('\n');
+    let _ = write!(out, "data: {}\n\n", &ev.data[start..]);
     out
 }
 
@@ -244,48 +225,30 @@ pub(crate) fn encode_chunk(bytes: &[u8]) -> Vec<u8> {
 
 pub(super) fn build_sse_head(
     status: u16,
-    request_id: &str,
+    req_id: &str,
     headers: &[(String, String)],
     cors_origin: Option<&str>,
     hsts: Option<&str>,
 ) -> Vec<u8> {
-    use std::io::Write as _;
     let mut hdrs = headers.to_vec();
     append_cors_headers(&mut hdrs, cors_origin);
-    let has_ct = hdrs
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-    let has_cc = hdrs
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    let has = |n: &str| hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+    let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut out = Vec::with_capacity(256);
-    let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason_phrase(status));
-    for (k, v) in &hdrs {
-        if !k.eq_ignore_ascii_case("x-request-id")
-            && !(hsts.is_some() && k.eq_ignore_ascii_case("strict-transport-security"))
-        {
-            let _ = write!(out, "{k}: {v}\r\n");
-        }
-    }
-    if !has_ct {
+    write_response_head(&mut out, status, req_id, &refs, hsts);
+    if !has("content-type") {
         out.extend_from_slice(b"Content-Type: text/event-stream; charset=utf-8\r\n");
     }
-    if !has_cc {
+    if !has("cache-control") {
         out.extend_from_slice(b"Cache-Control: no-cache\r\n");
     }
-    if let Some(hsts_val) = hsts {
-        let _ = write!(out, "Strict-Transport-Security: {hsts_val}\r\n");
-    }
-    let _ = write!(
-        out,
-        "X-Request-Id: {request_id}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-    );
+    out.extend_from_slice(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
     out
 }
 
 pub(super) struct StreamState {
     buf: VecDeque<u8>,
-    done: bool,
+    pub(super) done: bool,
     close_notified: bool,
 }
 
@@ -307,27 +270,24 @@ impl StreamState {
     }
 
     pub(super) fn finish(&mut self) {
-        if !self.done {
-            self.done = true;
+        if !std::mem::replace(&mut self.done, true) {
             self.buf.extend(FINAL_CHUNK);
         }
     }
 
     pub(super) fn poll_events(&self, tls: Option<&rustls::ServerConnection>) -> i16 {
-        let need_out = !self.buf.is_empty() || tls.is_some_and(|t| t.wants_write());
-        libc::POLLIN | if need_out { libc::POLLOUT } else { 0 }
+        let out = !self.buf.is_empty() || tls.is_some_and(|t| t.wants_write());
+        libc::POLLIN | if out { libc::POLLOUT } else { 0 }
     }
 
     pub(super) fn peer_closed(fd: &OwnedFd, tls: Option<&mut rustls::ServerConnection>) -> bool {
-        if let Some(tls_conn) = tls {
-            let mut scratch = Vec::new();
+        if let Some(t) = tls {
             return matches!(
-                tls::pump_tls_read(tls_conn, fd, &mut scratch, 64),
+                tls::pump_tls_read(t, fd, &mut Vec::new(), 64),
                 tls::TlsReadStep::Fatal | tls::TlsReadStep::Ok { saw_eof: true }
             );
         }
-        let mut scratch = [0u8; 256];
-        read(fd, &mut scratch).is_none()
+        read(fd, &mut [0u8; 256]).is_none()
     }
 
     pub(super) fn step(
@@ -335,19 +295,18 @@ impl StreamState {
         fd: &OwnedFd,
         tls: Option<&mut rustls::ServerConnection>,
     ) -> Result<bool, ()> {
-        if let Some(tls_conn) = tls {
-            let slice = self.buf.make_contiguous();
+        if let Some(t) = tls {
             let mut pos = 0;
-            let finished = tls::advance_tls_write(
-                tls_conn,
+            let done = tls::advance_tls_write(
+                t,
                 fd,
-                slice,
+                self.buf.make_contiguous(),
                 &mut pos,
                 self.done,
                 &mut self.close_notified,
             )?;
             self.buf.drain(..pos);
-            return Ok(self.done && self.buf.is_empty() && finished);
+            return Ok(self.done && self.buf.is_empty() && done);
         }
         while !self.buf.is_empty() {
             let n = try_write_bytes(fd, self.buf.as_slices().0)?;
@@ -357,123 +316,6 @@ impl StreamState {
             self.buf.drain(..n);
         }
         Ok(self.done && self.buf.is_empty())
-    }
-}
-
-impl ListenHub {
-    pub(crate) fn sse_metrics(&self) -> (u64, u64) {
-        let active = self
-            .conns
-            .values()
-            .filter(|c| matches!(c.phase, ConnPhase::Streaming(_)))
-            .count() as u64;
-        (active, self.metrics.sse_events)
-    }
-
-    pub(crate) fn is_stream_open(&self, conn_id: u64) -> bool {
-        self.conns
-            .get(&conn_id)
-            .is_some_and(|c| matches!(c.phase, ConnPhase::Streaming(ref s) if !s.done))
-    }
-
-    pub(super) fn step_stream(&mut self, conn_id: u64, check_read: bool) {
-        let Some(conn) = self.conns.get_mut(&conn_id) else {
-            return;
-        };
-        let ConnPhase::Streaming(st) = &mut conn.phase else {
-            return;
-        };
-        if check_read && StreamState::peer_closed(&conn.fd, conn.tls.as_mut()) {
-            self.close_conn(conn_id);
-            return;
-        }
-        match st.step(&conn.fd, conn.tls.as_mut()) {
-            Ok(true) => self.begin_drain(conn_id),
-            Ok(false) => {}
-            Err(()) => self.close_conn(conn_id),
-        }
-    }
-
-    pub(crate) fn start_sse_stream(
-        &mut self,
-        conn_id: u64,
-        status: u16,
-        headers: &[(String, String)],
-    ) -> Option<bool> {
-        let (is_head, _, _) = self.take_waiting(conn_id)?;
-        let (head, deadline) = {
-            let c = self.conns.get_mut(&conn_id)?;
-            if !c.req.observed {
-                c.req.observed = true;
-                self.metrics
-                    .duration
-                    .observe(c.req_started_at.elapsed().as_secs_f64());
-            }
-            let hsts = self.listeners[c.listener_idx].hsts.as_deref();
-            let head = build_sse_head(
-                status,
-                &c.request_id,
-                headers,
-                c.req.cors_origin.as_deref(),
-                hsts,
-            );
-            (head, Instant::now() + self.deadline)
-        };
-        if let Some(c) = self.conns.get_mut(&conn_id) {
-            c.deadline = deadline;
-            c.phase = ConnPhase::Streaming(StreamState::new(head));
-        }
-        self.log_conn_http(conn_id, "http_request", status);
-        self.step_stream(conn_id, false);
-        self.is_stream_open(conn_id).then_some(is_head)
-    }
-
-    pub(crate) fn push_sse_event(&mut self, conn_id: u64, ev: &SseEvent) -> bool {
-        let chunk = encode_chunk(format_sse_event(ev).as_bytes());
-        let max_buf = (self.max_line.saturating_mul(4)).max(262_144);
-        let pushed = match self.conns.get_mut(&conn_id) {
-            Some(c) => match &mut c.phase {
-                ConnPhase::Streaming(st) => st.push(&chunk, max_buf),
-                _ => false,
-            },
-            None => return false,
-        };
-        if !pushed {
-            self.close_conn(conn_id);
-            return false;
-        }
-        self.metrics.sse_events += 1;
-        self.step_stream(conn_id, false);
-        self.is_stream_open(conn_id)
-    }
-
-    pub(crate) fn finish_sse_stream(&mut self, conn_id: u64) {
-        if let Some(c) = self.conns.get_mut(&conn_id)
-            && let ConnPhase::Streaming(st) = &mut c.phase
-        {
-            st.finish();
-            self.step_stream(conn_id, false);
-        }
-    }
-
-    pub(crate) fn respond_sse(
-        &mut self,
-        conn_id: u64,
-        status: u16,
-        headers: &[(String, String)],
-        events: &[SseEvent],
-    ) {
-        let Some(is_head) = self.start_sse_stream(conn_id, status, headers) else {
-            return;
-        };
-        if !is_head {
-            for ev in events {
-                if !self.push_sse_event(conn_id, ev) {
-                    return;
-                }
-            }
-        }
-        self.finish_sse_stream(conn_id);
     }
 }
 

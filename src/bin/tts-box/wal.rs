@@ -751,18 +751,11 @@ pub(crate) fn query_all_turns(
     max_seq: Option<u64>,
 ) -> Result<Vec<TurnRow>, String> {
     let limit = max_seq.unwrap_or(i64::MAX as u64) as i64;
-    let mut stmt = conn
-        .prepare(
-            "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json
-             FROM wal_turns
-             WHERE seq <= ?1
-             ORDER BY seq ASC",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![limit], map_turn_row)
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
+    let sql = "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns WHERE seq <= ?1 ORDER BY seq ASC";
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    stmt.query_map(params![limit], map_turn_row)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
 }
 
@@ -801,45 +794,27 @@ impl ReadOnlyWal {
         if !path.is_file() {
             return Err(format!("{}: database file does not exist", path.display()));
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).map_err(path_err(path))?;
         validate_wal_schema(&conn, path)?;
         Ok(ReadOnlyWal { conn })
     }
 
     pub fn max_seq(&self) -> Result<u64, String> {
+        let sql = "SELECT MAX(s) FROM (SELECT COALESCE(MAX(seq), 0) AS s FROM wal_turns UNION ALL SELECT COALESCE(MAX(snap_seq), 0) AS s FROM wal_snapshots)";
         let max_s: i64 = self
             .conn
-            .query_row(
-                "SELECT MAX(s) FROM (
-                    SELECT COALESCE(MAX(seq), 0) AS s FROM wal_turns
-                    UNION ALL
-                    SELECT COALESCE(MAX(snap_seq), 0) AS s FROM wal_snapshots
-                )",
-                [],
-                |r| r.get(0),
-            )
+            .query_row(sql, [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         Ok(max_s.max(0) as u64)
     }
 
     pub fn processes_up_to(&self, target_seq: u64) -> Result<Vec<String>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT process FROM wal_turns WHERE seq <= ?1
-                 UNION
-                 SELECT process FROM wal_snapshots WHERE snap_seq <= ?1
-                 ORDER BY process ASC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![target_seq as i64], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
+        let sql = "SELECT process FROM wal_turns WHERE seq <= ?1 UNION SELECT process FROM wal_snapshots WHERE snap_seq <= ?1 ORDER BY process ASC";
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        stmt.query_map(params![target_seq as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
 
@@ -848,30 +823,19 @@ impl ReadOnlyWal {
         process: &str,
         target_seq: u64,
     ) -> Result<Option<ProcessPlan>, String> {
-        let snap: Option<SnapshotRow> = self
+        let snap_sql = "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots WHERE process = ?1 AND snap_seq <= ?2 ORDER BY snap_seq DESC LIMIT 1";
+        let snap = self
             .conn
             .query_row(
-                "SELECT process, snap_seq, kind, cap, state_json
-                 FROM wal_snapshots
-                 WHERE process = ?1 AND snap_seq <= ?2
-                 ORDER BY snap_seq DESC
-                 LIMIT 1",
+                snap_sql,
                 params![process, target_seq as i64],
                 map_snapshot_row,
             )
             .optional()
             .map_err(|e| e.to_string())?;
-
         let after_seq = snap.as_ref().map_or(0, |s| s.snap_seq);
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json
-                 FROM wal_turns
-                 WHERE process = ?1 AND seq > ?2 AND seq <= ?3
-                 ORDER BY seq ASC",
-            )
-            .map_err(|e| e.to_string())?;
+        let turns_sql = "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns WHERE process = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC";
+        let mut stmt = self.conn.prepare(turns_sql).map_err(|e| e.to_string())?;
         let turns = stmt
             .query_map(
                 params![process, after_seq as i64, target_seq as i64],
@@ -880,29 +844,21 @@ impl ReadOnlyWal {
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        if snap.is_none() && turns.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some((snap, turns)))
+        Ok((snap.is_some() || !turns.is_empty()).then_some((snap, turns)))
     }
 }
 
 pub(crate) fn wal_status(path: &Path) -> Result<String, String> {
     let ro = ReadOnlyWal::open(path)?;
-    let (turns, latest_seq): (i64, i64) = ro
+    let (turns, latest_seq, snapshots): (i64, i64, i64) = ro
         .conn
         .query_row(
-            "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM wal_turns",
+            "SELECT COUNT(*), COALESCE(MAX(seq), 0), (SELECT COUNT(*) FROM wal_snapshots) FROM wal_turns",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let snapshots: i64 = ro
-        .conn
-        .query_row("SELECT COUNT(*) FROM wal_snapshots", [], |r| r.get(0))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let all_turns = query_all_turns(&ro.conn, None)?;
-    let pending = compute_pending_workflows(&all_turns).len();
+        .map_err(path_err(path))?;
+    let pending = compute_pending_workflows(&query_all_turns(&ro.conn, None)?).len();
     let _ = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = wal_disk_bytes(path);
     Ok(format!(
@@ -911,8 +867,7 @@ pub(crate) fn wal_status(path: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String> {
-    let db_path = Path::new(db_raw);
-    let dest_path = Path::new(dest_raw);
+    let (db_path, dest_path) = (Path::new(db_raw), Path::new(dest_raw));
     let dest_err = |msg: &str| format!("{}: {msg}", dest_path.display());
     if !db_path.is_file() {
         return Err(format!(
@@ -924,8 +879,7 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
         return Err(dest_err("destination already exists"));
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let abs_db = cwd.join(db_path);
-    let abs_dest = cwd.join(dest_path);
+    let (abs_db, abs_dest) = (cwd.join(db_path), cwd.join(dest_path));
     if settled(&abs_db) == settled(&abs_dest) {
         return Err(dest_err("destination resolves to source database"));
     }
@@ -938,30 +892,21 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
     let dest_sql = abs_dest
         .to_str()
         .ok_or_else(|| dest_err("destination path is not valid UTF-8"))?;
-
     let db_err = path_err(db_path);
-    let src_conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .or_else(|_| {
-        Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    })
-    .map_err(&db_err)?;
+    let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let src_conn = Connection::open_with_flags(db_path, rw)
+        .or_else(|_| Connection::open_with_flags(db_path, ro))
+        .map_err(&db_err)?;
     src_conn
         .busy_timeout(std::time::Duration::from_secs(5))
         .map_err(&db_err)?;
     validate_wal_schema(&src_conn, db_path)?;
-
     if let Err(e) = src_conn.execute("VACUUM INTO ?1", params![dest_sql]) {
         let _ = fs::remove_file(dest_path);
         return Err(format!("{}: {e}", dest_path.display()));
     }
     drop(src_conn);
-
     let verify = ReadOnlyWal::open(dest_path)?;
     let (turns, snapshots) = table_counts(&verify.conn).map_err(path_err(dest_path))?;
     let bytes = fs::metadata(dest_path)

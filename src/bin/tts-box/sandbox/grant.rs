@@ -84,7 +84,7 @@ impl Grant {
             } else if let Some(p) = v(b"--write=") {
                 g.write.push(absolute(p)?);
             } else if let Some(n) = v(b"--env=") {
-                g.env.push(n.to_os_string());
+                g.env.push(n.into());
             } else if let Some(p) = v(b"--connect-tcp=") {
                 tcp_port(&mut g.connect_tcp, flag, p)?;
             } else if let Some(p) = v(b"--bind-tcp=") {
@@ -102,32 +102,33 @@ impl Grant {
                 limit(&mut g.address_space, flag, w)?;
             } else if let Some(w) = v(b"--descriptors=") {
                 limit(&mut g.descriptors, flag, w)?;
-            } else if b == b"--net" {
-                g.net = true;
-            } else if b == b"--listen" {
-                g.listen = true;
-            } else if b == b"--install" {
-                g.install = true;
             } else {
-                return Err(format!(
-                    "{}: not a flag of tts-box run",
-                    flag.to_string_lossy()
-                ));
+                match b {
+                    b"--net" => g.net = true,
+                    b"--listen" => g.listen = true,
+                    b"--install" => g.install = true,
+                    _ => {
+                        return Err(format!(
+                            "{}: not a flag of tts-box run",
+                            flag.to_string_lossy()
+                        ));
+                    }
+                }
             }
         }
         if g.net && g.install {
-            return Err("--install cannot be used with --net".to_string());
+            return Err("--install cannot be used with --net".into());
         }
         if (!g.connect_tcp.is_empty() || !g.bind_tcp.is_empty()) && (g.net || g.install) {
             return Err(
-                "--connect-tcp and --bind-tcp cannot be used with --net or --install".to_string(),
+                "--connect-tcp and --bind-tcp cannot be used with --net or --install".into(),
             );
         }
         if g.listen && !g.net && g.bind_tcp.is_empty() {
-            return Err("--listen needs --net or --bind-tcp".to_string());
+            return Err("--listen needs --net or --bind-tcp".into());
         }
         if (g.tasks.is_some() || g.cpu_weight.is_some()) && g.memory.is_none() {
-            return Err("--tasks and --cpu-weight need --memory".to_string());
+            return Err("--tasks and --cpu-weight need --memory".into());
         }
         Ok(g)
     }
