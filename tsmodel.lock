@@ -16,7 +16,7 @@
     "src/bin/tts-box/host/calls.rs#Host::stop_actor": "61c524351a19",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::answered": "b59206682ae8",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::asked": "f30768040462",
-    "src/bin/tts-box/host/mcp_rpc.rs#Host::replied": "ea6fd93e1b97",
+    "src/bin/tts-box/host/mcp_rpc.rs#Host::replied": "4580210ee130",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::serve": "3fc80bd6f820",
     "src/bin/tts-box/host/mcp_rpc.rs#say": "50b8a5629c6f",
     "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "ecb72dc7dbc5",

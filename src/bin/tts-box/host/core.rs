@@ -166,6 +166,8 @@ pub(super) struct Host {
     pub(super) timers: TimerWheel,
     pub(super) schedules: Vec<ScheduleState>,
     pub(super) wal: Option<WalStore>,
+    pub(super) mem_kv: BTreeMap<String, BTreeMap<String, String>>,
+    pub(super) kv_bytes: u64,
     pub(super) engine: Child,
     pub(super) input: Writer,
     pub(super) output: Lines,
@@ -195,6 +197,8 @@ pub(super) struct Host {
     pub(super) deferred_frames: Vec<(Frame, String)>,
     pub(super) mcp_calls_total: u64,
     pub(super) schedule_ticks_total: u64,
+    pub(super) kv_ops_total: u64,
+    pub(super) crypto_ops_total: u64,
     pub(super) box_restarts_total: u64,
     pub(super) reloads_total: u64,
     pub(super) reload_failures_total: u64,
@@ -371,6 +375,12 @@ fn launcher(own: &Path, manifest: &Manifest, index: usize) -> Command {
         }
     }
     cmd.arg(format!("--descriptors={}", manifest.descriptors));
+    for c in &manifest.crypto {
+        cmd.env_remove(&c.env_name);
+        if let Some(prev) = c.prev_env_name.as_deref() {
+            cmd.env_remove(prev);
+        }
+    }
     cmd
 }
 

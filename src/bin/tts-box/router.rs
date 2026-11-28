@@ -207,6 +207,20 @@ impl Router {
         }
     }
 
+    pub fn actor_kv<'m>(&self, manifest: &'m Manifest, actor: ActorId) -> &'m [usize] {
+        match self.actors[actor].kind {
+            ActorKind::Static(idx) => &manifest.processes[idx].kv,
+            ActorKind::Pool(idx) => &manifest.pools[idx].kv,
+        }
+    }
+
+    pub fn actor_crypto<'m>(&self, manifest: &'m Manifest, actor: ActorId) -> &'m [usize] {
+        match self.actors[actor].kind {
+            ActorKind::Static(idx) => &manifest.processes[idx].crypto,
+            ActorKind::Pool(idx) => &manifest.pools[idx].crypto,
+        }
+    }
+
     pub fn actor_peers<'m>(&self, manifest: &'m Manifest, actor: ActorId) -> &'m [PeerGrant] {
         match self.actors[actor].kind {
             ActorKind::Static(idx) => &manifest.processes[idx].peers,

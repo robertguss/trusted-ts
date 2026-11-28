@@ -540,7 +540,7 @@ fn replay_and_verify(
             errors.push(format!("{lbl}: invalid JSON in envelope_json"));
         }
         match t.effect_kind.as_str() {
-            "reply" | "stop" | "ask" | "peer" | "http" | "timer" => {
+            "reply" | "stop" | "ask" | "peer" | "http" | "timer" | "kv" | "crypto" => {
                 if Json::parse(&t.effect_json, manifest.depth).is_none() {
                     errors.push(format!("{lbl}: invalid JSON in effect_json"));
                 }

@@ -220,6 +220,8 @@ fn push_manifest_checks(checks: &mut Vec<DoctorCheck>, mpath: &Path, m: &Manifes
         (routes, "route(s)"),
         (proxies, "trustedProxies"),
         (m.schedule.len(), "schedule(s)"),
+        (m.kv.len(), "kv"),
+        (m.crypto.len(), "crypto"),
     ] {
         if n > 0 {
             extra.push_str(&format!(", {n} {lbl}"));
@@ -281,7 +283,11 @@ fn push_manifest_checks(checks: &mut Vec<DoctorCheck>, mpath: &Path, m: &Manifes
         .flat_map(Listener::auth_entries)
         .map(|a| 1 + usize::from(a.prev_env_name().is_some()))
         .sum::<usize>()
-        + m.http.iter().map(|h| h.secret_envs.len()).sum::<usize>();
+        + m.http.iter().map(|h| h.secret_envs.len()).sum::<usize>()
+        + m.crypto
+            .iter()
+            .map(|c| 1 + usize::from(c.prev_env_name.is_some()))
+            .sum::<usize>();
     if vars > 0 {
         checks.push(DoctorCheck::req(
             "secrets",

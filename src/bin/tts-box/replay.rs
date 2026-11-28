@@ -82,6 +82,12 @@ pub(crate) fn start_pure_engine(manifest: &Manifest) -> Result<(Child, Writer, L
             cmd.env_remove(prev);
         }
     }
+    for grant in &manifest.crypto {
+        cmd.env_remove(&grant.env_name);
+        if let Some(prev) = grant.prev_env_name.as_deref() {
+            cmd.env_remove(prev);
+        }
+    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let input = Writer::new(child.stdin.take().unwrap().into());
