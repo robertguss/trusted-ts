@@ -313,6 +313,7 @@ pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
     install_signal_handlers(-1);
     let tmp_name = format!(".tts-box-dev.{}.manifest.json", std::process::id());
     let tmp_m = manifest.parent().unwrap_or(Path::new(".")).join(tmp_name);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut ov = BTreeMap::new();
     let mut child = Some(spawn_serve(&exe, &flags, &manifest)?);
     let mut prev = snap_fps(&manifest, &plan);
