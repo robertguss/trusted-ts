@@ -1024,13 +1024,27 @@ fn edge_crypto_hmac_rotation_scrubbing_and_26_metrics() {
     #[cfg(target_os = "linux")]
     {
         let parent_pid = guard.pid();
-        let children_str =
-            fs::read_to_string(format!("/proc/{parent_pid}/task/{parent_pid}/children"))
-                .unwrap_or_default();
-        let child_pids: Vec<u32> = children_str
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
+        let mut child_pids: Vec<u32> = Vec::new();
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{parent_pid}/task")) {
+            for entry in tasks.flatten() {
+                if let Ok(s) = fs::read_to_string(entry.path().join("children")) {
+                    child_pids.extend(s.split_whitespace().filter_map(|p| p.parse::<u32>().ok()));
+                }
+            }
+        }
+        if child_pids.is_empty()
+            && let Ok(procs) = fs::read_dir("/proc")
+        {
+            let needle = format!("PPid:\t{parent_pid}");
+            for entry in procs.flatten() {
+                if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>()
+                    && let Ok(status) = fs::read_to_string(entry.path().join("status"))
+                    && status.lines().any(|l| l == needle)
+                {
+                    child_pids.push(pid);
+                }
+            }
+        }
         assert!(
             !child_pids.is_empty(),
             "expected live tts run child under tts-box pid {parent_pid}"

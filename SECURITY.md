@@ -8,8 +8,8 @@ For the full defense-in-depth architecture, `unsafe` audit inventory, and formal
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.23.x` | Yes | Current pre-1.0 release line (Slice 23 hardening over Engine Contract v19 / Box Contract v22). Receives all security fixes. |
-| `< 0.23.0` (`0.1.0`–`0.22.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.23.x`. |
+| `0.24.x` | Yes | Current pre-1.0 release line (Slice 24: Engine Contract v20 / Box Contract v23 — durable `Caps.kv` WAL stores & edge-isolated `Caps.crypto` HMAC-SHA256). Receives all security fixes. |
+| `< 0.24.0` (`0.1.0`–`0.23.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.24.x`. |
 
 ## Reporting a Vulnerability
 

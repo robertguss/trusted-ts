@@ -156,6 +156,14 @@ async function stepFrame(target, workingState, entryMsg, existingFrame, resumePa
       caps.timer = (afterMs) =>
         suspendOp((tag) => ({ timer: { afterMs, tag } }));
     }
+    if (target.capsOps.has("kv")) {
+      caps.kv = (req) =>
+        suspendOp((tag) => ({ kv: { ...structuredClone(req), tag } }));
+    }
+    if (target.capsOps.has("crypto")) {
+      caps.crypto = (req) =>
+        suspendOp((tag) => ({ crypto: { ...structuredClone(req), tag } }));
+    }
     Object.freeze(caps);
     try {
       frame.donePromise = Promise.resolve(target.handle(workingState, entryMsg, caps)).then(
