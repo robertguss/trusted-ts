@@ -155,6 +155,7 @@ impl RawHttpResp {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
     fn body_text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
