@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -87,6 +88,7 @@ fn tool_path_env() -> String {
     parts.join(":")
 }
 
+#[cfg(target_os = "linux")]
 fn pack_tarball(dest_dir: &Path, name: &str, files: &[(&str, &str)]) -> String {
     let stage = dest_dir.join(format!(".stage-{name}"));
     let pkg_root = stage.join("package");
@@ -241,6 +243,7 @@ fn http_request(
     send_raw_http(addr, &bytes)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
     let tmp = TempDir::new("multidep");
@@ -669,6 +672,7 @@ fn reference_examples_pass_check_test_and_prove_sarif_cert() {
     }
 }
 
+#[cfg(target_os = "linux")]
 const HOSTILE_ATTACK_PKG_JS: &str = r#"
 import { readFileSync } from "node:fs";
 import net from "node:net";
@@ -718,6 +722,7 @@ export async function runShaiHuludAttacks() {
 }
 "#;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn hono_fetch_bridge_and_shai_hulud_confinement_e2e() {
     let tmp = TempDir::new("hono-e2e");
@@ -966,6 +971,7 @@ app.post("/binary/echo", async (req: Request) => {
     assert_eq!(code, Some(0), "hono serve stderr: {stderr}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn express_stream_bridge_and_shai_hulud_confinement_e2e() {
     let tmp = TempDir::new("express-e2e");
