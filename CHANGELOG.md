@@ -4,6 +4,31 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
+## [0.23.0] - 2026-11-28
+
+**Slice 23 — Architecture Slimming, `tts-kernel::crypto`, Kani `18/18` & `v0.22.0` Differential/Red-Team Hardening (Pre-1.0)**
+
+Engine Contract v19 (`contract/contract.md`) and Box Contract v22 (`contract/boxes.md`) are preserved unchanged (`41` VM opcodes, `0` new Cargo dependencies, `0` `.config/architecture.toml` cap edits, `0` `crates/tts-engine/src/runtime/` edits).
+
+### Added
+
+- **Shared zero-dependency `tts_kernel::crypto` module (`crates/tts-kernel/src/crypto.rs`, `#83`)**: Lifted pure-Rust `sha256_pair`, `sha256_hex`, `hmac_sha256`, `ct_eq`, `encode_base64`, `decode_base64_strict`, `decode_hex_32`, and `decode_base64_32` (`#[cfg(not(verus_keep_ghost))]`) out of `src/bin/tts-box/{listen/auth.rs, pkg/install.rs}` into `tts-kernel`, establishing a single verified source of truth shared by `tts-box` and future Engine Contract v20 / Box Contract v23 crypto capabilities.
+- **Kani formal verification expanded from `15/15` to `18/18` harnesses (`crates/tts-kernel/src/kani_proofs.rs`, `#83`)**:
+  - `kani_regex_nfa_compile_bounded_and_valid`: proves panic-freedom, `<= 256` NFA states, `<= 9` captures, and in-bounds `Jump`/`Split`/`Class` targets over symbolic UTF-16 regex patterns and flags.
+  - `kani_crypto_sha256_hmac_ct_eq_properties`: proves `ct_eq` soundness, SHA-256 block-boundary split invariance, and RFC 2104 long-key (`> 64` bytes) HMAC key-hashing equivalence.
+  - `kani_base64_strict_roundtrip`: proves strict RFC 4648 encode/decode round-trip and canonical trailing-bit rejection.
+- **Differential & adversarial red-team hardening suite (`tests/slice23_v022_fuzz_and_redteam.rs`)**:
+  - Seeded differential `RegExp` (`.test`/`.match`/`.replace`/`.split` across `i`/`g`/`m`/`s`, captures, replacements) and `encodeURIComponent`/`decodeURIComponent`/`btoa`/`atob` fuzzer comparing `tts run` byte-for-byte against `contract/node-driver.mjs`.
+  - Linear-time ReDoS fuel-boundedness property tests across 5 exponential backtracking patterns up to `N = 120`.
+  - Adversarial binary HTTP wire fuzzing (`parse: "base64"`, `bodyBase64` non-UTF-8 round-trips `0x00..=0xFF`, non-canonical trailing bits, `body`+`bodyBase64` conflict `502`, CRLF `Set-Cookie` header-injection `502`, pre-decode `maxBodyBytes` `413`).
+  - Adversarial `<source>/app/**` security suite (nested symlink escapes, `.env`/`.git` dotfiles, `node_modules`, disallowed extensions, empty `app/`, `app/` without `adapter.mjs`, depth `9`, `65` files, `> 4 MiB`, and post-install `.stamp` tamper detection).
+  - NIST FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, RFC 4648 Base64, and `ct_eq` vector/property verification.
+
+### Changed
+
+- **Workspace-wide behavior-preserving architecture slimming (`50,086 → 47,731 / 50,500` core token-lines, `-2,355` reclaimed, `2,769` headroom, `#82`, `#83`)**: Reclaimed `-902` token-lines in `tts-engine` (`19,486 → 18,584 / 19,500`), `-466` in `tts-prove` (`9,305 → 8,839 / 9,500`), and `-987` net across `tts-kernel` + `tts` (`tts-box`) even after adding `crypto.rs` and 3 new Kani harnesses — raising workspace line coverage from `91.53%` to **`91.98%`** while preserving `deslop-please: ok`, `0` `cargo atlas` violations, Verus `143`, Lean 4 `0 sorryAx`, and `@tsmodel` `6/6`.
+- **Documentation & CI alignment**: Fixed stale `tts-prove-cache-v8` and pre-refactor module path references across `CLAUDE.md`, `README.md`, `docs/security-model.md`, and `docs/hands-on-testing.md`, wired `slice23_v022_fuzz_and_redteam` into `.github/workflows/ci.yml`, and published `docs/benchmarks-v0.23.0.md`.
+
 ## [0.22.0] - 2026-11-28
 
 **Slice 22 — Engine Contract v19 & Box Contract v22: Popular TS Web Frameworks in `tts-box` (Pre-1.0)**
