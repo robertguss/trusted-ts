@@ -1,4 +1,4 @@
-# Defense-in-Depth Security Model (`v1.0.0-rc.1`)
+# Defense-in-Depth Security Model (`v0.25.0`, Pre-1.0)
 
 `trusted-ts` is engineered to run untrusted or AI-authored TypeScript business logic alongside unmodified third-party npm packages without granting ambient authority over CPU, memory, files, secrets, or network sockets.
 

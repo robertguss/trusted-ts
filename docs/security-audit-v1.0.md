@@ -1,14 +1,14 @@
-# Pre-1.0 Full-Surface Security Audit (`v1.0.0-rc.1`)
+# Pre-1.0 Full-Surface Security Audit (Baseline at `v0.25.0`)
 
 **Audit Date**: 2026-11-28  
-**Target Baseline**: `trusted-ts` `v1.0.0-rc.1` (Engine Contract v20 / Box Contract v24, frozen per [docs/stability.md](stability.md))  
+**Target Baseline**: `trusted-ts` `v0.25.0` (Pre-1.0 — Engine Contract v20 / Box Contract v24)  
 **Scope**: Full 4-crate Rust workspace (`tts-kernel` → `tts-engine` → `tts-prove` → `tts` & `tts-box`), `entry.mjs` box bridge, SQLite WAL durability, host HTTP/TLS/SSE/MCP/KV/Crypto edge, Linux Landlock/seccomp/cgroup sandbox, supply-chain tooling (`add`/`audit`/`install`), and release packaging (`scripts/package-release.sh`, `scripts/install.sh`).
 
 ---
 
 ## Executive Summary
 
-**Verdict: PASS for `v1.0.0-rc.1` (0 Critical, 0 High, 0 Open P0/P1 Findings).**
+**Verdict: PASS on current `v0.25.0` surface (0 Critical, 0 High, 0 Open P0/P1 Findings).** This baseline audit will be re-run before any future `v1.0.0` cut after real-world framework and ecosystem testing is complete.
 
 Every trust boundary in `trusted-ts` is backed by defense-in-depth enforcement, zero undocumented `unsafe` blocks (`123` total / `56` production sites enforced by `[workspace.lints]` `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`), mechanized proofs (**Verus `143` verified**, **Lean 4 `0 sorryAx`**, **Kani `18 / 18`**, **`@tsmodel` `6 / 6`**), `91.83%` workspace line coverage (`>= 90%` gate), `deslop-please: ok`, `0` `cargo atlas` violations (`49,002 / 50,500` core token-lines), and **`48 / 48`** external conformance against `trusted-ts-checks`.
 

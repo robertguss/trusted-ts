@@ -1,6 +1,8 @@
-# `trusted-ts` Stability & Compatibility Policy (`v1.0`)
+# `trusted-ts` Stability & Compatibility Policy (Draft — Pre-1.0)
 
-This document defines the contract freeze, Semantic Versioning (`SemVer 2.0.0`) guarantees, deprecation policy, and `v1.0.0-rc.1` → `v1.0.0` graduation criteria for `trusted-ts` (`tts` and `tts-box`).
+> **Status: DRAFT (Pre-1.0).** `trusted-ts` is still in active `0.x` development while undergoing real-world Node framework, npm library, and production-app testing. Contracts are **not yet frozen** for `1.0` and will continue evolving cleanly under bumped contract version numbers until real-world ecosystem validation is complete.
+
+This document defines the planned `v1.0` Semantic Versioning (`SemVer 2.0.0`) guarantees, deprecation policy, and `1.0` graduation criteria for `trusted-ts` (`tts` and `tts-box`).
 
 ---
 
