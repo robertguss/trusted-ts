@@ -250,8 +250,14 @@ fn translate_modules_core<'a>(
         let mut seen_import_locals = HashSet::new();
         for imp in &module.imports {
             let at = imp.local_span.start;
+            if imp.imported == "start" {
+                return err_at(
+                    m_idx,
+                    at,
+                    "may not import actor state export start".to_string(),
+                );
+            }
             if matches!(imp.local, "undefined" | "start")
-                || imp.imported == "start"
                 || (is_actor && matches!(imp.local, "handle" | "invariant"))
             {
                 return err_at(

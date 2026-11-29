@@ -81,13 +81,58 @@ These behaviors are **enforced confinement guarantees**, not bugs:
 
 ---
 
+## Verified Multi-Tier Production Architectures (Wave 4)
+
+Every pattern below was verified end to end combining Z3/taint-verified `tts` policy actors with multiple simultaneously isolated `tts-box` stacks:
+
+| Multi-Tier Architecture | Verified Capabilities & Guarantees |
+|---|---|
+| **Two-Tier SaaS Commerce** | Z3 + `__label<"secret">` taint policy actor + `Caps.kv` idempotency + edge `Caps.crypto` (`hmacSign`) + `--db` SQLite WAL + **`SIGKILL` crash & restart recovery** + `tts-box wal verify --json` (`integrity: "ok"`) coordinating an isolated `better-sqlite3`/`drizzle-orm` DB box (`grant.write`) and an isolated `hono`/`zod` UI box (`grant.write: []`, cross-box isolation verified) |
+| **Auth + Postgres Gateway (`Caps.peer`)** | Two strict `tts` actors (`gateway` + `audit`, Z3-proved `allowed + denied === total`) + two isolated boxes (`better-auth` SQLite box + `pg` over `grant.connectTcp`); unauthenticated requests blocked in `tts` (`401`, zero Postgres queries); cross-box `EACCES` isolation verified |
+| **Guarded AI Assistant (Edge Secrets + SSE)** | Z3-proved quota invariant (`used <= limit`) + edge `Caps.http` secret header injection (`headers: { "x-api-key": { env: "..." } }`, secret never enters any Node box) + Hono `streamBox` live SSE + `429` enforcement |
+| **Astro 7 SSR Production Ops** | Pre-built Astro 7 in `box/app/` (`grant.read: []`) + `tts-box doctor --json` + host-edge CORS preflight (`204`) & `rateLimit` + `/readyz` & `/metrics` (`tts_box_http_requests_total`, `tts_box_box_restarts_total`) + live `process.exit(1)` crash (`502`) → automatic `.stamp`-verified supervision restart → `200` recovery |
+| **Scheduled Workers + SMTP** | `manifest.schedule` (`everyMs`, `startImmediately`) driving an isolated `piscina` worker-pool box (`grant.net: false`) + a separate `nodemailer` SMTP box (`grant.connectTcp`) |
+| **Developer Workflow** | Multi-module `tts check` / `test --compare-node` / `sim` / `prove` (including loop-free `Number.isInteger` / `Number.isSafeInteger` invariants), `tts-box init --template=hono\|express`, and `tts-box dev` checked reload (keeps last-known-good server alive on broken edits) |
+
+---
+
+## Strict `tts` Policy Authoring Quick Reference
+
+- **Multi-box `Caps.ask`**: `tts` forbids duplicate method names inside `interface Caps`, so actors talking to multiple boxes declare a single union signature:
+  ```ts
+  interface Caps {
+    ask(box: "db" | "web", fn: string, args: Req[]): Promise<BoxAns>;
+  }
+  ```
+- **Canonical `Caps` wire return shapes** (omitting fields like `base64?: string` or `headers: [string, string][]` causes the host's runtime answer check to return `{ error: "bad_answer" }`):
+  ```ts
+  // Caps.kv
+  type KvAns =
+    | { readonly ok: { readonly value?: string | null; readonly existed?: boolean; readonly keys?: string[] } }
+    | { readonly error: string };
+
+  // Caps.crypto (hmacSign / hmacVerify / randomBytes / sha256)
+  type CryptoAns =
+    | { readonly ok: { readonly hex?: string; readonly base64?: string; readonly valid?: boolean } }
+    | { readonly error: string };
+
+  // Caps.http (origin matches manifest http[].name; edge headers injected by host)
+  type HttpCapAns =
+    | { readonly ok: { readonly status: number; readonly headers: [string, string][]; readonly body: string } }
+    | { readonly error: string };
+  ```
+- **Actor state `start` export**: Test and helper modules may import pure helpers, `handle`, and `invariant` from an actor module, but may not import `start` (construct test states directly instead).
+
+---
+
 ## Reproducing the Gauntlet
 
-Run the full Wave 1 (16-target), Wave 2 (18-target), and Wave 3 (13-target) live ecosystem suites against a release build:
+Run the full Wave 1 (16-target), Wave 2 (18-target), Wave 3 (13-target), and Wave 4 (6-scenario multi-tier production) live suites against a release build:
 
 ```bash
 cargo build --release --locked --bin tts --bin tts-box
 node scripts/gauntlet/wave1.mjs
 node scripts/gauntlet/wave2.mjs
 node scripts/gauntlet/wave3.mjs
+node scripts/gauntlet/wave4.mjs
 ```

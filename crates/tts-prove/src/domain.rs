@@ -6,7 +6,7 @@ use std::fmt::Write;
 use tts_engine::compiler::loop_meta::LoopKindMeta;
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 use tts_engine::sim::synth::quote_utf16;
-use tts_kernel::bytecode::Op;
+use tts_kernel::bytecode::{Builtin, Op};
 use tts_kernel::message::{Literal, MessageType, Type};
 
 use super::smt::{
@@ -81,15 +81,26 @@ pub(crate) struct SymCtx<'p> {
     env: ProveEnv<'p>,
     session: &'p mut Z3Session,
     timeout_ms: u64,
+    use_frac_decomp: bool,
     t: SymTables,
 }
 
 impl<'p> SymCtx<'p> {
     pub(crate) fn new(env: ProveEnv<'p>, session: &'p mut Z3Session, timeout_ms: u64) -> Self {
+        let use_frac_decomp = env.meta.loops.iter().any(|l| l.kind == LoopKindMeta::Hof)
+            || env.program.functions.iter().any(|f| {
+                f.code.iter().any(|op| {
+                    matches!(
+                        op,
+                        Op::Builtin(Builtin::NumIsInteger | Builtin::NumIsSafeInteger, _)
+                    )
+                })
+            });
         SymCtx {
             env,
             session,
             timeout_ms,
+            use_frac_decomp,
             t: SymTables::default(),
         }
     }
@@ -235,6 +246,27 @@ impl<'p> SymCtx<'p> {
                     min_i,
                     max_excl,
                 },
+            );
+        }
+    }
+
+    pub(crate) fn mark_int_frac(&mut self, expr: &str, kind_ok: String) {
+        if self.use_frac_decomp {
+            self.insert_frac(expr, kind_ok, "0.0".to_string(), 0, 1);
+        }
+    }
+
+    pub(crate) fn propagate_minmax_frac(&mut self, expr: &str, a: &str, b: &str) {
+        if let (Some(fa), Some(fb)) = (self.lookup_frac(a), self.lookup_frac(b))
+            && fa.frac_smt == "0.0"
+            && fb.frac_smt == "0.0"
+        {
+            self.insert_frac(
+                expr,
+                format!("(= (nkind {expr}) 0)"),
+                "0.0".to_string(),
+                0,
+                1,
             );
         }
     }
@@ -550,13 +582,7 @@ impl<'p> SymCtx<'p> {
         let kv = self.fresh_const(&format!("{prefix}_nk"), "Int", record_model);
         let rv = self.fresh_const(&format!("{prefix}_nv"), "Real", record_model);
         let expr = format!("(mk-num {kv} {rv})");
-        if self
-            .env
-            .meta
-            .loops
-            .iter()
-            .any(|l| l.kind == LoopKindMeta::Hof)
-        {
+        if self.use_frac_decomp {
             let iv = self.fresh_decl(&format!("{prefix}_ni"), "Int");
             let fv = self.fresh_decl(&format!("{prefix}_nf"), "Real");
             self.assert_global(&format!(

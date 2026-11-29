@@ -17,8 +17,8 @@ use net::{
 use tts::runtime::Config;
 
 use super::json::{
-    DEPTH, Json, bool_opt, count, list, object, opt_whole_range, req_text, text, texts, unique,
-    whole,
+    DEPTH, Json, Kind, bool_opt, count, list, object, opt_whole_range, req_text, text, texts,
+    unique, whole,
 };
 use super::listen::http_resp::{ListenTarget, Listener, ListenerNetPolicy};
 use super::net::http::HttpOrigin;
@@ -224,12 +224,10 @@ fn granted(
     }
     flags.extend(net.then(|| OsString::from("--net")));
     flags.extend(listen.then(|| OsString::from("--listen")));
-    for (p, pre) in connect_tcp
-        .into_iter()
-        .map(|p| (p, "--connect-tcp="))
-        .chain(bind_tcp.into_iter().map(|p| (p, "--bind-tcp=")))
-    {
-        flags.push(OsString::from(format!("{pre}{p}")));
+    for (ports, pre) in [(connect_tcp, "--connect-tcp="), (bind_tcp, "--bind-tcp=")] {
+        for p in ports {
+            flags.push(OsString::from(format!("{pre}{p}")));
+        }
     }
     Ok(flags)
 }
@@ -244,7 +242,10 @@ fn parse_restart(json: Option<&Json>, box_name: &str) -> Result<Option<RestartPo
         &[],
         &["initialMs", "maxMs", "maxRestarts", "windowMs"],
     )
-    .map_err(|_| format!("box {box_name}: restart must be \"never\" or a valid restart object"))?;
+    .map_err(|e| match json.kind {
+        Kind::Object(_) => e,
+        _ => format!("box {box_name}: restart must be \"never\" or a valid restart object"),
+    })?;
     let initial_ms = count(spec.get("initialMs"), "restart.initialMs", 100)?;
     let max_ms = count(spec.get("maxMs"), "restart.maxMs", 5000)?;
     let max_restarts = count(spec.get("maxRestarts"), "restart.maxRestarts", 5)?;
