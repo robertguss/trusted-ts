@@ -140,6 +140,7 @@ pub(super) fn step_global_or_ns_builtin(
                 ctx.assert_global(&format!(
                     "(and (=> (= (nkind {n}) 0) {rel}) (= {res} (ite (= (nkind {n}) 0) (mk-num 0 (to_real {iv})) {n})))"
                 ));
+                ctx.mark_int_frac(&res, format!("(= (nkind {n}) 0)"));
                 res
             };
             q.push_val(st0, f_idx, SymVal::Num(expr));
@@ -156,6 +157,7 @@ pub(super) fn step_global_or_ns_builtin(
                         let op = if is_min { "num-min" } else { "num-max" };
                         let res = ctx.fresh_decl("mminmax", "SymNum");
                         ctx.assert_global(&format!("(= {res} ({op} {a} {b}))"));
+                        ctx.propagate_minmax_frac(&res, &a, &b);
                         res
                     };
                     q.push_val(st1, f_idx, SymVal::Num(expr));
@@ -179,7 +181,9 @@ pub(super) fn step_global_or_ns_builtin(
                             "(and (or (= {kv} 0) (= {kv} 1) (= {kv} (- 1)) (= {kv} 2)) \
                          (=> (not (= {kv} 0)) (= {rv} 0.0)) (=> (= {kv} 0) (is_int {rv})))"
                         ));
-                        SymVal::Num(format!("(mk-num {kv} {rv})"))
+                        let expr = format!("(mk-num {kv} {rv})");
+                        ctx.mark_int_frac(&expr, format!("(= {kv} 0)"));
+                        SymVal::Num(expr)
                     } else {
                         ctx.fresh_num("pflt", true)
                     };
