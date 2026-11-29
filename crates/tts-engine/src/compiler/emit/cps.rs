@@ -24,11 +24,18 @@ const SLOT_LOCALS: u32 = 6;
 const SLOT_RESUME_K: u32 = 7;
 const FIRST_USER_SLOT: u32 = 8;
 
+pub(super) struct AwaitCapture {
+    save_pc: usize,
+    after_restore_pc: usize,
+    captured: Vec<u32>,
+}
+
 pub(super) struct CpsState<'a, 'c> {
     pub(super) caps_name: &'a str,
     pub(super) caps_ops: &'c BTreeSet<CapOp>,
     pub(super) ask_err_keys: &'c [&'a str],
     pub(super) resume_pcs: Vec<u32>,
+    pub(super) captures: Vec<AwaitCapture>,
 }
 
 impl<'a, 'c> Emitter<'a, 'c, '_> {
@@ -105,6 +112,7 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
             caps_ops: &caps_info.caps_ops,
             ask_err_keys: &caps_info.ask_err_keys,
             resume_pcs: Vec::new(),
+            captures: Vec::new(),
         });
 
         em.declare(caps_info.param_names[0], false);
@@ -133,6 +141,7 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
             em.land_to(j, rpc);
         }
         em.emit_runtime_error();
+        em.prune_dead_cps_captures();
         Ok(em.into_function("handle", 2, 2))
     }
 
@@ -515,6 +524,7 @@ impl<'a> Emitter<'a, '_, '_> {
 
         let mut captured: Vec<u32> = vec![SLOT_STATE, SLOT_MSG, SLOT_WORK_STATE];
         captured.extend(FIRST_USER_SLOT..live_slots);
+        let save_pc = self.code.len();
         for &s in &captured {
             self.emit(Op::Load(s));
         }
@@ -552,6 +562,11 @@ impl<'a> Emitter<'a, '_, '_> {
             self.emit_ops(&[Op::Index, Op::Store(s)]);
         }
         let after_restore_pc = self.code.len() as u32;
+        self.cps_mut().captures.push(AwaitCapture {
+            save_pc,
+            after_restore_pc: after_restore_pc as usize,
+            captured,
+        });
         if let Some(sites) = self.context.await_sites.as_mut() {
             sites.push(AwaitSiteMeta {
                 fn_id: self.context.cur_fn_id,
@@ -561,6 +576,74 @@ impl<'a> Emitter<'a, '_, '_> {
             });
         }
         Ok(())
+    }
+
+    fn prune_dead_cps_captures(&mut self) {
+        let captures = std::mem::take(&mut self.cps_mut().captures);
+        if captures.is_empty() {
+            return;
+        }
+        let n = self.code.len();
+        loop {
+            let mut live_in: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for pc in (0..n).rev() {
+                    let op = self.code[pc];
+                    let mut cur = BTreeSet::new();
+                    let next = pc + 1;
+                    match op {
+                        Op::Return | Op::Throw => {}
+                        Op::Jump(t) => cur.extend(live_in[t as usize].iter().copied()),
+                        Op::JumpIfNot(t) | Op::And(t) | Op::Or(t) => {
+                            if next < n {
+                                cur.extend(live_in[next].iter().copied());
+                            }
+                            cur.extend(live_in[t as usize].iter().copied());
+                        }
+                        _ => {
+                            if next < n {
+                                cur.extend(live_in[next].iter().copied());
+                            }
+                        }
+                    }
+                    if !matches!(op, Op::Store(_)) {
+                        for h in &self.handlers {
+                            if pc >= h.start as usize && pc < h.end as usize {
+                                cur.extend(live_in[h.target as usize].iter().copied());
+                            }
+                        }
+                    }
+                    match op {
+                        Op::Store(s) => {
+                            cur.remove(&s);
+                        }
+                        Op::Load(s) => {
+                            cur.insert(s);
+                        }
+                        _ => {}
+                    }
+                    if cur != live_in[pc] {
+                        live_in[pc] = cur;
+                        changed = true;
+                    }
+                }
+            }
+            let mut pruned = false;
+            for cap in &captures {
+                let live = &live_in[cap.after_restore_pc];
+                for (idx, &slot) in cap.captured.iter().enumerate() {
+                    if !live.contains(&slot) && self.code[cap.save_pc + idx] == Op::Load(slot) {
+                        self.code[cap.save_pc + idx] = Op::Undefined;
+                        pruned = true;
+                    }
+                }
+            }
+            if !pruned {
+                break;
+            }
+        }
     }
 
     pub(super) fn emit_terminal_return(&mut self, arg: Option<&'a Expression<'a>>) -> Allowed<()> {
