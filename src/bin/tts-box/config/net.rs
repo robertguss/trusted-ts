@@ -42,8 +42,6 @@ pub(crate) struct KvStoreSpec {
     pub(crate) max_keys: u64,
     pub(crate) max_value_bytes: usize,
     pub(crate) max_total_bytes: u64,
-    #[allow(dead_code)]
-    pub(crate) allow_labels: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -53,8 +51,6 @@ pub(crate) struct CryptoGrant {
     pub(crate) secret: String,
     pub(crate) prev_env_name: Option<String>,
     pub(crate) prev_secret: Option<String>,
-    #[allow(dead_code)]
-    pub(crate) allow_labels: Vec<String>,
 }
 
 impl std::fmt::Debug for CryptoGrant {
@@ -63,10 +59,8 @@ impl std::fmt::Debug for CryptoGrant {
     }
 }
 
-pub(crate) fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>, String> {
-    let Some(json) = json else {
-        return Ok(Vec::new());
-    };
+pub(crate) fn label_tags(json: Option<&Json>, place: &str) -> Result<(), String> {
+    let Some(json) = json else { return Ok(()) };
     let mut tags = Vec::new();
     for tag in texts(json, place)? {
         if tag.is_empty() || !tag.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
@@ -77,7 +71,7 @@ pub(crate) fn label_tags(json: Option<&Json>, place: &str) -> Result<Vec<String>
         }
         tags.push(tag);
     }
-    Ok(tags)
+    Ok(())
 }
 
 fn find_process(procs: &[String], to: &str, ctx: &str) -> Result<usize, String> {
@@ -439,7 +433,7 @@ pub(crate) fn parse_http_origins(
                 }
             }
         }
-        let allow_labels = label_tags(item.get("allowLabels"), &format!("{s} allowLabels"))?;
+        label_tags(item.get("allowLabels"), &format!("{s} allowLabels"))?;
         origins.push(HttpOrigin {
             name,
             https,
@@ -454,7 +448,6 @@ pub(crate) fn parse_http_origins(
             tls,
             secret_headers,
             secret_envs,
-            allow_labels,
         });
     }
     unique(origins.iter().map(|o| &o.name), "http entries")?;
@@ -871,13 +864,12 @@ pub(crate) fn parse_kv_entries(val: Option<&Json>) -> Result<Vec<KvStoreSpec>, S
         let max_keys = wr_d(item, "maxKeys", &s, "", 1..=1_000_000, 10_000)?;
         let max_value_bytes = wr_d(item, "maxValueBytes", &s, "", 1..=1_048_576, 65_536)? as usize;
         let max_total_bytes = wr_d(item, "maxTotalBytes", &s, "", 1..=1_073_741_824, 16_777_216)?;
-        let allow_labels = label_tags(item.get("allowLabels"), &format!("{s} allowLabels"))?;
+        label_tags(item.get("allowLabels"), &format!("{s} allowLabels"))?;
         entries.push(KvStoreSpec {
             name,
             max_keys,
             max_value_bytes,
             max_total_bytes,
-            allow_labels,
         });
     }
     unique(entries.iter().map(|e| &e.name), "kv entries")?;
@@ -928,7 +920,7 @@ pub(crate) fn parse_crypto_entries(val: Option<&Json>) -> Result<Vec<CryptoGrant
                 (Some(prev), Some(prev_val))
             }
         };
-        let allow_labels = label_tags(
+        label_tags(
             item.get("allowLabels"),
             &format!("crypto {name} allowLabels"),
         )?;
@@ -938,7 +930,6 @@ pub(crate) fn parse_crypto_entries(val: Option<&Json>) -> Result<Vec<CryptoGrant
             secret,
             prev_env_name,
             prev_secret,
-            allow_labels,
         });
     }
     unique(entries.iter().map(|e| &e.name), "crypto entries")?;

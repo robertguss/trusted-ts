@@ -435,7 +435,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     if let Some(odd) = flags.iter().find(|f| config.set(f).is_none()) {
         return Err(format!("flags: {odd} is not a flag of tts run"));
     }
-    let has_line_flag = flags.iter().any(|f| f.starts_with("--line="));
+    let [has_line_flag, has_alloc, has_cap] =
+        ["--line=", "--alloc=", "--cap="].map(|p| flags.iter().any(|f| f.starts_with(p)));
     let limits = json
         .get("limits")
         .map(|l| {
@@ -468,6 +469,19 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     if !has_line_flag {
         config.line = max_line.map_or(1_048_576, |n| n as usize);
         flags.push(format!("--line={}", config.line));
+    }
+    for (has, flag, want, cur) in [
+        (
+            has_alloc,
+            "--alloc=",
+            config.line.saturating_mul(4),
+            config.alloc,
+        ),
+        (has_cap, "--cap=", config.line.saturating_mul(8), config.cap),
+    ] {
+        if !has && want > cur {
+            flags.push(format!("{flag}{want}"));
+        }
     }
     let (deadline, waiting, descriptors, snapshot_every) = (
         count(of("deadline"), "limits.deadline", 5000)?,
@@ -958,7 +972,6 @@ mod tests {
             secret: "super-secret-value".to_string(),
             prev_env_name: None,
             prev_secret: None,
-            allow_labels: Vec::new(),
         };
         assert_eq!(format!("{redacted:?}"), "CryptoGrant(..)");
     }
