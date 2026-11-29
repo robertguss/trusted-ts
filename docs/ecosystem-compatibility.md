@@ -13,34 +13,40 @@ Every entry below was tested live through `tts-box add` → `tts-box audit --off
 
 | Framework / Stack | Bridge Pattern | Verified Features | Status |
 |---|---|---|---|
-| **Hono** (`hono`, `zod`, `@hono/zod-validator`) | Zero-socket WinterCG Fetch (`app.fetch`) — built into `tts-box init --template=hono` | Routing, HTML templates, multiple `Set-Cookie`, Zod validation, binary `bodyBase64`, live `streamSSE` (`streamHttp`), `Caps.kv` + `Caps.crypto` | **Verified** |
-| **Express v5** (`express`, `zod`, `cookie-parser`, `marked`) | Zero-socket `VirtualSocket` (`IncomingMessage`/`ServerResponse`) — built into `tts-box init --template=express` | `express.json`, `express.urlencoded`, `express.raw`, `express.text`, `cookie-parser`, 4-arg error middleware, `res.redirect`, `204`, `trust proxy`, binary `Buffer`, chunked & SSE (`streamHttp`) | **Verified** |
+| **Hono** (`hono`, `zod`, `@hono/zod-validator`, `hono/compress`) | Zero-socket WinterCG Fetch (`app.fetch`) — built into `tts-box init --template=hono` | Routing, HTML templates, multiple `Set-Cookie`, Zod validation, gzip/brotli `content-encoding` binary preservation (`bodyBase64`), live `streamSSE` (`streamHttp`), `Caps.kv` + `Caps.crypto` | **Verified** |
+| **Express v5** (`express`, `helmet`, `cors`, `compression`, `express-rate-limit`, `multer`, `busboy`, `cookie-parser`) | Zero-socket `VirtualSocket` (`IncomingMessage`/`ServerResponse`) — built into `tts-box init --template=express` | `express.json`/`urlencoded`/`raw`/`text`, `helmet`, `cors`, `compression` (gzip `content-encoding` → `bodyBase64`), `express-rate-limit`, `multer`+`busboy` binary multipart uploads (`parse: "base64"`), `cookie-parser`, 4-arg error middleware, `res.redirect`, `204`, `trust proxy`, chunked & SSE (`streamHttp`) | **Verified** |
 | **Fastify** (`fastify`) | Zero-socket `fastify.inject(...)` | Plugins, `onRequest` hooks, AJV schema validation, zero open sockets | **Verified** |
 | **Koa** (`koa`, `@koa/router`, `koa-bodyparser`) | Zero-socket `VirtualSocket` (`app.callback()`) | Router params, JSON body parsing, middleware chain | **Verified** |
+| **NestJS** (`@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express`, `reflect-metadata`, `rxjs`) | Zero-socket `VirtualSocket` (`nestApp.getHttpAdapter().getInstance()`) | DI container, controllers/providers, RxJS observables, Express adapter (95 transitive deps) | **Verified** |
+| **GraphQL Yoga** (`graphql-yoga`, `graphql`) | Zero-socket WinterCG Fetch (`yoga.fetch`) | Queries, mutations, variables, zero open sockets | **Verified** |
+| **Apollo Server** (`@apollo/server`, `graphql`) | Zero-socket `executeHTTPGraphQLRequest` | Schema execution, `HeaderMap`, queries & mutations (110 transitive deps) | **Verified** |
 | **tRPC** (`@trpc/server`, `zod`) | WinterCG `fetchRequestHandler` | Type-safe queries, mutations, Zod input validation | **Verified** |
 | **React SSR** (`react`, `react-dom/server`) | Pure ESM / CJS render inside box | `renderToString` and `renderToReadableStream` | **Verified** |
 | **Official MCP SDK** (`@modelcontextprotocol/sdk`, `zod`) | `InMemoryTransport` / host Streamable HTTP MCP | `McpServer` + `Client`, `listTools`, `callTool` (95 transitive deps) | **Verified** |
 
 ---
 
-## Verified Libraries (Data, Auth, AI, Content, Imaging, WASM)
+## Verified Libraries (Databases, Caching, Auth, Payments, Workers, WASM)
 
 | Category | Packages Verified Live | Notes |
 |---|---|---|
+| **Networked DBs, Caches & SMTP (`grant.connectTcp`)** | `pg` + `drizzle-orm/node-postgres` (Simple & Extended PG v3), `ioredis` (RESP2 + pipelines), `mysql2` (v10 handshake + query), `nodemailer` (MIME + SMTP), `axios`, `undici` | Port-scoped `grant.connectTcp: [port]` allows TCP to only the declared port(s) while blocking decoy TCP (`EACCES`) and all UDP (`EPERM`). Use IP literals (`127.0.0.1`), or add `read: ["/etc/hosts", "/etc/nsswitch.conf"]` for `localhost` (see below) |
 | **SQLite & ORMs** | `drizzle-orm` + `node:sqlite` (`DatabaseSync`), `better-sqlite3` (`:memory:` & file-backed), `kysely`, `sql.js` (WASM) | File-backed SQLite requires a `grant.write` directory; POSIX `fcntl` advisory locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_OFD_*`) are allowed on Landlock-authorized descriptors |
+| **Auth & Payments** | `better-auth` + `better-sqlite3` (migrations, signup, scrypt, `Set-Cookie`, sessions), `stripe` (HMAC webhook verification + REST client), `jsonwebtoken`, `jose` (WebCrypto JWT/JWKS), `bcryptjs` | Pair with edge-isolated `Caps.crypto` / `http[]` headers so signing secrets never enter the sandbox |
+| **Worker Threads & Logging** | `node:worker_threads`, `piscina` (verified up to 8 concurrent workers), `pino` + `pino.transport({ target: "pino/file" })` (`thread-stream` worker) | Worker threads inherit the parent's Landlock + seccomp + cgroup `pids.max` confinement (`limits.tasks`, default 64) |
 | **Validation** | `zod`, `valibot`, `ajv` | V8 JIT codegen (`ajv`) works cleanly inside the sandbox |
-| **Auth & Crypto** | `jose` (WebCrypto JWT/JWKS), `bcryptjs` | Pair with edge-isolated `Caps.crypto` for HMAC secrets that never enter the sandbox |
 | **AI SDKs** | `openai`, `@anthropic-ai/sdk`, `ai` (Vercel AI SDK) | Construct clients & stream SSE via `streamBox`; route outbound API keys through manifest `http[]` edge headers or explicit `connectTcp` |
-| **Content & Parsing** | `cheerio`, `markdown-it`, `marked`, `yaml`, `csv-parse`, `date-fns`, `ejs`, `handlebars`, `graphql`, `pino` | Static templates (`.html`, `.css`, `.sql`, `.svg`, `.md`, `.txt`, `.ejs`, `.hbs`, `.cjs`, `.wasm`) are supported directly inside `box/app/` (up to 256 files / 16 MiB) |
-| **Binary & Native Addons** | `pdf-lib`, `sharp` (libvips C++), `better-sqlite3` (C++ N-API) | Prebuilt `.node` binaries bundled in read-only `node_modules/` load cleanly under `--ignore-scripts` + Landlock + seccomp |
-| **Install / Lockfile / Offline Audit Verified** | `pg`, `ioredis`, `winston`, `axios`, `lodash`, `@prisma/client`, `lucide-react`, `better-auth` | Verified clean `tts-box add` + `audit --offline` + `install` with npm v11 lockfiles |
+| **Content, Templates & Utilities** | `cheerio`, `markdown-it`, `marked`, `yaml`, `csv-parse`, `date-fns`, `ejs`, `handlebars`, `nunjucks`, `lodash`, `semver`, `ms`, `chalk`, `debug`, `luxon`, `dayjs` (ICU timezones), `nanoid`, `uuid`, `dotenv`, `superjson` | Static templates, fonts, images & configs are supported directly inside `box/app/` (up to 256 files / 16 MiB) |
+| **Spreadsheets, PDF, Imaging & WASM** | `exceljs` (193 deps, `.xlsx` round-trip), `jszip`, `pdf-lib`, `sharp` (libvips C++), `satori` (Yoga WASM) + `@resvg/resvg-wasm` (SVG → PNG), `better-sqlite3` (C++ N-API) | Prebuilt `.node` binaries bundled in read-only `node_modules/` load cleanly under `--ignore-scripts` + Landlock + seccomp |
+| **Supply-Chain Defense** | Live malicious `preinstall`/`postinstall` tarball + 10 runtime exfil vectors (`~/.ssh`, `~/.aws`, `~/.npmrc`, `/etc/shadow`, `.git/config`, host env, outside-write, `/bin/sh`, decoy TCP, UDP) | Lifecycle scripts never execute (`--ignore-scripts`), and all 10 runtime escape attempts are blocked by Landlock + seccomp |
 
 ---
 
-## Payload & App Asset Limits
+## Payload, Hostname Resolution & App Asset Limits
 
-- **HTTP / NDJSON payload size (`limits.maxLine`)**: Defaults to **`1 MiB` (`1048576` bytes)** in `tts-box` manifests (configurable via `"limits": { "maxLine": <1024..=16777216> }`, or per-listener via `listen[].maxBodyBytes`). Oversized requests return `413 Payload Too Large` with a JSON hint. Standalone `tts run` keeps its `64 KiB` `--line` default.
-- **Box `app/` folder**: Supports up to **256 files**, nesting depth **8**, and **16 MiB** total across `.ts`, `.mts`, `.js`, `.mjs`, `.cjs`, `.json`, `.html`, `.css`, `.sql`, `.svg`, `.txt`, `.md`, `.wasm`, `.ejs`, and `.hbs`. Shell scripts, dotfiles, symlinks, and `node_modules` inside `app/` remain refused.
+- **HTTP / NDJSON payload size (`limits.maxLine`)**: Defaults to **`1 MiB` (`1048576` bytes)** in `tts-box` manifests (configurable via `"limits": { "maxLine": <1024..=16777216> }`, or per-listener via `listen[].maxBodyBytes`). Oversized requests return `413 Payload Too Large` with a JSON hint. Unless explicitly overridden in `flags`, `tts-box` automatically scales `tts run`'s `--alloc` (`max(1 MiB, 4 * maxLine)`) and `--cap` (`max(4 MiB, 8 * maxLine)`) so large UTF-8 and Base64 uploads/downloads fit in UTF-16 actor memory. Standalone `tts run` keeps its `64 KiB` `--line` default.
+- **`localhost` resolution under `grant.connectTcp`**: Per `contract/boxes.md`, network grants never implicitly grant host files. Connecting to `127.0.0.1` works with `read: []`; if your client uses `localhost` (e.g. `postgres://...@localhost:5432/db` or `redis://localhost:6379`), grant `"read": ["/etc/hosts", "/etc/nsswitch.conf"]` (no `net: true` or UDP DNS required). For external hostnames under `net: true`, also grant `"/etc/resolv.conf"`.
+- **Box `app/` folder**: Supports up to **256 files**, nesting depth **8**, and **16 MiB** total across `.ts`, `.mts`, `.js`, `.mjs`, `.cjs`, `.json`, `.html`, `.css`, `.sql`, `.svg`, `.txt`, `.md`, `.wasm`, `.ejs`, `.hbs`, `.njk`, `.pug`, `.yaml`, `.yml`, `.map`, `.ttf`, `.otf`, `.woff`, `.woff2`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, and `.ico`. Shell scripts, executables, dotfiles, symlinks, and `node_modules` inside `app/` remain refused.
 - **Multi-package boxes**: Passing 2+ package specs to `tts-box add` requires `--adapter=<file>` or an existing `adapter.mjs` (because a multi-package box has no single default entry point).
 
 ---
@@ -58,9 +64,10 @@ These behaviors are **enforced confinement guarantees**, not bugs:
 
 ## Reproducing the Gauntlet
 
-Run the full 16-target live ecosystem suite against a release build:
+Run the full Wave 1 (16-target) and Wave 2 (18-target) live ecosystem suites against a release build:
 
 ```bash
 cargo build --release --locked --bin tts --bin tts-box
 node scripts/gauntlet/wave1.mjs
+node scripts/gauntlet/wave2.mjs
 ```

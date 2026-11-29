@@ -125,7 +125,10 @@ export function handleHttp(input) {
 
       const rawBody = Buffer.concat(bodyChunks);
       const ct = res.getHeader("content-type");
-      if (isTextContentType(ct)) {
+      const ceRaw = res.getHeader("content-encoding");
+      const ce = (Array.isArray(ceRaw) ? ceRaw.join(",") : String(ceRaw ?? "")).trim().toLowerCase();
+      const encoded = ce !== "" && ce !== "identity";
+      if (!encoded && isTextContentType(ct)) {
         resolve({
           status: res.statusCode,
           headers: outHeaders,

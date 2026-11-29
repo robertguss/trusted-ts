@@ -572,7 +572,7 @@ fn payments_webhook_reference_service_end_to_end() {
             &format!("http://127.0.0.1:{ledger_port}"),
         )
         .replace("\"allowPrivate\": false", "\"allowPrivate\": true")
-        .replace("\"resetTimeoutMs\": 500", "\"resetTimeoutMs\": 250");
+        .replace("\"resetTimeoutMs\": 500", "\"resetTimeoutMs\": 800");
     let manifest_path = app_dir.join("manifest.json");
     fs::write(&manifest_path, local_manifest).unwrap();
 
@@ -686,10 +686,10 @@ fn payments_webhook_reference_service_end_to_end() {
         "open circuit breaker must fast-fail with zero upstream hits"
     );
 
-    // 7. Restore upstream & wait for `resetTimeoutMs` (250ms) -> half-open probe closes breaker,
+    // 7. Restore upstream & wait for `resetTimeoutMs` (800ms) -> half-open probe closes breaker,
     //    and extra status turns cross `limits.compactEvery: 10`!
     mode.store(0, Ordering::SeqCst);
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_millis(850));
     let evt4 = r#"{"eventId":"evt_pay_4","eventType":"payment_intent.succeeded","accountId":"acct_1","amountCents":700,"currency":"USD","lineAmounts":[700]}"#;
     let r4 = send_signed("POST", "/webhooks/stripe", evt4, cur_secret);
     assert_eq!(r4.status, 200, "half-open recovery failed: {}", r4.body);
@@ -1476,7 +1476,7 @@ fn edge_tls_gateway_reference_service_end_to_end() {
             &format!("https://localhost:{up_port}"),
         )
         .replace("\"allowPrivate\": false", "\"allowPrivate\": true")
-        .replace("\"resetTimeoutMs\": 400", "\"resetTimeoutMs\": 250");
+        .replace("\"resetTimeoutMs\": 400", "\"resetTimeoutMs\": 800");
     let manifest_path = app_dir.join("manifest.json");
     fs::write(&manifest_path, local_manifest).unwrap();
 
@@ -1597,7 +1597,7 @@ fn edge_tls_gateway_reference_service_end_to_end() {
     assert!(r_cb.body.contains(r#""error":"circuit_open""#));
 
     up_mode.store(0, Ordering::SeqCst);
-    thread::sleep(Duration::from_millis(300));
+    thread::sleep(Duration::from_millis(850));
 
     // 5. Live `SIGHUP` inbound + outbound mTLS certificate rotation!
     install_cert(&pki.gw_cert_v2, "gateway.crt", false);

@@ -50,7 +50,9 @@ export async function handleHttp(input) {
   }
 
   const ct = res.headers.get("content-type") ?? "";
-  if (isTextContentType(ct)) {
+  const ce = (res.headers.get("content-encoding") ?? "").trim().toLowerCase();
+  const encoded = ce !== "" && ce !== "identity";
+  if (!encoded && isTextContentType(ct)) {
     return {
       status: res.status,
       headers: outHeaders,
