@@ -127,9 +127,24 @@ Every pattern below was verified end to end combining Z3/taint-verified `tts` po
 
 ---
 
+## Verified Load, Chaos, Concurrency & Soak Guarantees
+
+| Stress / Chaos Scenario | Verified Capabilities & Guarantees |
+|---|---|
+| **Sustained HTTP Concurrency & Leak Soak** | 2,000 concurrent requests across `Caps.kv` + sandboxed Hono box (`~10k RPS`, zero host FD leak, bounded RSS) |
+| **SSE Backpressure & Mid-Stream Disconnect Storm** | 20 full SSE streams + 30 abrupt TCP `RST` mid-stream disconnects with zero leaked SSE slots or host FDs |
+| **Slowloris & Malformed HTTP Fuzzing** | 16 trickling Slowloris sockets + 12 malformed/smuggling/NUL/oversize payloads rejected cleanly (`400`/`413`) with zero honest-traffic latency impact |
+| **Live `SIGHUP` Reload Under Traffic** | Zero-downtime TLS cert rotation + fail-closed rejection of invalid PEM/CIDR + live CIDR allowlist enforcement (`403`) |
+| **Online WAL Compaction & `SIGKILL` Chaos** | 4× consecutive `SIGKILL` crashes across 8 online WAL compactions, `Caps.kv` + `Caps.http` checkpoints, with `tts-box wal verify --json` (`integrity: "ok"`) after every crash |
+| **Box Crash Flap & Circuit-Breaker Storm** | Supervision restarts bounded by `restart.max` then permanently tripped (`/readyz` → `503`, `box_dead`, host alive) |
+| **Concurrent Large-Payload Uploads** | 30× 512 KiB concurrent Base64 + gzip + SHA-256 round-trips without `End::Memory` DoS (dead CPS captures pruned statically) + oversize `413` enforcement |
+| **Multi-Tenant Pool Churn & Fairness** | 500 concurrent pool actors evicted cleanly (`liveActors: 1`) alongside 4 fuel-burning hogs without starving honest tenants |
+
+---
+
 ## Reproducing the Gauntlet
 
-Run the full Wave 1 (16-target), Wave 2 (18-target), Wave 3 (13-target), Wave 4 (6-scenario multi-tier production), and Wave 5 (12-target data/realtime/cloud/observability) live suites against a release build:
+Run the full Wave 1 (16-target), Wave 2 (18-target), Wave 3 (13-target), Wave 4 (6-scenario multi-tier production), Wave 5 (12-target data/realtime/cloud/observability), and Wave 6 (8-scenario load/chaos/fuzz/soak) live suites against a release build:
 
 ```bash
 cargo build --release --locked --bin tts --bin tts-box
@@ -138,4 +153,5 @@ node scripts/gauntlet/wave2.mjs
 node scripts/gauntlet/wave3.mjs
 node scripts/gauntlet/wave4.mjs
 node scripts/gauntlet/wave5.mjs
+node scripts/gauntlet/wave6.mjs
 ```
