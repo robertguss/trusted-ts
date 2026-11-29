@@ -20,7 +20,7 @@ pub(super) const MAX_DEPS: usize = 64;
 const MAX_APP_FILES: usize = 256;
 const MAX_APP_DEPTH: usize = 8;
 const MAX_APP_BYTES: usize = 16 * 1024 * 1024;
-const APP_EXTS: &str = "ts mts js mjs cjs json html css sql svg txt md wasm ejs hbs njk pug yaml yml map ttf otf woff woff2 png jpg jpeg webp gif ico";
+const APP_EXTS: &str = "ts mts js mjs cjs json html css sql svg txt md wasm ejs hbs njk pug yaml yml map ttf otf woff woff2 png jpg jpeg webp gif ico avif xml webmanifest br gz";
 
 #[derive(Debug)]
 pub enum Failed {

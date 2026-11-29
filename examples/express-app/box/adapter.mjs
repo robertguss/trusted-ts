@@ -75,9 +75,13 @@ export function handleHttp(input) {
         req.headers[lower] = v;
       }
     }
+    if (req.headers.host === undefined) {
+      req.headers.host = "sandbox.local";
+    }
 
     const res = new ServerResponse(req);
     res.assignSocket(sock);
+    sock.on("drain", () => res.emit("drain"));
 
     const bodyChunks = [];
     const origWrite = res.write.bind(res);
@@ -181,9 +185,13 @@ export function streamHttp(input) {
     req.rawHeaders.push(k, v);
     req.headers[lower] = req.headers[lower] !== undefined ? `${req.headers[lower]}, ${v}` : v;
   }
+  if (req.headers.host === undefined) {
+    req.headers.host = "sandbox.local";
+  }
 
   const res = new ServerResponse(req);
   res.assignSocket(sock);
+  sock.on("drain", () => res.emit("drain"));
   const origWrite = res.write.bind(res);
   const origEnd = res.end.bind(res);
 

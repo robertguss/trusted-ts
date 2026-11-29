@@ -684,6 +684,21 @@ export function test_g2(): void {
     )
     .unwrap();
 
+    let norm_ms = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(idx) = rest.find("\"durationMs\":") {
+            let cut = idx + "\"durationMs\":".len();
+            out.push_str(&rest[..cut]);
+            let after = &rest[cut..];
+            let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            out.push('0');
+            rest = &after[digits..];
+        }
+        out.push_str(rest);
+        out
+    };
+
     let d_str = dir.0.to_str().unwrap();
     let (c1, j1, e1) = run_tts(&["test", "--jobs=1", "--json", d_str]);
     let (c8, j8, e8) = run_tts(&["test", "--jobs=8", "--json", d_str]);
@@ -691,10 +706,15 @@ export function test_g2(): void {
     assert_eq!(c1, 0, "{e1}");
     assert_eq!(c8, 0, "{e8}");
     assert_eq!(c64, 0);
-    assert_eq!(j8, j1, "--jobs=8 --json must match --jobs=1 byte for byte");
     assert_eq!(
-        j64, j1,
-        "--jobs=64 --json must match --jobs=1 byte for byte"
+        norm_ms(&j8),
+        norm_ms(&j1),
+        "--jobs=8 --json must match --jobs=1 up to wall-clock durationMs"
+    );
+    assert_eq!(
+        norm_ms(&j64),
+        norm_ms(&j1),
+        "--jobs=64 --json must match --jobs=1 up to wall-clock durationMs"
     );
 
     let parsed = parse_json(j8.trim()).unwrap();
@@ -722,7 +742,7 @@ export function test_g2(): void {
     let (fc4, fj4, _) = run_tts(&["test", "--jobs=4", "--json", d_str]);
     assert_eq!(fc1, 1);
     assert_eq!(fc4, 1);
-    assert_eq!(fj4, fj1);
+    assert_eq!(norm_ms(&fj4), norm_ms(&fj1));
     let fparsed = parse_json(fj4.trim()).unwrap();
     assert_eq!(fparsed.get("ok").and_then(JsonVal::as_bool), Some(false));
     assert_eq!(fparsed.get("passed").and_then(JsonVal::as_u64), Some(6));
