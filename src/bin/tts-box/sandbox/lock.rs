@@ -19,13 +19,14 @@ use super::grant::Grant;
 use super::group;
 
 const REQUIRED: ABI = ABI::V6;
-const SYSTEM: [&str; 6] = [
+const SYSTEM: [&str; 7] = [
     "/lib",
     "/lib64",
     "/usr/lib",
     "/usr/lib64",
     "/etc/ld.so.cache",
     "/etc/ssl/openssl.cnf",
+    "/proc/self/stat",
 ];
 
 pub fn abi() -> i64 {

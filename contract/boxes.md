@@ -124,12 +124,12 @@ Beside its grant, a box may read:
 
 - its own folder, `<folder>`, and everything under it;
 - the one file `<program>`;
-- each of these that exists: `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache` and `/etc/ssl/openssl.cnf`;
+- each of these that exists: `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache`, `/etc/ssl/openssl.cnf` and `/proc/self/stat`;
 - with `--memory`: the one file `/proc/self/cgroup`, and the folder of the box's own control group under `/sys/fs/cgroup` with the files in it.
 
 It may read nothing else. Nothing else under `/proc`, `/sys`, `/dev`, `/tmp` or a home folder is readable without a grant. A box cannot write in its own folder, and a box in a memory group cannot write in its group's folder.
 
-Node 24 starts with exactly the first three. Without `/etc/ssl/openssl.cnf` it exits at start. With `/proc` closed, `process.memoryUsage()` throws and `os.cpus()` gives an empty list.
+Node 24 starts with exactly the first three. Without `/etc/ssl/openssl.cnf` it exits at start. With `/proc/self/stat` readable, `process.memoryUsage()` succeeds while `/proc/1/stat`, `/proc/self/environ`, and the rest of `/proc` remain closed (`os.cpus()` gives an empty list).
 
 The two paths of a memory group are there so that the box can read its own limit. Node 24 sets its heap limit from the group's limit when it can read it. Measured on 2026-11-18 on the development machine: a box in a group of 268,435,456 bytes that could not read its limit chose a heap limit of 4,288 MiB, and the kernel ended it in 238 ms while it made and dropped small objects. With the two paths it chose 259 MiB and finished the same work.
 
