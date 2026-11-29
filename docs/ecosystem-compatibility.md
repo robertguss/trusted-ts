@@ -142,9 +142,24 @@ Every pattern below was verified end to end combining Z3/taint-verified `tts` po
 
 ---
 
+## Verified Adversarial Security & Prover/VM Soundness Guarantees
+
+| Red-Team / Soundness Scenario | Verified Guarantees |
+|---|---|
+| **Linux Sandbox Escape Red Team** | 16/16 escape probes blocked (RO write, self-overwrite of `entry.mjs`/`adapter.mjs`, symlinks, hardlinks, `../` traversal, `/proc/1/environ`, `/proc/self/root`, `/etc/shadow`, `0` leaked regular FDs, `/bin/sh` exec, `process.kill(ppid)` `Scope::Signal`, TCP/UDP/`AF_UNIX` fs & abstract sockets, **`worker_threads.Worker` confinement inheritance**, and `connectTcp` port-pinning) |
+| **Supply-Chain, `.stamp` & OSV Audit** | Malicious `preinstall`/`postinstall` & `.bin` links neutralized (`--ignore-scripts --no-bin-links`); `app/` symlink & tampered `package-lock.json` rejected; startup & **mid-run `.stamp` tampering** blocks supervision restart (`box_dead`); `tts-box audit` catches advisories via `--osv-file` / loopback `--osv-url` and refuses non-loopback `http://` |
+| **Edge Auth, XFF Anti-Spoofing & Smuggling** | Bearer & HMAC-SHA256 `env`/`prevEnv` rotation + `stripHeader: true`, duplicate/tampered header `401`, right-to-left `X-Forwarded-For` anti-spoofing (`403`), IPv4-mapped IPv6 shared rate-limit buckets (`429`), CRLF response-header smuggling (`502`), and raw CL.TE dual-header smuggling (`400`) |
+| **Outbound `Caps.http` SSRF & Circuit Breaker** | Post-DNS `blocked_address` on loopback (`allowPrivate: false`) & AWS IMDS (`169.254.169.254`), path traversal & CRLF header injection blocked, edge-injected secret protected, `302` redirects not auto-followed, idempotent-only `GET` retry, circuit-breaker trip (`circuit_open`) + half-open recovery, oversize body rejected (`too_large`) |
+| **MCP Security (Streamable HTTP + Stdio)** | `/mcp` Bearer rotation, evil `Origin` CSRF guard (`403`), 128-bit `Mcp-Session-Id` lifecycle + `DELETE` `204`, closed JSON Schema (`additionalProperties: false`) derivation & enforcement, and stdio `tts-box mcp` JSON-RPC 2.0 session |
+| **`tts prove` Taint & Invariant Soundness** | 21/21 adversarial `__label` exfiltration vectors caught (including fixed-point multi-hop loops, `switch` fallthrough, `break`/`continue`/`throw` strong-update erasure, `Map`/`Set`, `Object.*`, `Array.map`, `btoa`, `Caps.http`/`Caps.peer`), sanitizer audit in `--cert`, deterministic cold/warm `--cache`, and 4/4 broken invariants falsified |
+| **VM NFA ReDoS, `__proto__` & Bomb Isolation** | 3 classic ReDoS regexes on 5,000 chars finish in `4 ms` (linear-time Thompson NFA); closed `parse: "json"` rejects `__proto__`/`__tts_frames` (`400`); VM `JSON.parse` across `await` safe; `--depth` & `--cap` bombs isolated to offending actor (`502`) |
+| **WAL Backup, Replay, Templates & Packaging** | Live online `tts-box wal backup` → `wal verify --json` (`integrity: "ok"`), full & point-in-time `--to-seq` `replay`, all 5 `tts-box init` templates (`basic`/`webhook`/`mcp`/`hono`/`express`) pass `check`/`test`/`prove`, and `scripts/package-release.sh --skip-build` passes `sha256sum -c` |
+
+---
+
 ## Reproducing the Gauntlet
 
-Run the full Wave 1 (16-target), Wave 2 (18-target), Wave 3 (13-target), Wave 4 (6-scenario multi-tier production), Wave 5 (12-target data/realtime/cloud/observability), and Wave 6 (8-scenario load/chaos/fuzz/soak) live suites against a release build:
+Run the full Wave 1 (16-target), Wave 2 (18-target), Wave 3 (13-target), Wave 4 (6-scenario multi-tier production), Wave 5 (12-target data/realtime/cloud/observability), Wave 6 (8-scenario load/chaos/fuzz/soak), and Wave 7 (8-scenario red-team security & prover/VM soundness) live suites against a release build:
 
 ```bash
 cargo build --release --locked --bin tts --bin tts-box
@@ -154,4 +169,5 @@ node scripts/gauntlet/wave3.mjs
 node scripts/gauntlet/wave4.mjs
 node scripts/gauntlet/wave5.mjs
 node scripts/gauntlet/wave6.mjs
+node scripts/gauntlet/wave7.mjs
 ```

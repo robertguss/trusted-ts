@@ -58,11 +58,39 @@ impl ValSummary {
     }
 }
 
+const MAX_TAINT_LOOP_ITERS: usize = 32;
+
+#[derive(Default)]
+struct CtrlFrame {
+    label: Option<String>,
+    is_loop: bool,
+    break_env: Env,
+    continue_env: Env,
+}
+
 fn join_env(dst: &mut Env, src: &Env) {
     for (k, v) in dst.iter_mut() {
         if let Some(sv) = src.get(k) {
             v.join(sv);
         }
+    }
+}
+
+fn join_env_union(dst: &mut Env, src: &Env) {
+    for (k, sv) in src {
+        dst.entry(k.clone()).or_default().join(sv);
+    }
+}
+
+fn env_taint_eq(a: &Env, b: &Env) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|bv| bv.taint == v.taint))
+}
+
+fn widen_env(env: &mut Env) {
+    for v in env.values_mut() {
+        v.taint = TaintVal::from_labels(v.taint.all_labels());
     }
 }
 
@@ -155,6 +183,9 @@ pub(crate) struct TaintAnalyzer<'a, 'm> {
     call_stack: HashSet<usize>,
     seen_call_sites: HashSet<(usize, u32)>,
     cur_thrown: TaintVal,
+    ctrl_stack: Vec<CtrlFrame>,
+    try_escapes: Vec<Env>,
+    pending_label: Option<String>,
     pub sanitizer_calls: Vec<SanitizerCallSite>,
     pub handle_returns: Vec<HandleReturnSite>,
 }
@@ -182,6 +213,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             call_stack: HashSet::new(),
             seen_call_sites: HashSet::new(),
             cur_thrown: TaintVal::default(),
+            ctrl_stack: Vec::new(),
+            try_escapes: Vec::new(),
+            pending_label: None,
             sanitizer_calls: Vec::new(),
             handle_returns: Vec::new(),
         };
@@ -226,6 +260,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         }
         let saved_mod = std::mem::replace(&mut self.mod_idx, entry.mod_idx);
         let saved_thrown = std::mem::take(&mut self.cur_thrown);
+        let saved_ctrl = std::mem::take(&mut self.ctrl_stack);
+        let saved_try = std::mem::take(&mut self.try_escapes);
+        let saved_label = self.pending_label.take();
         let mut env: Env = self.module_consts[entry.mod_idx]
             .iter()
             .map(|(k, tv)| (k.clone(), sv(tv.clone())))
@@ -246,10 +283,13 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         }
         let mut ret_acc = ValSummary::default();
         if let Some(body) = &entry.func.body {
-            self.eval_stmts(&body.statements, &mut env, &mut ret_acc, is_handle);
+            let _ = self.eval_stmts(&body.statements, &mut env, &mut ret_acc, is_handle);
         }
         self.call_stack.remove(&fn_id);
         self.mod_idx = saved_mod;
+        self.ctrl_stack = saved_ctrl;
+        self.try_escapes = saved_try;
+        self.pending_label = saved_label;
         let callee_thrown = std::mem::replace(&mut self.cur_thrown, saved_thrown);
         self.cur_thrown.join(&callee_thrown);
         ret_acc
@@ -421,22 +461,51 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             .collect()
     }
 
-    fn eval_scoped(&mut self, env: &mut Env, f: impl FnOnce(&mut Self, &mut Env)) {
-        let mut inner = env.clone();
-        f(self, &mut inner);
-        join_env(env, &inner);
+    fn record_try_escape(&mut self, env: &Env) {
+        for esc in &mut self.try_escapes {
+            join_env(esc, env);
+        }
     }
 
-    fn eval_scoped_stmts(
+    fn eval_loop(
         &mut self,
-        stmts: &[Statement<'a>],
+        label: Option<String>,
         env: &mut Env,
-        ret_acc: &mut ValSummary,
-        is_handle: bool,
-    ) {
-        self.eval_scoped(env, |s, inner| {
-            s.eval_stmts(stmts, inner, ret_acc, is_handle)
+        mut step: impl FnMut(&mut Self, &mut Env) -> bool,
+    ) -> bool {
+        self.ctrl_stack.push(CtrlFrame {
+            label,
+            is_loop: true,
+            ..CtrlFrame::default()
         });
+        for iter in 0..=MAX_TAINT_LOOP_ITERS {
+            let prev = env.clone();
+            let mut iter_env = env.clone();
+            let falls = step(self, &mut iter_env);
+            let cont = self
+                .ctrl_stack
+                .last_mut()
+                .map(|f| std::mem::take(&mut f.continue_env))
+                .unwrap_or_default();
+            if falls {
+                join_env(env, &iter_env);
+            }
+            if !cont.is_empty() {
+                join_env(env, &cont);
+            }
+            if env_taint_eq(&prev, env) {
+                break;
+            }
+            if iter + 1 == MAX_TAINT_LOOP_ITERS {
+                widen_env(env);
+            }
+        }
+        if let Some(frame) = self.ctrl_stack.pop()
+            && !frame.break_env.is_empty()
+        {
+            join_env(env, &frame.break_env);
+        }
+        true
     }
 
     fn eval_stmts(
@@ -445,10 +514,17 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         env: &mut Env,
         ret_acc: &mut ValSummary,
         is_handle: bool,
-    ) {
+    ) -> bool {
         for s in stmts {
-            self.eval_stmt(s, env, ret_acc, is_handle);
+            let falls = self.eval_stmt(s, env, ret_acc, is_handle);
+            if !self.try_escapes.is_empty() {
+                self.record_try_escape(env);
+            }
+            if !falls {
+                return false;
+            }
         }
+        true
     }
 
     fn eval_stmt(
@@ -457,122 +533,317 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         env: &mut Env,
         ret_acc: &mut ValSummary,
         is_handle: bool,
-    ) {
+    ) -> bool {
+        let label = self.pending_label.take();
         match stmt {
             Statement::BlockStatement(block) => {
-                self.eval_scoped_stmts(&block.body, env, ret_acc, is_handle);
+                let has_label = label.is_some();
+                if has_label {
+                    self.ctrl_stack.push(CtrlFrame {
+                        label,
+                        is_loop: false,
+                        ..CtrlFrame::default()
+                    });
+                }
+                let mut inner = env.clone();
+                let falls = self.eval_stmts(&block.body, &mut inner, ret_acc, is_handle);
+                if falls {
+                    join_env(env, &inner);
+                }
+                if let Some(frame) = has_label.then(|| self.ctrl_stack.pop()).flatten() {
+                    let broke = !frame.break_env.is_empty();
+                    if broke {
+                        join_env(env, &frame.break_env);
+                    }
+                    return falls || broke;
+                }
+                falls
             }
-            Statement::VariableDeclaration(decl) => self.eval_decls(&decl.declarations, env),
-            Statement::ExpressionStatement(es) => self.eval_expr_or_assign(&es.expression, env),
+            Statement::VariableDeclaration(decl) => {
+                self.eval_decls(&decl.declarations, env);
+                true
+            }
+            Statement::ExpressionStatement(es) => {
+                self.eval_expr_or_assign(&es.expression, env);
+                true
+            }
             Statement::IfStatement(ifs) => {
                 let _ = self.eval_expr(&ifs.test, env);
                 let (mut then_env, mut else_env) = (env.clone(), env.clone());
-                self.eval_stmt(&ifs.consequent, &mut then_env, ret_acc, is_handle);
-                if let Some(alt) = &ifs.alternate {
-                    self.eval_stmt(alt, &mut else_env, ret_acc, is_handle);
-                }
-                for (k, v) in env.iter_mut() {
-                    *v = then_env[k].clone().joined(&else_env[k]);
-                }
-            }
-            Statement::WhileStatement(ws) => {
-                for _ in 0..2 {
-                    let _ = self.eval_expr(&ws.test, env);
-                    self.eval_scoped(env, |s, inner| {
-                        s.eval_stmt(&ws.body, inner, ret_acc, is_handle)
-                    });
-                }
-            }
-            Statement::DoWhileStatement(dws) => {
-                for _ in 0..2 {
-                    self.eval_scoped(env, |s, inner| {
-                        s.eval_stmt(&dws.body, inner, ret_acc, is_handle)
-                    });
-                    let _ = self.eval_expr(&dws.test, env);
-                }
-            }
-            Statement::ForStatement(fs) => {
-                self.eval_scoped(env, |s, loop_env| {
-                    match &fs.init {
-                        Some(ForStatementInit::VariableDeclaration(vd)) => {
-                            s.eval_decls(&vd.declarations, loop_env);
+                let then_falls = self.eval_stmt(&ifs.consequent, &mut then_env, ret_acc, is_handle);
+                let else_falls = if let Some(alt) = &ifs.alternate {
+                    self.eval_stmt(alt, &mut else_env, ret_acc, is_handle)
+                } else {
+                    true
+                };
+                match (then_falls, else_falls) {
+                    (true, true) => {
+                        for (k, v) in env.iter_mut() {
+                            *v = then_env[k].clone().joined(&else_env[k]);
                         }
-                        Some(other) => {
-                            if let Some(e) = other.as_expression() {
-                                s.eval_expr_or_assign(e, loop_env);
-                            }
-                        }
-                        None => {}
+                        true
                     }
-                    for _ in 0..2 {
-                        if let Some(test) = &fs.test {
-                            let _ = s.eval_expr(test, loop_env);
+                    (true, false) => {
+                        for (k, v) in env.iter_mut() {
+                            *v = then_env[k].clone();
                         }
-                        s.eval_scoped(loop_env, |s, body_env| {
-                            s.eval_stmt(&fs.body, body_env, ret_acc, is_handle);
-                            if let Some(upd) = &fs.update {
-                                s.eval_expr_or_assign(upd, body_env);
+                        true
+                    }
+                    (false, true) => {
+                        for (k, v) in env.iter_mut() {
+                            *v = else_env[k].clone();
+                        }
+                        true
+                    }
+                    (false, false) => false,
+                }
+            }
+            Statement::WhileStatement(ws) => self.eval_loop(label, env, |s, iter_env| {
+                let _ = s.eval_expr(&ws.test, iter_env);
+                s.eval_stmt(&ws.body, iter_env, ret_acc, is_handle)
+            }),
+            Statement::DoWhileStatement(dws) => self.eval_loop(label, env, |s, iter_env| {
+                let falls = s.eval_stmt(&dws.body, iter_env, ret_acc, is_handle);
+                let cont = s
+                    .ctrl_stack
+                    .last_mut()
+                    .map(|f| std::mem::take(&mut f.continue_env))
+                    .unwrap_or_default();
+                if falls || !cont.is_empty() {
+                    if !falls {
+                        for (k, v) in iter_env.iter_mut() {
+                            if let Some(cv) = cont.get(k) {
+                                *v = cv.clone();
                             }
-                        });
+                        }
+                    } else {
+                        join_env(iter_env, &cont);
+                    }
+                    let _ = s.eval_expr(&dws.test, iter_env);
+                    true
+                } else {
+                    false
+                }
+            }),
+            Statement::ForStatement(fs) => {
+                let mut loop_env = env.clone();
+                match &fs.init {
+                    Some(ForStatementInit::VariableDeclaration(vd)) => {
+                        self.eval_decls(&vd.declarations, &mut loop_env);
+                    }
+                    Some(other) => {
+                        if let Some(e) = other.as_expression() {
+                            self.eval_expr_or_assign(e, &mut loop_env);
+                        }
+                    }
+                    None => {}
+                }
+                let falls = self.eval_loop(label, &mut loop_env, |s, iter_env| {
+                    if let Some(test) = &fs.test {
+                        let _ = s.eval_expr(test, iter_env);
+                    }
+                    let body_falls = s.eval_stmt(&fs.body, iter_env, ret_acc, is_handle);
+                    let cont = s
+                        .ctrl_stack
+                        .last_mut()
+                        .map(|f| std::mem::take(&mut f.continue_env))
+                        .unwrap_or_default();
+                    if body_falls || !cont.is_empty() {
+                        if !body_falls {
+                            for (k, v) in iter_env.iter_mut() {
+                                if let Some(cv) = cont.get(k) {
+                                    *v = cv.clone();
+                                }
+                            }
+                        } else {
+                            join_env(iter_env, &cont);
+                        }
+                        if let Some(upd) = &fs.update {
+                            s.eval_expr_or_assign(upd, iter_env);
+                        }
+                        true
+                    } else {
+                        false
                     }
                 });
+                join_env(env, &loop_env);
+                falls
             }
             Statement::ForOfStatement(fos) => {
                 let elem_sv = sv(self.eval_expr(&fos.right, env).taint.get_elem());
-                for _ in 0..2 {
-                    self.eval_scoped(env, |s, body_env| {
-                        if let ForStatementLeft::VariableDeclaration(vd) = &fos.left {
-                            for d in &vd.declarations {
-                                s.bind_pattern(&d.id, &elem_sv, body_env);
-                            }
+                self.eval_loop(label, env, |s, iter_env| {
+                    let mut body_env = iter_env.clone();
+                    if let ForStatementLeft::VariableDeclaration(vd) = &fos.left {
+                        for d in &vd.declarations {
+                            s.bind_pattern(&d.id, &elem_sv, &mut body_env);
                         }
-                        s.eval_stmt(&fos.body, body_env, ret_acc, is_handle);
-                    });
-                }
+                    }
+                    let falls = s.eval_stmt(&fos.body, &mut body_env, ret_acc, is_handle);
+                    if falls {
+                        join_env(iter_env, &body_env);
+                    }
+                    falls
+                })
             }
-            Statement::LabeledStatement(ls) => self.eval_stmt(&ls.body, env, ret_acc, is_handle),
+            Statement::LabeledStatement(ls) => {
+                self.pending_label = Some(ls.label.name.to_string());
+                self.eval_stmt(&ls.body, env, ret_acc, is_handle)
+            }
+            Statement::BreakStatement(brk) => {
+                self.record_try_escape(env);
+                let target_lbl = brk.label.as_ref().map(|l| l.name.as_str());
+                if let Some(frame) = self.ctrl_stack.iter_mut().rev().find(|f| match target_lbl {
+                    Some(lbl) => f.label.as_deref() == Some(lbl),
+                    None => true,
+                }) {
+                    join_env_union(&mut frame.break_env, env);
+                }
+                false
+            }
+            Statement::ContinueStatement(cnt) => {
+                self.record_try_escape(env);
+                let target_lbl = cnt.label.as_ref().map(|l| l.name.as_str());
+                if let Some(frame) = self.ctrl_stack.iter_mut().rev().find(|f| {
+                    f.is_loop
+                        && match target_lbl {
+                            Some(lbl) => f.label.as_deref() == Some(lbl),
+                            None => true,
+                        }
+                }) {
+                    join_env_union(&mut frame.continue_env, env);
+                }
+                false
+            }
             Statement::SwitchStatement(sw) => {
                 let _ = self.eval_expr(&sw.discriminant, env);
+                self.ctrl_stack.push(CtrlFrame {
+                    label,
+                    is_loop: false,
+                    ..CtrlFrame::default()
+                });
                 let orig = env.clone();
+                let mut fallthrough: Option<Env> = None;
+                let mut has_default = false;
                 for case in &sw.cases {
+                    if let Some(test) = &case.test {
+                        let _ = self.eval_expr(test, env);
+                    } else {
+                        has_default = true;
+                    }
                     let mut c_env = orig.clone();
-                    self.eval_stmts(&case.consequent, &mut c_env, ret_acc, is_handle);
-                    join_env(env, &c_env);
+                    if let Some(ft) = &fallthrough {
+                        join_env(&mut c_env, ft);
+                    }
+                    let falls = self.eval_stmts(&case.consequent, &mut c_env, ret_acc, is_handle);
+                    fallthrough = falls.then_some(c_env);
+                }
+                let mut exits = self
+                    .ctrl_stack
+                    .pop()
+                    .map(|f| f.break_env)
+                    .unwrap_or_default();
+                if let Some(ft) = &fallthrough {
+                    join_env_union(&mut exits, ft);
+                }
+                if !has_default {
+                    join_env_union(&mut exits, &orig);
+                }
+                if exits.is_empty() {
+                    false
+                } else {
+                    for (k, v) in env.iter_mut() {
+                        if let Some(ev) = exits.get(k) {
+                            *v = ev.clone();
+                        }
+                    }
+                    true
                 }
             }
             Statement::ThrowStatement(thr) => {
                 let sv = self.eval_expr(&thr.argument, env);
                 self.cur_thrown.join(&sv.taint);
+                self.record_try_escape(env);
+                false
             }
             Statement::TryStatement(ts) => {
                 let ret_start = self.handle_returns.len();
                 let outer_thrown = std::mem::take(&mut self.cur_thrown);
-                self.eval_scoped_stmts(&ts.block.body, env, ret_acc, is_handle);
+                self.try_escapes.push(env.clone());
+                let mut try_env = env.clone();
+                let try_falls = self.eval_stmts(&ts.block.body, &mut try_env, ret_acc, is_handle);
+                let try_esc = self.try_escapes.pop().unwrap_or_default();
                 let try_thrown = std::mem::take(&mut self.cur_thrown);
+
+                let mut fin_seed = try_esc.clone();
+                if try_falls {
+                    join_env(&mut fin_seed, &try_env);
+                }
+
+                let mut post_env = Env::new();
+                if try_falls {
+                    join_env_union(&mut post_env, &try_env);
+                }
+                let mut post_falls = try_falls;
+
                 let mut escaping = if let Some(catch_clause) = &ts.handler {
-                    self.eval_scoped(env, |s, catch_env| {
-                        if let Some(param) = &catch_clause.param {
-                            s.bind_pattern(&param.pattern, &sv(try_thrown), catch_env);
-                        }
-                        s.eval_stmts(&catch_clause.body.body, catch_env, ret_acc, is_handle);
-                    });
+                    if ts.finalizer.is_some() {
+                        self.try_escapes.push(try_esc.clone());
+                    }
+                    let mut catch_env = try_esc.clone();
+                    if let Some(param) = &catch_clause.param {
+                        self.bind_pattern(&param.pattern, &sv(try_thrown), &mut catch_env);
+                    }
+                    let catch_falls = self.eval_stmts(
+                        &catch_clause.body.body,
+                        &mut catch_env,
+                        ret_acc,
+                        is_handle,
+                    );
+                    if ts.finalizer.is_some()
+                        && let Some(catch_esc) = self.try_escapes.pop()
+                    {
+                        join_env(&mut fin_seed, &catch_esc);
+                    }
+                    if catch_falls {
+                        join_env(&mut fin_seed, &catch_env);
+                        join_env_union(&mut post_env, &catch_env);
+                        post_falls = true;
+                    }
                     std::mem::take(&mut self.cur_thrown)
                 } else {
                     try_thrown
                 };
+
                 if let Some(fin_block) = &ts.finalizer {
-                    self.eval_scoped_stmts(&fin_block.body, env, ret_acc, is_handle);
+                    let mut fin_env = fin_seed;
+                    let fin_falls =
+                        self.eval_stmts(&fin_block.body, &mut fin_env, ret_acc, is_handle);
                     escaping.join(&std::mem::take(&mut self.cur_thrown));
                     if is_handle
                         && let Some(st_name) = &self.state_param_name
-                        && let Some(fin_st) = env.get(st_name)
+                        && let Some(fin_st) = fin_env.get(st_name)
                     {
                         for site in &mut self.handle_returns[ret_start..] {
                             site.next_state_taint.join(&fin_st.taint);
                         }
                     }
+                    self.cur_thrown = outer_thrown.joined(&escaping);
+                    if fin_falls && post_falls {
+                        join_env(env, &post_env);
+                        join_env(env, &fin_env);
+                        return true;
+                    }
+                    return false;
                 }
                 self.cur_thrown = outer_thrown.joined(&escaping);
+                if post_falls {
+                    for (k, v) in env.iter_mut() {
+                        if let Some(pv) = post_env.get(k) {
+                            *v = pv.clone();
+                        }
+                    }
+                }
+                post_falls
             }
             Statement::ReturnStatement(ret) => {
                 if let Some(arg) = &ret.argument {
@@ -601,8 +872,10 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     }
                     ret_acc.join(&s);
                 }
+                self.record_try_escape(env);
+                false
             }
-            _ => {}
+            _ => true,
         }
     }
 
@@ -929,10 +1202,16 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         let cb_ret = if let Some(expr) = arrow.body.as_expression() {
             self.eval_expr(expr, &mut cb_env)
         } else {
+            let saved_ctrl = std::mem::take(&mut self.ctrl_stack);
+            let saved_try = std::mem::take(&mut self.try_escapes);
+            let saved_label = self.pending_label.take();
             let mut acc = ValSummary::default();
             if let Some(fb) = arrow.body.as_function_body() {
-                self.eval_stmts(&fb.statements, &mut cb_env, &mut acc, false);
+                let _ = self.eval_stmts(&fb.statements, &mut cb_env, &mut acc, false);
             }
+            self.ctrl_stack = saved_ctrl;
+            self.try_escapes = saved_try;
+            self.pending_label = saved_label;
             acc
         };
         for (k, v) in env.iter_mut() {
