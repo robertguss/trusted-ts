@@ -9,6 +9,21 @@ Every entry below was tested live through `tts-box add` → `tts-box audit --off
 
 ---
 
+## Verified Full-Stack Meta-Frameworks & SSR
+
+| Meta-Framework / Engine | Bridge & Artifact Pattern | Verified Features | Status |
+|---|---|---|---|
+| **Next.js** (`next@16`, `react`, `react-dom`) | Pre-build (`next build`) → `grant.read` (read-only app dir, `grant.write: []`) → `next({ dev: false }).getRequestHandler()` over `VirtualSocket` | App Router SSR, dynamic `/items/[id]`, `/api/*` Route Handlers (`GET`/`POST`), gzip compression, multiple `Set-Cookie`, `/_next/static/*` streaming chunks | **Verified** |
+| **Astro** (`astro@7`, `@astrojs/node`) | Pre-build (`astro build`, `mode: "middleware"`) → copy `dist/` into `box/app/` (`grant.read: []`, `.stamp`-pinned) → `VirtualSocket` | SSR `.astro` pages, dynamic `[slug]` routes, JSON API endpoints, 331 transitive deps, zero host FS access | **Verified** |
+| **SvelteKit** (`@sveltejs/kit@3`, `svelte@5`, `@sveltejs/adapter-node`) | Pre-build (`vite build`) → copy `build/` (excluding build-only `.vite/`) into `box/app/` (`grant.read: []`) → `Server.respond(Request)` Fetch bridge | Svelte 5 `$props()` SSR, `+page.server.js` load functions, `+server.js` JSON API, pre-compressed `.br`/`.gz` client assets | **Verified** |
+| **TanStack Start & Ecosystem** (`@tanstack/react-start`, `@tanstack/react-router`, `@tanstack/react-query`, `@tanstack/react-table@9`) | Pre-build (`vite build`) → copy `dist/` into `box/app/` (`grant.read: []`) → `srv.fetch(Request)` Fetch bridge (or direct runtime SSR) | File-based SSR loaders, `QueryClient` prefetch + `dehydrate`/`HydrationBoundary`, memory-history dynamic routes, Table v9, 107 transitive deps | **Verified** |
+| **React Router v7/v8 (Remix)** (`react-router@8`, `react`, `react-dom`) | Direct runtime WinterCG Fetch (`createStaticHandler` + `StaticRouterProvider`) | Loaders, `POST` actions, dynamic params, `renderToString` | **Verified** |
+| **Vue 3 SSR** (`vue`, `@vue/server-renderer`, `vue-router`) | Direct runtime `createSSRApp` + `createMemoryHistory()` + `renderToString` | Multi-route SSR HTML rendering (71 transitive deps) | **Verified** |
+| **Nuxt / Nitro Server Engine** (`h3@2`, `unstorage`, `ufo`, `defu`) | Direct runtime WinterCG Fetch (`app.fetch`) | Typed routing, JSON body parsing, in-memory `unstorage` | **Verified** |
+| **Preact & SolidJS** (`preact`, `preact-render-to-string`, `solid-js`) | Direct runtime SSR | `renderToString` & reactive graph primitives | **Verified** |
+
+---
+
 ## Verified Web Frameworks & API Stacks
 
 | Framework / Stack | Bridge Pattern | Verified Features | Status |
@@ -36,17 +51,20 @@ Every entry below was tested live through `tts-box add` → `tts-box audit --off
 | **Worker Threads & Logging** | `node:worker_threads`, `piscina` (verified up to 8 concurrent workers), `pino` + `pino.transport({ target: "pino/file" })` (`thread-stream` worker) | Worker threads inherit the parent's Landlock + seccomp + cgroup `pids.max` confinement (`limits.tasks`, default 64) |
 | **Validation** | `zod`, `valibot`, `ajv` | V8 JIT codegen (`ajv`) works cleanly inside the sandbox |
 | **AI SDKs** | `openai`, `@anthropic-ai/sdk`, `ai` (Vercel AI SDK) | Construct clients & stream SSE via `streamBox`; route outbound API keys through manifest `http[]` edge headers or explicit `connectTcp` |
-| **Content, Templates & Utilities** | `cheerio`, `markdown-it`, `marked`, `yaml`, `csv-parse`, `date-fns`, `ejs`, `handlebars`, `nunjucks`, `lodash`, `semver`, `ms`, `chalk`, `debug`, `luxon`, `dayjs` (ICU timezones), `nanoid`, `uuid`, `dotenv`, `superjson` | Static templates, fonts, images & configs are supported directly inside `box/app/` (up to 256 files / 16 MiB) |
+| **Content, Templates & Utilities** | `cheerio`, `markdown-it`, `marked`, `yaml`, `csv-parse`, `date-fns`, `ejs`, `handlebars`, `nunjucks`, `@mdx-js/mdx`, `unified`, `remark-gfm`, `rehype-stringify`, `shiki` (Oniguruma WASM), `tailwindcss@4`, `postcss`, `autoprefixer`, `zustand`, `immer`, `clsx`, `tailwind-merge`, `class-variance-authority`, `lucide-react`, `i18next`, `sanitize-html`, `lodash`, `semver`, `ms`, `chalk`, `debug`, `luxon`, `dayjs` (ICU timezones), `nanoid`, `uuid`, `dotenv`, `superjson` | Static templates, fonts, images, pre-compressed `.br`/`.gz` assets & configs are supported directly inside `box/app/` (up to 256 files / 16 MiB) |
 | **Spreadsheets, PDF, Imaging & WASM** | `exceljs` (193 deps, `.xlsx` round-trip), `jszip`, `pdf-lib`, `sharp` (libvips C++), `satori` (Yoga WASM) + `@resvg/resvg-wasm` (SVG → PNG), `better-sqlite3` (C++ N-API) | Prebuilt `.node` binaries bundled in read-only `node_modules/` load cleanly under `--ignore-scripts` + Landlock + seccomp |
-| **Supply-Chain Defense** | Live malicious `preinstall`/`postinstall` tarball + 10 runtime exfil vectors (`~/.ssh`, `~/.aws`, `~/.npmrc`, `/etc/shadow`, `.git/config`, host env, outside-write, `/bin/sh`, decoy TCP, UDP) | Lifecycle scripts never execute (`--ignore-scripts`), and all 10 runtime escape attempts are blocked by Landlock + seccomp |
+| **Supply-Chain Defense** | Live malicious `preinstall`/`postinstall` tarballs (backend + SSR UI widget) + 10 runtime exfil/tamper vectors (`~/.ssh`, `~/.aws`, `~/.npmrc`, `/etc/shadow`, `.git/config`, host env, read-only dist tamper, outside-write, `/bin/sh`, decoy TCP, UDP) | Lifecycle scripts never execute (`--ignore-scripts`), and all 10 runtime escape attempts are blocked by Landlock + seccomp while the SSR page still renders safely |
 
 ---
 
-## Payload, Hostname Resolution & App Asset Limits
+## Payload, Meta-Framework Deployment & App Asset Limits
 
 - **HTTP / NDJSON payload size (`limits.maxLine`)**: Defaults to **`1 MiB` (`1048576` bytes)** in `tts-box` manifests (configurable via `"limits": { "maxLine": <1024..=16777216> }`, or per-listener via `listen[].maxBodyBytes`). Oversized requests return `413 Payload Too Large` with a JSON hint. Unless explicitly overridden in `flags`, `tts-box` automatically scales `tts run`'s `--alloc` (`max(1 MiB, 4 * maxLine)`) and `--cap` (`max(4 MiB, 8 * maxLine)`) so large UTF-8 and Base64 uploads/downloads fit in UTF-16 actor memory. Standalone `tts run` keeps its `64 KiB` `--line` default.
 - **`localhost` resolution under `grant.connectTcp`**: Per `contract/boxes.md`, network grants never implicitly grant host files. Connecting to `127.0.0.1` works with `read: []`; if your client uses `localhost` (e.g. `postgres://...@localhost:5432/db` or `redis://localhost:6379`), grant `"read": ["/etc/hosts", "/etc/nsswitch.conf"]` (no `net: true` or UDP DNS required). For external hostnames under `net: true`, also grant `"/etc/resolv.conf"`.
-- **Box `app/` folder**: Supports up to **256 files**, nesting depth **8**, and **16 MiB** total across `.ts`, `.mts`, `.js`, `.mjs`, `.cjs`, `.json`, `.html`, `.css`, `.sql`, `.svg`, `.txt`, `.md`, `.wasm`, `.ejs`, `.hbs`, `.njk`, `.pug`, `.yaml`, `.yml`, `.map`, `.ttf`, `.otf`, `.woff`, `.woff2`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, and `.ico`. Shell scripts, executables, dotfiles, symlinks, and `node_modules` inside `app/` remain refused.
+- **Meta-framework deployment patterns (`box/app/` vs `grant.read`)**:
+  - **Self-contained `.stamp`-pinned bundle (`box/app/`, `grant.read: []`)**: Best for **Astro**, **SvelteKit**, and **TanStack Start**. Copy `dist/` or `build/` directly into `box/app/` (strip build-time `.vite/` metadata directories since hidden dot-entries are refused). Node resolves bare package imports straight from the box's locked `installed/node_modules/` with zero host FS exposure.
+  - **Read-only artifact mount (`grant.read`, `grant.write: []`)**: Best for **Next.js** (`.next/` uses dotdirs and often exceeds `16 MiB`). Avoid mounting a nested `dist/` folder via `grant.read` if an ungranted parent folder contains `package.json` or `node_modules/` — Node's ESM resolver walks upward and fails with `ERR_INVALID_PACKAGE_CONFIG` (`EACCES`) on ungranted parent directories.
+- **Box `app/` folder**: Supports up to **256 files**, nesting depth **8**, and **16 MiB** total across `.ts`, `.mts`, `.js`, `.mjs`, `.cjs`, `.json`, `.html`, `.css`, `.sql`, `.svg`, `.txt`, `.md`, `.wasm`, `.ejs`, `.hbs`, `.njk`, `.pug`, `.yaml`, `.yml`, `.map`, `.ttf`, `.otf`, `.woff`, `.woff2`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.ico`, `.avif`, `.xml`, `.webmanifest`, `.br`, and `.gz`. Shell scripts, executables, dotfiles, symlinks, and `node_modules` inside `app/` remain refused.
 - **Multi-package boxes**: Passing 2+ package specs to `tts-box add` requires `--adapter=<file>` or an existing `adapter.mjs` (because a multi-package box has no single default entry point).
 
 ---
@@ -55,19 +73,21 @@ Every entry below was tested live through `tts-box add` → `tts-box audit --off
 
 These behaviors are **enforced confinement guarantees**, not bugs:
 
-1. **No child processes (`spawn EPERM`)**: Seccomp blocks `fork` / `vfork` / `execve`. Tools that spawn external binaries at runtime — such as `esbuild` (and `esbuild-wasm` on Node), Playwright/Puppeteer, or shell wrappers — cannot run inside a box. Pre-bundle assets during build or use in-process pure-JS / WebAssembly libraries.
+1. **No child processes (`spawn EPERM`)**: Seccomp blocks `fork` / `vfork` / `execve`. Tools that spawn external binaries at runtime — such as `esbuild` (and `esbuild-wasm` on Node), Playwright/Puppeteer, or shell wrappers — cannot run inside a box. Pre-bundle assets during CI build (`next build`, `astro build`, `vite build`) or use in-process pure-JS / WebAssembly libraries.
 2. **Landlock W^X on native caches (`@swc/core`)**: Writable directories granted via `grant.write` never receive `LANDLOCK_ACCESS_FS_EXECUTE`. Addons that copy a `.node` shared library into a writable cache directory and `dlopen()` it (such as `@swc/core`) are blocked by W^X. Prebuilt native addons that `dlopen()` directly from read-only `node_modules/` (such as `sharp` and `better-sqlite3`) work without scripts.
 3. **No ambient network (`net: false`)**: Boxes get `ENOSYS` on `socket()` unless explicitly granted `connectTcp` / `net: true` — prefer routing external APIs through the strict policy actor's `Caps.http` so secrets never enter the sandbox.
-4. **No JSX transpilation inside `app/`**: Node's native type-stripping runs `.ts` / `.mts` without a bundler, not `.tsx` / `.jsx`. Use `React.createElement` / `hono/html` or pre-compile JSX to `.mjs` before `tts-box install`.
+4. **Strict `--allow-remote=none` during `tts-box add` / `install`**: Per `contract/boxes.md`, `tts-box` passes `--allow-remote=none` to npm. In upstream npm 11, packages whose transitive graph declares `bundleDependencies` (such as `@tailwindcss/postcss` via optional `@tailwindcss/oxide-wasm32-wasi`) can trigger npm Arborist `EALLOWREMOTE` when it passes a registry tarball URL to `pacote.extract`. Pre-compile CSS in CI (standard for Next.js/Astro/SvelteKit) or use `tailwindcss` core directly.
+5. **No JSX transpilation inside `app/`**: Node's native type-stripping runs `.ts` / `.mts` without a bundler, not `.tsx` / `.jsx`. Use `React.createElement` / `hono/html` or pre-compile JSX in CI before `tts-box install`.
 
 ---
 
 ## Reproducing the Gauntlet
 
-Run the full Wave 1 (16-target) and Wave 2 (18-target) live ecosystem suites against a release build:
+Run the full Wave 1 (16-target), Wave 2 (18-target), and Wave 3 (13-target) live ecosystem suites against a release build:
 
 ```bash
 cargo build --release --locked --bin tts --bin tts-box
 node scripts/gauntlet/wave1.mjs
 node scripts/gauntlet/wave2.mjs
+node scripts/gauntlet/wave3.mjs
 ```
