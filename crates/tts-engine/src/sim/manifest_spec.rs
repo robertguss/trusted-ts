@@ -704,7 +704,7 @@ fn parse_listen_grant(
 }
 
 pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
-    const LIMIT_KEYS: &str = "deadline waiting snapshotEvery compactEvery memory tasks cpuWeight addressSpace descriptors";
+    const LIMIT_KEYS: &str = "deadline waiting maxLine snapshotEvery compactEvery memory tasks cpuWeight addressSpace descriptors";
     let raw_bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let content = std::str::from_utf8(&raw_bytes)
         .map_err(|_| format!("{}: manifest is not valid UTF-8", path.display()))?;
@@ -718,20 +718,38 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let flags = string_list(root.get("flags"), "flags")?;
     let mut config = Config::default();
+    let mut has_line_flag = false;
     for flag in &flags {
+        if flag.starts_with("--line=") {
+            has_line_flag = true;
+        }
         config
             .set(flag)
             .ok_or_else(|| format!("flags: {flag} is not a flag of tts run"))?;
     }
+    let mut max_line_opt = None;
     root.check_opt("limits", |limits| {
         limits.check_spec(
             LIMIT_KEYS,
             "limits",
-            &[("compactEvery", false, 10..=1_000_000)],
+            &[
+                ("compactEvery", false, 10..=1_000_000),
+                ("maxLine", false, 1024..=16_777_216),
+            ],
             &[],
-            || "limits.compactEvery must be from 10 to 1000000".to_string(),
-        )
+            || "limits.compactEvery or limits.maxLine out of range".to_string(),
+        )?;
+        max_line_opt = limits.get("maxLine").and_then(JsonVal::as_u64);
+        Ok(())
     })?;
+    if let Some(ml) = max_line_opt {
+        if has_line_flag {
+            return Err("manifest sets both flags --line and limits.maxLine".to_string());
+        }
+        config.line = ml as usize;
+    } else if !has_line_flag {
+        config.line = 1_048_576;
+    }
 
     let mut boxes = BTreeMap::new();
     for b in root.opt_arr("boxes", || {
