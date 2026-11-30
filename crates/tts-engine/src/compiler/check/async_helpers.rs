@@ -5,9 +5,8 @@ use tts_kernel::names::Names;
 use oxc_ast::ast::{Expression, Function};
 use oxc_span::Span;
 
-use super::super::bundle::Module;
 use super::super::check::start_const::{find_in_expr, find_in_stmts};
-use super::super::diag::{AliasEntry, Allowed, Refused, refuse, top_function};
+use super::super::diag::{AliasEntry, Allowed, Refused, refuse};
 use super::{allow, cps_caps};
 
 pub(crate) const MAX_ASYNC_INLINE_DEPTH: usize = 16;
@@ -85,20 +84,7 @@ fn validate_signature<'a>(
     names: &mut Names,
 ) -> Allowed<()> {
     let f = helper.function;
-    if f.generator
-        || f.declare
-        || f.type_parameters.is_some()
-        || f.this_param.is_some()
-        || f.body.is_none()
-    {
-        return refuse(
-            f.span,
-            "generators, generics, this parameters and overloads are not allowed",
-        );
-    }
-    if let Some(rest) = &f.params.rest {
-        return refuse(rest.span, "a rest parameter is not allowed");
-    }
+    cps_caps::check_async_shape(f)?;
     let mut params = Vec::with_capacity(f.params.items.len());
     let mut caps_param = None;
     for (idx, param) in f.params.items.iter().enumerate() {
@@ -176,9 +162,7 @@ fn validate_signature<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate<'a>(
-    modules: &'a [Module<'a>],
     helpers: &mut HelperTable<'a>,
-    entry_handle: Option<&'a Function<'a>>,
     handle_ops: Option<&BTreeSet<cps_caps::CapOp>>,
     sources: &[&'a str],
     local_types: &[HashSet<&'a str>],
@@ -204,20 +188,10 @@ pub(crate) fn validate<'a>(
     }
 
     let mut graph: HelperGraph<'a> = HashMap::new();
-    for (m_idx, module) in modules.iter().enumerate() {
-        for st in &module.program.body {
-            let Some((func, _)) = top_function(st) else {
-                continue;
-            };
-            let fname = func.id.as_ref().map_or("", |id| id.name.as_str());
-            let is_entry_handle = entry_handle.is_some_and(|h| std::ptr::eq(h, func));
-            let is_helper = func.r#async && !is_entry_handle;
-            if !module.is_entry && fname == "handle" && func.r#async {
-                continue;
-            }
-            if is_helper {
-                graph.insert((m_idx, fname), scan_function(m_idx, func, helpers));
-            }
+    for (m_idx, table) in helpers.iter().enumerate() {
+        for &name in table.keys() {
+            let func = table[name].function;
+            graph.insert((m_idx, name), scan_function(m_idx, func, helpers));
         }
     }
     let mut colors = HashMap::new();

@@ -838,17 +838,7 @@ pub(crate) fn validate_caps_interface<'a>(
     validate_caps_sigs(&mut checker, sigs, iface.span)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_async_handle<'a>(
-    sources: &[&'a str],
-    entry_mod: usize,
-    function: &'a Function<'a>,
-    local_types: &[HashSet<&'a str>],
-    aliases: &AliasTable<'a>,
-    functions: &HashMap<&'a str, (u32, u32)>,
-    caps_aliases: &HashSet<(usize, &'a str)>,
-    names: &mut tts_kernel::names::Names,
-) -> Allowed<CapsInfo<'a>> {
+pub(crate) fn check_async_shape(function: &Function<'_>) -> Allowed<()> {
     if function.generator
         || function.declare
         || function.type_parameters.is_some()
@@ -863,6 +853,21 @@ pub(crate) fn validate_async_handle<'a>(
     if let Some(rest) = &function.params.rest {
         return refuse(rest.span, "a rest parameter is not allowed");
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_async_handle<'a>(
+    sources: &[&'a str],
+    entry_mod: usize,
+    function: &'a Function<'a>,
+    local_types: &[HashSet<&'a str>],
+    aliases: &AliasTable<'a>,
+    functions: &HashMap<&'a str, (u32, u32)>,
+    caps_aliases: &HashSet<(usize, &'a str)>,
+    names: &mut tts_kernel::names::Names,
+) -> Allowed<CapsInfo<'a>> {
+    check_async_shape(function)?;
     if function.params.items.len() > 3 {
         return refuse(
             function.params.span,
@@ -932,8 +937,9 @@ pub(crate) fn validate_async_handle<'a>(
         caps_aliases,
         names,
     )?;
-    info.caps_ops = caps_info.caps_ops;
-    info.ask_err_keys = caps_info.ask_err_keys;
-    info.envelopes = caps_info.envelopes;
-    Ok(info)
+    Ok(CapsInfo {
+        param_names: info.param_names,
+        caps_name: info.caps_name,
+        ..caps_info
+    })
 }

@@ -76,36 +76,21 @@ fn resolve_tsc(
     if let Some(explicit) = explicit.filter(|v| !v.is_empty()) {
         return PathBuf::from(explicit);
     }
-    for start in local_starts {
-        for ancestor in start.ancestors() {
-            if let Some(found) = first_ts_binary(&ancestor.join("node_modules/.bin")) {
-                return found;
-            }
-        }
+    let toolchain = toolchain_dir.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = local_starts
+        .iter()
+        .flat_map(|start| start.ancestors().map(|a| a.join("node_modules/.bin")))
+        .collect();
+    dirs.extend(exe_dir.map(|dir| dir.join("toolchain/bin")));
+    if let Some(dir) = &toolchain {
+        dirs.push(dir.clone());
+        dirs.push(dir.join("bin"));
     }
-    let mut bundled = Vec::new();
-    if let Some(dir) = exe_dir {
-        bundled.push(dir.join("toolchain/bin"));
-    }
-    if let Some(dir) = toolchain_dir.filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        bundled.push(dir.clone());
-        bundled.push(dir.join("bin"));
-    }
-    if let Some(home) = home {
-        bundled.push(home.join(".local/share/trusted-ts/toolchain/bin"));
-    }
-    for dir in bundled {
-        if let Some(found) = first_ts_binary(&dir) {
-            return found;
-        }
-    }
-    for dir in path_dirs {
-        if let Some(found) = first_ts_binary(dir) {
-            return found;
-        }
-    }
-    PathBuf::from("tsc")
+    dirs.extend(home.map(|dir| dir.join(".local/share/trusted-ts/toolchain/bin")));
+    dirs.extend(path_dirs.iter().cloned());
+    dirs.iter()
+        .find_map(|dir| first_ts_binary(dir))
+        .unwrap_or_else(|| PathBuf::from("tsc"))
 }
 
 pub fn find_tsc() -> PathBuf {
@@ -630,9 +615,7 @@ fn translate_modules_core<'a>(
         })
         .transpose()?;
     async_helpers::validate(
-        modules,
         &mut async_helpers,
-        entry_async_handle,
         entry_caps_info.as_ref().map(|info| &info.caps_ops),
         &sources,
         &local_types,

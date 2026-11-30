@@ -181,6 +181,8 @@ jobs:
       - run: cargo test --test slice10_ux_observability
       - run: cargo test --test slice10_redteam_and_soak
       - run: cargo test --test slice11_engine_and_test_runner
+      - run: cargo test --test phase1_dx_and_toolchain
+      - run: cargo test --test phase1_async_helpers_and_sync
       - run: cargo test --test slice11_cross_platform_box
       - run: cargo test --test slice12_prove_and_stdlib
       - run: cargo test --test slice12_ops_tls_and_doctor
@@ -210,3 +212,5 @@ jobs:
       - run: cargo test --test slice24_box_v23_kv_crypto
       - run: cargo test --test slice25_init_and_dev
       - run: cargo test --test slice25_sse_streaming
+      - run: cargo test --test phase1_dx_and_toolchain
+      - run: cargo test --test phase1_async_helpers_and_sync

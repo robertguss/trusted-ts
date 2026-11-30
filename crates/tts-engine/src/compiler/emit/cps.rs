@@ -524,15 +524,13 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         let mut arg_slots = vec![None; helper.params.len()];
         for (idx, expr) in args.iter().enumerate() {
             if Some(idx) == helper.caps_param {
-                let Expression::Identifier(id) = expr else {
+                let valid = matches!(
+                    expr,
+                    Expression::Identifier(id) if self.caps_name == Some(id.name.as_str())
+                );
+                if !valid {
                     return refuse(
                         expr.span(),
-                        "an async helper Caps argument must be the caller caps parameter",
-                    );
-                };
-                if self.caps_name != Some(id.name.as_str()) {
-                    return refuse(
-                        id.span,
                         "an async helper Caps argument must be the caller caps parameter",
                     );
                 }
@@ -544,13 +542,15 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
 
         let res_slot = self.scratch_slot();
         let module = helper.module;
-        let saved_scopes = mem::replace(&mut self.scopes, vec![Scope::default()]);
-        let saved_flows = mem::take(&mut self.flows);
-        let saved_outer_cb_labels = mem::take(&mut self.outer_cb_labels);
-        let saved_finalizers = mem::take(&mut self.finalizers);
-        let saved_fn_ret_slot = self.fn_ret_slot.take();
-        let saved_inline_ret = self.inline_ret.take();
-        let saved_caps_name = self.caps_name;
+        let saved = (
+            mem::replace(&mut self.scopes, vec![Scope::default()]),
+            mem::take(&mut self.flows),
+            mem::take(&mut self.outer_cb_labels),
+            mem::take(&mut self.finalizers),
+            self.fn_ret_slot.take(),
+            self.inline_ret.take(),
+            self.caps_name,
+        );
         let caller_module = self.context.file_id as usize;
         self.context.set_module(module);
 
@@ -578,20 +578,21 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             self.statement(statement)?;
         }
         self.emit_ops(&[Op::Undefined, Op::Store(res_slot)]);
-        let inline_ret = self.inline_ret.take();
-        if let Some(ret) = inline_ret {
+        if let Some(ret) = self.inline_ret.take() {
             for jump in ret.return_jumps {
                 self.land(jump);
             }
         }
 
-        self.scopes = saved_scopes;
-        self.flows = saved_flows;
-        self.outer_cb_labels = saved_outer_cb_labels;
-        self.finalizers = saved_finalizers;
-        self.fn_ret_slot = saved_fn_ret_slot;
-        self.inline_ret = saved_inline_ret;
-        self.caps_name = saved_caps_name;
+        (
+            self.scopes,
+            self.flows,
+            self.outer_cb_labels,
+            self.finalizers,
+            self.fn_ret_slot,
+            self.inline_ret,
+            self.caps_name,
+        ) = saved;
         self.context.set_module(caller_module);
         self.inline_depth -= 1;
         self.emit_ops(&[Op::Load(res_slot), Op::Store(SLOT_ANS)]);
