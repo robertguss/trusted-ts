@@ -29,11 +29,21 @@ for (const file of files) {
     if (typeof module.invariant !== "function") refuse(`${file}: invariant must be a function`);
     if (module.invariant.constructor.name === "AsyncFunction") refuse(`${file}: invariant may not be async`);
   }
+  if ("migrate" in module) {
+    if (typeof module.migrate !== "function") refuse(`${file}: migrate must be a function`);
+    if (module.migrate.constructor.name === "AsyncFunction") refuse(`${file}: migrate may not be async`);
+  }
+  if ("prevInvariant" in module) {
+    if (!("migrate" in module)) refuse(`${file}: prevInvariant requires export function migrate`);
+    if (typeof module.prevInvariant !== "function") refuse(`${file}: prevInvariant must be a function`);
+    if (module.prevInvariant.constructor.name === "AsyncFunction") refuse(`${file}: prevInvariant may not be async`);
+  }
   try {
     const sig = programSignature(readFileSync(file, "utf8"), file);
     kinds.set(kind, {
       module,
       type: sig.type,
+      prevStateType: sig.prevStateType,
       isAsync: module.handle.constructor.name === "AsyncFunction",
       capsOps: sig.capsOps,
       answerFroms: new Set([...sig.capsOps].map((op) => (op === "ask" ? "box" : op))),
@@ -61,13 +71,26 @@ function ended(id, reason) {
 }
 
 function spawn(request) {
-  const { id, kind, name, cap } = request;
+  const { id, kind, name, cap, migrate } = request;
   if (typeof kind !== "string" || typeof name !== "string") return fail(id, "bad_request");
   if (cap !== undefined && !(Number.isInteger(cap) && cap >= 1)) return fail(id, "bad_request");
+  if (migrate !== undefined && typeof migrate !== "boolean") return fail(id, "bad_request");
+  if (migrate === true && !("state" in request)) return fail(id, "bad_request");
   if (!kinds.has(kind)) return fail(id, "unknown_kind");
   if (processes.has(name)) return fail(id, "name_taken");
-  const { module, type, isAsync, capsOps, answerFroms } = kinds.get(kind);
-  const initial = "state" in request ? structuredClone(request.state) : structuredClone(module.start);
+  const { module, type, prevStateType, isAsync, capsOps, answerFroms } = kinds.get(kind);
+  let initial;
+  if (migrate === true) {
+    if (module.migrate === undefined || prevStateType === undefined) return fail(id, "no_migrate");
+    if (misfit(prevStateType, request.state) !== undefined) return fail(id, "bad_state");
+    try {
+      initial = structuredClone(module.migrate(structuredClone(request.state)));
+    } catch {
+      return fail(id, "migrate_failed");
+    }
+  } else {
+    initial = "state" in request ? structuredClone(request.state) : structuredClone(module.start);
+  }
   if (module.invariant !== undefined) {
     let ok = false;
     try {
