@@ -12,7 +12,11 @@ use super::super::listen::{
 use super::super::net::http::HttpOutcome;
 use super::super::peer::{Lines, Writer, empty_poll_fd, poll_fd_opt, read};
 use super::super::router::{ActorId, FrameId, Origin};
-use super::core::{EngineOp, Host, Mode, write_stdout_line};
+use super::super::wal::PendingWalTurn;
+use super::core::{
+    EngineOp, Host, Mode, PendingWalEffect, PostCommitAction, PostKvAction, PreparedKv,
+    write_stdout_line,
+};
 
 const CALLER: usize = 0;
 const ENGINE: usize = 1;
@@ -21,6 +25,8 @@ const OUTPUT: usize = 4;
 const ERROR: usize = 5;
 const EACH: usize = 3;
 const REAP: i32 = 5;
+const WAL_BATCH_MAX: usize = 64;
+const WAL_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn say(line: &str) {
     write_stdout_line(line);
@@ -63,7 +69,7 @@ impl Host {
         self.finish(1);
     }
 
-    fn log_durability_conform(&mut self, envelope_str: &str) {
+    pub(super) fn log_durability_conform(&mut self, envelope_str: &str) {
         let Some(dlog) = self.durability_conform.as_mut() else {
             return;
         };
@@ -96,52 +102,47 @@ impl Host {
         }
     }
 
-    fn commit_wal_turn(
-        &mut self,
+    fn make_wal_effect(
+        &self,
         frame_id: FrameId,
         actor_id: ActorId,
-        envelope: &str,
-        effect_kind: &str,
+        envelope: String,
         effect_json: &str,
-    ) {
-        let Some(wf_id) = self.router.frame(frame_id).map(|f| f.workflow_id) else {
-            return;
+        action: PostCommitAction,
+        kv_op: Option<super::super::wal::PendingKvOp>,
+    ) -> Option<PendingWalEffect> {
+        let frame = self.router.frame(frame_id)?;
+        let process = self.router.actor_name(actor_id).to_string();
+        let (kind, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
+        let effect_kind = match action {
+            PostCommitAction::Ended { .. } => "ended",
+            PostCommitAction::Reply => "reply",
+            PostCommitAction::Stop => "stop",
+            PostCommitAction::Ask => "ask",
+            PostCommitAction::Peer => "peer",
+            PostCommitAction::Http => "http",
+            PostCommitAction::Timer => "timer",
+            PostCommitAction::Kv(_) => "kv",
+            PostCommitAction::Crypto => "crypto",
         };
-        if self.wal.is_none() {
-            return;
-        }
-        let actor_name = self.router.actor_name(actor_id).to_string();
-        let (kind_name, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
-        let seq = match self.wal.as_mut().unwrap().record_turn(
-            wf_id,
-            &actor_name,
-            &kind_name,
-            cap,
-            envelope,
-            effect_kind,
-            effect_json,
-        ) {
-            Ok(seq) => seq,
-            Err(err) => {
-                eprintln!("tts-box: {err}");
-                self.finish(1);
-            }
-        };
-        self.turns_since_compact += 1;
-        let should_snap = matches!(effect_kind, "reply")
-            && !self.router.actor_has_other_frames(actor_id, frame_id)
-            && !self.has_pending_send_for(actor_id)
-            && !self.has_pending_snapshot_for(&actor_name, seq)
-            && self
-                .wal
-                .as_ref()
-                .unwrap()
-                .should_snapshot(&actor_name, self.manifest.snapshot_every);
-        if should_snap {
-            self.queue_snapshot(actor_name, kind_name, cap, seq);
-        }
+        Some(PendingWalEffect {
+            actor_id,
+            frame_id,
+            item: (
+                PendingWalTurn {
+                    workflow_id: frame.workflow_id,
+                    process,
+                    kind,
+                    cap,
+                    envelope_json: envelope,
+                    effect_kind: effect_kind.to_string(),
+                    effect_json: effect_json.to_string(),
+                },
+                kv_op,
+            ),
+            action,
+        })
     }
-
     fn replied(&mut self, line: Option<Vec<u8>>) {
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
@@ -157,6 +158,7 @@ impl Host {
                 cap,
                 seq,
             } => {
+                self.flush_wal_batch();
                 if let Some(wal) = self.wal.as_mut() {
                     if let Some(state_val) = json.get("state") {
                         let schema_hash = self.schema_hashes.get(&kind).map_or("", String::as_str);
@@ -221,12 +223,6 @@ impl Host {
                     return;
                 }
             }
-            if err_text == Some("ended") {
-                let ended_reason = json.get("reason").and_then(Json::text).unwrap_or("error");
-                self.commit_wal_turn(frame_id, actor_id, &envelope, "ended", ended_reason);
-                self.router.mark_ended(actor_id);
-                self.timers.cancel_actor(actor_id);
-            }
             let reason = json.get("reason").map_or(String::new(), |reason| {
                 format!(r#","reason":{}"#, reason.raw)
             });
@@ -239,6 +235,28 @@ impl Host {
             } else {
                 "peer_ended"
             };
+            if err_text == Some("ended") {
+                let ended_reason = json.get("reason").and_then(Json::text).unwrap_or("error");
+                if self.wal.is_some() {
+                    let Some(effect) = self.make_wal_effect(
+                        frame_id,
+                        actor_id,
+                        envelope,
+                        ended_reason,
+                        PostCommitAction::Ended {
+                            detail: detail.clone(),
+                            peer_err,
+                        },
+                        None,
+                    ) else {
+                        return;
+                    };
+                    self.enqueue_wal_effect(effect, true);
+                    return;
+                }
+                self.router.mark_ended(actor_id);
+                self.timers.cancel_actor(actor_id);
+            }
             self.fail_frame_detail(frame_id, &detail, peer_err);
             let _ = self.start_online_compact_if_due();
             return;
@@ -252,7 +270,37 @@ impl Host {
         ) {
             return self.fail_frame(frame_id, "bad_return");
         }
-        self.commit_wal_turn(frame_id, actor_id, &envelope, key, value.raw);
+        if self.wal.is_some() {
+            let key = key.as_str();
+            let (action, kv_op) = match key {
+                "reply" => (PostCommitAction::Reply, None),
+                "stop" => (PostCommitAction::Stop, None),
+                "ask" => (PostCommitAction::Ask, None),
+                "peer" => (PostCommitAction::Peer, None),
+                "http" => (PostCommitAction::Http, None),
+                "timer" => (PostCommitAction::Timer, None),
+                "kv" => {
+                    let (action, op) = match self.prepare_kv_call(actor_id, value) {
+                        PreparedKv::BadReturn => (PostKvAction::BadReturn, None),
+                        PreparedKv::Denied { tag } => (PostKvAction::Denied { tag }, None),
+                        PreparedKv::Error { tag, code } => {
+                            (PostKvAction::Error { tag, code }, None)
+                        }
+                        PreparedKv::Op { tag, op } => (PostKvAction::Apply { tag }, Some(op)),
+                    };
+                    (PostCommitAction::Kv(action), op)
+                }
+                "crypto" => (PostCommitAction::Crypto, None),
+                _ => unreachable!(),
+            };
+            let Some(effect) =
+                self.make_wal_effect(frame_id, actor_id, envelope, value.raw, action, kv_op)
+            else {
+                return;
+            };
+            self.enqueue_wal_effect(effect, key == "stop");
+            return;
+        }
         self.log_durability_conform(&envelope);
         match key.as_str() {
             "reply" => return self.complete_frame(frame_id, value.raw),
@@ -323,7 +371,7 @@ impl Host {
         }
     }
 
-    fn flush_deferred_inbound(&mut self) {
+    pub(super) fn flush_deferred_inbound(&mut self) {
         if self.compact_armed {
             return;
         }
@@ -385,6 +433,7 @@ impl Host {
     }
 
     fn dispatch_admin(&mut self, conn_id: u64, route: AdminRoute) {
+        self.flush_wal_batch();
         let (live_actors, ended_actors) = self.router.actor_counts();
         let pending_workflows = self.router.pending_workflows();
         let (wal_turns, wal_snapshots) = self.wal.as_ref().map_or((0, 0), |w| w.counts());
@@ -592,6 +641,7 @@ impl Host {
             return;
         }
         if stops >= 2 || !matches!(self.mode, Mode::Serve) {
+            self.flush_wal_batch();
             self.finish(0);
         }
         let now = Instant::now();
@@ -602,9 +652,11 @@ impl Host {
         });
         if (self.listen.active_traffic_conns() == 0
             && self.router.open_frames() == 0
+            && self.wal_batch.is_empty()
             && !self.compact_armed)
             || now >= deadline
         {
+            self.flush_wal_batch();
             self.finish(0);
         }
     }
@@ -614,8 +666,10 @@ impl Host {
         let mut drain_until: Option<Instant> = None;
         let mut scratch = vec![0; 4096];
         loop {
+            self.maybe_flush_wal_batch(Instant::now());
             self.check_stop(&mut drain_until);
             if caller.is_none() && !matches!(self.mode, Mode::Serve) && !self.compact_armed {
+                self.flush_wal_batch();
                 self.finish(0);
             }
             self.check_reload();
@@ -686,6 +740,7 @@ impl Host {
                 .chain(schedule_deadline)
                 .chain(listen_deadline)
                 .chain(self.compact_quiesce_deadline)
+                .chain(self.wal_batch_deadline)
                 .chain(drain_until)
                 .min()
                 .map_or(-1, |first| {
@@ -786,7 +841,9 @@ impl Host {
                     self.replied(line);
                     self.flush_deferred_inbound();
                 }
+                self.maybe_flush_wal_batch(Instant::now());
                 if !open {
+                    self.flush_wal_batch();
                     self.gone();
                 }
             }
@@ -799,6 +856,7 @@ impl Host {
                 }
                 if !open {
                     caller = None;
+                    self.flush_wal_batch();
                     if !self.compact_armed {
                         self.finish(0);
                     }
@@ -806,5 +864,171 @@ impl Host {
             }
             self.flush_deferred_inbound();
         }
+    }
+}
+
+impl Host {
+    pub(super) fn enqueue_wal_effect(&mut self, effect: PendingWalEffect, immediate: bool) {
+        self.wal_batch.push(effect);
+        if self.wal_batch_deadline.is_none() {
+            self.wal_batch_deadline = Some(Instant::now() + WAL_BATCH_WINDOW);
+        }
+        if immediate
+            || self.wal_batch.len() >= WAL_BATCH_MAX
+            || (!self.has_any_pending_send() && self.input.pending() == 0)
+        {
+            self.flush_wal_batch();
+        }
+    }
+
+    pub(super) fn maybe_flush_wal_batch(&mut self, now: Instant) {
+        if !self.wal_batch.is_empty()
+            && (self.wal_batch.len() >= WAL_BATCH_MAX
+                || self.wal_batch_deadline.is_some_and(|d| now >= d)
+                || (!self.has_any_pending_send() && self.input.pending() == 0)
+                || self.compact_armed)
+        {
+            self.flush_wal_batch();
+        }
+    }
+
+    pub(super) fn flush_wal_batch(&mut self) {
+        self.wal_batch_deadline = None;
+        if self.wal_batch.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.wal_batch);
+        let mut items = Vec::with_capacity(batch.len());
+        let mut posts = Vec::with_capacity(batch.len());
+        for effect in batch {
+            items.push(effect.item);
+            posts.push((effect.actor_id, effect.frame_id, effect.action));
+        }
+        let committed = match self
+            .wal
+            .as_mut()
+            .expect("wal_batch requires wal")
+            .commit_batch(&items)
+        {
+            Ok(committed) => committed,
+            Err(err) => {
+                eprintln!("tts-box: {err}");
+                self.finish(1);
+            }
+        };
+        self.turns_since_compact += items.len() as u64;
+        for (idx, ((actor_id, frame_id, action), (seq, kv_out))) in
+            posts.into_iter().zip(committed).enumerate()
+        {
+            let turn = &items[idx].0;
+            let has_later_for_actor = items[idx + 1..]
+                .iter()
+                .any(|(later, _)| later.process == turn.process);
+            if turn.effect_kind != "ended" {
+                self.log_durability_conform(&turn.envelope_json);
+            }
+            if turn.effect_kind == "reply" && !has_later_for_actor {
+                let should_snap = !self.router.actor_has_other_frames(actor_id, frame_id)
+                    && !self.has_pending_send_for(actor_id)
+                    && !self.has_pending_snapshot_for(&turn.process, seq)
+                    && self.wal.as_ref().is_some_and(|w| {
+                        w.should_snapshot(&turn.process, self.manifest.snapshot_every)
+                    });
+                if should_snap {
+                    self.queue_snapshot(turn.process.clone(), turn.kind.clone(), turn.cap, seq);
+                }
+            }
+            match action {
+                PostCommitAction::Ended { detail, peer_err } => {
+                    self.router.mark_ended(actor_id);
+                    self.timers.cancel_actor(actor_id);
+                    self.fail_frame_detail(frame_id, &detail, peer_err);
+                    let _ = self.start_online_compact_if_due();
+                }
+                PostCommitAction::Reply => self.complete_frame(frame_id, &turn.effect_json),
+                PostCommitAction::Stop => {
+                    if let Some(frame) = self.router.take_frame(frame_id) {
+                        self.stop_actor(actor_id);
+                        self.advance_compact_quiesce(Instant::now());
+                        if matches!(frame.origin, Origin::Peer { .. })
+                            || !self.start_online_compact_if_due()
+                        {
+                            self.finish_frame_reply(frame, &turn.effect_json);
+                            let _ = self.start_online_compact_if_due();
+                        } else {
+                            self.deferred_frames.push((frame, turn.effect_json.clone()));
+                        }
+                    }
+                }
+                PostCommitAction::Ask => {
+                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
+                        self.ask(frame_id, &call);
+                    } else {
+                        self.fail_frame(frame_id, "bad_return");
+                    }
+                }
+                PostCommitAction::Peer => {
+                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
+                        self.peer_call(frame_id, &call);
+                    } else {
+                        self.fail_frame(frame_id, "bad_return");
+                    }
+                }
+                PostCommitAction::Http => {
+                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
+                        self.http_call(frame_id, &call);
+                    } else {
+                        self.fail_frame(frame_id, "bad_return");
+                    }
+                }
+                PostCommitAction::Timer => {
+                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
+                        self.timer_call(frame_id, &call);
+                    } else {
+                        self.fail_frame(frame_id, "bad_return");
+                    }
+                }
+                PostCommitAction::Kv(prepared) => {
+                    if !matches!(prepared, PostKvAction::BadReturn) {
+                        self.kv_ops_total += 1;
+                    }
+                    match prepared {
+                        PostKvAction::BadReturn => self.fail_frame(frame_id, "bad_return"),
+                        PostKvAction::Denied { tag } => {
+                            self.crossing_answer(
+                                "kv",
+                                frame_id,
+                                &tag,
+                                r#""error":"denied""#,
+                                false,
+                            );
+                        }
+                        PostKvAction::Error { tag, code } => {
+                            self.crossing_answer(
+                                "kv",
+                                frame_id,
+                                &tag,
+                                &format!(r#""error":"{code}""#),
+                                false,
+                            );
+                        }
+                        PostKvAction::Apply { tag } => {
+                            if let Some(outcome) = kv_out {
+                                self.apply_kv_outcome(frame_id, &tag, outcome);
+                            }
+                        }
+                    }
+                }
+                PostCommitAction::Crypto => {
+                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
+                        self.crypto_call(frame_id, &call);
+                    } else {
+                        self.fail_frame(frame_id, "bad_return");
+                    }
+                }
+            }
+        }
+        let _ = self.start_online_compact_if_due();
+        self.flush_deferred_inbound();
     }
 }

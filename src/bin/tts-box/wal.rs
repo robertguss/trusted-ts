@@ -13,6 +13,11 @@ use super::wal_chain::{
     load_next_seq, write_compaction_anchor,
 };
 
+pub(crate) use super::wal_group::{
+    PendingKvOp, PendingKvOutcome, PendingWalTurn, kv_delete_in, kv_get_in, kv_list_in, kv_op_in,
+    kv_put_in, prefix_upper_bound,
+};
+
 #[derive(Clone, Debug)]
 pub struct SnapshotRow {
     pub process: String,
@@ -357,6 +362,7 @@ impl WalStore {
         (turns.max(0) as u64, snapshots.max(0) as u64)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_turn(
         &mut self,
@@ -368,79 +374,111 @@ impl WalStore {
         effect_kind: &str,
         effect_json: &str,
     ) -> Result<u64, String> {
-        let err = |e: rusqlite::Error| format!("wal write failed: {e}");
-        let seq = self.next_seq;
-        let prev_hash = self
-            .last_hash
-            .get(process)
-            .map_or(GENESIS_HASH, String::as_str)
-            .to_string();
-        let row_hash = compute_turn_hash(
-            &prev_hash,
-            seq,
+        let turn = PendingWalTurn {
             workflow_id,
-            process,
-            kind,
+            process: process.to_string(),
+            kind: kind.to_string(),
             cap,
-            envelope_json,
-            effect_kind,
-            effect_json,
-        );
-        let ins = "INSERT INTO wal_turns (seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
-        let args = params![
-            seq as i64,
-            workflow_id as i64,
-            process,
-            kind,
-            cap.map(|c| c as i64),
-            envelope_json,
-            effect_kind,
-            effect_json,
-            &prev_hash,
-            &row_hash
-        ];
-        let sched = parse_schedule_envelope(envelope_json);
-        let next_sched = sched.as_ref().map(|(sched_name, tick)| {
-            (
-                sched_name.clone(),
-                self.schedule_ticks
-                    .get(sched_name)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(*tick),
-            )
-        });
+            envelope_json: envelope_json.to_string(),
+            effect_kind: effect_kind.to_string(),
+            effect_json: effect_json.to_string(),
+        };
+        let mut out = self.commit_batch(&[(turn, None)])?;
+        Ok(out.pop().expect("single committed turn").0)
+    }
+
+    pub(crate) fn commit_batch(
+        &mut self,
+        items: &[(PendingWalTurn, Option<PendingKvOp>)],
+    ) -> Result<Vec<(u64, Option<PendingKvOutcome>)>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let err = |e: rusqlite::Error| format!("wal write failed: {e}");
         let tx = self.conn.transaction().map_err(err)?;
-        tx.execute(ins, args).map_err(err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)",
-            params![format!("chain_head:{process}"), &row_hash],
-        )
-        .map_err(err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO wal_meta (k, v) VALUES ('last_seq', ?1)",
-            params![seq.to_string()],
-        )
-        .map_err(err)?;
-        if let Some((ref sched_name, next_max)) = next_sched {
-            tx.execute(
-                "INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)",
-                params![format!("schedule:{sched_name}"), next_max.to_string()],
-            )
-            .map_err(err)?;
+        let mut staged_ticks: HashMap<String, u64> = HashMap::new();
+        let mut staged_heads: HashMap<&str, String> = HashMap::new();
+        let mut out = Vec::with_capacity(items.len());
+        let mut seq = self.next_seq;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO wal_turns (seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            ).map_err(err)?;
+            let mut meta = tx
+                .prepare_cached("INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)")
+                .map_err(err)?;
+            for (turn, kv_op) in items {
+                let prev_hash = staged_heads
+                    .get(turn.process.as_str())
+                    .or_else(|| self.last_hash.get(&turn.process))
+                    .map_or(GENESIS_HASH, String::as_str);
+                let row_hash = compute_turn_hash(
+                    prev_hash,
+                    seq,
+                    turn.workflow_id,
+                    &turn.process,
+                    &turn.kind,
+                    turn.cap,
+                    &turn.envelope_json,
+                    &turn.effect_kind,
+                    &turn.effect_json,
+                );
+                ins.execute(params![
+                    seq as i64,
+                    turn.workflow_id as i64,
+                    turn.process,
+                    turn.kind,
+                    turn.cap.map(|c| c as i64),
+                    turn.envelope_json,
+                    turn.effect_kind,
+                    turn.effect_json,
+                    prev_hash,
+                    row_hash
+                ])
+                .map_err(err)?;
+                if let Some((sched_name, tick)) = parse_schedule_envelope(&turn.envelope_json) {
+                    let next_max = staged_ticks
+                        .get(&sched_name)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            self.schedule_ticks.get(&sched_name).copied().unwrap_or(0)
+                        })
+                        .max(tick);
+                    meta.execute(params![
+                        format!("schedule:{sched_name}"),
+                        next_max.to_string()
+                    ])
+                    .map_err(err)?;
+                    staged_ticks.insert(sched_name, next_max);
+                }
+                let kv_out = kv_op.as_ref().map(|op| kv_op_in(&tx, op)).transpose()?;
+                out.push((seq, kv_out));
+                staged_heads.insert(&turn.process, row_hash);
+                seq += 1;
+            }
+            for (process, head) in &staged_heads {
+                meta.execute(params![format!("chain_head:{process}"), head])
+                    .map_err(err)?;
+            }
+            meta.execute(params!["last_seq", (seq - 1).to_string()])
+                .map_err(err)?;
         }
         tx.commit().map_err(err)?;
-        if let Some((sched_name, next_max)) = next_sched {
-            self.schedule_ticks.insert(sched_name, next_max);
+        self.next_seq = seq;
+        for (process, head) in staged_heads {
+            self.last_hash.insert(process.to_string(), head);
         }
-        self.next_seq = seq + 1;
-        self.last_hash.insert(process.to_string(), row_hash);
-        self.last_seq.insert(process.to_string(), seq);
-        *self
-            .turns_since_snap
-            .entry(process.to_string())
-            .or_insert(0) += 1;
-        Ok(seq)
+        for (name, tick) in staged_ticks {
+            self.schedule_ticks.insert(name, tick);
+        }
+        for ((turn, _), (seq, _)) in items.iter().zip(&out) {
+            self.last_seq.insert(turn.process.clone(), *seq);
+            *self
+                .turns_since_snap
+                .entry(turn.process.clone())
+                .or_insert(0) += 1;
+        }
+        Ok(out)
     }
 
     pub fn should_snapshot(&self, process: &str, snapshot_every: u64) -> bool {
@@ -693,14 +731,7 @@ impl WalStore {
     }
 
     pub(crate) fn kv_get(&self, store: &str, key: &str) -> Result<Option<String>, String> {
-        self.conn
-            .query_row(
-                "SELECT v FROM wal_kv WHERE store = ?1 AND k = ?2",
-                params![store, key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("wal kv get failed: {e}"))
+        kv_get_in(&self.conn, store, key)
     }
 
     pub(crate) fn kv_put(
@@ -713,65 +744,21 @@ impl WalStore {
     ) -> Result<Result<(bool, u64, u64), &'static str>, String> {
         let err = |e: rusqlite::Error| format!("wal kv put failed: {e}");
         let tx = self.conn.transaction().map_err(err)?;
-        let old_v_len: Option<i64> = tx
-            .query_row(
-                "SELECT LENGTH(CAST(v AS BLOB)) FROM wal_kv WHERE store = ?1 AND k = ?2",
-                params![store, key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(err)?;
-        let (store_count, store_bytes): (i64, i64) = tx
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + LENGTH(CAST(v AS BLOB))), 0)
-                 FROM wal_kv WHERE store = ?1",
-                params![store],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(err)?;
-        let existed = old_v_len.is_some();
-        if !existed && (store_count.max(0) as u64) >= max_keys {
-            return Ok(Err("quota_exceeded"));
+        let out = kv_put_in(&tx, store, key, value, max_keys, max_total_bytes)?;
+        if out.is_ok() {
+            tx.commit().map_err(err)?;
         }
-        let key_bytes = key.len() as u64;
-        let old_entry = old_v_len.map_or(0, |v| key_bytes + v.max(0) as u64);
-        let new_entry = key_bytes + value.len() as u64;
-        let new_store_bytes = (store_bytes.max(0) as u64)
-            .saturating_sub(old_entry)
-            .saturating_add(new_entry);
-        if new_store_bytes > max_total_bytes {
-            return Ok(Err("quota_exceeded"));
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO wal_kv (store, k, v) VALUES (?1, ?2, ?3)",
-            params![store, key, value],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
-        Ok(Ok((existed, old_entry, new_entry)))
+        Ok(out)
     }
 
     pub(crate) fn kv_delete(&mut self, store: &str, key: &str) -> Result<Option<u64>, String> {
         let err = |e: rusqlite::Error| format!("wal kv delete failed: {e}");
         let tx = self.conn.transaction().map_err(err)?;
-        let old_v_len: Option<i64> = tx
-            .query_row(
-                "SELECT LENGTH(CAST(v AS BLOB)) FROM wal_kv WHERE store = ?1 AND k = ?2",
-                params![store, key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(err)?;
-        let Some(old_v) = old_v_len else {
-            return Ok(None);
-        };
-        tx.execute(
-            "DELETE FROM wal_kv WHERE store = ?1 AND k = ?2",
-            params![store, key],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
-        Ok(Some(key.len() as u64 + old_v.max(0) as u64))
+        let out = kv_delete_in(&tx, store, key)?;
+        if out.is_some() {
+            tx.commit().map_err(err)?;
+        }
+        Ok(out)
     }
 
     pub(crate) fn kv_list(
@@ -780,56 +767,8 @@ impl WalStore {
         prefix: &str,
         limit: usize,
     ) -> Result<Vec<String>, String> {
-        let err = |e: rusqlite::Error| format!("wal kv list failed: {e}");
-        let lim = limit as i64;
-        if prefix.is_empty() {
-            let mut st = self
-                .conn
-                .prepare("SELECT k FROM wal_kv WHERE store = ?1 ORDER BY k ASC LIMIT ?2")
-                .map_err(err)?;
-            st.query_map(params![store, lim], |r| r.get::<_, String>(0))
-                .map_err(err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(err)
-        } else if let Some(upper) = prefix_upper_bound(prefix) {
-            let mut st = self
-                .conn
-                .prepare(
-                    "SELECT k FROM wal_kv WHERE store = ?1 AND k >= ?2 AND k < ?3 ORDER BY k ASC LIMIT ?4",
-                )
-                .map_err(err)?;
-            st.query_map(params![store, prefix, upper, lim], |r| {
-                r.get::<_, String>(0)
-            })
-            .map_err(err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(err)
-        } else {
-            let mut st = self
-                .conn
-                .prepare(
-                    "SELECT k FROM wal_kv WHERE store = ?1 AND k >= ?2 ORDER BY k ASC LIMIT ?3",
-                )
-                .map_err(err)?;
-            st.query_map(params![store, prefix, lim], |r| r.get::<_, String>(0))
-                .map_err(err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(err)
-        }
+        kv_list_in(&self.conn, store, prefix, limit)
     }
-}
-
-pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while let Some(c) = chars.pop() {
-        let code = u32::from(c);
-        let next = if code == 0xD7FF { 0xE000 } else { code + 1 };
-        if let Some(ch) = char::from_u32(next) {
-            chars.push(ch);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
 }
 
 pub(crate) fn compute_pending_workflows(all_turns: &[TurnRow]) -> Vec<PendingWorkflow> {
@@ -1117,7 +1056,113 @@ pub(crate) fn wal_backup(db_raw: &str, dest_raw: &str) -> Result<String, String>
 mod tests {
     use rusqlite::{Connection, params};
 
-    use super::{WalStore, wal_backup};
+    use super::{
+        GENESIS_HASH, PendingKvOp, PendingKvOutcome, PendingWalTurn, WalStore, query_all_turns,
+        wal_backup,
+    };
+
+    fn batch_turn(workflow_id: u64, envelope_json: &str) -> PendingWalTurn {
+        PendingWalTurn {
+            workflow_id,
+            process: "worker".to_string(),
+            kind: "worker".to_string(),
+            cap: None,
+            envelope_json: envelope_json.to_string(),
+            effect_kind: "kv".to_string(),
+            effect_json: r#"{"op":"get","key":"a","tag":"t"}"#.to_string(),
+        }
+    }
+
+    #[test]
+    fn commit_batch_commits_turns_kv_and_schedule_ticks_atomically() {
+        let dir = std::env::temp_dir().join(format!("tts-wal-batch-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("batch.db");
+        let mut store = WalStore::open(&db).unwrap();
+        let put = |key: &str, value: &str| {
+            Some(PendingKvOp::Put {
+                store: "main".to_string(),
+                key: key.to_string(),
+                value: value.to_string(),
+                max_keys: 1,
+                max_total_bytes: 1024,
+            })
+        };
+        let items = vec![
+            (
+                batch_turn(1, r#"{"from":"schedule","name":"hb","tick":2}"#),
+                put("a", "one"),
+            ),
+            (
+                batch_turn(2, r#"{"from":"schedule","name":"hb","tick":1}"#),
+                Some(PendingKvOp::Get {
+                    store: "main".to_string(),
+                    key: "a".to_string(),
+                }),
+            ),
+            (
+                batch_turn(3, r#"{"from":"caller","msg":{}}"#),
+                put("b", "two"),
+            ),
+            (
+                batch_turn(4, r#"{"from":"caller","msg":{}}"#),
+                Some(PendingKvOp::Delete {
+                    store: "main".to_string(),
+                    key: "a".to_string(),
+                }),
+            ),
+            (
+                batch_turn(5, r#"{"from":"caller","msg":{}}"#),
+                Some(PendingKvOp::List {
+                    store: "main".to_string(),
+                    prefix: String::new(),
+                    limit: 10,
+                }),
+            ),
+        ];
+        let out = store.commit_batch(&items).unwrap();
+        assert_eq!(out.len(), 5);
+        assert!(out.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(matches!(
+            out[0].1,
+            Some(PendingKvOutcome::Put(Ok((false, _, _))))
+        ));
+        assert!(matches!(
+            out[1].1,
+            Some(PendingKvOutcome::Get(Some(ref v))) if v == "one"
+        ));
+        assert!(matches!(
+            out[2].1,
+            Some(PendingKvOutcome::Put(Err("quota_exceeded")))
+        ));
+        assert!(matches!(out[3].1, Some(PendingKvOutcome::Delete(Some(_)))));
+        assert!(matches!(
+            out[4].1,
+            Some(PendingKvOutcome::List(ref keys)) if keys.is_empty()
+        ));
+        assert_eq!(store.next_schedule_tick("hb"), 3);
+        assert_eq!(store.kv_get("main", "a").unwrap(), None);
+        assert!(store.should_snapshot("worker", 5));
+        let plan = store.load_recovery_plan().unwrap();
+        assert_eq!(plan.replay_turns.len(), 5);
+        assert_eq!(plan.pending_workflows.len(), 5);
+        assert_eq!(plan.replay_turns[0].prev_hash, GENESIS_HASH);
+        assert!(
+            plan.replay_turns
+                .windows(2)
+                .all(|w| w[1].prev_hash == w[0].row_hash && !w[1].row_hash.is_empty())
+        );
+        drop(store);
+        let mut reopened = WalStore::open(&db).unwrap();
+        let next = reopened
+            .commit_batch(&[(batch_turn(6, r#"{"from":"caller","msg":{}}"#), None)])
+            .unwrap();
+        assert_eq!(next[0].0, out[4].0 + 1);
+        let tail = query_all_turns(&reopened.conn, None).unwrap();
+        assert_eq!(tail[5].prev_hash, tail[4].row_hash);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn persists_schedule_high_water_ticks_across_pruning_backup_and_legacy_turns() {

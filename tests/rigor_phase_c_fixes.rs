@@ -725,4 +725,198 @@ export function handle(state: State, msg: Msg) {
             let _ = child.wait();
         }
     }
+    #[test]
+    fn wal_group_commit_concurrent_kv_sigkill_recovery_and_c1_promptness() {
+        let tmp = TempDir::new("wal-group-commit");
+        fs::write(
+            tmp.0.join("kv_edge.ts"),
+            r#"
+interface HttpIn {
+  readonly from: "listen";
+  readonly listener: string;
+  readonly method: string;
+  readonly path: string;
+  readonly headers: [string, string][];
+  readonly body: string;
+}
+type KvAns =
+  | { readonly ok: { readonly value?: string | null; readonly existed?: boolean } }
+  | { readonly error: string };
+type TimerAns = { readonly ok: true } | { readonly error: string };
+interface Caps {
+  kv(req:
+    | { readonly store: string; readonly op: "get"; readonly key: string }
+    | { readonly store: string; readonly op: "put"; readonly key: string; readonly value: string }
+  ): Promise<KvAns>;
+  timer(afterMs: number): Promise<TimerAns>;
+}
+export const start: number = 0;
+export function invariant(s: number): boolean {
+  return Number.isInteger(s) && s >= 0;
+}
+export async function handle(state: number, msg: HttpIn, caps: Caps) {
+  if (msg.path === "/read") {
+    const got = await caps.kv({ store: "main", op: "get", key: "recovery" });
+    if ("error" in got) {
+      return [state, { reply: { status: 500, json: { error: got.error } } }];
+    }
+    return [state, { reply: { status: 200, json: { value: got.ok.value ?? "" } } }];
+  }
+  if (msg.path === "/mark") {
+    const fired = await caps.timer(250);
+    if ("error" in fired) {
+      return [state, { reply: { status: 500, json: { error: fired.error } } }];
+    }
+  }
+  const n = state + 1;
+  let key = "k" + JSON.stringify(n);
+  if (msg.path === "/mark") {
+    key = "recovery";
+  }
+  const stored = await caps.kv({ store: "main", op: "put", key, value: JSON.stringify(n) });
+  if ("error" in stored) {
+    return [state, { reply: { status: 500, json: { error: stored.error } } }];
+  }
+  const got = await caps.kv({ store: "main", op: "get", key });
+  if ("error" in got) {
+    return [state, { reply: { status: 500, json: { error: got.error } } }];
+  }
+  return [n, { reply: { status: 200, json: { n, value: got.ok.value ?? "" } } }];
+}
+"#,
+        )
+        .expect("write actor");
+        let manifest = tmp.0.join("manifest.json");
+        let db = tmp.0.join("group.db");
+        fs::write(
+            &manifest,
+            r#"{
+  "kv": [{ "name": "main", "maxKeys": 1000, "maxValueBytes": 1024, "maxTotalBytes": 1048576 }],
+  "processes": [{ "name": "edge", "program": "kv_edge.ts", "kv": ["main"], "timer": true }],
+  "listen": [
+    { "name": "http", "bind": "127.0.0.1:0", "mode": "http", "to": "edge" },
+    { "name": "admin", "bind": "127.0.0.1:0", "mode": "admin" }
+  ],
+  "limits": { "deadline": 5000, "waiting": 64, "snapshotEvery": 20, "compactEvery": 100 }
+}"#,
+        )
+        .expect("write manifest");
+        let spawn_serve = |listen_file: &Path| -> Child {
+            Command::new(TTS_BOX)
+                .args([
+                    "serve",
+                    &format!("--db={}", db.display()),
+                    manifest.to_str().unwrap(),
+                ])
+                .env("TTS_BOX_LISTEN_FILE", listen_file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn tts-box serve")
+        };
+        let listen_file = tmp.0.join("listen.json");
+        let mut guard = ChildGuard(Some(spawn_serve(&listen_file)));
+        let edge_addr: SocketAddr = wait_listen_addr(&listen_file, "http").parse().unwrap();
+        let admin_addr: SocketAddr = wait_listen_addr(&listen_file, "admin").parse().unwrap();
+
+        let seq_start = Instant::now();
+        for _ in 0..10 {
+            let (status, body) = plain_get(edge_addr, "/write");
+            assert_eq!(status, 200, "sequential write failed: {body}");
+            assert!(body.contains(r#""value""#), "bad sequential body: {body}");
+        }
+        assert!(
+            seq_start.elapsed() < Duration::from_secs(5),
+            "c=1 sequential requests stalled: {:?}",
+            seq_start.elapsed()
+        );
+
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            workers.push(thread::spawn(move || {
+                for _ in 0..8 {
+                    let (status, body) = plain_get(edge_addr, "/write");
+                    assert_eq!(status, 200, "concurrent write failed: {body}");
+                    assert!(body.contains(r#""value""#), "bad concurrent body: {body}");
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let before = {
+            let (status, body) = plain_get(admin_addr, "/metrics");
+            assert_eq!(status, 200);
+            metric_values(&body)
+                .get("tts_box_wal_turns")
+                .copied()
+                .unwrap_or(0)
+        };
+        let marker = thread::spawn(move || plain_get(edge_addr, "/mark"));
+        let committed_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (status, body) = plain_get(admin_addr, "/metrics");
+            assert_eq!(status, 200);
+            let turns = metric_values(&body)
+                .get("tts_box_wal_turns")
+                .copied()
+                .unwrap_or(0);
+            if turns > before {
+                break;
+            }
+            assert!(
+                Instant::now() < committed_deadline,
+                "mark turn was not committed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(mut child) = guard.0.take() {
+            child.kill().expect("SIGKILL host");
+            child.wait().expect("wait killed host");
+        }
+        let _ = marker.join();
+
+        let listen_file2 = tmp.0.join("listen2.json");
+        let mut guard2 = ChildGuard(Some(spawn_serve(&listen_file2)));
+        let edge_addr2: SocketAddr = wait_listen_addr(&listen_file2, "http").parse().unwrap();
+        thread::sleep(Duration::from_millis(600));
+        let (status, body) = plain_get(edge_addr2, "/read");
+        assert_eq!(status, 200, "recovery read failed: {body}");
+        assert!(
+            body.contains("\"value\":\"") && !body.ends_with("\"\"}"),
+            "recovered timer workflow did not reach KV: {body}"
+        );
+        if let Some(mut child) = guard2.0.take() {
+            child.kill().expect("stop recovered host");
+            child.wait().expect("wait recovered host");
+        }
+
+        let verify = Command::new(TTS_BOX)
+            .args([
+                "wal",
+                "verify",
+                "--json",
+                manifest.to_str().unwrap(),
+                db.to_str().unwrap(),
+            ])
+            .output()
+            .expect("wal verify");
+        let out = String::from_utf8_lossy(&verify.stdout);
+        assert!(
+            verify.status.success() && out.contains(r#""integrity":"ok""#),
+            "wal verify failed: {out} {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+        let status = Command::new(TTS_BOX)
+            .args(["wal", "status", db.to_str().unwrap()])
+            .output()
+            .expect("wal status");
+        let status_out = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            status.status.success() && status_out.contains(r#""pendingWorkflows":0"#),
+            "bad wal status: {status_out} {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
 }
