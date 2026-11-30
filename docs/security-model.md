@@ -1,4 +1,4 @@
-# Defense-in-Depth Security Model (`v0.25.0`, Pre-1.0)
+# Defense-in-Depth Security Model (`v0.26.0`, Pre-1.0)
 
 `trusted-ts` is engineered to run untrusted or AI-authored TypeScript business logic alongside unmodified third-party npm packages without granting ambient authority over CPU, memory, files, secrets, or network sockets.
 
@@ -54,11 +54,11 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "deny"
 ```
 
-Every `unsafe` block in the repository carries an explicit `// SAFETY:` proof obligation comment (`0` undocumented blocks across `123` total sites):
+Every `unsafe` block in the repository carries an explicit `// SAFETY:` proof obligation comment (`0` undocumented blocks across `124` total sites):
 
 | Crate / Target | `unsafe` Sites | Exact Scope & Invariant Justification |
 | :--- | ---: | :--- |
-| **`crates/tts-kernel`** | `18` | `region.rs` (`9`): `mmap` virtual range reservation, `munmap`, `madvise(MADV_DONTNEED)`, and in-bounds heap/stack word pointer reads/writes guarded by Verus & Kani `Region` bounds.<br>`object.rs` (`6`): bounded `from_raw_parts` / `copy_nonoverlapping` within allocated `Region` words.<br>`image.rs` (`1`): UTF-16 string slice view over validated `Image` word buffer.<br>`crypto.rs` (`1`): `ptr::read_volatile` in `ct_eq` constant-time byte compare.<br>`kani_proofs.rs` (`1`): `#[cfg(kani)]` harness helper (excluded from production builds). |
+| **`crates/tts-kernel`** | `19` | `region.rs` (`10`): `mmap` virtual range reservation, `munmap`, `madvise(MADV_DONTNEED)`, and in-bounds heap/stack word pointer reads/writes guarded by Verus & Kani `Region` bounds.<br>`object.rs` (`6`): bounded `from_raw_parts` / `copy_nonoverlapping` within allocated `Region` words.<br>`image.rs` (`1`): UTF-16 string slice view over validated `Image` word buffer.<br>`crypto.rs` (`1`): `ptr::read_volatile` in `ct_eq` constant-time byte compare.<br>`kani_proofs.rs` (`1`): `#[cfg(kani)]` harness helper (excluded from production builds). |
 | **`crates/tts-engine`** | `3` | `runtime/io.rs` (`2`): `ManuallyDrop<File>` over `STDIN_FILENO`/`STDOUT_FILENO` and non-blocking `poll` in `tts run`.<br>`runtime/mod.rs` (`1`): Linux `prctl(PR_SET_THP_DISABLE)`. |
 | **`crates/tts-prove`** | `0` | `100%` safe Rust (persistent `Z3Session`, SMT-LIB2 emission, loop invariant encoding, `VERIFIED`-only proof cache, SARIF 2.1.0 writer, taint analysis, and `--cert` generation). |
 | **`src/` (`tts` & `tts-box`)** | `35` | `src/bin/tts-box/sandbox/{lock,filter,group}.rs`, `cli/doctor.rs` (`15`, Linux-only): Linux sandbox syscalls (`SYS_landlock_create_ruleset`, `PR_GET_SECCOMP`, `SYS_capget`, `getuid`/`geteuid`, `isatty`, `SYS_close_range`, `setsid`, `prctl`, `setpriority`, `prlimit64`, `SYS_seccomp`, `sysconf`).<br>`src/bin/tts-box/{peer,host,listen,cli/dev}` (`20`, POSIX + unit tests): non-blocking pipe/socket/TLS `read`/`write`/`poll`/`shutdown(SHUT_WR)`, `pipe2` / POSIX `pipe`+`fcntl(FD_CLOEXEC)`, `getrandom` / `arc4random_buf` for 128-bit `Mcp-Session-Id` nonces, `SIGINT`/`SIGTERM`/`SIGHUP` self-pipe signal handlers, and `tts-box dev` graceful child `SIGTERM` (`0` `unsafe` in `listen/sse.rs`, `host/kv_crypto.rs`, `net/{http_pool,http_cb}.rs`, `wal.rs`, and `listen/cidr.rs`). |
