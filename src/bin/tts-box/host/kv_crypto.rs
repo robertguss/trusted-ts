@@ -8,10 +8,10 @@ use tts_kernel::crypto::{
 };
 
 use super::super::json::{Json, Kind, quoted};
-use super::super::router::FrameId;
-use super::super::wal::prefix_upper_bound;
+use super::super::router::{ActorId, FrameId};
+use super::super::wal::{PendingKvOp, PendingKvOutcome, prefix_upper_bound};
 use super::calls::valid_tag;
-use super::core::Host;
+use super::core::{Host, PreparedKv};
 
 const MAX_KV_KEY_BYTES: usize = 512;
 const MAX_KV_LIST_LIMIT: u64 = 1000;
@@ -99,86 +99,57 @@ impl Host {
         }
     }
 
-    fn execute_kv(
-        &mut self,
-        store_idx: usize,
-        op: &str,
-        call: &Json,
-    ) -> Result<String, &'static str> {
-        let spec = self.manifest.kv[store_idx].clone();
-        let store = &spec.name;
-        match op {
-            "get" => {
+    pub(super) fn prepare_kv_call(&self, actor_id: ActorId, call: &Json) -> PreparedKv {
+        const ALLOWED: [&str; 7] = ["store", "op", "key", "value", "prefix", "limit", "tag"];
+        let Some(((op, tag), store_name)) =
+            parse_call(call, &ALLOWED).and_then(|p| Some((p, call.get("store")?.text()?)))
+        else {
+            return PreparedKv::BadReturn;
+        };
+        let tag = tag.to_string();
+        let Some(&store_idx) = self
+            .router
+            .actor_kv(&self.manifest, actor_id)
+            .iter()
+            .find(|&&i| self.manifest.kv[i].name == store_name)
+        else {
+            return PreparedKv::Denied { tag };
+        };
+        let spec = &self.manifest.kv[store_idx];
+        let store = spec.name.clone();
+        let parsed: Result<PendingKvOp, &'static str> = match op {
+            "get" => (|| {
                 no_extra_fields(call, &["key"])?;
-                let key = kv_key(call)?;
-                let val = match self.wal.as_ref() {
-                    Some(wal) => {
-                        let r = wal.kv_get(store, key);
-                        self.wal_or_exit(r)
-                    }
-                    None => self.mem_kv.get(store).and_then(|m| m.get(key)).cloned(),
-                };
-                Ok(val.map_or_else(
-                    || r#""ok":{"value":null}"#.into(),
-                    |v| format!(r#""ok":{{"value":{}}}"#, quoted(&v)),
-                ))
-            }
-            "put" => {
+                Ok(PendingKvOp::Get {
+                    store,
+                    key: kv_key(call)?.to_string(),
+                })
+            })(),
+            "put" => (|| {
                 no_extra_fields(call, &["key", "value"])?;
-                let key = kv_key(call)?;
-                let val = call
+                let value = call
                     .get("value")
                     .and_then(Json::text)
                     .ok_or("bad_request")?;
-                if val.len() > spec.max_value_bytes {
+                if value.len() > spec.max_value_bytes {
                     return Err("value_too_large");
                 }
-                let (existed, old_b, new_b) = match self.wal.as_mut() {
-                    Some(wal) => {
-                        let r = wal.kv_put(store, key, val, spec.max_keys, spec.max_total_bytes);
-                        self.wal_or_exit(r)?
-                    }
-                    None => {
-                        let map = self.mem_kv.entry(store.clone()).or_default();
-                        let old_v = map.get(key).map(String::len);
-                        let existed = old_v.is_some();
-                        let cur_b: u64 = map.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
-                        let old_e = old_v.map_or(0, |vl| (key.len() + vl) as u64);
-                        let new_e = (key.len() + val.len()) as u64;
-                        if (!existed && map.len() as u64 >= spec.max_keys)
-                            || cur_b.saturating_sub(old_e).saturating_add(new_e)
-                                > spec.max_total_bytes
-                        {
-                            return Err("quota_exceeded");
-                        }
-                        map.insert(key.into(), val.into());
-                        (existed, old_e, new_e)
-                    }
-                };
-                self.kv_bytes = self.kv_bytes.saturating_sub(old_b).saturating_add(new_b);
-                Ok(format!(r#""ok":{{"existed":{existed}}}"#))
-            }
-            "delete" => {
+                Ok(PendingKvOp::Put {
+                    store,
+                    key: kv_key(call)?.to_string(),
+                    value: value.to_string(),
+                    max_keys: spec.max_keys,
+                    max_total_bytes: spec.max_total_bytes,
+                })
+            })(),
+            "delete" => (|| {
                 no_extra_fields(call, &["key"])?;
-                let key = kv_key(call)?;
-                let freed = match self.wal.as_mut() {
-                    Some(wal) => {
-                        let r = wal.kv_delete(store, key);
-                        self.wal_or_exit(r)
-                    }
-                    None => self
-                        .mem_kv
-                        .get_mut(store)
-                        .and_then(|m| m.remove(key))
-                        .map(|v| (key.len() + v.len()) as u64),
-                };
-                let existed = freed.is_some();
-                if let Some(bytes) = freed {
-                    self.kv_bytes = self.kv_bytes.saturating_sub(bytes);
-                }
-                Ok(format!(r#""ok":{{"existed":{existed}}}"#))
-            }
-            "list" => {
+                Ok(PendingKvOp::Delete {
+                    store,
+                    key: kv_key(call)?.to_string(),
+                })
+            })(),
+            "list" => (|| {
                 no_extra_fields(call, &["prefix", "limit"])?;
                 let prefix = call
                     .get("prefix")
@@ -193,55 +164,164 @@ impl Host {
                         .filter(|&n| (1..=MAX_KV_LIST_LIMIT).contains(&n))
                         .ok_or("bad_request")? as usize,
                 };
-                let keys = match self.wal.as_ref() {
-                    Some(wal) => {
-                        let r = wal.kv_list(store, prefix, limit);
-                        self.wal_or_exit(r)
-                    }
-                    None => self.mem_kv.get(store).map_or_else(Vec::new, |map| {
-                        let start = if prefix.is_empty() {
-                            Bound::Unbounded
-                        } else {
-                            Bound::Included(prefix)
-                        };
-                        let upper = (!prefix.is_empty())
-                            .then(|| prefix_upper_bound(prefix))
-                            .flatten();
-                        let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-                        map.range::<str, _>((start, end))
-                            .take(limit)
-                            .map(|(k, _)| k.clone())
-                            .collect()
-                    }),
-                };
+                Ok(PendingKvOp::List {
+                    store,
+                    prefix: prefix.to_string(),
+                    limit,
+                })
+            })(),
+            _ => Err("bad_request"),
+        };
+        match parsed {
+            Ok(op) => PreparedKv::Op { tag, op },
+            Err(code) => PreparedKv::Error { tag, code },
+        }
+    }
+
+    pub(super) fn apply_kv_outcome(
+        &mut self,
+        frame: FrameId,
+        tag: &str,
+        outcome: PendingKvOutcome,
+    ) {
+        let res = match outcome {
+            PendingKvOutcome::Get(val) => Ok(val.map_or_else(
+                || r#""ok":{"value":null}"#.into(),
+                |v| format!(r#""ok":{{"value":{}}}"#, quoted(&v)),
+            )),
+            PendingKvOutcome::Put(result) => match result {
+                Ok((existed, old_b, new_b)) => {
+                    self.kv_bytes = self.kv_bytes.saturating_sub(old_b).saturating_add(new_b);
+                    Ok(format!(r#""ok":{{"existed":{existed}}}"#))
+                }
+                Err(code) => Err(code),
+            },
+            PendingKvOutcome::Delete(freed) => {
+                let existed = freed.is_some();
+                if let Some(bytes) = freed {
+                    self.kv_bytes = self.kv_bytes.saturating_sub(bytes);
+                }
+                Ok(format!(r#""ok":{{"existed":{existed}}}"#))
+            }
+            PendingKvOutcome::List(keys) => {
                 let items = keys.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(",");
                 Ok(format!(r#""ok":{{"keys":[{items}]}}"#))
             }
-            _ => Err("bad_request"),
+        };
+        self.crossing_res("kv", frame, tag, res);
+    }
+
+    fn execute_mem_kv(&mut self, op: &PendingKvOp) -> PendingKvOutcome {
+        match op {
+            PendingKvOp::Get { store, key } => {
+                PendingKvOutcome::Get(self.mem_kv.get(store).and_then(|m| m.get(key)).cloned())
+            }
+            PendingKvOp::Put {
+                store,
+                key,
+                value,
+                max_keys,
+                max_total_bytes,
+            } => {
+                let map = self.mem_kv.entry(store.clone()).or_default();
+                let old_v = map.get(key).map(String::len);
+                let existed = old_v.is_some();
+                let cur_b: u64 = map.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
+                let old_e = old_v.map_or(0, |vl| (key.len() + vl) as u64);
+                let new_e = (key.len() + value.len()) as u64;
+                if (!existed && map.len() as u64 >= *max_keys)
+                    || cur_b.saturating_sub(old_e).saturating_add(new_e) > *max_total_bytes
+                {
+                    return PendingKvOutcome::Put(Err("quota_exceeded"));
+                }
+                map.insert(key.clone(), value.clone());
+                PendingKvOutcome::Put(Ok((existed, old_e, new_e)))
+            }
+            PendingKvOp::Delete { store, key } => PendingKvOutcome::Delete(
+                self.mem_kv
+                    .get_mut(store)
+                    .and_then(|m| m.remove(key))
+                    .map(|v| (key.len() + v.len()) as u64),
+            ),
+            PendingKvOp::List {
+                store,
+                prefix,
+                limit,
+            } => PendingKvOutcome::List(self.mem_kv.get(store).map_or_else(Vec::new, |map| {
+                let start = if prefix.is_empty() {
+                    Bound::Unbounded
+                } else {
+                    Bound::Included(prefix.as_str())
+                };
+                let upper = (!prefix.is_empty())
+                    .then(|| prefix_upper_bound(prefix))
+                    .flatten();
+                let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                map.range::<str, _>((start, end))
+                    .take(*limit)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })),
+        }
+    }
+
+    fn execute_wal_kv(&mut self, op: &PendingKvOp) -> PendingKvOutcome {
+        let wal = self.wal.as_mut().expect("wal kv requires wal");
+        match op {
+            PendingKvOp::Get { store, key } => {
+                let r = wal.kv_get(store, key);
+                PendingKvOutcome::Get(self.wal_or_exit(r))
+            }
+            PendingKvOp::Put {
+                store,
+                key,
+                value,
+                max_keys,
+                max_total_bytes,
+            } => {
+                let r = wal.kv_put(store, key, value, *max_keys, *max_total_bytes);
+                PendingKvOutcome::Put(self.wal_or_exit(r))
+            }
+            PendingKvOp::Delete { store, key } => {
+                let r = wal.kv_delete(store, key);
+                PendingKvOutcome::Delete(self.wal_or_exit(r))
+            }
+            PendingKvOp::List {
+                store,
+                prefix,
+                limit,
+            } => {
+                let r = wal.kv_list(store, prefix, *limit);
+                PendingKvOutcome::List(self.wal_or_exit(r))
+            }
         }
     }
 
     pub(super) fn kv_call(&mut self, frame: FrameId, call: &Json) {
-        const ALLOWED: [&str; 7] = ["store", "op", "key", "value", "prefix", "limit", "tag"];
         let Some(actor_id) = self.router.frame(frame).map(|f| f.actor) else {
             return;
         };
-        let Some(((op, tag), store)) =
-            parse_call(call, &ALLOWED).and_then(|p| Some((p, call.get("store")?.text()?)))
-        else {
-            return self.fail_frame(frame, "bad_return");
-        };
-        self.kv_ops_total += 1;
-        let res = match self
-            .router
-            .actor_kv(&self.manifest, actor_id)
-            .iter()
-            .find(|&&i| self.manifest.kv[i].name == store)
-        {
-            Some(&idx) => self.execute_kv(idx, op, call),
-            None => Err("denied"),
-        };
-        self.crossing_res("kv", frame, tag, res);
+        let prepared = self.prepare_kv_call(actor_id, call);
+        if !matches!(prepared, PreparedKv::BadReturn) {
+            self.kv_ops_total += 1;
+        }
+        match prepared {
+            PreparedKv::BadReturn => self.fail_frame(frame, "bad_return"),
+            PreparedKv::Denied { tag } => {
+                self.crossing_res("kv", frame, &tag, Err("denied"));
+            }
+            PreparedKv::Error { tag, code } => {
+                self.crossing_res("kv", frame, &tag, Err(code));
+            }
+            PreparedKv::Op { tag, op } => {
+                let outcome = if self.wal.is_some() {
+                    self.execute_wal_kv(&op)
+                } else {
+                    self.execute_mem_kv(&op)
+                };
+                self.apply_kv_outcome(frame, &tag, outcome);
+            }
+        }
     }
 
     fn execute_crypto(

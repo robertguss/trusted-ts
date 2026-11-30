@@ -32,7 +32,7 @@ tts-kernel = { path = "crates/tts-kernel" }
 tts-engine = { path = "crates/tts-engine" }
 tts-prove = { path = "crates/tts-prove" }
 libc = "=0.2.191"
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-native-certs = "=0.8.5"
 rustls-pki-types = "=1.16.0"
