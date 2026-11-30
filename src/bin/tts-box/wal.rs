@@ -481,8 +481,22 @@ impl WalStore {
         let (compacted_turns, compacted_snapshots, retained_turns, retained_snapshots) = {
             let tx = self.conn.transaction().map_err(&err)?;
             let snaps_by_proc = load_snapshots_by_proc(&tx, &path)?;
-            let all_turns = query_all_turns(&tx, None)?;
-            let idx = index_pending_turns(&all_turns);
+            let meta = query_turn_meta(&tx)?;
+            let pending_wf_ids = pending_workflow_ids_from_meta(&meta);
+            let mut min_pending_seq: HashMap<String, u64> = HashMap::new();
+            let mut turns_by_proc: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+            for (seq, wf_id, proc_name, _) in &meta {
+                if pending_wf_ids.contains(wf_id) {
+                    min_pending_seq
+                        .entry(proc_name.clone())
+                        .and_modify(|cur| *cur = (*cur).min(*seq))
+                        .or_insert(*seq);
+                }
+                turns_by_proc
+                    .entry(proc_name.clone())
+                    .or_default()
+                    .push((*seq, *wf_id));
+            }
 
             let mut compacted_snapshots: u64 = 0;
             let mut compacted_turns: u64 = 0;
@@ -490,8 +504,7 @@ impl WalStore {
                 if self.unprunable.contains(proc_name) || snaps.is_empty() {
                     continue;
                 }
-                let watermark =
-                    snapshot_watermark(snaps, idx.min_pending_seq.get(proc_name).copied());
+                let watermark = snapshot_watermark(snaps, min_pending_seq.get(proc_name).copied());
                 if snaps.len() > 1 {
                     for s in &snaps[..snaps.len() - 1] {
                         if Some(s.snap_seq) == watermark {
@@ -507,15 +520,17 @@ impl WalStore {
                     }
                 }
                 if let Some(watermark_seq) = watermark
-                    && let Some(proc_turns) = idx.turns_by_proc.get(proc_name)
+                    && let Some(proc_turns) = turns_by_proc.get(proc_name)
                 {
-                    compacted_turns += prune_turns_under_watermark(
-                        &tx,
-                        &path,
-                        proc_turns,
-                        watermark_seq,
-                        &idx.pending_wf_ids,
-                    )?;
+                    let mut del = tx
+                        .prepare("DELETE FROM wal_turns WHERE seq = ?1")
+                        .map_err(&err)?;
+                    for &(seq, wf_id) in proc_turns {
+                        if seq <= watermark_seq && !pending_wf_ids.contains(&wf_id) {
+                            compacted_turns +=
+                                del.execute(params![seq as i64]).map_err(&err)? as u64;
+                        }
+                    }
                 }
             }
 
@@ -746,6 +761,47 @@ fn extract_tag_raw(effect_json: &str) -> Option<String> {
     Some(parsed.get("tag")?.raw.to_string())
 }
 
+type TurnMeta = (u64, u64, String, String);
+
+fn query_turn_meta(conn: &Connection) -> Result<Vec<TurnMeta>, String> {
+    let mut stmt = conn
+        .prepare("SELECT seq, workflow_id, process, effect_kind FROM wal_turns ORDER BY seq ASC")
+        .map_err(|e| e.to_string())?;
+    stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)? as u64,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })
+    .map_err(|e| e.to_string())?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| e.to_string())
+}
+
+fn pending_workflow_ids_from_meta(rows: &[TurnMeta]) -> HashSet<u64> {
+    let mut stacks: HashMap<u64, Vec<&str>> = HashMap::new();
+    for (_, wf_id, proc_name, eff) in rows {
+        let stack = stacks.entry(*wf_id).or_default();
+        match eff.as_str() {
+            "reply" | "stop" | "ended" if stack.last() == Some(&proc_name.as_str()) => {
+                stack.pop();
+            }
+            "ask" | "http" | "timer" | "peer" | "kv" | "crypto"
+                if stack.last() != Some(&proc_name.as_str()) =>
+            {
+                stack.push(proc_name.as_str());
+            }
+            _ => {}
+        }
+    }
+    stacks
+        .into_iter()
+        .filter_map(|(wf_id, stack)| (!stack.is_empty()).then_some(wf_id))
+        .collect()
+}
+
 pub(crate) fn query_all_turns(
     conn: &Connection,
     max_seq: Option<u64>,
@@ -858,7 +914,7 @@ pub(crate) fn wal_status(path: &Path) -> Result<String, String> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(path_err(path))?;
-    let pending = compute_pending_workflows(&query_all_turns(&ro.conn, None)?).len();
+    let pending = pending_workflow_ids_from_meta(&query_turn_meta(&ro.conn)?).len();
     let _ = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = wal_disk_bytes(path);
     Ok(format!(

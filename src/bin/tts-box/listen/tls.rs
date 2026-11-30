@@ -62,7 +62,7 @@ fn read_tls_packets(
     eof_is_fatal: bool,
 ) -> Result<bool, ()> {
     let mut io = FdIo(fd);
-    loop {
+    while tls.wants_read() {
         match tls.read_tls(&mut io) {
             Ok(0) => return if eof_is_fatal { Err(()) } else { Ok(true) },
             Ok(_) => {
@@ -75,6 +75,7 @@ fn read_tls_packets(
             Err(_) => return Err(()),
         }
     }
+    Ok(false)
 }
 
 pub(super) enum TlsReadStep {
@@ -88,30 +89,47 @@ pub(super) fn pump_tls_read(
     out: &mut Vec<u8>,
     max_line: usize,
 ) -> TlsReadStep {
-    let Ok(tcp_eof) = read_tls_packets(tls, fd, false) else {
-        return TlsReadStep::Fatal;
-    };
-    if flush_tls_socket(tls, fd).is_err() {
-        return TlsReadStep::Fatal;
-    }
+    let mut io = FdIo(fd);
     let (mut saw_eof, mut scratch) = (false, [0u8; 4096]);
     loop {
-        match tls.reader().read(&mut scratch) {
-            Ok(n) if n > 0 => {
-                out.extend_from_slice(&scratch[..n]);
-                if out.len() > max_line {
+        // Drain decrypted plaintext first so rustls's 64 KiB buffer never fills and stalls reads.
+        loop {
+            match tls.reader().read(&mut scratch) {
+                Ok(n) if n > 0 => {
+                    out.extend_from_slice(&scratch[..n]);
+                    if out.len() > max_line {
+                        let _ = flush_tls_socket(tls, fd);
+                        return TlsReadStep::Ok { saw_eof: false };
+                    }
+                }
+                Ok(_) => {
+                    saw_eof = true;
                     break;
                 }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return TlsReadStep::Fatal,
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                saw_eof = tcp_eof;
-                break;
-            }
-            Ok(_) | Err(_) => {
+        }
+        if saw_eof || !tls.wants_read() {
+            break;
+        }
+        match tls.read_tls(&mut io) {
+            Ok(0) => {
                 saw_eof = true;
                 break;
             }
+            Ok(_) => {
+                if tls.process_new_packets().is_err() || flush_tls_socket(tls, fd).is_err() {
+                    let _ = flush_tls_socket(tls, fd);
+                    return TlsReadStep::Fatal;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => return TlsReadStep::Fatal,
         }
+    }
+    if flush_tls_socket(tls, fd).is_err() {
+        return TlsReadStep::Fatal;
     }
     TlsReadStep::Ok { saw_eof }
 }
