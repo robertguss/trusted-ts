@@ -1,6 +1,6 @@
 //! Engine bootstrap, SQLite WAL snapshot/turn recovery, and host construction (`contract/boxes.md` §6, §8).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, stdin};
 use std::os::fd::AsFd;
@@ -419,6 +419,9 @@ pub(super) fn build_host(
         turns_since_compact: 0,
         wal_compactions_total: 0,
         compact_armed: false,
+        compact_quiescing: HashSet::new(),
+        compact_quiesce_deadline: None,
+        deferred_inbound: Vec::new(),
         deferred_frames: Vec::new(),
         mcp_calls_total: 0,
         schedule_ticks_total: 0,

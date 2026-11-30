@@ -114,8 +114,9 @@ export function handle(s: State, msg: HttpIn): [State, { readonly reply: { reado
 #[cfg(target_os = "linux")]
 mod linux_box_tests {
     use super::*;
+    use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
+    use std::net::{SocketAddr, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Child, Stdio};
@@ -257,6 +258,52 @@ mod linux_box_tests {
         let mut body = vec![0u8; content_len];
         reader.read_exact(&mut body).expect("read body");
         (status, String::from_utf8(body).expect("utf8 body"))
+    }
+
+    fn plain_get(addr: SocketAddr, path: &str) -> (u16, String) {
+        let wire = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
+            return (0, String::new());
+        };
+        if stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(5))))
+            .and_then(|()| stream.write_all(wire.as_bytes()))
+            .is_err()
+        {
+            return (0, String::new());
+        }
+        let mut raw = Vec::new();
+        if stream.read_to_end(&mut raw).is_err() {
+            return (0, String::new());
+        }
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return (0, String::new());
+        };
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let status = head
+            .split("\r\n")
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|part| part.parse::<u16>().ok())
+            .unwrap_or(0);
+        (
+            status,
+            String::from_utf8_lossy(&raw[split + 4..]).to_string(),
+        )
+    }
+
+    fn metric_values(body: &str) -> HashMap<String, u64> {
+        body.lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                Some((
+                    parts.next()?.to_string(),
+                    parts.next()?.parse::<u64>().ok()?,
+                ))
+            })
+            .collect()
     }
 
     #[test]
@@ -432,5 +479,250 @@ export function handle(s: State, msg: HttpIn): [State, { readonly reply: { reado
             !ver_out.contains(r#""turns":15"#),
             "expected online compaction to prune old turns, got: {ver_out}"
         );
+    }
+
+    #[test]
+    fn concurrent_async_wal_snapshots_compact_and_survive_offline_keep_one_compaction() {
+        let tmp = TempDir::new("async-wal-snapshot-starvation");
+        fs::write(
+            tmp.0.join("edge.ts"),
+            r#"
+interface HttpIn {
+  readonly from: "listen";
+  readonly listener: string;
+  readonly method: string;
+  readonly path: string;
+  readonly headers: [string, string][];
+  readonly body: string;
+}
+type TimerAns = { readonly ok: true } | { readonly error: string };
+type PeerAns = { readonly ok: { readonly count: number } } | { readonly error: string };
+interface Caps {
+  timer(afterMs: number): Promise<TimerAns>;
+  peer(to: "tot", msg: { readonly bump: number }): Promise<PeerAns>;
+}
+export const start: number = 0;
+export function invariant(s: number): boolean {
+  return s === 0;
+}
+export async function handle(state: number, msg: HttpIn, caps: Caps) {
+  let delay = 10;
+  if (msg.path === "/hold") {
+    delay = 150;
+  }
+  if (msg.path === "/long") {
+    delay = 800;
+  }
+  await caps.timer(delay);
+  const counted = await caps.peer("tot", { bump: 1 });
+  const status = "error" in counted ? 500 : 200;
+  return [state, { reply: { status, json: { counted: status === 200 } } }];
+}
+"#,
+        )
+        .expect("write edge actor");
+        fs::write(
+            tmp.0.join("tot.ts"),
+            r#"
+interface State { readonly count: number; }
+interface HttpIn {
+  readonly from: "listen";
+  readonly listener: string;
+  readonly method: string;
+  readonly path: string;
+  readonly headers: [string, string][];
+  readonly body: string;
+}
+type PeerIn = { readonly from: "peer"; readonly peer: string; readonly msg: { readonly bump: number } };
+type Msg = PeerIn | HttpIn;
+export const start: State = { count: 0 };
+export function invariant(s: State): boolean {
+  return Number.isInteger(s.count) && s.count >= 0;
+}
+export function handle(state: State, msg: Msg) {
+  if (msg.from === "peer") {
+    const next = state.count + msg.msg.bump;
+    return [{ count: next }, { reply: { count: next } }];
+  }
+  return [state, { reply: { status: 200, json: { count: state.count } } }];
+}
+"#,
+        )
+        .expect("write counter actor");
+
+        let manifest = tmp.0.join("manifest.json");
+        let db = tmp.0.join("async.db");
+        fs::write(
+            &manifest,
+            r#"{
+  "processes": [
+    { "name": "edge", "program": "edge.ts", "timer": true, "peers": ["tot"] },
+    { "name": "tot", "program": "tot.ts" }
+  ],
+  "listen": [
+    { "name": "http", "bind": "127.0.0.1:0", "mode": "http", "to": "edge" },
+    { "name": "totapi", "bind": "127.0.0.1:0", "mode": "http", "to": "tot" },
+    { "name": "admin", "bind": "127.0.0.1:0", "mode": "admin" }
+  ],
+  "limits": { "deadline": 5000, "waiting": 64, "snapshotEvery": 5, "compactEvery": 10 }
+}"#,
+        )
+        .expect("write manifest");
+
+        let spawn_serve = |listen_file: &Path| -> Child {
+            Command::new(TTS_BOX)
+                .args([
+                    "serve",
+                    &format!("--db={}", db.display()),
+                    manifest.to_str().unwrap(),
+                ])
+                .env("TTS_BOX_LISTEN_FILE", listen_file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn tts-box serve")
+        };
+
+        let listen_file = tmp.0.join("listen.json");
+        let mut guard = ChildGuard(Some(spawn_serve(&listen_file)));
+        let edge_addr: SocketAddr = wait_listen_addr(&listen_file, "http").parse().unwrap();
+        let admin_addr: SocketAddr = wait_listen_addr(&listen_file, "admin").parse().unwrap();
+        let tot_addr: SocketAddr = wait_listen_addr(&listen_file, "totapi").parse().unwrap();
+
+        let mut holds = Vec::new();
+        for _ in 0..2 {
+            holds.push(thread::spawn(move || plain_get(edge_addr, "/hold")));
+        }
+        thread::sleep(Duration::from_millis(30));
+        let mut bursts = Vec::new();
+        for _ in 0..30 {
+            bursts.push(thread::spawn(move || plain_get(edge_addr, "/burst")));
+        }
+        for burst in bursts {
+            assert_eq!(burst.join().unwrap().0, 200);
+        }
+        for hold in holds {
+            assert_eq!(hold.join().unwrap().0, 200);
+        }
+        for _ in 0..10 {
+            assert_eq!(plain_get(tot_addr, "/count").0, 200);
+        }
+
+        let metrics_deadline = Instant::now() + Duration::from_secs(5);
+        let (compactions, retained_turns) = loop {
+            let (status, body) = plain_get(admin_addr, "/metrics");
+            assert_eq!(status, 200);
+            let vals = metric_values(&body);
+            let compactions = vals
+                .get("tts_box_wal_compactions_total")
+                .copied()
+                .unwrap_or(0);
+            let turns = vals.get("tts_box_wal_turns").copied().unwrap_or(0);
+            if compactions >= 3 && turns > 0 && turns < 25 {
+                break (compactions, turns);
+            }
+            assert!(
+                Instant::now() < metrics_deadline,
+                "compactions={compactions} wal_turns={turns} metrics={body}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        };
+        assert!(compactions >= 3 && retained_turns < 25);
+
+        let long = thread::spawn(move || plain_get(edge_addr, "/long"));
+        let pending_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let (_, health) = plain_get(admin_addr, "/healthz");
+            if health.contains(r#""pendingWorkflows":1"#) {
+                break;
+            }
+            assert!(
+                Instant::now() < pending_deadline,
+                "timed out waiting for pending long workflow: {health}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..6 {
+            assert_eq!(plain_get(edge_addr, "/burst").0, 200);
+        }
+        let (_, health_before_kill) = plain_get(admin_addr, "/healthz");
+        assert!(
+            health_before_kill.contains(r#""pendingWorkflows":1"#),
+            "long workflow finished before SIGKILL: {health_before_kill}"
+        );
+        let (count_before_status, count_before_body) = plain_get(tot_addr, "/count");
+        assert_eq!(count_before_status, 200);
+        assert!(
+            count_before_body.contains(r#""count":38"#),
+            "pre-kill count mismatch: {count_before_body}"
+        );
+        if let Some(mut child) = guard.0.take() {
+            child.kill().expect("sigkill serve");
+            let _ = child.wait();
+        }
+        let _ = long.join();
+
+        let mf = manifest.to_str().unwrap();
+        let db_arg = db.to_str().unwrap();
+        let verify_before = Command::new(TTS_BOX)
+            .args(["wal", "verify", "--json", mf, db_arg])
+            .output()
+            .expect("wal verify before compact");
+        let verify_before_out = String::from_utf8_lossy(&verify_before.stdout);
+        assert!(
+            verify_before.status.success()
+                && verify_before_out.contains(r#""ok":true"#)
+                && verify_before_out.contains(r#""integrity":"ok"#),
+            "wal verify before compact failed: {verify_before_out} {}",
+            String::from_utf8_lossy(&verify_before.stderr)
+        );
+
+        let compact = Command::new(TTS_BOX)
+            .args(["wal", "compact", "--keep-snapshots=1", mf, db_arg])
+            .output()
+            .expect("wal compact");
+        assert!(
+            compact.status.success(),
+            "wal compact failed: {} {}",
+            String::from_utf8_lossy(&compact.stdout),
+            String::from_utf8_lossy(&compact.stderr)
+        );
+        let verify_after = Command::new(TTS_BOX)
+            .args(["wal", "verify", "--json", mf, db_arg])
+            .output()
+            .expect("wal verify after compact");
+        let verify_after_out = String::from_utf8_lossy(&verify_after.stdout);
+        assert!(
+            verify_after.status.success()
+                && verify_after_out.contains(r#""ok":true"#)
+                && verify_after_out.contains(r#""integrity":"ok"#),
+            "wal verify after compact failed: {verify_after_out} {}",
+            String::from_utf8_lossy(&verify_after.stderr)
+        );
+
+        let listen_file2 = tmp.0.join("listen2.json");
+        let mut guard2 = ChildGuard(Some(spawn_serve(&listen_file2)));
+        let admin_addr2: SocketAddr = wait_listen_addr(&listen_file2, "admin").parse().unwrap();
+        let tot_addr2: SocketAddr = wait_listen_addr(&listen_file2, "totapi").parse().unwrap();
+        let recovered_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (count_status, count_body) = plain_get(tot_addr2, "/count");
+            let (_, health) = plain_get(admin_addr2, "/healthz");
+            if count_status == 200
+                && count_body.contains(r#""count":39"#)
+                && health.contains(r#""pendingWorkflows":0"#)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < recovered_deadline,
+                "recovery mismatch: count={count_body} health={health}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        if let Some(mut child) = guard2.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

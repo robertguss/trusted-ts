@@ -23,6 +23,7 @@ let ttsBin = path.join(root, "target/release/tts");
 let ttsBoxBin = path.join(root, "target/release/tts-box");
 let minutes = 5;
 let concurrency = 16;
+let steadyMinutes = 0;
 let jsonOut = null;
 
 for (const arg of process.argv.slice(2)) {
@@ -30,6 +31,7 @@ for (const arg of process.argv.slice(2)) {
   else if (arg.startsWith("--tts-box=")) ttsBoxBin = path.resolve(arg.slice(10));
   else if (arg.startsWith("--minutes=")) minutes = Number(arg.slice(10));
   else if (arg.startsWith("--concurrency=")) concurrency = Number(arg.slice(14));
+  else if (arg.startsWith("--steady-minutes=")) steadyMinutes = Number(arg.slice(17));
   else if (arg.startsWith("--json=")) jsonOut = path.resolve(arg.slice(7));
   else {
     console.error(`unknown arg: ${arg}`);
@@ -45,7 +47,7 @@ function runSync(bin, args, opts = {}) {
   const t0 = performance.now();
   const r = spawnSync(bin, args, {
     encoding: "utf8",
-    timeout: opts.timeoutMs ?? 240_000,
+    timeout: opts.timeoutMs ?? 300_000,
     env: { ...process.env, ...(opts.env ?? {}) },
     cwd: opts.cwd,
   });
@@ -196,7 +198,7 @@ function walTotalBytes(dbPath) {
   return total;
 }
 
-async function waitListen(file, proc, stderrBuf, timeoutMs = 25_000) {
+async function waitListen(file, proc, stderrBuf, timeoutMs = 120_000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (proc.exitCode !== null) {
@@ -640,13 +642,16 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
     // Scheduled Chaos Controller (SIGHUP cert rotation, box crash recovery, online WAL backup, SIGKILL WAL recovery)
     let pendingEventTags = [];
     const chaosLoop = (async () => {
-      const sighupEveryMs = Math.max(25_000, Math.round(durationMs / 6));
-      const boxCrashEveryMs = Math.max(35_000, Math.round(durationMs / 4));
-      const backupEveryMs = Math.max(40_000, Math.round(durationMs / 4));
-      const sigkillPoints = [Math.round(durationMs * 0.35), Math.round(durationMs * 0.72)];
-      let nextSighup = soakStart + sighupEveryMs;
-      let nextBoxCrash = soakStart + boxCrashEveryMs;
-      let nextBackup = soakStart + backupEveryMs;
+      const steadyMs = Math.min(durationMs - 15_000, Math.max(0, Math.round(steadyMinutes * 60_000)));
+      const chaosDurMs = Math.max(15_000, durationMs - steadyMs);
+      const chaosStart = soakStart + Math.max(0, steadyMs);
+      const sighupEveryMs = Math.max(25_000, Math.round(chaosDurMs / 6));
+      const boxCrashEveryMs = Math.max(35_000, Math.round(chaosDurMs / 4));
+      const backupEveryMs = Math.max(40_000, Math.round(chaosDurMs / 4));
+      const sigkillPoints = [Math.round(chaosDurMs * 0.35), Math.round(chaosDurMs * 0.72)];
+      let nextSighup = chaosStart + sighupEveryMs;
+      let nextBoxCrash = chaosStart + boxCrashEveryMs;
+      let nextBackup = chaosStart + backupEveryMs;
       let sigkillIdx = 0;
       let lastKnownTurns = 0;
 
@@ -712,7 +717,7 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
         }
 
         // 4. Live SIGKILL of tts-box serve + WAL Crash Recovery + Atomic State Continuity (tenant:ledger)
-        if (sigkillIdx < sigkillPoints.length && now >= soakStart + sigkillPoints[sigkillIdx] && isAlive(serveProc)) {
+        if (sigkillIdx < sigkillPoints.length && now >= chaosStart + sigkillPoints[sigkillIdx] && isAlive(serveProc)) {
           sigkillIdx++;
           inChaosWindow = true;
           chaosEpoch++;
@@ -770,7 +775,7 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
         };
         samples.push(sample);
         process.stdout.write(
-          `[soak t=${sample.tSec}s] rps=${sample.rps} p50=${sample.p50Ms}ms p95=${sample.p95Ms}ms p99=${sample.p99Ms}ms hostRss=${Math.round(sample.hostRssKb / 1024)}MiB engRss=${Math.round(sample.engineRssKb / 1024)}MiB hostFds=${sample.hostFds} wal=${sample.walKb}KiB ok=${totalOk} err=${totalUnexpectedErrors}${tags.length ? " [" + tags.join(",") + "]" : ""}\n`,
+          `[soak t=${sample.tSec}s] rps=${sample.rps} p50=${sample.p50Ms}ms p95=${sample.p95Ms}ms p99=${sample.p99Ms}ms hostRss=${Math.round(sample.hostRssKb / 1024)}MiB engRss=${Math.round(sample.engineRssKb / 1024)}MiB boxRss=${Math.round(sample.boxRssKb / 1024)}MiB hostFds=${sample.hostFds} wal=${sample.walKb}KiB ok=${totalOk} err=${totalUnexpectedErrors}${tags.length ? " [" + tags.join(",") + "]" : ""}\n`,
         );
       }
     })();

@@ -103,6 +103,7 @@ impl Host {
         let Some(frame) = self.router.take_frame(frame_id) else {
             return;
         };
+        self.advance_compact_quiesce(Instant::now());
         self.propagate_frame_failure(frame, caller_detail, peer_code);
     }
 
@@ -316,16 +317,48 @@ impl Host {
     }
 
     pub(super) fn start_online_compact_if_due(&mut self) -> bool {
+        if self.wal.is_none() {
+            return false;
+        }
+        if self.compact_armed {
+            return self.compact_quiescing.is_empty();
+        }
         let Some(compact_every) = self.manifest.compact_every else {
             return false;
         };
-        if self.wal.is_none() || self.compact_armed || self.turns_since_compact < compact_every {
-            return self.compact_armed;
+        if self.turns_since_compact < compact_every {
+            return false;
         }
         self.turns_since_compact = 0;
         self.compact_armed = true;
+        let starved: Vec<ActorId> = self
+            .router
+            .live_busy_actors()
+            .into_iter()
+            .filter_map(|(actor_id, name)| {
+                self.wal
+                    .as_ref()
+                    .is_some_and(|w| w.needs_quiesce_snapshot(&name, compact_every))
+                    .then_some(actor_id)
+            })
+            .collect();
+        if !starved.is_empty() {
+            self.compact_quiescing.extend(starved);
+            let budget = (self.manifest.deadline / 4)
+                .clamp(Duration::from_millis(50), Duration::from_millis(250));
+            self.compact_quiesce_deadline = Some(Instant::now() + budget);
+            return false;
+        }
+        self.queue_compact_snapshots_and_finish();
+        self.compact_armed
+    }
+
+    pub(super) fn queue_compact_snapshots_and_finish(&mut self) {
         let mut to_snap: Vec<(String, String, Option<u64>, u64)> = Vec::new();
         for (actor_id, name) in self.router.live_idle_actors() {
+            if self.has_pending_send_for(actor_id) {
+                continue;
+            }
             let Some(seq) = self.wal.as_ref().and_then(|w| w.unensured_seq(&name)) else {
                 continue;
             };
@@ -340,7 +373,27 @@ impl Host {
         if !self.has_pending_snapshots() {
             self.finish_online_compact();
         }
-        self.compact_armed
+    }
+
+    pub(super) fn advance_compact_quiesce(&mut self, now: Instant) {
+        if self.compact_quiescing.is_empty() {
+            return;
+        }
+        let actors: Vec<ActorId> = self.compact_quiescing.iter().copied().collect();
+        for actor_id in actors {
+            if !self.router.is_live(actor_id)
+                || (!self.router.actor_has_frames(actor_id) && !self.has_pending_send_for(actor_id))
+            {
+                self.compact_quiescing.remove(&actor_id);
+            }
+        }
+        if self.compact_quiescing.is_empty()
+            || self.compact_quiesce_deadline.is_some_and(|d| now >= d)
+        {
+            self.compact_quiescing.clear();
+            self.compact_quiesce_deadline = None;
+            self.queue_compact_snapshots_and_finish();
+        }
     }
 
     pub(super) fn finish_online_compact(&mut self) {
@@ -372,6 +425,7 @@ impl Host {
             let _ = self.start_online_compact_if_due();
             return;
         };
+        self.advance_compact_quiesce(Instant::now());
         if matches!(frame.origin, Origin::Peer { .. }) || !self.start_online_compact_if_due() {
             self.finish_frame_reply(frame, value_raw);
             let _ = self.start_online_compact_if_due();
@@ -424,6 +478,7 @@ impl Host {
         self.chains.insert(
             self.next,
             EngineOp::Send {
+                actor: info.actor,
                 frame,
                 envelope: envelope.to_string(),
                 crossing,
@@ -615,6 +670,7 @@ impl Host {
             self.deliver(timer.frame, &envelope);
         }
         self.expire_box_streams(now);
+        self.advance_compact_quiesce(now);
     }
 
     pub(super) fn next_schedule_due(&self) -> Option<Instant> {
@@ -629,6 +685,12 @@ impl Host {
     pub(super) fn fire_schedules(&mut self, now: Instant) {
         for idx in 0..self.schedules.len() {
             if now < self.schedules[idx].next_due {
+                continue;
+            }
+            if self
+                .compact_quiescing
+                .contains(&self.manifest.schedule[idx].to)
+            {
                 continue;
             }
             self.schedules[idx].next_due = now + self.manifest.schedule[idx].every;
