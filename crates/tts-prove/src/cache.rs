@@ -307,11 +307,13 @@ fn intern_static(val: &str, allowed: &[&'static str]) -> Option<&'static str> {
     allowed.iter().copied().find(|&s| s == val)
 }
 
-const OBLIGATION_NAMES: [&str; 4] = [
+const OBLIGATION_NAMES: [&str; 6] = [
     "init_invariant",
     "loop_invariant",
     "handle_no_panic",
     "inductive_invariant",
+    "migrate_no_panic",
+    "migrate_preserves_invariant",
 ];
 const LOOP_KINDS: [&str; 3] = [
     "explicit (@invariant)",

@@ -6,7 +6,40 @@ use std::path::{Path, PathBuf};
 
 use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
 
-use crate::wal_read::{DxWal, HeadlessHost};
+use crate::wal_read::{DxWal, HeadlessHost, format_json_val, json_quote};
+
+fn is_plain_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn format_ts_literal(v: &JsonVal) -> String {
+    match v {
+        JsonVal::Null => "null".to_string(),
+        JsonVal::Bool(b) => b.to_string(),
+        JsonVal::Num(_) => format_json_val(v),
+        JsonVal::Str(s) => json_quote(s),
+        JsonVal::Arr(items) => {
+            let parts: Vec<String> = items.iter().map(format_ts_literal).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        JsonVal::Obj(entries) => {
+            if entries.iter().all(|(k, _)| is_plain_ident(k)) {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(k, val)| format!("{k}: {}", format_ts_literal(val)))
+                    .collect();
+                format!("{{ {} }}", parts.join(", "))
+            } else {
+                format!("JSON.parse({})", json_quote(&format_json_val(v)))
+            }
+        }
+    }
+}
 
 const USAGE: &str =
     "usage: tts-box repro --seq=<n> [--workflow] [--out=<file.test.ts>] <manifest> <db>";
@@ -162,9 +195,15 @@ pub fn generate_repro_source(
             import_spec
         ));
     }
-    src.push_str(&format!("export function test_repro_seq_{seq}(): boolean {{\n"));
-    src.push_str(&format!("  const preState = {pre_state};\n"));
-    src.push_str(&format!("  const msg = {};\n", target.envelope_json));
+    let pre_ts = parse_json(&pre_state)
+        .map(|v| format_ts_literal(&v))
+        .unwrap_or_else(|_| pre_state.clone());
+    let msg_ts = parse_json(&target.envelope_json)
+        .map(|v| format_ts_literal(&v))
+        .unwrap_or_else(|_| target.envelope_json.clone());
+    src.push_str(&format!(
+        "export function test_repro_seq_{seq}(): boolean {{\n"
+    ));
     if workflow {
         let wf_count = turns
             .iter()
@@ -175,11 +214,14 @@ pub fn generate_repro_source(
     }
     if info.async_handle {
         if info.has_invariant {
-            src.push_str("  if (!invariant(preState)) return false;\n");
+            src.push_str(&format!("  if (!invariant({pre_ts})) return false;\n"));
         }
+        src.push_str(&format!("  const msg = {msg_ts};\n"));
         src.push_str("  return typeof msg === \"object\" && msg !== null;\n");
     } else {
-        src.push_str("  const [nextState, out] = handle(preState, msg);\n");
+        src.push_str(&format!(
+            "  const [nextState, out] = handle({pre_ts}, {msg_ts});\n"
+        ));
         if info.has_invariant {
             src.push_str("  if (!invariant(nextState)) return false;\n");
         }

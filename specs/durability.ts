@@ -108,7 +108,7 @@ const Host = defineActor({
       description: "Snapshots idle actors at latest seq and prunes superseded WAL turns outside active pending workflows.",
       sources: [
         "src/bin/tts-box/replay.rs#compact_wal",
-        "src/bin/tts-box/wal.rs#WalStore::save_snapshot",
+        "src/bin/tts-box/wal.rs#WalStore::save_snapshot_with_schema",
       ],
       when: (s) => s.wal.length > 0,
       run(state): void {
@@ -174,7 +174,7 @@ const Host = defineActor({
       sources: [
         "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
         "src/bin/tts-box/wal.rs#WalStore::record_turn",
-        "src/bin/tts-box/wal.rs#WalStore::save_snapshot",
+        "src/bin/tts-box/wal.rs#WalStore::save_snapshot_with_schema",
       ],
       sends: [ExtCall, WfDone],
       run(state, msg, ctx): void {
