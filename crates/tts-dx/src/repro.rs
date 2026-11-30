@@ -175,8 +175,7 @@ pub fn generate_repro_source(
     host.stop(&target.process);
 
     let info = host
-        .actors
-        .get(&target.kind)
+        .actor_info(&target.kind)
         .ok_or_else(|| format!("actor kind {:?} not found in manifest", target.kind))?;
     let import_spec = relative_import_path(out_file, &info.program_path);
 

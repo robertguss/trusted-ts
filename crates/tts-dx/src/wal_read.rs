@@ -234,12 +234,16 @@ pub struct ActorCompileInfo {
 
 pub struct HeadlessHost {
     pub spec: ManifestSpec,
-    pub actors: HashMap<String, ActorCompileInfo>,
+    actors: HashMap<String, ActorCompileInfo>,
     rt: Runtime,
     next_id: u64,
 }
 
 impl HeadlessHost {
+    pub fn actor_info(&self, kind: &str) -> Option<&ActorCompileInfo> {
+        self.actors.get(kind)
+    }
+
     pub fn from_manifest(manifest_path: &Path) -> Result<Self, String> {
         if !region::reserved() {
             return Err(format!(
