@@ -63,6 +63,7 @@ fn tts_dx_bin() -> PathBuf {
         NEXT_COPY.fetch_add(1, Ordering::Relaxed)
     ));
     for _ in 0..20 {
+        let _ = fs::remove_file(&copy);
         fs::copy(&path, &copy).expect("copy tts-dx");
         if fs::metadata(&copy).map(|m| m.len()).ok() == fs::metadata(&path).map(|m| m.len()).ok() {
             return copy;
