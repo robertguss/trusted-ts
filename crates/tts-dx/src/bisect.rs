@@ -103,9 +103,14 @@ fn parse_args(args: &[OsString]) -> Result<BisectArgs, String> {
         if let Some(p) = s.strip_prefix("--process=") {
             process = Some(p.to_string());
         } else if let Some(n) = s.strip_prefix("--from-seq=") {
-            from_seq = n.parse::<u64>().map_err(|_| format!("invalid --from-seq {n:?}"))?;
+            from_seq = n
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --from-seq {n:?}"))?;
         } else if let Some(n) = s.strip_prefix("--to-seq=") {
-            to_seq = Some(n.parse::<u64>().map_err(|_| format!("invalid --to-seq {n:?}"))?);
+            to_seq = Some(
+                n.parse::<u64>()
+                    .map_err(|_| format!("invalid --to-seq {n:?}"))?,
+            );
         } else if s == "--json" {
             json = true;
         } else if s == "--invariant-fail" {
@@ -200,7 +205,10 @@ fn state_at_turn_index(
     } else {
         None
     };
-    for t in turns.iter().filter(|t| t.seq > snap_seq && t.seq <= target_seq) {
+    for t in turns
+        .iter()
+        .filter(|t| t.seq > snap_seq && t.seq <= target_seq)
+    {
         if !alive {
             host.spawn_from_snap(&t.kind, proc_name, t.cap, None)?;
             alive = true;

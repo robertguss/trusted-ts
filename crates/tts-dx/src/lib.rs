@@ -26,7 +26,8 @@ Commands:
   tts-dx --help | -h      Print this subcommand help summary
   tts-dx --version        Print the 40-character build commit hash";
 
-const USAGE: &str = "usage: tts-dx sync|shadow|bisect|repro [flags] [args] | tts-dx --help | tts-dx --version";
+const USAGE: &str =
+    "usage: tts-dx sync|shadow|bisect|repro [flags] [args] | tts-dx --help | tts-dx --version";
 
 pub fn cli(arguments: &[OsString]) -> i32 {
     match arguments.first().and_then(|command| command.to_str()) {

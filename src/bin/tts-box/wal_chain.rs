@@ -79,7 +79,9 @@ pub(crate) fn ensure_v26_columns(conn: &Connection) -> Result<(), rusqlite::Erro
     Ok(())
 }
 
-pub(crate) fn load_last_hashes(conn: &Connection) -> Result<HashMap<String, String>, rusqlite::Error> {
+pub(crate) fn load_last_hashes(
+    conn: &Connection,
+) -> Result<HashMap<String, String>, rusqlite::Error> {
     let mut out = HashMap::new();
     let mut st = conn.prepare("SELECT k, v FROM wal_meta WHERE k LIKE 'chain_head:%'")?;
     for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -239,9 +241,7 @@ pub(crate) fn verify_hash_chains(
                                 ));
                             }
                         } else if aseq > 0 {
-                            errors.push(format!(
-                                "missing anchor snapshot for {p:?} at seq {aseq}"
-                            ));
+                            errors.push(format!("missing anchor snapshot for {p:?} at seq {aseq}"));
                         }
                         (aseq, hash.to_string())
                     }

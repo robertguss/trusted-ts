@@ -600,9 +600,8 @@ pub(crate) fn extract_meta<'a>(
         .map_or_else(ShapeSchema::default, |ty| {
             build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
         });
-    let prev_state_schema = param_ty(migrate_ast, 0).map(|ty| {
-        build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
-    });
+    let prev_state_schema = param_ty(migrate_ast, 0)
+        .map(|ty| build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels));
     let state_schema_hash = hash_shape_schema(&state_schema);
     let msg_schema = param_ty(handle_ast, 1).map_or_else(ShapeSchema::default, |ty| {
         build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)

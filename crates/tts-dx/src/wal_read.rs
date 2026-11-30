@@ -61,8 +61,8 @@ impl DxWal {
             return Err(format!("{}: database file does not exist", path.display()));
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn =
-            Connection::open_with_flags(path, flags).map_err(|e| format!("{}: {e}", path.display()))?;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('wal_turns', 'wal_snapshots')",
@@ -76,7 +76,11 @@ impl DxWal {
         Ok(Self { conn })
     }
 
-    pub fn load_turns(&self, process: Option<&str>, max_seq: Option<u64>) -> Result<Vec<DxTurn>, String> {
+    pub fn load_turns(
+        &self,
+        process: Option<&str>,
+        max_seq: Option<u64>,
+    ) -> Result<Vec<DxTurn>, String> {
         let limit = max_seq.unwrap_or(i64::MAX as u64) as i64;
         let has_hash = has_col(&self.conn, "wal_turns", "row_hash");
         let cols = if has_hash {
@@ -94,24 +98,43 @@ impl DxWal {
                 envelope_json: r.get(5)?,
                 effect_kind: r.get(6)?,
                 effect_json: r.get(7)?,
-                prev_hash: if has_hash { r.get(8).unwrap_or_default() } else { String::new() },
-                row_hash: if has_hash { r.get(9).unwrap_or_default() } else { String::new() },
+                prev_hash: if has_hash {
+                    r.get(8).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                row_hash: if has_hash {
+                    r.get(9).unwrap_or_default()
+                } else {
+                    String::new()
+                },
             })
         };
         if let Some(p) = process {
-            let sql = format!("SELECT {cols} FROM wal_turns WHERE process = ?1 AND seq <= ?2 ORDER BY seq ASC");
+            let sql = format!(
+                "SELECT {cols} FROM wal_turns WHERE process = ?1 AND seq <= ?2 ORDER BY seq ASC"
+            );
             let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = st.query_map(params![p, limit], mapper).map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+            let rows = st
+                .query_map(params![p, limit], mapper)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
         } else {
             let sql = format!("SELECT {cols} FROM wal_turns WHERE seq <= ?1 ORDER BY seq ASC");
             let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = st.query_map(params![limit], mapper).map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+            let rows = st
+                .query_map(params![limit], mapper)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
         }
     }
 
-    pub fn load_snapshots(&self, process: Option<&str>) -> Result<BTreeMap<String, Vec<DxSnap>>, String> {
+    pub fn load_snapshots(
+        &self,
+        process: Option<&str>,
+    ) -> Result<BTreeMap<String, Vec<DxSnap>>, String> {
         let has_hash = has_col(&self.conn, "wal_snapshots", "turn_hash");
         let cols = if has_hash {
             "process, snap_seq, kind, cap, state_json, turn_hash, schema_hash"
@@ -125,20 +148,34 @@ impl DxWal {
                 kind: r.get(2)?,
                 cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
                 state_json: r.get(4)?,
-                turn_hash: if has_hash { r.get(5).unwrap_or_default() } else { String::new() },
-                schema_hash: if has_hash { r.get(6).unwrap_or_default() } else { String::new() },
+                turn_hash: if has_hash {
+                    r.get(5).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                schema_hash: if has_hash {
+                    r.get(6).unwrap_or_default()
+                } else {
+                    String::new()
+                },
             })
         };
         let mut by_proc: BTreeMap<String, Vec<DxSnap>> = BTreeMap::new();
         if let Some(p) = process {
-            let sql = format!("SELECT {cols} FROM wal_snapshots WHERE process = ?1 ORDER BY snap_seq ASC");
+            let sql = format!(
+                "SELECT {cols} FROM wal_snapshots WHERE process = ?1 ORDER BY snap_seq ASC"
+            );
             let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            for row in st.query_map(params![p], mapper).map_err(|e| e.to_string())? {
+            for row in st
+                .query_map(params![p], mapper)
+                .map_err(|e| e.to_string())?
+            {
                 let s = row.map_err(|e| e.to_string())?;
                 by_proc.entry(s.process.clone()).or_default().push(s);
             }
         } else {
-            let sql = format!("SELECT {cols} FROM wal_snapshots ORDER BY process ASC, snap_seq ASC");
+            let sql =
+                format!("SELECT {cols} FROM wal_snapshots ORDER BY process ASC, snap_seq ASC");
             let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
             for row in st.query_map([], mapper).map_err(|e| e.to_string())? {
                 let s = row.map_err(|e| e.to_string())?;
@@ -166,12 +203,23 @@ impl DxWal {
             workflow_id: r.get::<_, i64>(1).map_err(|e| e.to_string())? as u64,
             process: r.get(2).map_err(|e| e.to_string())?,
             kind: r.get(3).map_err(|e| e.to_string())?,
-            cap: r.get::<_, Option<i64>>(4).map_err(|e| e.to_string())?.map(|c| c as u64),
+            cap: r
+                .get::<_, Option<i64>>(4)
+                .map_err(|e| e.to_string())?
+                .map(|c| c as u64),
             envelope_json: r.get(5).map_err(|e| e.to_string())?,
             effect_kind: r.get(6).map_err(|e| e.to_string())?,
             effect_json: r.get(7).map_err(|e| e.to_string())?,
-            prev_hash: if has_hash { r.get(8).unwrap_or_default() } else { String::new() },
-            row_hash: if has_hash { r.get(9).unwrap_or_default() } else { String::new() },
+            prev_hash: if has_hash {
+                r.get(8).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            row_hash: if has_hash {
+                r.get(9).unwrap_or_default()
+            } else {
+                String::new()
+            },
         }))
     }
 }
@@ -412,9 +460,11 @@ pub fn json_eq(a: &JsonVal, b: &JsonVal) -> bool {
         }
         (JsonVal::Obj(xs), JsonVal::Obj(ys)) => {
             xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .all(|(kx, vx)| ys.iter().find(|(ky, _)| ky == kx).is_some_and(|(_, vy)| json_eq(vx, vy)))
+                && xs.iter().all(|(kx, vx)| {
+                    ys.iter()
+                        .find(|(ky, _)| ky == kx)
+                        .is_some_and(|(_, vy)| json_eq(vx, vy))
+                })
         }
         _ => false,
     }

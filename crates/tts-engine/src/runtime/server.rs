@@ -229,8 +229,12 @@ impl Runtime {
                         state,
                     )?;
                     let root = copier.root;
-                    while !copier.step(&mut region, &mut check_region, &mut check_meter, &mut fuel)?
-                    {
+                    while !copier.step(
+                        &mut region,
+                        &mut check_region,
+                        &mut check_meter,
+                        &mut fuel,
+                    )? {
                         fuel = i64::MAX / 4;
                     }
                     Ok(root)

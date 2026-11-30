@@ -699,12 +699,7 @@ impl<'p> SymCtx<'p> {
                 self.instantiate_schema_node(&schema, node_id, heap, true, record_model, depth)
             }
             InstSource::PrevState(node_id) => {
-                let schema = self
-                    .env
-                    .meta
-                    .prev_state_schema
-                    .clone()
-                    .unwrap_or_default();
+                let schema = self.env.meta.prev_state_schema.clone().unwrap_or_default();
                 self.instantiate_schema_node(&schema, node_id, heap, true, record_model, depth)
             }
             InstSource::Msg(ty_id) => self.instantiate_msg_type(

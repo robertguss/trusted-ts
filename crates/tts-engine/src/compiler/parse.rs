@@ -312,7 +312,10 @@ fn translate_modules_core<'a>(
             }
             if matches!(imp.local, "undefined" | "start")
                 || (is_actor
-                    && matches!(imp.local, "handle" | "invariant" | "migrate" | "prevInvariant"))
+                    && matches!(
+                        imp.local,
+                        "handle" | "invariant" | "migrate" | "prevInvariant"
+                    ))
             {
                 return err_at(
                     m_idx,

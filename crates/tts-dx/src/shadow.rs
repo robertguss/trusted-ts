@@ -36,9 +36,14 @@ fn parse_args(args: &[OsString]) -> Result<ShadowArgs, String> {
             }
             process = Some(p.to_string());
         } else if let Some(n) = s.strip_prefix("--from-seq=") {
-            from_seq = n.parse::<u64>().map_err(|_| format!("invalid --from-seq {n:?}"))?;
+            from_seq = n
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --from-seq {n:?}"))?;
         } else if let Some(n) = s.strip_prefix("--to-seq=") {
-            to_seq = Some(n.parse::<u64>().map_err(|_| format!("invalid --to-seq {n:?}"))?);
+            to_seq = Some(
+                n.parse::<u64>()
+                    .map_err(|_| format!("invalid --to-seq {n:?}"))?,
+            );
         } else if s == "--fail-on-diff" {
             fail_on_diff = true;
         } else if s == "--json" {
@@ -192,12 +197,19 @@ fn replay_process(
                 } else if let Ok(rec_val) = parse_json(&t.effect_json)
                     && !json_eq(ev, &rec_val)
                 {
-                    let status_changed = ev.get("status").zip(rec_val.get("status")).is_some_and(|(a, b)| !json_eq(a, b));
+                    let status_changed = ev
+                        .get("status")
+                        .zip(rec_val.get("status"))
+                        .is_some_and(|(a, b)| !json_eq(a, b));
                     out.diffs += 1;
                     out.push_diff(DiffItem {
                         seq: t.seq,
                         process: proc_name.to_string(),
-                        kind: if status_changed { "status_changed" } else { "reply_changed" },
+                        kind: if status_changed {
+                            "status_changed"
+                        } else {
+                            "reply_changed"
+                        },
                         recorded: t.effect_json.clone(),
                         candidate: format_json_val(ev),
                     });
@@ -284,7 +296,14 @@ pub fn cli(arguments: &[OsString]) -> i32 {
     let mut summary = ShadowSummary::default();
     for (proc_name, proc_turns) in &by_proc {
         let proc_snaps = snaps.get(proc_name).map_or(&[][..], Vec::as_slice);
-        if let Err(e) = replay_process(&mut host, proc_name, proc_turns, proc_snaps, args.from_seq, &mut summary) {
+        if let Err(e) = replay_process(
+            &mut host,
+            proc_name,
+            proc_turns,
+            proc_snaps,
+            args.from_seq,
+            &mut summary,
+        ) {
             eprintln!("tts-box: {e}");
             return 2;
         }

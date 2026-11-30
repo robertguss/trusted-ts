@@ -654,13 +654,8 @@ impl WalStore {
                     if pruned_any
                         && let Some(wm_snap) = snaps.iter().find(|s| s.snap_seq == watermark_seq)
                     {
-                        write_compaction_anchor(
-                            &tx,
-                            proc_name,
-                            watermark_seq,
-                            &wm_snap.turn_hash,
-                        )
-                        .map_err(&err)?;
+                        write_compaction_anchor(&tx, proc_name, watermark_seq, &wm_snap.turn_hash)
+                            .map_err(&err)?;
                     }
                 }
             }
@@ -1160,7 +1155,14 @@ mod tests {
             assert_eq!((s1, s2), (1, 2));
             assert_eq!(store.next_schedule_tick("hb"), 5);
             store
-                .save_snapshot_with_schema("worker", s2, "worker", None, r#"{"count":2,"lastTick":4}"#, "")
+                .save_snapshot_with_schema(
+                    "worker",
+                    s2,
+                    "worker",
+                    None,
+                    r#"{"count":2,"lastTick":4}"#,
+                    "",
+                )
                 .unwrap();
             let (c_turns, _, r_turns, _) = store.prune_online().unwrap();
             assert_eq!((c_turns, r_turns), (2, 0));

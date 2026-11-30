@@ -159,10 +159,7 @@ impl Host {
             } => {
                 if let Some(wal) = self.wal.as_mut() {
                     if let Some(state_val) = json.get("state") {
-                        let schema_hash = self
-                            .schema_hashes
-                            .get(&kind)
-                            .map_or("", String::as_str);
+                        let schema_hash = self.schema_hashes.get(&kind).map_or("", String::as_str);
                         if let Err(err) = wal.save_snapshot_with_schema(
                             &process,
                             seq,

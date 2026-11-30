@@ -546,8 +546,9 @@ fn confirm_migrate_in_vm(
         names.clone(),
     );
     let kind_q = quote_utf16(&kind_units);
-    let spawn_line =
-        format!(r#"{{"id":1,"op":"spawn","kind":{kind_q},"name":"p","state":{old},"migrate":true}}"#);
+    let spawn_line = format!(
+        r#"{{"id":1,"op":"spawn","kind":{kind_q},"name":"p","state":{old},"migrate":true}}"#
+    );
     rt.execute_line(spawn_line.as_bytes(), 10_000)
         .ok()?
         .into_iter()
@@ -564,11 +565,7 @@ fn check_migrate_obligations(
 ) -> Result<Vec<ObligationReport>, String> {
     let mut ctx = SymCtx::new(env, session, timeout_ms);
     let mut heap = SymHeap::default();
-    let root = env
-        .meta
-        .prev_state_schema
-        .as_ref()
-        .map_or(0, |s| s.root);
+    let root = env.meta.prev_state_schema.as_ref().map_or(0, |s| s.root);
     let (old_val, old_tpl) = ctx.instantiate(InstSource::PrevState(root), &mut heap, true, 0);
     let pre_conds = if let Some(prev_inv_fn) = env.program.prev_invariant {
         let pre = explore_fn(
@@ -630,7 +627,11 @@ fn check_migrate_obligations(
     };
 
     if !mig_sum.faults.is_empty() {
-        let exprs: Vec<String> = mig_sum.faults.iter().map(|f| smt_and_all(&f.conds)).collect();
+        let exprs: Vec<String> = mig_sum
+            .faults
+            .iter()
+            .map(|f| smt_and_all(&f.conds))
+            .collect();
         match ctx.check_disjuncts(&exprs)? {
             CheckResult::Unsat => {}
             CheckResult::Unknown(r) => no_panic.fail(
