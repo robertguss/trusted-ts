@@ -432,13 +432,18 @@ pub(crate) fn compact_wal(
                 continue;
             }
             let cutoff_seq = snaps[snaps.len() - keep_snapshots].snap_seq;
+            let watermark = snapshot_watermark(snaps, idx.min_pending_seq.get(proc_name).copied());
             let deleted = conn
                 .execute(
-                    "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq < ?2",
-                    params![proc_name, cutoff_seq as i64],
+                    "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq < ?2 AND snap_seq != ?3",
+                    params![
+                        proc_name,
+                        cutoff_seq as i64,
+                        watermark.map_or(-1, |seq| seq as i64)
+                    ],
                 )
                 .map_err(&err)?;
-            snaps.retain(|s| s.snap_seq >= cutoff_seq);
+            snaps.retain(|s| s.snap_seq >= cutoff_seq || Some(s.snap_seq) == watermark);
             compacted_snapshots += deleted as u64;
         }
 

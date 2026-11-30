@@ -6,11 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-**Pre-1.0 Distribution Tooling, Onboarding Docs & Security Audit Baseline**
+## [0.26.0] - 2026-11-30
 
-- Added [docs/stability.md](docs/stability.md) (draft `v1.0` stability policy — contracts remain pre-1.0 until real-world framework and ecosystem testing is complete), [docs/getting-started.md](docs/getting-started.md), and refreshed [README.md](README.md) (`#91`).
-- Added reproducible release packager ([scripts/package-release.sh](scripts/package-release.sh)), SHA-256-verifying POSIX installer ([scripts/install.sh](scripts/install.sh)), Homebrew formula template ([packaging/homebrew/trusted-ts.rb](packaging/homebrew/trusted-ts.rb)), and SLSA-attested [.github/workflows/release.yml](.github/workflows/release.yml) (`#92`).
-- Published pre-1.0 full-surface security audit ([docs/security-audit-v1.0.md](docs/security-audit-v1.0.md)) with fresh Kani `18/18` verification (`#93`).
+**Pre-1.0 Distribution, Real-World Ecosystem Compatibility & 4-Pillar Rigor Campaign (Engine Contract v20 / Box Contract v24)**
+
+Engine Contract v20 (`contract/contract.md`) is unchanged (`41` VM opcodes, `0` new `Builtin` variants, `0` new Cargo runtime dependencies). Box Contract v24 (`contract/boxes.md`) remains the active box contract; its text now documents the expanded sandbox, asset, memory-observability, and `limits.maxLine` behavior delivered by the ecosystem waves below. `trusted-ts` remains explicitly pre-1.0 while real-world framework and ecosystem validation continues.
+
+### Added
+
+- **Distribution, onboarding & pre-1.0 audit baseline (`#91`, `#92`, `#93`, `#94`)**:
+  - Added [docs/stability.md](docs/stability.md) (draft `v1.0` stability policy), [docs/getting-started.md](docs/getting-started.md), and refreshed [README.md](README.md) (`#91`).
+  - Added reproducible release packaging ([scripts/package-release.sh](scripts/package-release.sh)), SHA-256-verifying POSIX installation ([scripts/install.sh](scripts/install.sh)), Homebrew formula template ([packaging/homebrew/trusted-ts.rb](packaging/homebrew/trusted-ts.rb)), and SLSA-attested release workflow (`.github/workflows/release.yml`) (`#92`).
+  - Published the pre-1.0 full-surface security audit ([docs/security-audit-v1.0.md](docs/security-audit-v1.0.md)) with fresh Kani `18/18` verification (`#93`).
+  - Kept the release line explicitly pre-1.0 (`0.x`) until real-world framework and ecosystem testing completes (`#94`).
+- **Real-world framework & ecosystem compatibility gauntlet (`#95`, `#96`, `#97`, `#98`, `#99`)**:
+  - Added [docs/ecosystem-compatibility.md](docs/ecosystem-compatibility.md), documenting verified meta-frameworks, SSR engines, web frameworks, databases, auth/payments/cloud libraries, production topologies, intentional confinement boundaries, and reproduction commands for the seven live gauntlet waves.
+  - Exercised real Next.js, Astro, SvelteKit, TanStack, React Router/Remix, Vue, Nuxt/Nitro, Hono, Express, Fastify, Koa, NestJS, GraphQL, tRPC, MCP SDK, database, queue, auth, payment, cloud, and observability stacks inside Landlock/seccomp boxes.
+- **4-Pillar Rigor & Benchmark Campaign (`#102`, `#103`, `#104`)**:
+  - Added deterministic differential/prover-soundness/parser fuzzers, a 6,000-seed parallel simulation campaign, a sustained multi-tier endurance chaos soak, and a reproducible 5-category benchmark suite under `scripts/rigor/` and `scripts/bench/`.
+  - Published [docs/benchmarks-and-verification.md](docs/benchmarks-and-verification.md) with hardware, methodology, workload topology, reproduction commands, and complete measurements.
+
+### Fixed
+
+- **Waves 1–5 ecosystem compatibility fixes (`#95`, `#96`, `#97`, `#98`, `#99`)**:
+  - Enabled SQLite POSIX advisory locks (`fcntl`) inside seccomp boxes, raised `limits.maxLine` to a 1 MiB `tts-box` default with automatically scaled `--alloc`/`--cap`, and expanded `box/app/**` to 256 files / 16 MiB with static and pre-compressed `.br`/`.gz` assets.
+  - Forwarded `VirtualSocket` drain behavior, added the default `Host` header, preserved compressed upstream responses, allowed `/proc/self/stat` for `process.memoryUsage()`, and fixed integer invariant proving.
+- **Wave 6 load/chaos fix (`#100`)**: Pruned dead CPS frame captures so concurrent large uploads cannot retain dead workflow state and trigger host memory exhaustion.
+- **Wave 7 crossing-taint soundness fixes (`#101`)**: Closed four static crossing-taint erasure bypasses across loops, `switch` fallthrough, labeled `break`/`continue`, and `try`/`catch`/`finally` strong updates.
+- **TLS large-request hang (`#103`)**: Fixed HTTPS request bodies larger than rustls's 64 KiB plaintext buffer hanging as false TCP EOFs by draining plaintext between encrypted packet reads.
+- **Online WAL compaction memory amplification (`#103`)**: Made online compaction and WAL status metadata-only rather than loading every turn payload into host memory, reducing measured live-soak host RSS by `7.7×`.
+- **`limits.maxLine` schema parity (`#103`)**: Aligned `tts-engine` `tts sim` / `tts prove` manifest validation and runtime line sizing with `tts-box`'s 1 MiB default and explicit `limits.maxLine` schema.
+- **P1 WAL snapshot starvation under uninterrupted async concurrency (`#104`)**: Added bounded online-compaction quiescence (`clamp(deadline / 4, 50ms, 250ms)`) so continuously overlapping async actors briefly stop receiving new inbound work, drain in-flight workflows at full speed, take contract-valid zero-open-frame snapshots, prune superseded WAL turns, and flush deferred inbound events without starving callers. Also protected the active pending-workflow watermark snapshot during offline `wal compact --keep-snapshots=1`.
+
+### Verification
+
+- 4 fuzzers executed **4,600** adversarial inputs with **0** soundness bypasses, **0** VM/Node/preemption divergences, and **0** Rust panics.
+- High-seed deterministic simulation executed **6,000** seeds with **0** failures.
+- 30-minute dedicated-VM endurance soak (**15** uninterrupted steady minutes + **15** chaos minutes) completed **1,120,583** HTTPS requests with **0** unexpected errors, flat **6.23 MiB** WAL usage (**40× smaller**), and flat **11.75 MiB** host RSS.
+- Reproducible benchmark suite covers actor density, VM-vs-Node throughput, HTTP edge/sandbox tiers, durable WAL scaling, and Z3 prover cache scaling in [docs/benchmarks-and-verification.md](docs/benchmarks-and-verification.md).
 
 ## [0.25.0] - 2026-11-28
 

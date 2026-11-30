@@ -193,6 +193,19 @@ impl Router {
             .collect()
     }
 
+    pub(crate) fn live_busy_actors(&self) -> Vec<(ActorId, String)> {
+        self.actors
+            .iter()
+            .enumerate()
+            .filter(|&(id, actor)| {
+                actor.occupied
+                    && matches!(actor.state, ActorState::Live)
+                    && self.actor_has_frames(id)
+            })
+            .map(|(id, actor)| (id, actor.name.clone()))
+            .collect()
+    }
+
     pub fn actor_boxes<'m>(&self, manifest: &'m Manifest, actor: ActorId) -> &'m [usize] {
         match self.actors[actor].kind {
             ActorKind::Static(idx) => &manifest.processes[idx].boxes,

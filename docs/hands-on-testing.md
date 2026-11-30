@@ -1,6 +1,6 @@
-# 15-Minute Hands-On v0.25.0 Evaluation Playbook
+# 15-Minute Hands-On v0.26.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.25.0` (Slice 25 — Engine Contract v20 / Box Contract v24: `tts-box init --template=hono|express`, `tts-box dev` checked watch-reload supervisor, declarative `sse` & sandboxed box `streamBox` HTTP Server-Sent Events streaming, and 28-family `/metrics`, building on durable `Caps.kv`, edge `Caps.crypto`, URI/Base64, linear-time ReDoS-proof `RegExp`, multi-dep + `app/*.ts` boxes, and `parse: "base64"` / `bodyBase64` binary HTTP) capability in **15 minutes** on a Linux host (Steps 1–2 and all three `boxes: []` production reference services — `examples/payments-webhook`, `examples/tenant-mcp-hub`, and `examples/edge-tls-gateway` — also run natively on macOS; Steps 3–5 and `examples/hono-api` / `examples/express-app` include Linux Landlock/seccomp npm boxes).
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.26.0` (Slice 25 — Engine Contract v20 / Box Contract v24: `tts-box init --template=hono|express`, `tts-box dev` checked watch-reload supervisor, declarative `sse` & sandboxed box `streamBox` HTTP Server-Sent Events streaming, and 28-family `/metrics`, building on durable `Caps.kv`, edge `Caps.crypto`, URI/Base64, linear-time ReDoS-proof `RegExp`, multi-dep + `app/*.ts` boxes, and `parse: "base64"` / `bodyBase64` binary HTTP) capability in **15 minutes** on a Linux host (Steps 1–2 and all three `boxes: []` production reference services — `examples/payments-webhook`, `examples/tenant-mcp-hub`, and `examples/edge-tls-gateway` — also run natively on macOS; Steps 3–5 and `examples/hono-api` / `examples/express-app` include Linux Landlock/seccomp npm boxes).
 
 ## Prerequisites (1 min)
 
@@ -244,9 +244,9 @@ rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove.sarif /tmp/tts-broken.sarif
 
 ---
 
-## `v0.25.0` Hands-On Verification Checklist
+## `v0.26.0` Hands-On Verification Checklist
 
-Verify that every item below passes for `v0.25.0` (Slice 25 — Engine Contract v20 / Box Contract v24):
+Verify that every item below passes for `v0.26.0` (Slice 25 — Engine Contract v20 / Box Contract v24):
 
 - [ ] **CLI, `doctor`, 4-File & 6-File Framework Scaffolding, `tts-box dev`, Reference Apps, `tts check --json`, `tts test --jobs` & `--cache` / `--sarif`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), `tts-box init` (`basic`, `webhook`, `mcp`, `hono`, `express`), `tts-box dev` checked watch-reload supervisor, and the 3 production reference services (`examples/payments-webhook`, `examples/tenant-mcp-hub`, `examples/edge-tls-gateway`) plus the 2 sandboxed web-framework services (`examples/hono-api`, `examples/express-app`) pass `tts check --json` + `tts test --jobs=4 --compare-node` + `tts sim` + `tts prove --jobs=2 --json --sarif=... --cache=... --cert=...` (`tts-prove-cache-v10`).
 - [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)`, uncaught `throw` / uncatchable `unsupported`-in-`try` (including `do … while`, labelled `break`/`continue`, and `try`/`catch`/`finally` across `await` in `export async function handle`), and `__label` taint violations (including `kv[]` / `crypto[]` `allowLabels`) (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics and SARIF `TTS001`–`TTS005` findings (and never caches non-`VERIFIED` results).
