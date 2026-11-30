@@ -311,7 +311,8 @@ fn translate_modules_core<'a>(
                 );
             }
             if matches!(imp.local, "undefined" | "start")
-                || (is_actor && matches!(imp.local, "handle" | "invariant"))
+                || (is_actor
+                    && matches!(imp.local, "handle" | "invariant" | "migrate" | "prevInvariant"))
             {
                 return err_at(
                     m_idx,
@@ -401,7 +402,9 @@ fn translate_modules_core<'a>(
                 }
                 let entry_async = is_actor && is_exported && name == "handle" && function.r#async;
                 if function.r#async && !entry_async {
-                    if name == "handle" || name == "invariant" || name.starts_with("test_") {
+                    if matches!(name, "handle" | "invariant" | "migrate" | "prevInvariant")
+                        || name.starts_with("test_")
+                    {
                         return err_at(
                             m_idx,
                             function.span.start,
@@ -481,7 +484,10 @@ fn translate_modules_core<'a>(
                     }
                     continue;
                 }
-                if name == "undefined" || (is_actor && matches!(name, "handle" | "invariant")) {
+                if name == "undefined"
+                    || (is_actor
+                        && matches!(name, "handle" | "invariant" | "migrate" | "prevInvariant"))
+                {
                     return err_at(
                         m_idx,
                         id.span.start,
@@ -640,6 +646,7 @@ fn translate_modules_core<'a>(
     // Pass 2: Check type aliases, emit functions, and compile entry `start` + `handle`.
     let mut start = false;
     let mut handle: Option<&Function> = None;
+    let mut migrate_fn: Option<&Function> = None;
     let mut handle_caps_info: Option<cps_caps::CapsInfo<'a>> = None;
     let mut test_fns: Vec<(String, u32)> = Vec::new();
     for (m_idx, module) in modules.iter().enumerate() {
@@ -667,7 +674,8 @@ fn translate_modules_core<'a>(
                 }
                 let index = context.program.functions.len() as u32;
                 context.cur_fn_id = index;
-                let entry_export = matches!(name, "handle" | "invariant");
+                let entry_export =
+                    matches!(name, "handle" | "invariant" | "migrate" | "prevInvariant");
                 if matches!(name, "undefined" | "start") || (is_actor && !exported && entry_export)
                 {
                     return err_at(
@@ -742,12 +750,20 @@ fn translate_modules_core<'a>(
                     check_non_caps_brands(m_idx, &ann.type_annotation, &alias_maps, None, false)
                         .map_err(at_m)?;
                 }
-                if is_actor && exported && name == "invariant" {
+                if is_actor && exported && matches!(name, "invariant" | "prevInvariant") {
                     if function.params.items.len() != 1 {
                         return err_at(
                             m_idx,
                             function.params.span.start,
-                            "invariant must take exactly one parameter",
+                            format!("{name} must take exactly one parameter"),
+                        );
+                    }
+                    if name == "prevInvariant" && function.params.items[0].type_annotation.is_none()
+                    {
+                        return err_at(
+                            m_idx,
+                            function.params.items[0].span.start,
+                            "the parameter of prevInvariant has no type",
                         );
                     }
                     if let Some(ret) = &function.return_type
@@ -756,7 +772,30 @@ fn translate_modules_core<'a>(
                         return err_at(
                             m_idx,
                             ret.span.start,
-                            "invariant must have return type boolean",
+                            format!("{name} must have return type boolean"),
+                        );
+                    }
+                }
+                if is_actor && exported && name == "migrate" {
+                    if function.params.items.len() != 1 {
+                        return err_at(
+                            m_idx,
+                            function.params.span.start,
+                            "migrate must take exactly one parameter",
+                        );
+                    }
+                    if function.params.items[0].type_annotation.is_none() {
+                        return err_at(
+                            m_idx,
+                            function.params.items[0].span.start,
+                            "the parameter of migrate has no type",
+                        );
+                    }
+                    if function.return_type.is_none() {
+                        return err_at(
+                            m_idx,
+                            function.span.start,
+                            "migrate must declare a return type",
                         );
                     }
                 }
@@ -770,6 +809,11 @@ fn translate_modules_core<'a>(
                         handle = Some(function);
                     } else if name == "invariant" {
                         context.program.invariant = Some(index);
+                    } else if name == "migrate" {
+                        context.program.migrate = Some(index);
+                        migrate_fn = Some(function);
+                    } else if name == "prevInvariant" {
+                        context.program.prev_invariant = Some(index);
                     }
                 } else if is_test && exported && name.starts_with("test_") {
                     test_fns.push((name.to_string(), index));
@@ -915,6 +959,29 @@ fn translate_modules_core<'a>(
                     Emitter::emit_invariant_wrapper(&mut context, user_inv, entry_idx as u32);
                 context.program.functions.push(wrap_fn);
                 context.program.invariant = Some(wrap_idx);
+            }
+            if context.program.prev_invariant.is_some() && migrate_fn.is_none() {
+                return err_at(
+                    entry_idx,
+                    Span::default().start,
+                    "prevInvariant requires export function migrate",
+                );
+            }
+            if let Some(mig) = migrate_fn {
+                let param_ann = mig.params.items[0]
+                    .type_annotation
+                    .as_deref()
+                    .expect("migrate parameter type checked");
+                let prev_ty = message::build_from_type(
+                    &sources,
+                    entry_idx,
+                    &param_ann.type_annotation,
+                    &alias_maps,
+                    context.names,
+                )
+                .map_err(|r| (entry_idx, r))?;
+                debug_assert!(prev_ty.is_well_formed());
+                context.program.prev_state = Some(prev_ty);
             }
             let envs = handle_caps_info
                 .as_ref()

@@ -112,6 +112,8 @@ impl ShapeSchema {
 pub struct ProgramMeta {
     pub module_sources: Vec<(String, Vec<u8>)>,
     pub state_schema: ShapeSchema,
+    pub prev_state_schema: Option<ShapeSchema>,
+    pub state_schema_hash: String,
     pub msg_schema: ShapeSchema,
     pub declared_labels: BTreeSet<String>,
     pub sanitizers: Vec<SanitizerInfo>,
@@ -120,6 +122,102 @@ pub struct ProgramMeta {
     pub loops: Vec<super::loop_meta::LoopMeta>,
     pub await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
     pub caps_ans_schemas: HashMap<String, ShapeSchema>,
+}
+
+fn encode_schema_node(
+    schema: &ShapeSchema,
+    id: u32,
+    seen: &mut HashMap<u32, usize>,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    if let Some(&idx) = seen.get(&id) {
+        let _ = write!(out, "@{idx};");
+        return;
+    }
+    let idx = seen.len();
+    seen.insert(id, idx);
+    let Some(node) = schema.nodes.get(id as usize) else {
+        out.push_str("any;");
+        return;
+    };
+    match &node.kind {
+        ShapeKind::Any => out.push_str("any"),
+        ShapeKind::Number => out.push_str("num"),
+        ShapeKind::String => out.push_str("str"),
+        ShapeKind::Boolean => out.push_str("bool"),
+        ShapeKind::Null => out.push_str("null"),
+        ShapeKind::Undefined => out.push_str("undef"),
+        ShapeKind::Literal(lit) => match lit {
+            Literal::Null => out.push_str("L:null"),
+            Literal::Bool(b) => {
+                let _ = write!(out, "L:b:{b}");
+            }
+            Literal::Number(n) => {
+                let _ = write!(out, "L:n:{}", n.to_bits());
+            }
+            Literal::Text(u) => {
+                let s = String::from_utf16_lossy(u);
+                let _ = write!(out, "L:s:{}:{s}", s.len());
+            }
+        },
+        ShapeKind::Array(el) => {
+            out.push_str("arr[");
+            encode_schema_node(schema, *el, seen, out);
+            out.push(']');
+        }
+        ShapeKind::Map(v) => {
+            out.push_str("map[");
+            encode_schema_node(schema, *v, seen, out);
+            out.push(']');
+        }
+        ShapeKind::Set(v) => {
+            out.push_str("set[");
+            encode_schema_node(schema, *v, seen, out);
+            out.push(']');
+        }
+        ShapeKind::Tuple(els) => {
+            out.push_str("tup[");
+            for &e in els {
+                encode_schema_node(schema, e, seen, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        ShapeKind::Union(ms) => {
+            out.push_str("uni[");
+            for &m in ms {
+                encode_schema_node(schema, m, seen, out);
+                out.push('|');
+            }
+            out.push(']');
+        }
+        ShapeKind::Object(fields) => {
+            out.push_str("obj{");
+            let mut sorted: Vec<&ShapeField> = fields.iter().collect();
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            for f in sorted {
+                let _ = write!(out, "{}:{}{}:", f.name.len(), f.name, u8::from(f.optional));
+                encode_schema_node(schema, f.ty, seen, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+    }
+    if !node.labels.is_empty() {
+        out.push('#');
+        for l in &node.labels {
+            let _ = write!(out, "{}:{l},", l.len());
+        }
+    }
+    out.push(';');
+}
+
+pub fn hash_shape_schema(schema: &ShapeSchema) -> String {
+    let mut buf = String::from("tts-state-schema-v1:");
+    let mut seen = HashMap::new();
+    encode_schema_node(schema, schema.root, &mut seen, &mut buf);
+    tts_kernel::crypto::sha256_hex(buf.as_bytes())
 }
 
 struct SchemaBuilder<'a, 's, 'n> {
@@ -400,6 +498,7 @@ pub(crate) fn extract_meta<'a>(
     let mut start_type_ann: Option<&'a TSType<'a>> = None;
     let mut handle_ast: Option<&'a Function<'a>> = None;
     let mut invariant_ast: Option<&'a Function<'a>> = None;
+    let mut migrate_ast: Option<&'a Function<'a>> = None;
     let mut exported_const_taints: Vec<HashMap<&'a str, TaintVal>> =
         vec![HashMap::new(); modules.len()];
     let mut module_const_taints: Vec<HashMap<String, TaintVal>> =
@@ -430,6 +529,8 @@ pub(crate) fn extract_meta<'a>(
                             handle_ast = Some(f);
                         } else if fname == "invariant" {
                             invariant_ast = Some(f);
+                        } else if fname == "migrate" {
+                            migrate_ast = Some(f);
                         }
                     }
                 }
@@ -499,6 +600,10 @@ pub(crate) fn extract_meta<'a>(
         .map_or_else(ShapeSchema::default, |ty| {
             build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
         });
+    let prev_state_schema = param_ty(migrate_ast, 0).map(|ty| {
+        build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
+    });
+    let state_schema_hash = hash_shape_schema(&state_schema);
     let msg_schema = param_ty(handle_ast, 1).map_or_else(ShapeSchema::default, |ty| {
         build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
     });
@@ -529,7 +634,10 @@ pub(crate) fn extract_meta<'a>(
     for (fn_id, entry) in fn_asts.iter_mut().enumerate() {
         let f = entry.func;
         let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
-        if fn_id as u32 == handle_fn_id || (entry.mod_idx == entry_idx && fname == "invariant") {
+        if fn_id as u32 == handle_fn_id
+            || (entry.mod_idx == entry_idx
+                && matches!(fname, "invariant" | "migrate" | "prevInvariant"))
+        {
             continue;
         }
         let mut param_labels = BTreeSet::new();
@@ -587,6 +695,8 @@ pub(crate) fn extract_meta<'a>(
     ProgramMeta {
         module_sources,
         state_schema,
+        prev_state_schema,
+        state_schema_hash,
         msg_schema,
         declared_labels,
         sanitizers,

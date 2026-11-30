@@ -22,12 +22,29 @@ pub struct Request {
     pub name: Field<Vec<u16>>,
     pub to: Field<Vec<u16>>,
     pub cap: Field<f64>,
+    pub migrate: Field<bool>,
     pub state: Option<Image>,
     pub msg: Option<Image>,
 }
 
 fn skip(reader: &mut Reader) -> Result<(), Bad> {
     reader.value(2, &mut None).map(drop)
+}
+
+fn boolean(reader: &mut Reader) -> Result<Field<bool>, Bad> {
+    match reader.peek() {
+        Some(b't' | b'f') => {
+            let v = reader.value(2, &mut None)?;
+            if v == tts_kernel::value::Value::TRUE {
+                Ok(Field::Is(true))
+            } else if v == tts_kernel::value::Value::FALSE {
+                Ok(Field::Is(false))
+            } else {
+                Ok(Field::Wrong)
+            }
+        }
+        _ => skip(reader).map(|()| Field::Wrong),
+    }
 }
 
 fn number(reader: &mut Reader) -> Result<Field<f64>, Bad> {
@@ -59,6 +76,7 @@ pub fn read(line: &[u8], depth: usize, names: &Names) -> Result<Request, Bad> {
         match key.as_str() {
             "id" => request.id = number(&mut reader)?,
             "cap" => request.cap = number(&mut reader)?,
+            "migrate" => request.migrate = boolean(&mut reader)?,
             "op" => request.op = text(&mut reader)?,
             "kind" => request.kind = text(&mut reader)?,
             "name" => request.name = text(&mut reader)?,

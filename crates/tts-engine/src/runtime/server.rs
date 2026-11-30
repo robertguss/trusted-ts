@@ -1,12 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 
+use crate::engine::copy::PreservingCopier;
 use crate::engine::interp::{Machine, Step};
 use tts_kernel::names::Names;
 use tts_kernel::region::{Region, Releases};
 use tts_kernel::value::Value;
 use tts_kernel::{End, Meter};
 
+use super::check::{Check, Outcome};
 use super::encode;
 use super::io::Output;
 use super::mailbox::{Mailbox, Message};
@@ -96,6 +98,14 @@ impl Runtime {
             Field::Is(cap) if cap.fract() == 0.0 && cap >= 1.0 => cap as usize,
             _ => return Err("bad_request"),
         };
+        let do_migrate = match request.migrate {
+            Field::Absent => false,
+            Field::Is(b) => b,
+            Field::Wrong => return Err("bad_request"),
+        };
+        if do_migrate && request.state.is_none() {
+            return Err("bad_request");
+        }
         let kind = self
             .kinds
             .iter()
@@ -106,6 +116,21 @@ impl Runtime {
         }
         let program = &self.kinds[kind].program;
         let start = request.state.as_ref().unwrap_or(&program.start);
+        if do_migrate {
+            let prev_ty = program.prev_state.as_ref().ok_or("no_migrate")?;
+            if program.migrate.is_none() {
+                return Err("no_migrate");
+            }
+            let mut chk = Check::new(prev_ty, start);
+            let mut fuel = i64::MAX / 4;
+            loop {
+                match chk.step(prev_ty, start, &mut fuel) {
+                    Outcome::Pending => fuel = i64::MAX / 4,
+                    Outcome::Fits => break,
+                    Outcome::Misfit(_) => return Err("bad_state"),
+                }
+            }
+        }
         let fits = self.table.len() < self.config.names
             && self.reserved.saturating_add(cap) <= self.config.total
             && OVERHEAD.saturating_add(start.bytes()) <= cap;
@@ -114,12 +139,78 @@ impl Runtime {
             .flatten()
             .ok_or("no_memory")?;
         let mut meter = Meter::new(cap, self.config.alloc);
-        let Ok(state) = meter
-            .charge(OVERHEAD)
-            .and_then(|()| region.load(&mut meter, start))
-        else {
-            self.releases.push(region);
-            return Err("no_memory");
+        let state = if do_migrate {
+            let mig_fn = program.migrate.ok_or("no_migrate")?;
+            let Some(mut mig_region) = Region::map(cap, program.spare(self.config.depth)) else {
+                self.releases.push(region);
+                return Err("no_memory");
+            };
+            let mut mig_meter = Meter::new(cap, self.config.alloc);
+            let Ok(old_val) = mig_meter
+                .charge(OVERHEAD)
+                .and_then(|()| mig_region.load(&mut mig_meter, start))
+            else {
+                self.releases.push(mig_region);
+                self.releases.push(region);
+                return Err("no_memory");
+            };
+            let mut mig_machine = Machine::new(mig_region, mig_meter, self.config.depth);
+            mig_machine.set_json_depth(self.config.json_depth);
+            let outcome = match mig_machine.start_fn(program, mig_fn, &[old_val]) {
+                Err(end) => Step::Ended(end),
+                Ok(()) => loop {
+                    let mut slice = i64::MAX / 4;
+                    match mig_machine.run_with_names(program, &self.names, &mut slice) {
+                        Step::Paused => continue,
+                        done => break done,
+                    }
+                },
+            };
+            let migrated_val = match outcome {
+                Step::Returned(val) => val,
+                Step::Ended(End::Memory) => {
+                    self.releases.push(mig_machine.region);
+                    self.releases.push(region);
+                    return Err("no_memory");
+                }
+                _ => {
+                    self.releases.push(mig_machine.region);
+                    self.releases.push(region);
+                    return Err("migrate_failed");
+                }
+            };
+            let copied = meter.charge(OVERHEAD).and_then(|()| {
+                let mut fuel = i64::MAX / 4;
+                let mut copier = PreservingCopier::begin(
+                    &mut mig_machine.region,
+                    &mut region,
+                    &mut meter,
+                    &mut fuel,
+                    migrated_val,
+                )?;
+                let root = copier.root;
+                while !copier.step(&mut mig_machine.region, &mut region, &mut meter, &mut fuel)? {
+                    fuel = i64::MAX / 4;
+                }
+                Ok(root)
+            });
+            self.releases.push(mig_machine.region);
+            match copied {
+                Ok(v) => v,
+                Err(_) => {
+                    self.releases.push(region);
+                    return Err("no_memory");
+                }
+            }
+        } else {
+            let Ok(v) = meter
+                .charge(OVERHEAD)
+                .and_then(|()| region.load(&mut meter, start))
+            else {
+                self.releases.push(region);
+                return Err("no_memory");
+            };
+            v
         };
         if let Some(inv_fn) = program.invariant {
             let Some(mut check_region) = Region::map(cap, program.spare(self.config.depth)) else {
@@ -127,9 +218,28 @@ impl Runtime {
                 return Err("no_memory");
             };
             let mut check_meter = Meter::new(cap, self.config.alloc);
-            let loaded = check_meter
-                .charge(OVERHEAD)
-                .and_then(|()| check_region.load(&mut check_meter, start));
+            let loaded = if do_migrate {
+                check_meter.charge(OVERHEAD).and_then(|()| {
+                    let mut fuel = i64::MAX / 4;
+                    let mut copier = PreservingCopier::begin(
+                        &mut region,
+                        &mut check_region,
+                        &mut check_meter,
+                        &mut fuel,
+                        state,
+                    )?;
+                    let root = copier.root;
+                    while !copier.step(&mut region, &mut check_region, &mut check_meter, &mut fuel)?
+                    {
+                        fuel = i64::MAX / 4;
+                    }
+                    Ok(root)
+                })
+            } else {
+                check_meter
+                    .charge(OVERHEAD)
+                    .and_then(|()| check_region.load(&mut check_meter, start))
+            };
             let Ok(check_state) = loaded else {
                 self.releases.push(check_region);
                 self.releases.push(region);
