@@ -8,8 +8,8 @@ For the full defense-in-depth architecture, `unsafe` audit inventory, and formal
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.25.x` | Yes | Current pre-1.0 release line (Slice 25: Engine Contract v20 / Box Contract v24 — `tts-box init --template=hono\|express`, `tts-box dev`, HTTP SSE streaming, and 28-family `/metrics`). Receives all security fixes. |
-| `< 0.25.0` (`0.1.0`–`0.24.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.25.x`. |
+| `0.26.x` | Yes | Current pre-1.0 release line (Slice 25: Engine Contract v20 / Box Contract v24 — `tts-box init --template=hono\|express`, `tts-box dev`, HTTP SSE streaming, and 28-family `/metrics`). Receives all security fixes. |
+| `< 0.26.0` (`0.1.0`–`0.25.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.26.x`. |
 
 ## Reporting a Vulnerability
 

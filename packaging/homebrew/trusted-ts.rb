@@ -1,7 +1,7 @@
 class TrustedTs < Formula
   desc "Strict preemptible TypeScript engine (tts) and zero-trust capability actor host (tts-box)"
   homepage "https://github.com/robertguss/trusted-ts"
-  version "0.25.0"
+  version "0.26.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do

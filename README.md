@@ -4,7 +4,7 @@
 
 A runaway, buggy, or compromised actor or npm dependency cannot starve its neighbours, read ungranted files or secrets, violate declared state invariants, leak tainted data across capability boundaries, or escape its declared bounds.
 
-> **New here?** `trusted-ts` is currently **pre-1.0 (`v0.25.x`)**. Follow the 10-minute [Getting Started Guide](docs/getting-started.md), or read the [Draft `v1.0` Stability Policy](docs/stability.md) and [Pre-1.0 Security Audit](docs/security-audit-v1.0.md).
+> **New here?** `trusted-ts` is currently **pre-1.0 (`v0.26.x`)**. Follow the 10-minute [Getting Started Guide](docs/getting-started.md), or read the [Draft `v1.0` Stability Policy](docs/stability.md) and [Pre-1.0 Security Audit](docs/security-audit-v1.0.md).
 
 ---
 
@@ -62,7 +62,7 @@ Prefer building from source? Run `npm ci && cargo build --release --locked` (pin
 
 ## Measured Performance Highlights
 
-Reproducible methodology and hardware details are published in [docs/benchmarks-v0.25.0.md](docs/benchmarks-v0.25.0.md) (and prior slice reports [v0.24.0](docs/benchmarks-v0.24.0.md) through [v0.10.0](docs/benchmarks-v0.10.0.md)):
+Reproducible methodology and hardware details are published in [docs/benchmarks-and-verification.md](docs/benchmarks-and-verification.md) (and historical slice reports [v0.25.0](docs/benchmarks-v0.25.0.md) through [v0.10.0](docs/benchmarks-v0.10.0.md)):
 
 | Workload (`--release --locked`, Linux `6.12` `x86_64`) | Measured Result |
 | :--- | :--- |
@@ -94,11 +94,12 @@ Reproducible methodology and hardware details are published in [docs/benchmarks-
 - [docs/stability.md](docs/stability.md) — Draft `v1.0` stability & SemVer policy (contracts remain pre-1.0 during ecosystem testing)
 - [docs/security-audit-v1.0.md](docs/security-audit-v1.0.md) — Pre-1.0 full-surface security audit across kernel, VM, prover, sandbox, network, and WAL
 - [docs/security-model.md](docs/security-model.md) — Defense-in-depth architecture, audited `unsafe` inventory, and formal proof mapping
+- [docs/benchmarks-and-verification.md](docs/benchmarks-and-verification.md) — 4-pillar fuzzing, simulation, endurance, and benchmark campaign report
 - [docs/hands-on-testing.md](docs/hands-on-testing.md) — 15-minute copy-paste evaluation playbook & verification checklist
 - [contract/contract.md](contract/contract.md) — Normative Engine Contract v20 specification
 - [contract/boxes.md](contract/boxes.md) — Normative Box Contract v24 specification
 - [SECURITY.md](SECURITY.md) — Supported versions, coordinated vulnerability disclosure policy, and threat-model boundaries
-- [CHANGELOG.md](CHANGELOG.md) — Chronological release history (`v0.1.0` through `v0.25.0`)
+- [CHANGELOG.md](CHANGELOG.md) — Chronological release history (`v0.1.0` through `v0.26.0`)
 - [CLAUDE.md](CLAUDE.md) — Contributor architecture layout and complete local CI verification commands
 
 ---

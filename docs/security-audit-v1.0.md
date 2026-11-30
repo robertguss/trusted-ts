@@ -1,16 +1,16 @@
-# Pre-1.0 Full-Surface Security Audit (Baseline at `v0.25.0`)
+# Pre-1.0 Full-Surface Security Audit (Baseline at `v0.26.0`)
 
-**Audit Date**: 2026-11-28  
-**Target Baseline**: `trusted-ts` `v0.25.0` (Pre-1.0 — Engine Contract v20 / Box Contract v24)  
+**Audit Date**: 2026-11-30<br>
+**Target Baseline**: `trusted-ts` `v0.26.0` (Pre-1.0 — Engine Contract v20 / Box Contract v24)<br>
 **Scope**: Full 4-crate Rust workspace (`tts-kernel` → `tts-engine` → `tts-prove` → `tts` & `tts-box`), `entry.mjs` box bridge, SQLite WAL durability, host HTTP/TLS/SSE/MCP/KV/Crypto edge, Linux Landlock/seccomp/cgroup sandbox, supply-chain tooling (`add`/`audit`/`install`), and release packaging (`scripts/package-release.sh`, `scripts/install.sh`).
 
 ---
 
 ## Executive Summary
 
-**Verdict: PASS on current `v0.25.0` surface (0 Critical, 0 High, 0 Open P0/P1 Findings).** This baseline audit will be re-run before any future `v1.0.0` cut after real-world framework and ecosystem testing is complete.
+**Verdict: PASS on current `v0.26.0` surface (0 Critical, 0 High, 0 Open P0/P1 Findings).** This baseline audit will be re-run before any future `v1.0.0` cut after real-world framework and ecosystem testing is complete.
 
-Every trust boundary in `trusted-ts` is backed by defense-in-depth enforcement, zero undocumented `unsafe` blocks (`123` total / `56` production sites enforced by `[workspace.lints]` `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`), mechanized proofs (**Verus `143` verified**, **Lean 4 `0 sorryAx`**, **Kani `18 / 18`**, **`@tsmodel` `6 / 6`**), `91.83%` workspace line coverage (`>= 90%` gate), `deslop-please: ok`, `0` `cargo atlas` violations (`49,002 / 50,500` core token-lines), and **`48 / 48`** external conformance against `trusted-ts-checks`.
+Every trust boundary in `trusted-ts` is backed by defense-in-depth enforcement, zero undocumented `unsafe` blocks (`124` total / `57` production sites enforced by `[workspace.lints]` `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`), mechanized proofs (**Verus `143` verified**, **Lean 4 `0 sorryAx`**, **Kani `18 / 18`**, **`@tsmodel` `6 / 6`**), `91.83%` workspace line coverage (`>= 90%` gate), `deslop-please: ok`, `0` `cargo atlas` violations (`49,002 / 50,500` core token-lines), and **`48 / 48`** external conformance against `trusted-ts-checks`.
 
 ---
 
@@ -33,11 +33,11 @@ Release distribution integrity:
 
 ## 2. Trust Boundary 1 — `tts-kernel` Memory, NaN-Boxing & `unsafe` Audit
 
-All **`56` production `unsafe` blocks** (`123` total including `67` test-harness sites) carry `// SAFETY:` proof comments enforced at compile time (`clippy::undocumented_unsafe_blocks = "deny"`):
+All **`57` production `unsafe` blocks** (`124` total including `67` test-harness sites) carry `// SAFETY:` proof comments enforced at compile time (`clippy::undocumented_unsafe_blocks = "deny"`):
 
 | Module | `unsafe` Sites | Audited Scope & Proof Coverage |
 | :--- | ---: | :--- |
-| `crates/tts-kernel/src/region.rs` | `9` | `mmap`, `munmap`, `madvise(MADV_DONTNEED)`, and in-bounds heap/stack word accesses. Proved by Verus (`143` verified) & Kani (`heap_and_stack_never_alias`, `bounded_buddy_never_overlaps_and_coalesces`, `page_bits_refines_ordered_set`). |
+| `crates/tts-kernel/src/region.rs` | `10` | `mmap`, `munmap`, `madvise(MADV_DONTNEED)`, and in-bounds heap/stack word accesses. Proved by Verus (`143` verified) & Kani (`heap_and_stack_never_alias`, `bounded_buddy_never_overlaps_and_coalesces`, `page_bits_refines_ordered_set`). |
 | `crates/tts-kernel/src/object.rs` | `6` | Bounded `from_raw_parts` / `copy_nonoverlapping` within allocated `Region` words. Proved by Verus + Kani (`kani_object_chunk_set_get_consistency`, `kani_array_push_bounds_and_len`, `kani_map_*`). |
 | `crates/tts-kernel/src/image.rs` | `1` | UTF-16 slice view over validated `Image` word buffer. |
 | `crates/tts-kernel/src/crypto.rs` | `1` | `ptr::read_volatile` in `ct_eq` to prevent compiler short-circuit optimization. Proved by Kani `kani_crypto_sha256_hmac_ct_eq_properties` + NIST/RFC 4231 vectors (`tests/slice23_v022_fuzz_and_redteam.rs`). |
@@ -114,7 +114,7 @@ Consistent with [SECURITY.md](../SECURITY.md):
 
 ---
 
-## 8. Audit Sign-Off Matrix (`v1.0.0-rc.1`)
+## 8. Audit Sign-Off Matrix (`v0.26.0` Pre-1.0)
 
 | Gate | Result |
 | :--- | :--- |

@@ -1,6 +1,6 @@
-# Benchmarks & Verification Report (`trusted-ts` v0.25.0)
+# Benchmarks & Verification Report (`trusted-ts` v0.26.0)
 
-This document publishes reproducible measurements from the 4-pillar **Rigor & Benchmark Campaign** executed against `trusted-ts` (`tts` + `tts-box` `v0.25.0`), along with the real-world production bugs uncovered and fixed during the campaign.
+This document publishes reproducible measurements from the 4-pillar **Rigor & Benchmark Campaign** executed against `trusted-ts` (`tts` + `tts-box` `v0.26.0`), along with the real-world production bugs uncovered and fixed during the campaign.
 
 ## Test Environment
 
