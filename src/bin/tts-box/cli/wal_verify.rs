@@ -13,6 +13,7 @@ use super::super::json::{Json, Kind, quoted};
 use super::super::peer::{Lines, Writer};
 use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync_call};
 use super::super::wal::{SnapshotRow, TurnRow};
+use super::super::wal_chain::{SnapHashView, TurnHashView, has_column, verify_hash_chains};
 
 fn parse_verify_args(args: &[OsString]) -> Result<(bool, PathBuf, PathBuf), String> {
     let (mut json_mode, mut pos) = (false, Vec::new());
@@ -60,9 +61,15 @@ fn json_eq(a: &Json<'_>, b: &Json<'_>) -> bool {
     }
 }
 
-fn emit_report(json: bool, integrity: &str, counts: (u64, u64, u64), errors: &[String]) -> i32 {
+fn emit_report(
+    json: bool,
+    integrity: &str,
+    chain: &str,
+    counts: (u64, u64, u64),
+    errors: &[String],
+) -> i32 {
     let (turns, snaps, verified) = counts;
-    let ok = integrity == "ok" && errors.is_empty();
+    let ok = integrity == "ok" && chain != "broken" && errors.is_empty();
     if json {
         let errs = errors
             .iter()
@@ -70,13 +77,14 @@ fn emit_report(json: bool, integrity: &str, counts: (u64, u64, u64), errors: &[S
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            r#"{{"ok":{ok},"integrity":{},"turns":{turns},"snapshots":{snaps},"verifiedSnapshots":{verified},"errors":[{errs}]}}"#,
-            quoted(integrity)
+            r#"{{"ok":{ok},"integrity":{},"chain":{},"turns":{turns},"snapshots":{snaps},"verifiedSnapshots":{verified},"errors":[{errs}]}}"#,
+            quoted(integrity),
+            quoted(chain)
         );
     } else {
         let tag = if ok { "ok" } else { "FAILED" };
         println!(
-            "tts-box wal verify: {tag} (integrity={integrity}, turns={turns}, snapshots={snaps}, verifiedSnapshots={verified})"
+            "tts-box wal verify: {tag} (integrity={integrity}, chain={chain}, turns={turns}, snapshots={snaps}, verifiedSnapshots={verified})"
         );
         errors.iter().for_each(|e| println!("  error: {e}"));
     }
@@ -368,79 +376,93 @@ fn read_turns_and_snapshots(
     errors: &mut Vec<String>,
 ) -> (Vec<TurnRow>, Vec<SnapshotRow>) {
     let (mut turns, mut prev_seq, mut snaps) = (Vec::new(), 0u64, Vec::new());
-    read_table(
-        conn,
-        "wal_turns",
-        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns ORDER BY rowid ASC",
-        errors,
-        |r, errs| {
-            let (raw_seq, raw_wf): (i64, i64) = (r.get(0)?, r.get(1)?);
-            let (process, kind, raw_cap): (String, String, Option<i64>) =
-                (r.get(2)?, r.get(3)?, r.get(4)?);
-            let (envelope_json, effect_kind, effect_json) = (r.get(5)?, r.get(6)?, r.get(7)?);
-            if raw_seq < 1 {
-                errs.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
-                return Ok(());
-            }
-            let seq = raw_seq as u64;
-            if seq <= prev_seq {
-                errs.push(format!(
-                    "non-monotonic wal_turns.seq {seq} after {prev_seq}"
-                ));
-            } else {
-                prev_seq = seq;
-            }
-            if raw_wf < 1 {
-                errs.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
-            }
-            let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errs);
-            turns.push(TurnRow {
-                seq,
-                workflow_id: raw_wf.max(0) as u64,
-                process,
-                kind,
-                cap,
-                envelope_json,
-                effect_kind,
-                effect_json,
-            });
-            Ok(())
-        },
-    );
-    read_table(
-        conn,
-        "wal_snapshots",
-        "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC",
-        errors,
-        |r, errs| {
-            let (process, raw_seq, kind, raw_cap, state_json): (
-                String,
-                i64,
-                String,
-                Option<i64>,
-                String,
-            ) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-            if raw_seq < 0 {
-                errs.push(format!(
-                    "snapshot for {process:?} has negative snap_seq {raw_seq}"
-                ));
-                return Ok(());
-            }
-            let cap = check_opt_cap(
-                raw_cap,
-                &format!("snapshot for {process:?} at seq {raw_seq}"),
-                errs,
-            );
-            snaps.push(SnapshotRow {
-                process,
-                snap_seq: raw_seq as u64,
-                kind,
-                cap,
-                state_json,
-            });
-            Ok(())
-        },
-    );
+    let has_turn_hash = has_column(conn, "wal_turns", "row_hash");
+    let turns_sql = if has_turn_hash {
+        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash FROM wal_turns ORDER BY rowid ASC"
+    } else {
+        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns ORDER BY rowid ASC"
+    };
+    read_table(conn, "wal_turns", turns_sql, errors, |r, errs| {
+        let (raw_seq, raw_wf): (i64, i64) = (r.get(0)?, r.get(1)?);
+        let (process, kind, raw_cap): (String, String, Option<i64>) =
+            (r.get(2)?, r.get(3)?, r.get(4)?);
+        let (envelope_json, effect_kind, effect_json) = (r.get(5)?, r.get(6)?, r.get(7)?);
+        let (prev_hash, row_hash) = if has_turn_hash {
+            (r.get(8).unwrap_or_default(), r.get(9).unwrap_or_default())
+        } else {
+            (String::new(), String::new())
+        };
+        if raw_seq < 1 {
+            errs.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
+            return Ok(());
+        }
+        let seq = raw_seq as u64;
+        if seq <= prev_seq {
+            errs.push(format!(
+                "non-monotonic wal_turns.seq {seq} after {prev_seq}"
+            ));
+        } else {
+            prev_seq = seq;
+        }
+        if raw_wf < 1 {
+            errs.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
+        }
+        let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errs);
+        turns.push(TurnRow {
+            seq,
+            workflow_id: raw_wf.max(0) as u64,
+            process,
+            kind,
+            cap,
+            envelope_json,
+            effect_kind,
+            effect_json,
+            prev_hash,
+            row_hash,
+        });
+        Ok(())
+    });
+    let has_snap_hash = has_column(conn, "wal_snapshots", "turn_hash");
+    let snaps_sql = if has_snap_hash {
+        "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
+    } else {
+        "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
+    };
+    read_table(conn, "wal_snapshots", snaps_sql, errors, |r, errs| {
+        let (process, raw_seq, kind, raw_cap, state_json): (
+            String,
+            i64,
+            String,
+            Option<i64>,
+            String,
+        ) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let (turn_hash, schema_hash) = if has_snap_hash {
+            (r.get(5).unwrap_or_default(), r.get(6).unwrap_or_default())
+        } else {
+            (String::new(), String::new())
+        };
+        if raw_seq < 0 {
+            errs.push(format!(
+                "snapshot for {process:?} has negative snap_seq {raw_seq}"
+            ));
+            return Ok(());
+        }
+        let cap = check_opt_cap(
+            raw_cap,
+            &format!("snapshot for {process:?} at seq {raw_seq}"),
+            errs,
+        );
+        snaps.push(SnapshotRow {
+            process,
+            snap_seq: raw_seq as u64,
+            kind,
+            cap,
+            state_json,
+            turn_hash,
+            schema_hash,
+        });
+        Ok(())
+    });
     (turns, snaps)
 }
 
@@ -577,7 +599,7 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
             }
             let msg = e.to_string();
             errors.push(format!("SQLite integrity_check error: {msg}"));
-            return Ok(emit_report(json, &msg, (0, 0, 0), &errors));
+            return Ok(emit_report(json, &msg, "broken", (0, 0, 0), &errors));
         }
     };
     let tables: i64 = match conn.query_row(
@@ -588,7 +610,7 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
         Ok(n) => n,
         Err(e) => {
             errors.push(format!("failed reading sqlite_master: {e}"));
-            return Ok(emit_report(json, &integrity, (0, 0, 0), &errors));
+            return Ok(emit_report(json, &integrity, "broken", (0, 0, 0), &errors));
         }
     };
     if tables != 2 {
@@ -596,7 +618,7 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
             "{}: missing wal_turns or wal_snapshots table",
             db_path.display()
         ));
-        return Ok(emit_report(json, &integrity, (0, 0, 0), &errors));
+        return Ok(emit_report(json, &integrity, "broken", (0, 0, 0), &errors));
     }
     let (turns, snaps) = read_turns_and_snapshots(&conn, &mut errors);
     let verified = if integrity == "ok" {
@@ -604,9 +626,38 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
     } else {
         0
     };
+    let turn_views: Vec<TurnHashView<'_>> = turns
+        .iter()
+        .map(|t| TurnHashView {
+            seq: t.seq,
+            workflow_id: t.workflow_id,
+            process: &t.process,
+            kind: &t.kind,
+            cap: t.cap,
+            envelope_json: &t.envelope_json,
+            effect_kind: &t.effect_kind,
+            effect_json: &t.effect_json,
+            prev_hash: &t.prev_hash,
+            row_hash: &t.row_hash,
+        })
+        .collect();
+    let snap_views: Vec<SnapHashView<'_>> = snaps
+        .iter()
+        .map(|s| SnapHashView {
+            process: &s.process,
+            snap_seq: s.snap_seq,
+            turn_hash: &s.turn_hash,
+        })
+        .collect();
+    let chain = if integrity == "ok" {
+        verify_hash_chains(&conn, &turn_views, &snap_views, &mut errors)
+    } else {
+        "broken"
+    };
     Ok(emit_report(
         json,
         &integrity,
+        chain,
         (turns.len() as u64, snaps.len() as u64, verified),
         &errors,
     ))

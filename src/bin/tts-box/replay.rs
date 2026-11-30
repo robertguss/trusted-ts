@@ -18,6 +18,7 @@ use super::wal::{
     prune_turns_under_watermark, query_all_turns, snapshot_watermark, table_counts,
     validate_wal_schema,
 };
+use super::wal_chain::{has_column, write_compaction_anchor};
 
 pub fn sync_call(
     engine: &mut Child,
@@ -405,12 +406,30 @@ pub(crate) fn compact_wal(
                         && last_seq > after_seq
                     {
                         let cap_i64 = last_cap.map(|c| c as i64);
-                        conn.execute(
-                            "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![proc_name, last_seq as i64, &last_kind, cap_i64, state_val.raw],
-                        )
-                        .map_err(&err)?;
+                        let has_v26 = has_column(&conn, "wal_snapshots", "turn_hash");
+                        let turn_hash = idx
+                            .turns_by_proc
+                            .get(proc_name)
+                            .and_then(|ts| ts.iter().rev().find(|t| t.seq == last_seq))
+                            .map_or_else(String::new, |t| t.row_hash.clone());
+                        let schema_hash = latest_snap
+                            .as_ref()
+                            .map_or_else(String::new, |s| s.schema_hash.clone());
+                        if has_v26 {
+                            conn.execute(
+                                "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json, turn_hash, schema_hash)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                params![proc_name, last_seq as i64, &last_kind, cap_i64, state_val.raw, &turn_hash, &schema_hash],
+                            )
+                            .map_err(&err)?;
+                        } else {
+                            conn.execute(
+                                "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![proc_name, last_seq as i64, &last_kind, cap_i64, state_val.raw],
+                            )
+                            .map_err(&err)?;
+                        }
                         snaps_by_proc
                             .entry(proc_name.clone())
                             .or_default()
@@ -420,6 +439,8 @@ pub(crate) fn compact_wal(
                                 kind: last_kind,
                                 cap: last_cap,
                                 state_json: state_val.raw.to_string(),
+                                turn_hash,
+                                schema_hash,
                             });
                     }
                 }
@@ -458,13 +479,20 @@ pub(crate) fn compact_wal(
                 continue;
             };
             if let Some(proc_turns) = idx.turns_by_proc.get(proc_name) {
-                compacted_turns += prune_turns_under_watermark(
+                let pruned = prune_turns_under_watermark(
                     &conn,
                     db_path,
                     proc_turns,
                     watermark_seq,
                     &idx.pending_wf_ids,
                 )?;
+                compacted_turns += pruned;
+                if pruned > 0
+                    && let Some(wm_snap) = snaps.iter().find(|s| s.snap_seq == watermark_seq)
+                {
+                    write_compaction_anchor(&conn, proc_name, watermark_seq, &wm_snap.turn_hash)
+                        .map_err(&err)?;
+                }
             }
         }
 

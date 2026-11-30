@@ -8,6 +8,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::json::quoted;
 use super::sandbox::path::{beside, settled};
+use super::wal_chain::{
+    GENESIS_HASH, compute_turn_hash, ensure_v26_columns, has_column, load_last_hashes,
+    load_next_seq, write_compaction_anchor,
+};
 
 #[derive(Clone, Debug)]
 pub struct SnapshotRow {
@@ -16,6 +20,8 @@ pub struct SnapshotRow {
     pub kind: String,
     pub cap: Option<u64>,
     pub state_json: String,
+    pub turn_hash: String,
+    pub schema_hash: String,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +34,8 @@ pub struct TurnRow {
     pub envelope_json: String,
     pub effect_kind: String,
     pub effect_json: String,
+    pub prev_hash: String,
+    pub row_hash: String,
 }
 
 #[derive(Clone, Debug)]
@@ -57,8 +65,10 @@ pub struct WalStore {
     turns_since_snap: HashMap<String, u64>,
     last_seq: HashMap<String, u64>,
     last_snap_seq: HashMap<String, u64>,
+    last_hash: HashMap<String, String>,
     schedule_ticks: HashMap<String, u64>,
     unprunable: HashSet<String>,
+    next_seq: u64,
     next_workflow: u64,
 }
 
@@ -71,7 +81,9 @@ CREATE TABLE IF NOT EXISTS wal_turns (
     cap            INTEGER,
     envelope_json  TEXT NOT NULL,
     effect_kind    TEXT NOT NULL,
-    effect_json    TEXT NOT NULL
+    effect_json    TEXT NOT NULL,
+    prev_hash      TEXT NOT NULL DEFAULT '',
+    row_hash       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_wal_turns_proc_seq ON wal_turns(process, seq);
 CREATE INDEX IF NOT EXISTS idx_wal_turns_wf_seq ON wal_turns(workflow_id, seq);
@@ -82,6 +94,8 @@ CREATE TABLE IF NOT EXISTS wal_snapshots (
     kind           TEXT NOT NULL,
     cap            INTEGER,
     state_json     TEXT NOT NULL,
+    turn_hash      TEXT NOT NULL DEFAULT '',
+    schema_hash    TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (process, snap_seq)
 );
 
@@ -105,6 +119,8 @@ fn map_snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRow> {
         kind: r.get(2)?,
         cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
         state_json: r.get(4)?,
+        turn_hash: r.get(5).unwrap_or_default(),
+        schema_hash: r.get(6).unwrap_or_default(),
     })
 }
 
@@ -118,6 +134,8 @@ fn map_turn_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRow> {
         envelope_json: r.get(5)?,
         effect_kind: r.get(6)?,
         effect_json: r.get(7)?,
+        prev_hash: r.get(8).unwrap_or_default(),
+        row_hash: r.get(9).unwrap_or_default(),
     })
 }
 
@@ -145,13 +163,16 @@ pub(crate) fn load_snapshots_by_proc(
 ) -> Result<BTreeMap<String, Vec<SnapshotRow>>, String> {
     let err = path_err(path);
     let mut snaps_by_proc: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT process, snap_seq, kind, cap, state_json
-             FROM wal_snapshots
-             ORDER BY process ASC, snap_seq ASC",
-        )
-        .map_err(&err)?;
+    let sql = if has_column(conn, "wal_snapshots", "turn_hash") {
+        "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash
+         FROM wal_snapshots
+         ORDER BY process ASC, snap_seq ASC"
+    } else {
+        "SELECT process, snap_seq, kind, cap, state_json
+         FROM wal_snapshots
+         ORDER BY process ASC, snap_seq ASC"
+    };
+    let mut stmt = conn.prepare(sql).map_err(&err)?;
     for row in stmt.query_map([], map_snapshot_row).map_err(&err)? {
         let s = row.map_err(&err)?;
         snaps_by_proc.entry(s.process.clone()).or_default().push(s);
@@ -293,11 +314,14 @@ impl WalStore {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(&err)?;
         conn.execute_batch(SCHEMA).map_err(&err)?;
+        ensure_v26_columns(&conn).map_err(&err)?;
 
         let max_wf: Option<i64> = conn
             .query_row("SELECT MAX(workflow_id) FROM wal_turns", [], |r| r.get(0))
             .map_err(&err)?;
         let next_workflow = max_wf.map_or(1, |m| (m.max(0) as u64) + 1);
+        let next_seq = load_next_seq(&conn).map_err(&err)?;
+        let last_hash = load_last_hashes(&conn).map_err(&err)?;
         let schedule_ticks = load_schedule_ticks(&conn, path)?;
 
         Ok(WalStore {
@@ -306,8 +330,10 @@ impl WalStore {
             turns_since_snap: HashMap::new(),
             last_seq: HashMap::new(),
             last_snap_seq: HashMap::new(),
+            last_hash,
             schedule_ticks,
             unprunable: HashSet::new(),
+            next_seq,
             next_workflow,
         })
     }
@@ -343,38 +369,72 @@ impl WalStore {
         effect_json: &str,
     ) -> Result<u64, String> {
         let err = |e: rusqlite::Error| format!("wal write failed: {e}");
-        let ins = "INSERT INTO wal_turns (workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+        let seq = self.next_seq;
+        let prev_hash = self
+            .last_hash
+            .get(process)
+            .map_or(GENESIS_HASH, String::as_str)
+            .to_string();
+        let row_hash = compute_turn_hash(
+            &prev_hash,
+            seq,
+            workflow_id,
+            process,
+            kind,
+            cap,
+            envelope_json,
+            effect_kind,
+            effect_json,
+        );
+        let ins = "INSERT INTO wal_turns (seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
         let args = params![
+            seq as i64,
             workflow_id as i64,
             process,
             kind,
             cap.map(|c| c as i64),
             envelope_json,
             effect_kind,
-            effect_json
+            effect_json,
+            &prev_hash,
+            &row_hash
         ];
-        let seq = if let Some((sched_name, tick)) = parse_schedule_envelope(envelope_json) {
-            let next_max = self
-                .schedule_ticks
-                .get(&sched_name)
-                .copied()
-                .unwrap_or(0)
-                .max(tick);
-            let tx = self.conn.transaction().map_err(err)?;
-            tx.execute(ins, args).map_err(err)?;
-            let seq = tx.last_insert_rowid() as u64;
+        let sched = parse_schedule_envelope(envelope_json);
+        let next_sched = sched.as_ref().map(|(sched_name, tick)| {
+            (
+                sched_name.clone(),
+                self.schedule_ticks
+                    .get(sched_name)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(*tick),
+            )
+        });
+        let tx = self.conn.transaction().map_err(err)?;
+        tx.execute(ins, args).map_err(err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)",
+            params![format!("chain_head:{process}"), &row_hash],
+        )
+        .map_err(err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO wal_meta (k, v) VALUES ('last_seq', ?1)",
+            params![seq.to_string()],
+        )
+        .map_err(err)?;
+        if let Some((ref sched_name, next_max)) = next_sched {
             tx.execute(
                 "INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)",
                 params![format!("schedule:{sched_name}"), next_max.to_string()],
             )
             .map_err(err)?;
-            tx.commit().map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        if let Some((sched_name, next_max)) = next_sched {
             self.schedule_ticks.insert(sched_name, next_max);
-            seq
-        } else {
-            self.conn.execute(ins, args).map_err(err)?;
-            self.conn.last_insert_rowid() as u64
-        };
+        }
+        self.next_seq = seq + 1;
+        self.last_hash.insert(process.to_string(), row_hash);
         self.last_seq.insert(process.to_string(), seq);
         *self
             .turns_since_snap
@@ -405,12 +465,51 @@ impl WalStore {
         cap: Option<u64>,
         state_json: &str,
     ) -> Result<(), String> {
+        self.save_snapshot_with_schema(process, snap_seq, kind, cap, state_json, "")
+    }
+
+    pub fn save_snapshot_with_schema(
+        &mut self,
+        process: &str,
+        snap_seq: u64,
+        kind: &str,
+        cap: Option<u64>,
+        state_json: &str,
+        schema_hash: &str,
+    ) -> Result<(), String> {
         let cap_i64 = cap.map(|c| c as i64);
+        let turn_hash: String = if snap_seq == 0 {
+            GENESIS_HASH.to_string()
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT row_hash FROM wal_turns WHERE process = ?1 AND seq = ?2",
+                    params![process, snap_seq as i64],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| format!("snapshot hash lookup failed: {e}"))?
+                .filter(|h| !h.is_empty())
+                .or_else(|| {
+                    (self.last_seq.get(process).copied() == Some(snap_seq))
+                        .then(|| self.last_hash.get(process).cloned())
+                        .flatten()
+                })
+                .unwrap_or_default()
+        };
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![process, snap_seq as i64, kind, cap_i64, state_json],
+                "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json, turn_hash, schema_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    process,
+                    snap_seq as i64,
+                    kind,
+                    cap_i64,
+                    state_json,
+                    &turn_hash,
+                    schema_hash
+                ],
             )
             .map_err(|e| format!("snapshot write failed: {e}"))?;
         self.turns_since_snap.insert(process.to_string(), 0);
@@ -425,7 +524,7 @@ impl WalStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT s.process, s.snap_seq, s.kind, s.cap, s.state_json
+                    "SELECT s.process, s.snap_seq, s.kind, s.cap, s.state_json, s.turn_hash, s.schema_hash
                      FROM wal_snapshots s
                      INNER JOIN (
                          SELECT process, MAX(snap_seq) AS max_seq
@@ -530,11 +629,24 @@ impl WalStore {
                     let mut del = tx
                         .prepare("DELETE FROM wal_turns WHERE seq = ?1")
                         .map_err(&err)?;
+                    let mut pruned_any = false;
                     for &(seq, wf_id) in proc_turns {
                         if seq <= watermark_seq && !pending_wf_ids.contains(&wf_id) {
-                            compacted_turns +=
-                                del.execute(params![seq as i64]).map_err(&err)? as u64;
+                            let n = del.execute(params![seq as i64]).map_err(&err)? as u64;
+                            compacted_turns += n;
+                            pruned_any |= n > 0;
                         }
+                    }
+                    if pruned_any
+                        && let Some(wm_snap) = snaps.iter().find(|s| s.snap_seq == watermark_seq)
+                    {
+                        write_compaction_anchor(
+                            &tx,
+                            proc_name,
+                            watermark_seq,
+                            &wm_snap.turn_hash,
+                        )
+                        .map_err(&err)?;
                     }
                 }
             }
@@ -812,7 +924,11 @@ pub(crate) fn query_all_turns(
     max_seq: Option<u64>,
 ) -> Result<Vec<TurnRow>, String> {
     let limit = max_seq.unwrap_or(i64::MAX as u64) as i64;
-    let sql = "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns WHERE seq <= ?1 ORDER BY seq ASC";
+    let sql = if has_column(conn, "wal_turns", "row_hash") {
+        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash FROM wal_turns WHERE seq <= ?1 ORDER BY seq ASC"
+    } else {
+        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns WHERE seq <= ?1 ORDER BY seq ASC"
+    };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     stmt.query_map(params![limit], map_turn_row)
         .map_err(|e| e.to_string())?
@@ -884,7 +1000,11 @@ impl ReadOnlyWal {
         process: &str,
         target_seq: u64,
     ) -> Result<Option<ProcessPlan>, String> {
-        let snap_sql = "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots WHERE process = ?1 AND snap_seq <= ?2 ORDER BY snap_seq DESC LIMIT 1";
+        let snap_sql = if has_column(&self.conn, "wal_snapshots", "turn_hash") {
+            "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash FROM wal_snapshots WHERE process = ?1 AND snap_seq <= ?2 ORDER BY snap_seq DESC LIMIT 1"
+        } else {
+            "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots WHERE process = ?1 AND snap_seq <= ?2 ORDER BY snap_seq DESC LIMIT 1"
+        };
         let snap = self
             .conn
             .query_row(
@@ -895,7 +1015,11 @@ impl ReadOnlyWal {
             .optional()
             .map_err(|e| e.to_string())?;
         let after_seq = snap.as_ref().map_or(0, |s| s.snap_seq);
-        let turns_sql = "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns WHERE process = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC";
+        let turns_sql = if has_column(&self.conn, "wal_turns", "row_hash") {
+            "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash FROM wal_turns WHERE process = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC"
+        } else {
+            "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns WHERE process = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC"
+        };
         let mut stmt = self.conn.prepare(turns_sql).map_err(|e| e.to_string())?;
         let turns = stmt
             .query_map(
