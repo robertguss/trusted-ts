@@ -24,11 +24,13 @@ use super::super::peer::{Lines, Writer};
 use super::super::pkg::lockfile::node;
 use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync_call};
 use super::super::router::{FrameId, Router};
-use super::super::wal::{PendingWorkflow, WalStore};
+use super::super::wal::{PendingWorkflow, SnapshotRow, WalStore};
 #[cfg(target_os = "linux")]
 use super::core::trial;
 use super::core::{ConformLog, DurabilityConformLog, Host, Mode, StartMode, boxed, wake_pipe};
 use super::timer::{ScheduleState, TimerWheel};
+use tts_engine::compiler::compile_file_with_meta;
+use tts_kernel::names::Names;
 
 impl Host {
     fn redrive_pending(&mut self, pending: Vec<PendingWorkflow>) {
@@ -108,10 +110,12 @@ fn spawn_checked(
     name: &str,
     cap: Option<u64>,
     state: Option<&str>,
+    migrate: bool,
     err_prefix: &str,
 ) -> Result<(), String> {
+    let mig = if migrate { r#","migrate":true"# } else { "" };
     let spawn_line = format!(
-        r#"{{"id":0,{}}}"#,
+        r#"{{"id":0,{}{mig}}}"#,
         format_spawn_body(kind, name, cap, state)
     );
     let resp = sync_call(engine, input, output, &spawn_line, depth)?;
@@ -122,14 +126,134 @@ fn spawn_checked(
     Ok(())
 }
 
+fn compile_actor_schemas(manifest: &Manifest) -> HashMap<String, (String, bool)> {
+    let mut out = HashMap::new();
+    let mut names = Names::default();
+    for path in manifest.unique_programs() {
+        let Some(file) = path.file_name().map(|f| f.to_string_lossy()) else {
+            continue;
+        };
+        let kind = file.strip_suffix(".ts").unwrap_or(&file).to_string();
+        if let Ok((prog, meta)) = compile_file_with_meta(&path, &mut names) {
+            out.insert(kind, (meta.state_schema_hash, prog.migrate.is_some()));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_snapshot_migration(
+    engine: &mut Child,
+    input: &mut Writer,
+    output: &mut Lines,
+    depth: usize,
+    kind: &str,
+    name: &str,
+    cap: Option<u64>,
+    snap: &SnapshotRow,
+    cur_hash: &str,
+    wal: Option<&mut WalStore>,
+) -> Result<(), String> {
+    spawn_checked(
+        engine,
+        input,
+        output,
+        depth,
+        kind,
+        name,
+        cap,
+        Some(&snap.state_json),
+        true,
+        &format!("snapshot migration failed for {name}"),
+    )?;
+    let snap_req = format!(r#"{{"id":0,"op":"snapshot","name":{}}}"#, quoted(name));
+    let snap_resp = sync_call(engine, input, output, &snap_req, depth)?;
+    let parsed = Json::parse(&snap_resp, depth)
+        .ok_or_else(|| format!("malformed snapshot reply after migrating {name}"))?;
+    let state_val = parsed
+        .get("state")
+        .ok_or_else(|| format!("snapshot after migrating {name} failed: {snap_resp}"))?;
+    if let Some(store) = wal {
+        store.update_migrated_snapshot(snap, state_val.raw, cur_hash)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_with_migration(
+    engine: &mut Child,
+    input: &mut Writer,
+    output: &mut Lines,
+    depth: usize,
+    kind: &str,
+    name: &str,
+    cap: Option<u64>,
+    snap: Option<&SnapshotRow>,
+    schemas: &HashMap<String, (String, bool)>,
+    wal: Option<&mut WalStore>,
+    err_prefix: &str,
+) -> Result<(), String> {
+    let Some(s) = snap else {
+        return spawn_checked(
+            engine, input, output, depth, kind, name, cap, None, false, err_prefix,
+        );
+    };
+    let (cur_hash, has_migrate) = schemas
+        .get(kind)
+        .map_or(("", false), |(h, m)| (h.as_str(), *m));
+    if !cur_hash.is_empty() && !s.schema_hash.is_empty() && s.schema_hash != cur_hash {
+        if !has_migrate {
+            let _ = engine.kill();
+            return Err(format!(
+                "snapshot for {name} has schema {} != current {cur_hash}; export function migrate(old: PrevState): State",
+                s.schema_hash
+            ));
+        }
+        return run_snapshot_migration(
+            engine, input, output, depth, kind, name, cap, s, cur_hash, wal,
+        );
+    }
+    if s.schema_hash.is_empty() && has_migrate {
+        let plain_line = format!(
+            r#"{{"id":0,{}}}"#,
+            format_spawn_body(kind, name, cap, Some(&s.state_json))
+        );
+        let resp = sync_call(engine, input, output, &plain_line, depth)?;
+        if engine_ok(&resp, depth) {
+            if let Some(store) = wal
+                && !cur_hash.is_empty()
+            {
+                store.update_migrated_snapshot(s, &s.state_json, cur_hash)?;
+            }
+            return Ok(());
+        }
+        return run_snapshot_migration(
+            engine, input, output, depth, kind, name, cap, s, cur_hash, wal,
+        );
+    }
+    spawn_checked(
+        engine,
+        input,
+        output,
+        depth,
+        kind,
+        name,
+        cap,
+        Some(&s.state_json),
+        false,
+        err_prefix,
+    )
+}
+
 fn engine_with_recovery(
     manifest: &Manifest,
     router: &mut Router,
-    wal: Option<&mut WalStore>,
+    mut wal: Option<&mut WalStore>,
+    schemas: &HashMap<String, (String, bool)>,
 ) -> Result<(Child, Writer, Lines, Vec<PendingWorkflow>, bool), String> {
     let (mut engine, mut input, mut output) = start_pure_engine(manifest)?;
 
-    let plan = match wal {
+    let plan = match wal.as_deref_mut() {
         Some(store) => Some(store.load_recovery_plan()?),
         None => None,
     };
@@ -141,11 +265,8 @@ fn engine_with_recovery(
     for process in &manifest.processes {
         let file = process.program.file_name().unwrap().to_string_lossy();
         let kind = file.strip_suffix(".ts").unwrap_or(&file);
-        let state_json = plan
-            .as_ref()
-            .and_then(|p| p.snapshots.get(&process.name))
-            .map(|s| s.state_json.as_str());
-        spawn_checked(
+        let snap = plan.as_ref().and_then(|p| p.snapshots.get(&process.name));
+        restore_with_migration(
             &mut engine,
             &mut input,
             &mut output,
@@ -153,7 +274,9 @@ fn engine_with_recovery(
             kind,
             &process.name,
             None,
-            state_json,
+            snap,
+            schemas,
+            wal.as_deref_mut(),
             "the engine did not start a process",
         )?;
     }
@@ -167,7 +290,7 @@ fn engine_with_recovery(
             {
                 let actor_id = router.allocate_pool_actor(pool_idx, proc_name.clone());
                 router.mark_live(actor_id);
-                spawn_checked(
+                restore_with_migration(
                     &mut engine,
                     &mut input,
                     &mut output,
@@ -175,7 +298,9 @@ fn engine_with_recovery(
                     &snap.kind,
                     proc_name,
                     snap.cap,
-                    Some(&snap.state_json),
+                    Some(snap),
+                    schemas,
+                    wal.as_deref_mut(),
                     &format!("the engine failed to restore pool actor {proc_name}"),
                 )?;
             }
@@ -205,6 +330,7 @@ fn engine_with_recovery(
                         &turn.process,
                         turn.cap,
                         None,
+                        false,
                         &format!("the engine failed to spawn pool actor {}", turn.process),
                     )?;
                     id
@@ -330,9 +456,14 @@ pub(super) fn build_host(
             next_caller: 1,
         },
     };
+    let schemas = compile_actor_schemas(&manifest);
     let mut router = Router::new(&manifest);
     let (engine, input, output, pending, had_prior_history) =
-        engine_with_recovery(&manifest, &mut router, wal.as_mut())?;
+        engine_with_recovery(&manifest, &mut router, wal.as_mut(), &schemas)?;
+    let schema_hashes = schemas
+        .into_iter()
+        .map(|(k, (h, _))| (k, h))
+        .collect::<HashMap<_, _>>();
     let mut boxes = Vec::new();
     if !manifest.boxes.is_empty() {
         let node_path = node
@@ -430,6 +561,7 @@ pub(super) fn build_host(
         box_restarts_total: 0,
         reloads_total: 0,
         reload_failures_total: 0,
+        schema_hashes,
         next: 1,
     };
     host.redrive_pending(pending);
