@@ -14,6 +14,7 @@ use tts_kernel::names::Names;
 
 use super::bundle::{Module, load_graph};
 use super::check::allow::{self, PrimConst};
+use super::check::async_helpers::{self, AsyncHelper, HelperMap};
 use super::check::cps_caps;
 use super::check::message;
 use super::check::start_const::{constant, find_direct_call_in_fn, starting_state};
@@ -276,12 +277,20 @@ fn translate_modules_core<'a>(
     let files: Vec<String> = modules.iter().map(|m| m.shown.clone()).collect();
     let mut context = Context::new_base(names, files, want_meta);
 
-    let (mut exported_fns, mut exported_consts, mut exported_async_fns, mut exported_types) = (
+    let (
+        mut exported_fns,
+        mut exported_consts,
+        mut exported_async_fns,
+        mut exported_async_helpers,
+        mut exported_types,
+    ) = (
         vec![HashMap::<&'a str, (u32, u32)>::new(); n_mods],
         vec![HashMap::<&'a str, PrimConst>::new(); n_mods],
         vec![HashSet::<&'a str>::new(); n_mods],
+        vec![HelperMap::<'a>::new(); n_mods],
         vec![HashMap::<&'a str, AliasEntry<'a>>::new(); n_mods],
     );
+    let mut async_helpers = vec![HelperMap::<'a>::new(); n_mods];
     let (mut local_fns, mut local_consts, mut local_types, mut alias_maps) = (
         vec![HashMap::<&'a str, (u32, u32)>::new(); n_mods],
         vec![HashMap::<&'a str, PrimConst>::new(); n_mods],
@@ -349,8 +358,19 @@ fn translate_modules_core<'a>(
                         .cloned()
                 })
                 .flatten();
+            let found_async = (!imp.type_only)
+                .then(|| {
+                    exported_async_helpers[imp.target_module]
+                        .get(imp.imported)
+                        .cloned()
+                })
+                .flatten();
             let found_ty = exported_types[imp.target_module].get(imp.imported).copied();
-            if found_fn.is_none() && found_const.is_none() && found_ty.is_none() {
+            if found_fn.is_none()
+                && found_const.is_none()
+                && found_async.is_none()
+                && found_ty.is_none()
+            {
                 return err_at(
                     m_idx,
                     at,
@@ -362,6 +382,9 @@ fn translate_modules_core<'a>(
             }
             if let Some(e) = found_fn {
                 local_fns[m_idx].insert(imp.local, e);
+            }
+            if let Some(helper) = found_async {
+                async_helpers[m_idx].insert(imp.local, helper);
             }
             if let Some(c) = found_const {
                 local_consts[m_idx].insert(imp.local, c);
@@ -376,7 +399,11 @@ fn translate_modules_core<'a>(
         for statement in &ast_prog.body {
             if let Some((function, is_exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
-                if seen_import_locals.contains(name) || local_consts[m_idx].contains_key(name) {
+                if seen_import_locals.contains(name)
+                    || local_consts[m_idx].contains_key(name)
+                    || local_fns[m_idx].contains_key(name)
+                    || async_helpers[m_idx].contains_key(name)
+                {
                     return err_at(
                         m_idx,
                         function.span.start,
@@ -387,7 +414,31 @@ fn translate_modules_core<'a>(
                     exported_async_fns[m_idx].insert(name);
                     continue;
                 }
-                let fn_arity = if is_actor && is_exported && name == "handle" && function.r#async {
+                let entry_async = is_actor && is_exported && name == "handle" && function.r#async;
+                if function.r#async && !entry_async {
+                    if name == "handle" || name == "invariant" || name.starts_with("test_") {
+                        return err_at(
+                            m_idx,
+                            function.span.start,
+                            "async on invariant or test functions is not allowed",
+                        );
+                    }
+                    let helper = AsyncHelper {
+                        module: m_idx,
+                        name,
+                        function,
+                        params: Vec::new(),
+                        caps_param: None,
+                        caps_ops: Default::default(),
+                        ask_err_keys: Vec::new(),
+                    };
+                    async_helpers[m_idx].insert(name, helper.clone());
+                    if !module.is_entry && is_exported {
+                        exported_async_helpers[m_idx].insert(name, helper);
+                    }
+                    continue;
+                }
+                let fn_arity = if entry_async {
                     2
                 } else {
                     function.params.items.len() as u32
@@ -455,6 +506,7 @@ fn translate_modules_core<'a>(
                 if seen_import_locals.contains(name)
                     || local_fns[m_idx].contains_key(name)
                     || local_consts[m_idx].contains_key(name)
+                    || async_helpers[m_idx].contains_key(name)
                 {
                     return err_at(
                         m_idx,
@@ -535,6 +587,72 @@ fn translate_modules_core<'a>(
             }
         }
     }
+    for helper in async_helpers.iter().flat_map(|helpers| helpers.values()) {
+        caps_aliases.extend(cps_caps::collect_param_caps_aliases(
+            helper.module,
+            helper.function,
+            &alias_maps,
+        ));
+    }
+    for (m_idx, module) in modules.iter().enumerate() {
+        for st in &module.program.body {
+            if let Some((iface, _)) = top_interface(st)
+                && cps_caps::interface_has_cap_member(m_idx, iface, &alias_maps)
+            {
+                cps_caps::validate_caps_interface(
+                    &sources,
+                    m_idx,
+                    iface,
+                    &local_types,
+                    &alias_maps,
+                    &caps_aliases,
+                    context.names,
+                )
+                .map_err(|r| (m_idx, r))?;
+                caps_aliases.insert((m_idx, iface.id.name.as_str()));
+            }
+        }
+    }
+
+    let entry_caps_info = entry_async_handle
+        .map(|f| {
+            cps_caps::validate_async_handle(
+                &sources,
+                entry_idx,
+                f,
+                &local_types,
+                &alias_maps,
+                &local_fns[entry_idx],
+                &caps_aliases,
+                context.names,
+            )
+            .map_err(|r| (entry_idx, r))
+        })
+        .transpose()?;
+    async_helpers::validate(
+        modules,
+        &mut async_helpers,
+        entry_async_handle,
+        entry_caps_info.as_ref().map(|info| &info.caps_ops),
+        &sources,
+        &local_types,
+        &alias_maps,
+        &caps_aliases,
+        &local_fns,
+        context.names,
+    )?;
+    context.async_helpers = async_helpers;
+    context.module_functions = local_fns.clone();
+    context.module_consts = local_consts.clone();
+    context.module_aliases = local_types.clone();
+    context.module_disallowed_aliases = (0..n_mods)
+        .map(|m| allow::disallowed_caps_aliases(m, &alias_maps, &caps_aliases))
+        .collect();
+    context.module_sources = sources.clone();
+    context.module_comments = modules
+        .iter()
+        .map(|m| m.program.comments.as_slice())
+        .collect();
 
     // Pass 2: Check type aliases, emit functions, and compile entry `start` + `handle`.
     let mut start = false;
@@ -546,14 +664,7 @@ fn translate_modules_core<'a>(
         let is_actor = module.is_entry && entry_mode == EntryMode::Actor;
         let is_test = module.is_entry && entry_mode == EntryMode::Test;
         let mut mod_start = false;
-        context.functions = local_fns[m_idx].clone();
-        context.consts = local_consts[m_idx].clone();
-        context.aliases = local_types[m_idx].clone();
-        context.disallowed_aliases =
-            allow::disallowed_caps_aliases(m_idx, &alias_maps, &caps_aliases);
-        context.source = module.source;
-        context.comments = &module.program.comments;
-        context.file_id = m_idx as u32;
+        context.set_module(m_idx);
 
         for statement in &module.program.body {
             if matches!(statement, Statement::ImportDeclaration(_)) {
@@ -562,6 +673,13 @@ fn translate_modules_core<'a>(
             if let Some((function, exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
                 if !module.is_entry && exported && name == "handle" && function.r#async {
+                    continue;
+                }
+                let entry_async = is_actor && exported && name == "handle" && function.r#async;
+                if function.r#async && !entry_async {
+                    if let Some(helper) = context.async_helpers[m_idx].get(name).cloned() {
+                        Emitter::validate_async_helper(&mut context, helper).map_err(at_m)?;
+                    }
                     continue;
                 }
                 let index = context.program.functions.len() as u32;
@@ -608,18 +726,8 @@ fn translate_modules_core<'a>(
                         "async function handle may not be called directly",
                     );
                 }
-                if is_actor && exported && name == "handle" && function.r#async {
-                    let cinfo = cps_caps::validate_async_handle(
-                        &sources,
-                        m_idx,
-                        function,
-                        &local_types,
-                        &alias_maps,
-                        &context.functions,
-                        &caps_aliases,
-                        context.names,
-                    )
-                    .map_err(at_m)?;
+                if entry_async {
+                    let cinfo = entry_caps_info.clone().unwrap_or_default();
                     let compiled = Emitter::compile_async_handle(&mut context, function, &cinfo)
                         .map_err(at_m)?;
                     context.program.functions.push(compiled);
@@ -846,6 +954,7 @@ fn translate_modules_core<'a>(
                     modules,
                     &alias_maps,
                     &local_fns,
+                    &context.async_helpers,
                     context.program.handle,
                     loops,
                     await_sites,

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::mem;
 
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentTarget, AwaitExpression, Expression, Function, Statement,
@@ -8,11 +9,14 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::AssignmentOperator;
 use tts_kernel::bytecode::{self, Builtin, Op};
 
+use super::super::check::async_helpers::{
+    AsyncHelper, MAX_ASYNC_INLINE_DEPTH, MAX_ASYNC_INLINE_SITES,
+};
 use super::super::check::cps_caps::{CapOp, CapsInfo};
 use super::super::check::start_const::find_in_stmt;
 use super::super::diag::{Allowed, refuse, refuse_kind};
 use super::super::loop_meta::AwaitSiteMeta;
-use super::{Context, Emitter, declared_in};
+use super::{Context, Emitter, InlineRetCtx, Scope, declared_in};
 
 const SLOT_STATE: u32 = 0;
 const SLOT_MSG: u32 = 1;
@@ -31,14 +35,13 @@ pub(super) struct AwaitCapture {
 }
 
 pub(super) struct CpsState<'a, 'c> {
-    pub(super) caps_name: &'a str,
     pub(super) caps_ops: &'c BTreeSet<CapOp>,
     pub(super) ask_err_keys: &'c [&'a str],
     pub(super) resume_pcs: Vec<u32>,
     pub(super) captures: Vec<AwaitCapture>,
 }
 
-impl<'a, 'c> Emitter<'a, 'c, '_> {
+impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
     fn cps(&self) -> &CpsState<'a, 'c> {
         self.cps.as_ref().expect("invariant: CPS state initialized")
     }
@@ -84,17 +87,13 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
         };
 
         let Some(caps_name) = caps_info.caps_name else {
-            for stmt in &body.statements {
-                if find_await_stmt(stmt).is_some() {
-                    return refuse(
-                        stmt.span(),
-                        "async handle without a caps parameter may not use await",
-                    );
-                }
-            }
             let mut em = Emitter::new(context, function.span);
+            em.allow_await = true;
             for name in &caps_info.param_names {
                 em.declare(name, false);
+            }
+            while em.slots <= SLOT_ANS {
+                em.scratch_slot();
             }
             em.scopes[0].later = declared_in(&body.statements);
             for stmt in &body.statements {
@@ -106,9 +105,9 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
         };
 
         let mut em = Emitter::new(context, function.span);
+        em.allow_await = true;
         em.caps_name = Some(caps_name);
         em.cps = Some(CpsState {
-            caps_name,
             caps_ops: &caps_info.caps_ops,
             ask_err_keys: &caps_info.ask_err_keys,
             resume_pcs: Vec::new(),
@@ -220,7 +219,12 @@ impl<'a, 'c> Emitter<'a, 'c, '_> {
     }
 }
 
-impl<'a> Emitter<'a, '_, '_> {
+enum AwaitCall<'a> {
+    Cap(CapOp, Vec<&'a Expression<'a>>),
+    Helper(AsyncHelper<'a>, Vec<&'a Expression<'a>>),
+}
+
+impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
     fn emit_answer_check_and_resume(&mut self) -> usize {
         let saved = self.slots;
         let [
@@ -389,27 +393,40 @@ impl<'a> Emitter<'a, '_, '_> {
         to_dispatch
     }
 
-    fn parse_await_call(
-        &self,
-        aw: &'a AwaitExpression<'a>,
-    ) -> Allowed<(CapOp, Vec<&'a Expression<'a>>)> {
-        let cps = self.cps();
+    fn parse_await_call(&self, aw: &'a AwaitExpression<'a>) -> Allowed<AwaitCall<'a>> {
         let Expression::CallExpression(call) = &aw.argument else {
             return refuse(
                 aw.span,
-                "await is only allowed on a direct caps.<op>(...) capability call",
+                "await is only allowed on a direct caps.<op>(...) or async helper call",
             );
         };
         if call.optional || call.type_arguments.is_some() {
             return refuse(
                 call.span,
-                "optional calls and type arguments on caps are not allowed",
+                "optional calls and type arguments on await targets are not allowed",
             );
+        }
+        let args = call
+            .arguments
+            .iter()
+            .map(|a| {
+                a.as_expression()
+                    .ok_or_else(|| refuse_kind::<()>(a).unwrap_err())
+            })
+            .collect::<Allowed<Vec<_>>>()?;
+        if let Expression::Identifier(id) = &call.callee
+            && let Some(helper) = self
+                .context
+                .async_helpers
+                .get(self.context.file_id as usize)
+                .and_then(|helpers| helpers.get(id.name.as_str()))
+        {
+            return Ok(AwaitCall::Helper(helper.clone(), args));
         }
         let Expression::StaticMemberExpression(mem) = &call.callee else {
             return refuse(
                 call.callee.span(),
-                "await is only allowed on caps.<op>(...)",
+                "await is only allowed on caps.<op>(...) or a declared async helper",
             );
         };
         if mem.optional {
@@ -418,11 +435,11 @@ impl<'a> Emitter<'a, '_, '_> {
         let Expression::Identifier(recv) = &mem.object else {
             return refuse(mem.object.span(), "await is only allowed on caps.<op>(...)");
         };
-        if recv.name.as_str() != cps.caps_name {
-            return refuse(
-                recv.span,
-                format!("await receiver must be {}", cps.caps_name),
-            );
+        let Some(caps_name) = self.caps_name else {
+            return refuse(recv.span, "await receiver must be a Caps parameter");
+        };
+        if recv.name.as_str() != caps_name {
+            return refuse(recv.span, format!("await receiver must be {caps_name}"));
         }
         let op_str = mem.property.name.as_str();
         let Some(cap_op) = CapOp::parse(op_str) else {
@@ -431,7 +448,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 format!("{op_str} is not a valid Caps capability"),
             );
         };
-        if !cps.caps_ops.contains(&cap_op) {
+        if !self.cps().caps_ops.contains(&cap_op) {
             return refuse(
                 mem.property.span,
                 format!("capability {op_str} is not declared in Caps"),
@@ -446,14 +463,139 @@ impl<'a> Emitter<'a, '_, '_> {
                 ),
             );
         }
-        call.arguments
-            .iter()
-            .map(|a| {
-                a.as_expression()
-                    .ok_or_else(|| refuse_kind::<()>(a).unwrap_err())
-            })
-            .collect::<Allowed<Vec<_>>>()
-            .map(|args| (cap_op, args))
+        Ok(AwaitCall::Cap(cap_op, args))
+    }
+
+    pub(crate) fn validate_async_helper(
+        context: &mut Context<'a, 'n>,
+        helper: AsyncHelper<'a>,
+    ) -> Allowed<()> {
+        let loop_invs = context.loop_invs.take();
+        let await_sites = context.await_sites.take();
+        let span = helper.function.span;
+        let caps_ops = helper.caps_ops.clone();
+        let ask_err_keys = helper.ask_err_keys.clone();
+        let result = {
+            let mut em = Emitter::new(context, span);
+            em.allow_await = true;
+            em.cps = Some(CpsState {
+                caps_ops: &caps_ops,
+                ask_err_keys: &ask_err_keys,
+                resume_pcs: Vec::new(),
+                captures: Vec::new(),
+            });
+            em.emit_inline_async_helper(helper, Vec::new(), span, true)
+        };
+        context.loop_invs = loop_invs;
+        context.await_sites = await_sites;
+        result
+    }
+
+    fn emit_inline_async_helper(
+        &mut self,
+        helper: AsyncHelper<'a>,
+        args: Vec<&'a Expression<'a>>,
+        call_span: Span,
+        seed_validation: bool,
+    ) -> Allowed<()> {
+        if !seed_validation && args.len() != helper.params.len() {
+            return refuse(
+                call_span,
+                format!(
+                    "async helper {} requires exactly {} argument(s)",
+                    helper.name,
+                    helper.params.len()
+                ),
+            );
+        }
+        if self.inline_depth >= MAX_ASYNC_INLINE_DEPTH
+            || self.inline_sites >= MAX_ASYNC_INLINE_SITES
+        {
+            let (what, limit) = if self.inline_depth >= MAX_ASYNC_INLINE_DEPTH {
+                ("depth exceeds", MAX_ASYNC_INLINE_DEPTH)
+            } else {
+                ("sites exceed", MAX_ASYNC_INLINE_SITES)
+            };
+            return refuse(call_span, format!("async helper expansion {what} {limit}"));
+        }
+        self.inline_sites += 1;
+        self.inline_depth += 1;
+
+        let mut arg_slots = vec![None; helper.params.len()];
+        for (idx, expr) in args.iter().enumerate() {
+            if Some(idx) == helper.caps_param {
+                let Expression::Identifier(id) = expr else {
+                    return refuse(
+                        expr.span(),
+                        "an async helper Caps argument must be the caller caps parameter",
+                    );
+                };
+                if self.caps_name != Some(id.name.as_str()) {
+                    return refuse(
+                        id.span,
+                        "an async helper Caps argument must be the caller caps parameter",
+                    );
+                }
+            } else {
+                self.expression(expr)?;
+                arg_slots[idx] = Some(self.emit_store_scratch());
+            }
+        }
+
+        let res_slot = self.scratch_slot();
+        let module = helper.module;
+        let saved_scopes = mem::replace(&mut self.scopes, vec![Scope::default()]);
+        let saved_flows = mem::take(&mut self.flows);
+        let saved_outer_cb_labels = mem::take(&mut self.outer_cb_labels);
+        let saved_finalizers = mem::take(&mut self.finalizers);
+        let saved_fn_ret_slot = self.fn_ret_slot.take();
+        let saved_inline_ret = self.inline_ret.take();
+        let saved_caps_name = self.caps_name;
+        let caller_module = self.context.file_id as usize;
+        self.context.set_module(module);
+
+        let body = helper
+            .function
+            .body
+            .as_ref()
+            .expect("invariant: validated async helper body");
+        self.scopes[0].later = declared_in(&body.statements);
+        for (idx, pname) in helper.params.iter().enumerate() {
+            if Some(idx) != helper.caps_param {
+                let slot = self.declare(pname, false);
+                if let Some(arg_slot) = arg_slots[idx] {
+                    self.emit_ops(&[Op::Load(arg_slot), Op::Store(slot)]);
+                }
+            }
+        }
+        self.caps_name = helper.caps_param.map(|idx| helper.params[idx]);
+        self.inline_ret = Some(InlineRetCtx {
+            res_slot,
+            return_jumps: Vec::new(),
+        });
+
+        for statement in &body.statements {
+            self.statement(statement)?;
+        }
+        self.emit_ops(&[Op::Undefined, Op::Store(res_slot)]);
+        let inline_ret = self.inline_ret.take();
+        if let Some(ret) = inline_ret {
+            for jump in ret.return_jumps {
+                self.land(jump);
+            }
+        }
+
+        self.scopes = saved_scopes;
+        self.flows = saved_flows;
+        self.outer_cb_labels = saved_outer_cb_labels;
+        self.finalizers = saved_finalizers;
+        self.fn_ret_slot = saved_fn_ret_slot;
+        self.inline_ret = saved_inline_ret;
+        self.caps_name = saved_caps_name;
+        self.context.set_module(caller_module);
+        self.inline_depth -= 1;
+        self.emit_ops(&[Op::Load(res_slot), Op::Store(SLOT_ANS)]);
+        Ok(())
     }
 
     fn emit_tagged_cap_effect(
@@ -477,7 +619,12 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn emit_await_suspend(&mut self, aw: &'a AwaitExpression<'a>) -> Allowed<()> {
-        let (cap_op, args) = self.parse_await_call(aw)?;
+        let (cap_op, args) = match self.parse_await_call(aw)? {
+            AwaitCall::Cap(cap_op, args) => (cap_op, args),
+            AwaitCall::Helper(helper, args) => {
+                return self.emit_inline_async_helper(helper, args, aw.argument.span(), false);
+            }
+        };
         let live_slots = self.slots;
 
         let mut arg_slots = Vec::with_capacity(args.len());

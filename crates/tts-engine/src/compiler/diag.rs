@@ -272,6 +272,7 @@ pub(crate) enum SynthField<'a> {
     AstType(usize, &'a TSType<'a>),
 }
 
+#[derive(Clone)]
 pub(crate) struct SynthEnvelope<'a> {
     pub span: Span,
     pub fields: Vec<(&'a str, bool, SynthField<'a>)>,

@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { messageType, misfit } from "./fits.mjs";
+import { messageType, misfit, programSignature } from "./fits.mjs";
 import { runScript } from "./session.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -432,9 +432,8 @@ test("slice 9 export async function handle with Caps augments crossing envelopes
   assert.equal(misfit(mtAlias, { from: "timer", tag: "__k1", error: "no_timer" }), undefined);
   assert.deepEqual(misfit(mtAlias, { from: "timer", tag: "__k1", error: "other" }), ["error"]);
 
-  assert.throws(
-    () => messageType("async function helper() { return 1; }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }\n"),
-    /only exported entry function handle may be async/,
+  assert.doesNotThrow(() =>
+    messageType("async function helper() { return 1; }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }\n"),
   );
   assert.throws(
     () => messageType("export const start = 0;\nexport function handle(s: number, m: number, caps: { timer(ms: number): Promise<{ ok: true }> }) { return [s, m]; }\n"),
@@ -495,4 +494,21 @@ test("slice 9 export async function handle with Caps augments crossing envelopes
     '{"id":6,"reply":15}',
     '{"id":7,"state":{"balance":15}}',
   ]);
+});
+
+
+test("async helper functions are ignored by module signature extraction", () => {
+  const source = `
+interface Caps { timer(afterMs: number): Promise<{ ok: true } | { error: string }>; }
+async function before(n: number): Promise<number> { return n + 1; }
+export const start = 0;
+export async function handle(state: number, msg: { n: number }, caps: Caps): Promise<[number, number]> {
+  const n = await before(msg.n);
+  return [state, n];
+}
+async function after(n: number): Promise<number> { return n; }
+`;
+  const sig = programSignature(source);
+  assert.equal(sig.isAsync, true);
+  assert.deepEqual([...sig.capsOps], ["timer"]);
 });

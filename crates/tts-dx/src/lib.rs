@@ -5,17 +5,23 @@ use std::ffi::OsString;
 use tts_engine as _;
 use tts_kernel as _;
 
+pub mod sync;
+
 const HELP: &str = "\
 usage: tts-dx <command> [flags] [args]
 
 Commands:
+  tts-dx sync [--check] [--out=<path>] <manifest>
+                          Generate typed .tts/caps.ts capability definitions
   tts-dx --help | -h    Print this subcommand help summary
   tts-dx --version      Print the 40-character build commit hash";
 
-const USAGE: &str = "usage: tts-dx --help | tts-dx --version";
+const USAGE: &str =
+    "usage: tts-dx sync [--check] [--out=<path>] <manifest> | tts-dx --help | tts-dx --version";
 
 pub fn cli(arguments: &[OsString]) -> i32 {
     match arguments.first().and_then(|command| command.to_str()) {
+        Some("sync") => sync::cli(&arguments[1..]),
         Some("--help" | "-h") if arguments.len() == 1 => {
             println!("{HELP}");
             0

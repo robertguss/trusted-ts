@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::super::sandbox::path::beside;
 use super::install::{clear, npm, place, run_npm, stamp};
 use super::lockfile::{
-    Failed, MAX_DEPS, check, io, node, optional_adapter, optional_app, parsed, read_regular,
-    refused, regular_tarball_name,
+    Failed, MAX_DEPS, check, io, manifest_lockfile_span, node, optional_adapter, optional_app,
+    parsed, read_regular, refused, regular_tarball_name, run_tts_dx_sync, write_manifest_lockfile,
 };
 
 const DEFAULT_COOLDOWN_DAYS: u64 = 7;
@@ -160,6 +160,7 @@ fn parse_cutoff(raw: Option<&str>, now: u64) -> Result<Option<String>, Failed> {
 
 pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     let (mut specs, mut before_raw, mut adapter_arg) = (Vec::new(), None, None);
+    let (mut manifest_arg, mut box_arg) = (None, None);
     let refused = Failed::Refused;
     for arg in arguments.get(1..).ok_or_else(|| refused(usage.into()))? {
         let s = arg
@@ -176,6 +177,14 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
             if adapter_arg.replace(Path::new(v)).is_some() {
                 return Err(refused("--adapter given twice".into()));
             }
+        } else if let Some(v) = s.strip_prefix("--manifest=") {
+            if v.is_empty() || manifest_arg.replace(PathBuf::from(v)).is_some() {
+                return Err(refused("invalid or duplicate --manifest".into()));
+            }
+        } else if let Some(v) = s.strip_prefix("--box=") {
+            if v.is_empty() || box_arg.replace(v.to_string()).is_some() {
+                return Err(refused("invalid or duplicate --box".into()));
+            }
         } else if s.starts_with('-') {
             return Err(refused(format!("unknown flag {s}")));
         } else {
@@ -185,6 +194,15 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     if specs.is_empty() {
         return Err(refused(usage.into()));
     }
+    if manifest_arg.is_some() != box_arg.is_some() {
+        return Err(refused(
+            "--manifest=<path> and --box=<name> must be passed together".into(),
+        ));
+    }
+    let manifest_lock = match (&manifest_arg, &box_arg) {
+        (Some(manifest), Some(box_name)) => Some(manifest_lockfile_span(manifest, box_name)?),
+        _ => None,
+    };
     if specs.len() > MAX_DEPS {
         return Err(refused(format!(
             "at most {MAX_DEPS} package specs are allowed"
@@ -266,5 +284,16 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
         place(&source.join("adapter.mjs"), bytes).map_err(io(&source))?;
     }
     clear(&staging).map_err(io(&staging))?;
+    if let (Some(manifest), Some(prepared)) = (&manifest_arg, manifest_lock) {
+        write_manifest_lockfile(manifest, prepared, &mark)?;
+        if manifest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".tts/caps.ts")
+            .is_file()
+        {
+            run_tts_dx_sync(manifest).map_err(Failed::Refused)?;
+        }
+    }
     Ok(mark)
 }

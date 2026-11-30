@@ -397,6 +397,22 @@ impl<'a> Emitter<'a, '_, '_> {
                     self.emit(Op::Call(callee));
                     return Ok(());
                 }
+                if let Some(helper) = self
+                    .context
+                    .async_helpers
+                    .get(self.context.file_id as usize)
+                    .and_then(|helpers| helpers.get(name.name.as_str()))
+                {
+                    let what = if self.allow_await {
+                        format!("async helper {} must be called with await", helper.name)
+                    } else {
+                        format!(
+                            "async helper {} may not be called from synchronous function",
+                            helper.name
+                        )
+                    };
+                    return refuse(name.span, what);
+                }
                 if let Some((b, undef_recv, min, max)) = global_builtin(name.name.as_str()) {
                     return self.emit_checked_builtin(
                         call.span,

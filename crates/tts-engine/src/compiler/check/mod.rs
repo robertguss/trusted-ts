@@ -1,6 +1,7 @@
 //! Static validation, message schema, CPS capabilities, constant state, and taint analysis.
 
 pub(super) mod allow;
+pub(super) mod async_helpers;
 pub(super) mod cps_caps;
 pub mod message;
 pub(super) mod meta_taint;

@@ -47,7 +47,12 @@ pub fn refusal_hint(what: &str) -> Option<&'static str> {
         == "async functions, generators, generics, this parameters and overloads are not allowed"
     {
         return Some(
-            "keep functions synchronous and monomorphic; only export async function handle may be async",
+            "use synchronous functions or a non-recursive async helper; generators, generics, this parameters and overloads are not allowed",
+        );
+    }
+    if what.starts_with("recursive async helper ") {
+        return Some(
+            "use an iterative loop inside async handle or a non-recursive async helper instead of async recursion",
         );
     }
     if what.starts_with("await is only allowed") || what.starts_with("await receiver must be") {

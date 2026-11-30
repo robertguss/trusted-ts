@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use super::super::json::{DEPTH, Json, Kind};
 use super::super::sandbox::path::{guard_settled, real};
@@ -35,6 +36,74 @@ impl Failed {
             Self::Refused(m) => m,
             Self::Npm(b) => String::from_utf8_lossy(&b).into_owned(),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn manifest_lockfile_span(
+    manifest: &Path,
+    box_name: &str,
+) -> Result<(String, usize, usize), Failed> {
+    let raw = fs::read_to_string(manifest).map_err(io(manifest))?;
+    let json = parsed(manifest, raw.as_bytes())?;
+    for item in json.get("boxes").and_then(Json::items).unwrap_or(&[]) {
+        if item.get("name").and_then(Json::text) == Some(box_name) {
+            let Some(lockfile) = item.get("lockfile") else {
+                return Err(Failed::Refused(format!(
+                    "{}: box {box_name} has no lockfile",
+                    manifest.display()
+                )));
+            };
+            let len = lockfile.raw.len();
+            let off = lockfile.raw.as_ptr() as usize - raw.as_ptr() as usize;
+            return Ok((raw, off, len));
+        }
+    }
+    Err(Failed::Refused(format!(
+        "{}: box {box_name} not found",
+        manifest.display()
+    )))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_manifest_lockfile(
+    manifest: &Path,
+    prepared: (String, usize, usize),
+    mark: &str,
+) -> Result<(), Failed> {
+    let (mut out, off, len) = prepared;
+    out.replace_range(off..off + len, &super::super::json::quoted(mark));
+    let tmp = manifest.with_extension("json.tmp");
+    fs::write(&tmp, out).map_err(io(&tmp))?;
+    fs::rename(&tmp, manifest).map_err(io(manifest))
+}
+
+pub(crate) fn tts_dx_bin() -> Result<PathBuf, String> {
+    let dx = env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("tts-dx");
+    if dx.is_file() {
+        Ok(dx)
+    } else {
+        Err(format!(
+            "sibling tts-dx binary not found at {}",
+            dx.display()
+        ))
+    }
+}
+
+pub(crate) fn run_tts_dx_sync(manifest: &Path) -> Result<(), String> {
+    let dx = tts_dx_bin()?;
+    let out = Command::new(&dx)
+        .arg("sync")
+        .arg(manifest)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", dx.display()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 

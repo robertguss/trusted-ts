@@ -175,6 +175,7 @@ pub(crate) struct TaintAnalyzer<'a, 'm> {
     modules: &'m [Module<'a>],
     fn_asts: &'m [FnAst<'a>],
     local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+    async_fns: &'m [HashMap<&'a str, usize>],
     module_consts: &'m [HashMap<String, TaintVal>],
     caps_name: Option<String>,
     caps_ans_taint: HashMap<String, TaintVal>,
@@ -195,6 +196,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         modules: &'m [Module<'a>],
         fn_asts: &'m [FnAst<'a>],
         local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+        async_fns: &'m [HashMap<&'a str, usize>],
         module_consts: &'m [HashMap<String, TaintVal>],
         caps: (Option<String>, HashMap<String, TaintVal>),
         handle: (usize, TaintVal, TaintVal),
@@ -205,6 +207,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             modules,
             fn_asts,
             local_fns,
+            async_fns,
             module_consts,
             caps_name,
             caps_ans_taint,
@@ -1370,6 +1373,27 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         let Expression::CallExpression(call) = &aw.argument else {
             return ValSummary::default();
         };
+        if let Expression::Identifier(id) = &call.callee
+            && let Some(&fn_id) = self.async_fns[self.mod_idx].get(id.name.as_str())
+        {
+            let arg_svs: Vec<ValSummary> = call
+                .arguments
+                .iter()
+                .filter_map(|a| a.as_expression())
+                .map(|e| self.eval_expr(e, env))
+                .collect();
+            let caps_param = self.fn_asts[fn_id].caps_param;
+            let saved_caps = self.caps_name.clone();
+            if let Some(pos) = caps_param
+                && let Some(param) = self.fn_asts[fn_id].func.params.items.get(pos)
+                && let BindingPattern::BindingIdentifier(pid) = &param.pattern
+            {
+                self.caps_name = Some(pid.name.to_string());
+            }
+            let out = self.eval_function(fn_id, &arg_svs, false);
+            self.caps_name = saved_caps;
+            return out;
+        }
         let (Expression::StaticMemberExpression(mem), Some(cname)) =
             (&call.callee, self.caps_name.as_deref())
         else {

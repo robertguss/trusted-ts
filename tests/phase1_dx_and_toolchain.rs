@@ -86,8 +86,16 @@ fn tts_dx_bin() -> PathBuf {
             .expect("build tts-dx");
         assert!(status.success(), "cargo build --bin tts-dx failed");
     }
-    assert!(path.is_file(), "missing {}", path.display());
-    path
+    let copy =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tts-dx-copy-{}", std::process::id()));
+    for _ in 0..20 {
+        fs::copy(&path, &copy).expect("copy tts-dx");
+        if fs::metadata(&copy).map(|m| m.len()).ok() == fs::metadata(&path).map(|m| m.len()).ok() {
+            return copy;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    copy
 }
 
 fn version(bin: &Path) -> String {

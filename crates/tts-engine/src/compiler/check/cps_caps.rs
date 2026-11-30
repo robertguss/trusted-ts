@@ -52,7 +52,7 @@ impl CapOp {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CapsInfo<'a> {
     pub param_names: Vec<&'a str>,
     pub caps_name: Option<&'a str>,
@@ -213,6 +213,25 @@ pub(crate) fn collect_caps_aliases<'a>(
         && let Some(ann) = &caps_param.type_annotation
     {
         marker.mark_ty(entry_mod, &ann.type_annotation, 0);
+    }
+    marker.seen
+}
+
+pub(crate) fn collect_param_caps_aliases<'a>(
+    mod_id: usize,
+    function: &'a Function<'a>,
+    aliases: &AliasTable<'a>,
+) -> HashSet<(usize, &'a str)> {
+    let mut marker = CapMarker {
+        aliases,
+        seen: HashSet::new(),
+    };
+    for param in &function.params.items {
+        if let Some(ann) = &param.type_annotation
+            && type_has_cap_member(mod_id, &ann.type_annotation, aliases)
+        {
+            marker.mark_ty(mod_id, &ann.type_annotation, 0);
+        }
     }
     marker.seen
 }
@@ -708,6 +727,117 @@ impl<'a> CapChecker<'a, '_> {
     }
 }
 
+fn sig_has_cap_key(sig: &TSSignature<'_>) -> bool {
+    let key = match sig {
+        TSSignature::TSMethodSignature(m) => Some((&m.key, m.computed)),
+        TSSignature::TSPropertySignature(p) => Some((&p.key, p.computed)),
+        _ => None,
+    };
+    key.and_then(|(k, computed)| match (computed, k) {
+        (false, PropertyKey::StaticIdentifier(id)) => Some(id.name.as_str()),
+        _ => None,
+    })
+    .and_then(CapOp::parse)
+    .is_some()
+}
+
+pub(crate) fn interface_has_cap_member<'a>(
+    mod_id: usize,
+    iface: &'a TSInterfaceDeclaration<'a>,
+    aliases: &AliasTable<'a>,
+) -> bool {
+    message::flatten_interface_sigs(mod_id, iface, aliases, 0).is_ok_and(|sigs| {
+        sigs.iter().any(|(_, sig)| {
+            matches!(sig, TSSignature::TSMethodSignature(_)) && sig_has_cap_key(sig)
+        })
+    })
+}
+
+pub(crate) fn type_has_cap_member<'a>(
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &AliasTable<'a>,
+) -> bool {
+    let Ok(nodes) = message::flatten_union_nodes(mod_id, ty, aliases, true, 0) else {
+        return false;
+    };
+    nodes.iter().any(|(m, node)| match node {
+        ResolvedNode::Type(TSType::TSTypeLiteral(lit)) => lit.members.iter().any(sig_has_cap_key),
+        ResolvedNode::Interface(iface) => interface_has_cap_member(*m, iface, aliases),
+        _ => false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_caps_type<'a>(
+    sources: &[&'a str],
+    caps_mod: usize,
+    ty: &'a TSType<'a>,
+    err_span: Span,
+    local_types: &[HashSet<&'a str>],
+    aliases: &AliasTable<'a>,
+    caps_aliases: &HashSet<(usize, &'a str)>,
+    names: &mut tts_kernel::names::Names,
+) -> Allowed<CapsInfo<'a>> {
+    let mut checker = CapChecker {
+        sources,
+        local_types,
+        aliases,
+        caps_aliases,
+        names,
+    };
+    let caps_flat = checker.flat(caps_mod, ty)?;
+    let sigs: Vec<(usize, &'a TSSignature<'a>)> = match caps_flat.as_slice() {
+        [(m, ResolvedNode::Type(TSType::TSTypeLiteral(lit)))] => {
+            if label_brand(lit)?.is_some() {
+                return refuse(lit.span, "Caps must be an interface or object type");
+            }
+            lit.members.iter().map(|s| (*m, s)).collect()
+        }
+        [(m, ResolvedNode::Interface(iface))] => {
+            message::flatten_interface_sigs(*m, iface, aliases, 0)?
+        }
+        _ => return refuse(err_span, "Caps must be an interface or object type"),
+    };
+    validate_caps_sigs(&mut checker, sigs, err_span)
+}
+
+fn validate_caps_sigs<'a>(
+    checker: &mut CapChecker<'a, '_>,
+    sigs: Vec<(usize, &'a TSSignature<'a>)>,
+    err_span: Span,
+) -> Allowed<CapsInfo<'a>> {
+    if sigs.is_empty() {
+        return refuse(err_span, "Caps must declare at least one capability");
+    }
+    let mut info = CapsInfo::default();
+    let mut seen_keys = HashSet::new();
+    for (smod, member) in sigs {
+        checker.validate_cap_member(smod, member, &mut seen_keys, &mut info)?;
+    }
+    Ok(info)
+}
+
+pub(crate) fn validate_caps_interface<'a>(
+    sources: &[&'a str],
+    caps_mod: usize,
+    iface: &'a TSInterfaceDeclaration<'a>,
+    local_types: &[HashSet<&'a str>],
+    aliases: &AliasTable<'a>,
+    caps_aliases: &HashSet<(usize, &'a str)>,
+    names: &mut tts_kernel::names::Names,
+) -> Allowed<CapsInfo<'a>> {
+    let mut checker = CapChecker {
+        sources,
+        local_types,
+        aliases,
+        caps_aliases,
+        names,
+    };
+    let sigs = message::flatten_interface_sigs(caps_mod, iface, aliases, 0)?;
+    validate_caps_sigs(&mut checker, sigs, iface.span)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_async_handle<'a>(
     sources: &[&'a str],
@@ -792,33 +922,18 @@ pub(crate) fn validate_async_handle<'a>(
     };
     info.caps_name = Some(cname);
 
-    let mut checker = CapChecker {
+    let caps_info = validate_caps_type(
         sources,
+        entry_mod,
+        &caps_ann.type_annotation,
+        caps_ann.span,
         local_types,
         aliases,
         caps_aliases,
         names,
-    };
-    let caps_flat = checker.flat(entry_mod, &caps_ann.type_annotation)?;
-    let sigs: Vec<(usize, &'a TSSignature<'a>)> = match caps_flat.as_slice() {
-        [(m, ResolvedNode::Type(TSType::TSTypeLiteral(lit)))] => {
-            if label_brand(lit)?.is_some() {
-                return refuse(lit.span, "Caps must be an interface or object type");
-            }
-            lit.members.iter().map(|s| (*m, s)).collect()
-        }
-        [(m, ResolvedNode::Interface(iface))] => {
-            message::flatten_interface_sigs(*m, iface, aliases, 0)?
-        }
-        _ => return refuse(caps_ann.span, "Caps must be an interface or object type"),
-    };
-    if sigs.is_empty() {
-        return refuse(caps_ann.span, "Caps must declare at least one capability");
-    }
-
-    let mut seen_keys = HashSet::new();
-    for (smod, member) in sigs {
-        checker.validate_cap_member(smod, member, &mut seen_keys, &mut info)?;
-    }
+    )?;
+    info.caps_ops = caps_info.caps_ops;
+    info.ask_err_keys = caps_info.ask_err_keys;
+    info.envelopes = caps_info.envelopes;
     Ok(info)
 }

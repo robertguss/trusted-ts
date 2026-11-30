@@ -86,6 +86,7 @@ jobs:
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
       - run: target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
       - run: target/release/tts sim --seeds=1..100 examples/webhook-relay/manifest.json
+      - run: target/release/tts-box sync --check examples/payments-webhook/manifest.json
       - run: target/release/tts sim --seeds=1..50 examples/payments-webhook/manifest.json
       - run: target/release/tts sim --seeds=1..50 examples/tenant-mcp-hub/manifest.json
       - run: target/release/tts sim --seeds=1..50 examples/edge-tls-gateway/manifest.json
