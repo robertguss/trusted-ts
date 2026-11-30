@@ -51,28 +51,29 @@ Run via `node scripts/rigor/sim-campaign.mjs --workers=8` (202.8 s total):
 
 ---
 
-## Pillar 3 — Sustained Multi-Tier Endurance Chaos Soak (5-Minute Run)
+## Pillar 3 — Sustained Multi-Tier Endurance Chaos Soak (5-Minute & 30-Minute Dedicated-VM Runs)
 
-Run via `node scripts/rigor/soak-endurance.mjs --minutes=5 --json=/tmp/soak-5m.json` (configurable with `--minutes=<N>` for longer endurance runs).
+Run via `node scripts/rigor/soak-endurance.mjs --minutes=5 --json=/tmp/soak-5m.json` (and `--minutes=30 --steady-minutes=15 --json=/tmp/soak-30m.json` on a dedicated 4-vCPU / 7.7 GiB Linux 6.12.115 exe.dev VM).
 
 **Topology**: Z3-proved `edge` policy actor (`2 actors, 6 Z3 obligations, 0 taint violations`) + `tenant:*` actor pool (200+ live actors) + two Landlock/seccomp-isolated Node boxes (Hono + `better-sqlite3` API box with restart supervision, and 128 KiB SHA-256 worker box) + `Caps.kv` + `Caps.crypto` (HMAC-SHA256) + `Caps.http` + HTTPS TLS 1.3 + Admin `/readyz` & `/metrics` + SQLite WAL (`--db`, `snapshotEvery: 50`, `compactEvery: 200`).
 
 ### Soak Summary
 
-| Metric | Measured Result |
-|---|---|
-| Duration / Concurrency | **5 minutes (300 s)** · 16 concurrent HTTPS workers + SSE/RST churn + fuzz attacker |
-| Honest HTTPS Requests Completed | **76,634** (**255 avg RPS**, **695 peak RPS**) |
-| Unexpected Errors (outside chaos windows) | **0** |
-| 128 KiB Base64 HTTPS Uploads (SHA-256 verified) | **1,917** (~245 MiB raw / ~327 MiB Base64 over TLS, 100% digest match) |
-| SSE Streams Completed / Abrupt Mid-Stream RSTs | **167** completed + **167** mid-stream TCP RSTs |
-| Malformed TCP Fuzz Probes Survived | **92** |
-| Live Chaos Events Executed & Passed | **13 / 13** (5× `SIGHUP` TLS cert rotations `v1→v6`, 3× live box crash recoveries, 3× online `wal backup` + `wal verify`, 2× live `SIGKILL` WAL crash recoveries with monotonic `tenant:ledger` continuity) |
-| Host Open File Descriptors (`warmup → final / max`) | **34 → 34** (max **35** — zero FD leaks) |
-| `tts` Engine RSS (`warmup → final / max`) | **5.32 MiB → 5.40 MiB** (max **5.43 MiB** — +88 KiB over 5 min) |
-| `tts-box` Host RSS (`pre-SIGKILL / final / max`) | **13–25 MiB** steady-state pre-`SIGKILL`, **48.0 MiB** flat after `SIGKILL#2` (max **58.5 MiB** during `SIGKILL#1` WAL replay; down **7.7×** from 193 MiB prior to the `prune_online()` fix) |
-| WAL Size on Disk (final / plateau) | **248.7 MiB** (completely flat for the final 245 s via SQLite page reuse after compaction) |
-| Post-Shutdown `tts-box wal verify --json` | **`integrity: "ok"`**, **33 / 33** snapshots verified, **0** errors |
+| Metric | 5-Min Baseline (pre-quiesce fix) | **30-Min Dedicated VM (15m steady + 15m chaos, post-fix)** |
+|---|---|---|
+| Duration / Concurrency | 5 min (300 s) · 16 HTTPS workers + SSE/RST + fuzz | **30 min (1,800 s)** · 15 min uninterrupted steady + 15 min chaos · 16 HTTPS workers |
+| Honest HTTPS Requests Completed | 76,634 (255 avg / 695 peak RPS) | **1,120,583** (**623 avg RPS**, **777 peak RPS**, median `p50 = 22.19 ms`, `p95 = 45.76 ms`) |
+| Unexpected Errors (outside chaos windows) | 0 | **0** |
+| 128 KiB Base64 HTTPS Uploads (SHA-256 verified) | 1,917 (~245 MiB raw) | **28,016** (**3.50 GiB** raw / **4.67 GiB** Base64 over TLS 1.3, 100% digest match) |
+| SSE Streams Completed / Abrupt Mid-Stream RSTs | 167 + 167 RSTs | **1,074** completed + **1,074** mid-stream TCP RSTs |
+| Malformed TCP Fuzz Probes Survived | 92 | **553** |
+| Live Chaos Events Executed & Passed | 13 / 13 | **13 / 13** (5× `SIGHUP` TLS cert rotations `v1→v6`, 3× live box crash recoveries, 3× online `wal backup` + `wal verify`, 2× live `SIGKILL` WAL crash recoveries with monotonic `tenant:ledger` continuity) |
+| Host Open File Descriptors (`warmup → final / max`) | 34 → 34 (max 35) | **34 → 34** (max **36** — zero FD leaks) |
+| `tts` Engine RSS (`warmup → final / max`) | 5.32 → 5.40 MiB (max 5.43 MiB) | **5.55 → 5.46 MiB** (max **5.83 MiB** — −84 KiB net over 30 min) |
+| `tts-box` Host RSS (`warmup → final / max`) | 13–25 MiB pre-`SIGKILL`, 48.0 MiB post-`SIGKILL#2` (max 58.5 MiB) | **11.76 → 11.75 MiB** (max **12.73 MiB** — completely flat even across 2× `SIGKILL`s) |
+| Sandboxed Node Box Tree RSS (`first → last / max`) | — | **142.3 → 154.6 MiB** (max **172.4 MiB** — bounded V8 GC plateau) |
+| WAL Size on Disk (`final / max`) | 248.7 MiB | **6.23 MiB** (`6,382 KiB` — **40× smaller**, bit-for-bit flat across final ~25.5 min) |
+| Post-Shutdown `tts-box wal verify --json` | `integrity: "ok"`, 33 / 33 snapshots, 0 errors | **`integrity: "ok"`**, **84** retained turns (from ~3.3M+ committed turns), **33 / 33** snapshots verified, **0** errors |
 
 ---
 
@@ -153,15 +154,18 @@ With online compaction enabled, WAL disk usage (~4.3 MiB) and cold-restart recov
 
 ## Real-World Bugs Uncovered & Fixed in Phase C
 
-Running the sustained multi-tier endurance soak exposed **three real production defects** that unit tests and single-client benchmarks did not catch:
+Running the sustained multi-tier endurance soak (5-minute chaos + 30-minute uninterrupted-steady/chaos runs) exposed **four real production defects** that unit tests and single-client benchmarks did not catch:
 
 1. **P0 — Large HTTPS request bodies (`> 64 KiB`) hung up (`src/bin/tts-box/listen/tls.rs`)**:
    - *Root cause*: `read_tls_packets()` called `tls.read_tls()` + `process_new_packets()` in a loop without draining `tls.reader()` between packets. Once `rustls`'s 64 KiB internal plaintext buffer filled up (on any HTTPS POST/PUT `> 64 KiB`, such as a 128 KiB Base64 upload), `tls.read_tls()` returned `Ok(0)`, which was misinterpreted as TCP EOF (`socket hang up`).
-   - *Fix*: Interleaved draining `tls.reader()` first inside `pump_tls_read()` and guarded `tls.wants_read()` in `read_tls_packets()`. Verified with 1,917 consecutive 128 KiB HTTPS uploads during the soak and a dedicated 256 KiB TLS regression test (`tests/rigor_phase_c_fixes.rs`).
+   - *Fix*: Interleaved draining `tls.reader()` first inside `pump_tls_read()` and guarded `tls.wants_read()` in `read_tls_packets()`. Verified with 28,016 consecutive 128 KiB HTTPS uploads during the 30-minute soak and a dedicated 256 KiB TLS regression test (`tests/rigor_phase_c_fixes.rs`).
 2. **P1 — Unbounded host RSS & latency spikes during online WAL compaction under sustained concurrency (`src/bin/tts-box/wal.rs`)**:
    - *Root cause*: `prune_online()` and `wal_status()` called `query_all_turns(&tx, None)`, loading every `envelope_json` and `effect_json` blob (hundreds of MiB under sustained concurrent upload traffic) into Rust heap RAM every `compactEvery` turns, even though neither function inspects payload JSON.
    - *Fix*: Replaced with a metadata-only query (`SELECT seq, workflow_id, process, effect_kind FROM wal_turns ORDER BY seq ASC`) + lightweight workflow stack scan (`pending_workflow_ids_from_meta`). Reduced live soak `hostRss` from **193 MiB → 13–25 MiB (7.7×)** and cut p95 latency during steady-state compaction.
-3. **P2 — `tts prove` / `tts sim` manifest schema drift for `limits.maxLine` (`crates/tts-engine/src/sim/manifest_spec.rs`)**:
+3. **P1 — Online WAL snapshot starvation under uninterrupted async concurrency (`src/bin/tts-box/host/{calls,core,mcp_rpc,recovery}.rs`, `router.rs`, `wal.rs`, `replay.rs`)**:
+   - *Root cause*: Uncovered by the 15-minute uninterrupted steady-load phase (`--steady-minutes=15`), where a busy async gateway actor (`edge`) under continuous `concurrency=16` HTTPS load never naturally reached 0 open frames. Because contract-valid async snapshots require 0 open frames (`unwrap_async_snapshot` returns unwrapped user `State`), `edge` took no snapshot after `seq = 50`, leaving 157,000+ unpruned turns (524 MiB in 2 minutes) despite 747 online compaction passes. Also hardened offline `wal compact --keep-snapshots=1` (`replay.rs`) to preserve the active pending-workflow watermark snapshot.
+   - *Fix*: Added bounded online-compaction quiescence (`clamp(deadline / 4, 50ms, 250ms)`): when `limits.compactEvery` fires and a live busy actor has accumulated `>= compactEvery` unsnapshotted turns, `tts-box` briefly buffers new inbound traffic for that actor while in-flight workflows drain at full speed, takes a contract-valid 0-open-frame snapshot, prunes all superseded turns, and flushes deferred inbound events (falling back cleanly at the budget deadline if a slow workflow remains open). Reduced steady-state WAL size **40×** (**248.7 MiB → 6.23 MiB** flat over 30 min / 1.12M requests), cut post-`SIGKILL` host RSS **4×** (**48–58.5 MiB → 11.75–12.73 MiB** flat), and raised sustained throughput **2.4×** (**255 → 623 avg RPS**). Covered by `concurrent_async_wal_snapshots_compact_and_survive_offline_keep_one_compaction` in `tests/rigor_phase_c_fixes.rs`.
+4. **P2 — `tts prove` / `tts sim` manifest schema drift for `limits.maxLine` (`crates/tts-engine/src/sim/manifest_spec.rs`)**:
    - *Root cause*: `tts-box` accepted `limits.maxLine` (defaulting to `1_048_576`), while `tts-engine`'s `manifest_spec.rs` rejected `"maxLine"` as an unknown key and defaulted `config.line` to `65536`, causing `tts prove` to reject valid `tts-box` manifests with `maxBodyBytes > 65536`.
    - *Fix*: Added `"maxLine"` to `LIMIT_KEYS` and propagated `limits.maxLine` (default `1_048_576`) into `config.line`, with regression coverage in `tests/rigor_phase_c_fixes.rs`.
 
@@ -182,8 +186,9 @@ node scripts/rigor/fuzz-parsers.mjs --cases=2800
 # Pillar 2: High-Seed Parallel Simulation
 node scripts/rigor/sim-campaign.mjs --workers=8
 
-# Pillar 3: Endurance Chaos Soak (pass --minutes=30 or --minutes=60 for extended rounds)
+# Pillar 3: Endurance Chaos Soak (5-min quick check or 30-min steady+chaos endurance run)
 node scripts/rigor/soak-endurance.mjs --minutes=5 --json=/tmp/soak-5m.json
+node scripts/rigor/soak-endurance.mjs --minutes=30 --steady-minutes=15 --json=/tmp/soak-30m.json
 
 # Pillar 4: 5-Category Benchmark Suite
 node scripts/bench/run-benchmarks.mjs --json=/tmp/bench-results.json

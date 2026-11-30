@@ -130,6 +130,8 @@ impl Host {
         self.turns_since_compact += 1;
         let should_snap = matches!(effect_kind, "reply")
             && !self.router.actor_has_other_frames(actor_id, frame_id)
+            && !self.has_pending_send_for(actor_id)
+            && !self.has_pending_snapshot_for(&actor_name, seq)
             && self
                 .wal
                 .as_ref()
@@ -163,7 +165,7 @@ impl Host {
                             eprintln!("tts-box: {err}");
                             self.finish(1);
                         }
-                    } else {
+                    } else if json.get("error").and_then(Json::text) != Some("busy") {
                         wal.mark_unprunable(&process);
                     }
                 }
@@ -176,6 +178,7 @@ impl Host {
                 frame,
                 envelope,
                 crossing,
+                ..
             } => (frame, envelope, crossing),
         };
         let Some(actor_id) = self.router.frame(frame_id).map(|f| f.actor) else {
@@ -250,6 +253,7 @@ impl Host {
             "stop" => {
                 let frame = self.router.take_frame(frame_id);
                 self.stop_actor(actor_id);
+                self.advance_compact_quiesce(Instant::now());
                 if let Some(frame) = frame {
                     if matches!(frame.origin, Origin::Peer { .. })
                         || !self.start_online_compact_if_due()
@@ -302,6 +306,24 @@ impl Host {
                 open.extend(asked.zip(ask));
                 self.kill(index);
             }
+        }
+    }
+
+    pub(super) fn dispatch_inbound_event(&mut self, ev: InboundEvent) {
+        match ev {
+            InboundEvent::Http(req) => self.dispatch_listen(req),
+            InboundEvent::McpCall(call) => self.dispatch_mcp_http(call),
+            InboundEvent::Admin { conn_id, route } => self.dispatch_admin(conn_id, route),
+        }
+    }
+
+    fn flush_deferred_inbound(&mut self) {
+        if self.compact_armed {
+            return;
+        }
+        let inbound = std::mem::take(&mut self.deferred_inbound);
+        for ev in inbound {
+            self.dispatch_inbound_event(ev);
         }
     }
 
@@ -609,7 +631,7 @@ impl Host {
             let room = self.input.pending() < 4 * self.manifest.line;
             let caller_pfd = caller
                 .as_ref()
-                .filter(|_| room)
+                .filter(|_| room && self.compact_quiescing.is_empty())
                 .map_or_else(empty_poll_fd, |c| c.poll_fd(libc::POLLIN));
             let mut fds = vec![
                 caller_pfd,
@@ -657,6 +679,7 @@ impl Host {
                 .chain(timer_deadline)
                 .chain(schedule_deadline)
                 .chain(listen_deadline)
+                .chain(self.compact_quiesce_deadline)
                 .chain(drain_until)
                 .min()
                 .map_or(-1, |first| {
@@ -734,18 +757,28 @@ impl Host {
             }
             self.expire();
             self.restart_boxes();
+            self.flush_deferred_inbound();
             let inbound = self.listen.drive(&fds[listen_base..], Instant::now());
             for ev in inbound {
-                match ev {
-                    InboundEvent::Http(req) => self.dispatch_listen(req),
-                    InboundEvent::McpCall(call) => self.dispatch_mcp_http(call),
-                    InboundEvent::Admin { conn_id, route } => self.dispatch_admin(conn_id, route),
+                let defer = match &ev {
+                    InboundEvent::Http(req) => self.compact_quiescing.contains(&req.to_process),
+                    InboundEvent::McpCall(call) => self
+                        .router
+                        .lookup_static(&call.tool_name)
+                        .is_some_and(|id| self.compact_quiescing.contains(&id)),
+                    InboundEvent::Admin { .. } => false,
+                };
+                if defer {
+                    self.deferred_inbound.push(ev);
+                } else {
+                    self.dispatch_inbound_event(ev);
                 }
             }
             if ready(ENGINE) {
                 let (lines, open) = self.output.pull();
                 for line in lines {
                     self.replied(line);
+                    self.flush_deferred_inbound();
                 }
                 if !open {
                     self.gone();
@@ -765,6 +798,7 @@ impl Host {
                     }
                 }
             }
+            self.flush_deferred_inbound();
         }
     }
 }

@@ -475,6 +475,11 @@ impl WalStore {
         })
     }
 
+    pub(crate) fn needs_quiesce_snapshot(&self, process: &str, threshold: u64) -> bool {
+        !self.unprunable.contains(process)
+            && self.turns_since_snap.get(process).copied().unwrap_or(0) >= threshold
+    }
+
     pub(crate) fn prune_online(&mut self) -> Result<(u64, u64, u64, u64), String> {
         let path = self.path.clone();
         let err = path_err(&path);

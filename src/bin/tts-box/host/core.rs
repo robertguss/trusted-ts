@@ -1,6 +1,6 @@
 //! Core host state, stdout writer, box launcher, SIGHUP reload, and snapshot queue helpers (`contract/boxes.md` §6, §7).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write, stdout};
@@ -20,7 +20,7 @@ use super::super::config::{self, Manifest};
 use super::super::json::quoted;
 use super::super::listen::http_resp::ListenerNetPolicy;
 use super::super::listen::log::LogFormat;
-use super::super::listen::{self, ListenHub, mcp_tool_result_json};
+use super::super::listen::{self, InboundEvent, ListenHub, mcp_tool_result_json};
 use super::super::net::http::HttpOutcome;
 use super::super::net::http_cb::CircuitBreaker;
 use super::super::net::http_pool::HttpPool;
@@ -35,6 +35,7 @@ use super::timer::{ScheduleState, TimerWheel};
 
 pub(super) enum EngineOp {
     Send {
+        actor: ActorId,
         frame: FrameId,
         envelope: String,
         crossing: Option<(&'static str, String)>,
@@ -201,6 +202,9 @@ pub(super) struct Host {
     pub(super) turns_since_compact: u64,
     pub(super) wal_compactions_total: u64,
     pub(super) compact_armed: bool,
+    pub(super) compact_quiescing: HashSet<ActorId>,
+    pub(super) compact_quiesce_deadline: Option<Instant>,
+    pub(super) deferred_inbound: Vec<InboundEvent>,
     pub(super) deferred_frames: Vec<(Frame, String)>,
     pub(super) mcp_calls_total: u64,
     pub(super) schedule_ticks_total: u64,
@@ -306,6 +310,12 @@ impl Host {
         self.chains
             .values()
             .any(|op| matches!(op, EngineOp::Snapshot { .. }))
+    }
+
+    pub(super) fn has_pending_send_for(&self, actor: ActorId) -> bool {
+        self.chains
+            .values()
+            .any(|op| matches!(op, EngineOp::Send { actor: a, .. } if *a == actor))
     }
 
     pub(super) fn has_pending_snapshot_for(&self, process: &str, target_seq: u64) -> bool {
