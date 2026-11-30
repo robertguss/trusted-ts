@@ -447,7 +447,10 @@ fn check_passes_only_what_tsc_and_the_language_rules_both_pass() {
         check(&looping),
         (
             Some(1),
-            format!("{}:3:3: ForInStatement is not allowed\n", looping.display())
+            format!(
+                "{}:3:3: ForInStatement is not allowed\n  hint: use for (const key of Object.keys(obj)) and index the object with key\n",
+                looping.display()
+            )
         )
     );
 }

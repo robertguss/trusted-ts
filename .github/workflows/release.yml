@@ -88,6 +88,6 @@ jobs:
             gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS \
               ${PRERELEASE_FLAG} \
               --title "trusted-ts ${TAG}" \
-              --notes "Platform note: Linux and macOS archives ship both \`tts\` and \`tts-box\` (strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`dev\`, \`doctor\`, \`audit\`, \`wal\`, and \`replay\`); sandboxed npm box execution (\`tts-box run\`, \`add\`, \`install\`, \`status\`, and manifests with non-empty \`boxes\`) requires Linux Landlock v6+ and 64-bit seccomp-BPF. Verify integrity with \`sha256sum -c SHA256SUMS\` or install via \`scripts/install.sh\`." \
+              --notes "Platform note: Linux and macOS archives ship \`tts\`, \`tts-box\`, and \`tts-dx\` (strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`dev\`, \`doctor\`, \`audit\`, \`wal\`, and \`replay\`); sandboxed npm box execution (\`tts-box run\`, \`add\`, \`install\`, \`status\`, and manifests with non-empty \`boxes\`) requires Linux Landlock v6+ and 64-bit seccomp-BPF. Verify integrity with \`sha256sum -c SHA256SUMS\` or install via \`scripts/install.sh\`." \
               --generate-notes
           fi
