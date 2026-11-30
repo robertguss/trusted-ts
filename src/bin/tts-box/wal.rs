@@ -457,17 +457,6 @@ impl WalStore {
         self.unprunable.insert(process.to_string());
     }
 
-    pub fn save_snapshot(
-        &mut self,
-        process: &str,
-        snap_seq: u64,
-        kind: &str,
-        cap: Option<u64>,
-        state_json: &str,
-    ) -> Result<(), String> {
-        self.save_snapshot_with_schema(process, snap_seq, kind, cap, state_json, "")
-    }
-
     pub fn save_snapshot_with_schema(
         &mut self,
         process: &str,
@@ -1171,7 +1160,7 @@ mod tests {
             assert_eq!((s1, s2), (1, 2));
             assert_eq!(store.next_schedule_tick("hb"), 5);
             store
-                .save_snapshot("worker", s2, "worker", None, r#"{"count":2,"lastTick":4}"#)
+                .save_snapshot_with_schema("worker", s2, "worker", None, r#"{"count":2,"lastTick":4}"#, "")
                 .unwrap();
             let (c_turns, _, r_turns, _) = store.prune_online().unwrap();
             assert_eq!((c_turns, r_turns), (2, 0));

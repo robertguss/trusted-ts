@@ -134,7 +134,7 @@ fn compile_actor_schemas(manifest: &Manifest) -> HashMap<String, (String, bool)>
             continue;
         };
         let kind = file.strip_suffix(".ts").unwrap_or(&file).to_string();
-        if let Ok((prog, meta)) = compile_file_with_meta(&path, &mut names) {
+        if let Ok((prog, meta)) = compile_file_with_meta(path, &mut names) {
             out.insert(kind, (meta.state_schema_hash, prog.migrate.is_some()));
         }
     }

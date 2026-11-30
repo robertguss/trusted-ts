@@ -43,6 +43,9 @@ Commands:
                                                      Watch, check, and reload actors and boxes
   tts-box doctor [--json] [<manifest>]               Run host and manifest preflight checks
   tts-box sync [--check] [--out=<path>] <manifest>   Generate typed .tts/caps.ts capabilities
+  tts-box shadow [flags] <manifest> <db>             Offline counterfactual replay of WAL turns
+  tts-box bisect [flags] <pred> <manifest> <db>      Binary-search WAL history for a culprit turn
+  tts-box repro --seq=<n> [flags] <manifest> <db>    Emit a standalone tts test reproducer
   tts-box add <source> <spec> [<spec>...] [flags]    Resolve npm packages under the install lock
   tts-box install <source> <folder>                  Build a locked box folder from a lockfile
   tts-box audit <source> [flags]                     Audit lockfile packages against OSV advisories
@@ -119,10 +122,10 @@ fn exit_failed(failed: Failed) -> i32 {
     }
 }
 
-fn sync_cli(arguments: &[OsString]) -> i32 {
+fn dx_cli(cmd: &str, arguments: &[OsString]) -> i32 {
     let dx = tts_dx_bin().unwrap_or_else(|message| exit(err_exit(message)));
     match Command::new(&dx)
-        .arg("sync")
+        .arg(cmd)
         .args(arguments)
         .stdin(Stdio::null())
         .status()
@@ -164,7 +167,7 @@ fn main() {
             pkg::install::install(Path::new(&arguments[1]), Path::new(&arguments[2]))
                 .map_or_else(exit_failed, |()| 0)
         }
-        Some("sync") => sync_cli(&arguments[1..]),
+        Some(cmd @ ("sync" | "shadow" | "bisect" | "repro")) => dx_cli(cmd, &arguments[1..]),
         Some("audit") => pkg::audit::cli(&arguments[1..], USAGE),
         Some("dev") => cli::dev::run_cli(&arguments[1..]).unwrap_or_else(err_exit),
         Some("doctor") => cli::doctor::cli(&arguments[1..]),
