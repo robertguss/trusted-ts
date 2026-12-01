@@ -5,7 +5,11 @@ use std::ffi::OsString;
 use tts_engine as _;
 use tts_kernel as _;
 
+pub mod bisect;
+pub mod repro;
+pub mod shadow;
 pub mod sync;
+pub mod wal_read;
 
 const HELP: &str = "\
 usage: tts-dx <command> [flags] [args]
@@ -13,15 +17,24 @@ usage: tts-dx <command> [flags] [args]
 Commands:
   tts-dx sync [--check] [--out=<path>] <manifest>
                           Generate typed .tts/caps.ts capability definitions
-  tts-dx --help | -h    Print this subcommand help summary
-  tts-dx --version      Print the 40-character build commit hash";
+  tts-dx shadow [flags] <candidate-manifest> <db>
+                          Replay recorded WAL turns offline through a candidate manifest
+  tts-dx bisect [flags] <predicate> <manifest> <db>
+                          Binary-search WAL history to pinpoint a culprit turn
+  tts-dx repro --seq=<n> [--workflow] [--out=<file.test.ts>] <manifest> <db>
+                          Synthesize a standalone tts test reproducer for a WAL turn
+  tts-dx --help | -h      Print this subcommand help summary
+  tts-dx --version        Print the 40-character build commit hash";
 
 const USAGE: &str =
-    "usage: tts-dx sync [--check] [--out=<path>] <manifest> | tts-dx --help | tts-dx --version";
+    "usage: tts-dx sync|shadow|bisect|repro [flags] [args] | tts-dx --help | tts-dx --version";
 
 pub fn cli(arguments: &[OsString]) -> i32 {
     match arguments.first().and_then(|command| command.to_str()) {
         Some("sync") => sync::cli(&arguments[1..]),
+        Some("shadow") => shadow::cli(&arguments[1..]),
+        Some("bisect") => bisect::cli(&arguments[1..]),
+        Some("repro") => repro::cli(&arguments[1..]),
         Some("--help" | "-h") if arguments.len() == 1 => {
             println!("{HELP}");
             0

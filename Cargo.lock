@@ -934,6 +934,7 @@ dependencies = [
 name = "tts-dx"
 version = "0.26.0"
 dependencies = [
+ "rusqlite",
  "tts-engine",
  "tts-kernel",
 ]

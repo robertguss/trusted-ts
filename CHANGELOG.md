@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**Production Time Machine (Engine Contract v22 / Box Contract v26)**
+
+### Added
+
+- **Hash-chained WAL.** Every recorded turn carries `prev_hash` and `row_hash` (SHA-256), chained per process. Snapshots carry the `turn_hash` they were taken at and the `schema_hash` of the actor's `State`. `tts-box wal verify` reports `"chain": "verified" | "legacy" | "broken"` and exits `1` on an edited, deleted, reordered or truncated turn or a forged snapshot. The chain survives online and offline compaction and the group commit of `#107`. A database written before this version opens unchanged and reports `"legacy"`.
+- **`export function migrate(old: PrevState): State`**, with an optional `export function prevInvariant(old: PrevState): boolean`. `spawn` accepts `"migrate": true` (`no_migrate`, `bad_state`, `migrate_failed`). The VM gains no opcode.
+- **`tts prove` proves a migration.** `migrate_no_panic` and `migrate_preserves_invariant` hold for every `old` that fits `PrevState` (and satisfies `prevInvariant` when exported). A counterexample is confirmed in the VM and reported as SARIF rule `TTS006`. The value `migrate` returns is checked for `__label` taint against `State` like a `handle` return. The proof cache format is `tts-prove-cache-v11`. Lean Theorem 6 (`migrate_preserves_invariant_sound`) models the guarded migration.
+- **Snapshot migration on recovery.** When a stored snapshot's `schema_hash` differs from the compiled actor's, the host runs `migrate` on it and stores the result before it replays later turns or opens a listener. Without `migrate`, or when it fails, the host exits `2`.
+- **`tts-box shadow`, `bisect` and `repro`** (in `tts-dx`, on Linux and macOS). `shadow` replays a recorded WAL through a candidate manifest with no socket and no box and reports each changed reply, effect, error and invariant violation. `bisect` finds the first turn that matches `--invariant-fail`, `--effect`, `--status` or `--state-path`. `repro --seq=<n>` writes a `tts test` file that runs that turn from its recorded pre-state.
+
 ## [0.26.0] - 2026-11-30
 
 **Pre-1.0 Distribution, Real-World Ecosystem Compatibility & 4-Pillar Rigor Campaign (Engine Contract v20 / Box Contract v24)**

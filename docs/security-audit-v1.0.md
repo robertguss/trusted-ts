@@ -71,7 +71,7 @@ All **`57` production `unsafe` blocks** (`124` total including `67` test-harness
   3. `taint_crossing_noninterference` — static `__label` crossing taint with redacting sanitizers enforces non-interference at every sink (`reply`, `stop`, `ask`, `http`, `peer`, `kv`, `crypto`, `timer`).
   4. `hoare_loop_sound` — Floyd-Hoare `/** @invariant ... */` Initiation/Consecution/Body No-Panic obligations imply fault-free loops for arbitrary iteration counts.
   5. `cps_frame_isolation_sound` — `async` CPS frames isolate per-turn `workingState` and restore identically on `invariant_violated`.
-- **`VERIFIED`-Only Proof Cache (`crates/tts-prove/src/cache.rs`, `tts-prove-cache-v10`)**:
+- **`VERIFIED`-Only Proof Cache (`crates/tts-prove/src/cache.rs`, `tts-prove-cache-v11`)**:
   - Content-addressed by `SHA-256` over format tag, `TTS_COMMIT`, exact `z3 --version`, `--unwind`, `--timeout`, sorted canonical transitive `.ts` paths + source digests, and actor capability/taint manifest slices.
   - Never caches `FALSIFIED`, `UNKNOWN`, or `TAINT_REFUSED` results (verified by `tests/slice12_prove_and_stdlib.rs` and conformance check `3c`).
 

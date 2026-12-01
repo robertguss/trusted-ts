@@ -512,3 +512,39 @@ async function after(n: number): Promise<number> { return n; }
   assert.equal(sig.isAsync, true);
   assert.deepEqual([...sig.capsOps], ["timer"]);
 });
+
+test("Engine Contract v22 migrate prevStateType and spawn migrate parity in node-driver", async () => {
+  const migFile = join(work, "mig_v2.ts");
+  const migSource = [
+    "type PrevState = { balance: number };",
+    "type State = { balance: number; version: number };",
+    "export const start: State = { balance: 0, version: 2 };",
+    "export function invariant(s: State): boolean { return s.balance >= 0 && s.version === 2; }",
+    "export function migrate(old: PrevState): State {",
+    '  if (old.balance === -999) throw "boom";',
+    "  return { balance: old.balance, version: 2 };",
+    "}",
+    "export function handle(state: State, msg: number): [State, number] {",
+    "  return [{ balance: state.balance + msg, version: 2 }, state.balance + msg];",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(migFile, migSource);
+  const sig = programSignature(migSource, migFile);
+  assert.equal(misfit(sig.prevStateType, { balance: 5 }), undefined);
+  assert.deepEqual(misfit(sig.prevStateType, { balance: "bad" }), ["balance"]);
+  const replies = await runScript(`node ${driver}`, [migFile], [
+    '{"id":1,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":"bad"},"migrate":true}',
+    '{"id":2,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":-1},"migrate":true}',
+    '{"id":3,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":-999},"migrate":true}',
+    '{"id":4,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":10},"migrate":true}',
+    '{"id":5,"op":"snapshot","name":"a"}',
+  ]);
+  assert.deepEqual(replies, [
+    '{"id":1,"error":"bad_state"}',
+    '{"id":2,"error":"invariant_violated"}',
+    '{"id":3,"error":"migrate_failed"}',
+    '{"id":4,"ok":true}',
+    '{"id":5,"state":{"balance":10,"version":2}}',
+  ]);
+});

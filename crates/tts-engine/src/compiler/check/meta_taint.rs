@@ -199,10 +199,10 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         async_fns: &'m [HashMap<&'a str, usize>],
         module_consts: &'m [HashMap<String, TaintVal>],
         caps: (Option<String>, HashMap<String, TaintVal>),
-        handle: (usize, TaintVal, TaintVal),
+        entries: ((usize, TaintVal, TaintVal), Option<(usize, TaintVal)>),
     ) -> (Vec<SanitizerCallSite>, Vec<HandleReturnSite>) {
         let (caps_name, caps_ans_taint) = caps;
-        let (handle_fn_id, state_seed, msg_seed) = handle;
+        let ((handle_fn_id, state_seed, msg_seed), migrate) = entries;
         let mut this = Self {
             modules,
             fn_asts,
@@ -229,6 +229,19 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 this.state_param_name = Some(id.name.to_string());
             }
             let _ = this.eval_function(handle_fn_id, &[sv(state_seed), sv(msg_seed)], true);
+        }
+        if let Some((migrate_fn_id, prev_seed)) = migrate
+            && let Some(entry) = this.fn_asts.get(migrate_fn_id)
+        {
+            this.state_param_name = None;
+            this.mod_idx = entry.mod_idx;
+            let migrated = this.eval_function(migrate_fn_id, &[sv(prev_seed)], false);
+            let site = this.make_return_site(
+                entry.func.span.start,
+                migrated.taint,
+                CrossingEffect::HostTimer,
+            );
+            this.handle_returns.push(site);
         }
         (this.sanitizer_calls, this.handle_returns)
     }

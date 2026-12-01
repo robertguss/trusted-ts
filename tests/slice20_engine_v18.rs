@@ -930,7 +930,7 @@ export function handle(state: State, msg: Msg): [State, string] {
         .path();
     let cache_raw = fs::read_to_string(cache_entry).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v10""#),
+        cache_raw.contains(r#""format":"tts-prove-cache-v11""#),
         "{cache_raw}"
     );
 

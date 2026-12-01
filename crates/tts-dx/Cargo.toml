@@ -19,3 +19,4 @@ workspace = true
 [dependencies]
 tts-kernel = { path = "../tts-kernel" }
 tts-engine = { path = "../tts-engine" }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }

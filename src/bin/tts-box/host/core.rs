@@ -251,6 +251,7 @@ pub(super) struct Host {
     pub(super) box_restarts_total: u64,
     pub(super) reloads_total: u64,
     pub(super) reload_failures_total: u64,
+    pub(super) schema_hashes: HashMap<String, String>,
     pub(super) next: u64,
 }
 

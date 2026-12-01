@@ -14,7 +14,7 @@ fn main() {
     for watched in ["HEAD", "logs/HEAD"] {
         println!(
             "cargo:rerun-if-changed={}",
-            git(&["rev-parse", "--git-path", watched])
+            git(&["rev-parse", "--path-format=absolute", "--git-path", watched])
         );
     }
 }

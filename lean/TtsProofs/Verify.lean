@@ -591,4 +591,58 @@ theorem cps_frame_isolation_sound
     intro u seq fs hUnwrap
     exact ⟨s, by simp [guardedCpsCommit, hViol], hUnwrap⟩
 
+/-!
+## Theorem 6: Z3-Proved Durable State Migration Soundness (Engine Contract v22)
+-/
+
+inductive MigrateOutcome (State : Type) where
+  | ok (next : State)
+  | failed
+  | invariantViolated
+  deriving DecidableEq
+
+def guardedMigrate
+    (migrateFn : PrevState → Option State)
+    (inv : State → Bool)
+    (old : PrevState) : MigrateOutcome State :=
+  match migrateFn old with
+  | none => .failed
+  | some next =>
+      if inv next then .ok next else .invariantViolated
+
+/-- **Theorem 6 (`migrate_preserves_invariant_sound`)**:
+Whenever Z3 discharges `migrate_no_panic` (for every `old` satisfying `prevInv`, `migrateFn old`
+terminates with `some next`) and `migrate_preserves_invariant` (for every such `next`,
+`inv next = true`), `guardedMigrate` succeeds without fault on every valid prior snapshot and
+installs a state satisfying `inv`, and if `guardedMigrate` returns `.ok next`, `inv next = true`. -/
+theorem migrate_preserves_invariant_sound
+    (prevInv : PrevState → Bool)
+    (migrateFn : PrevState → Option State)
+    (inv : State → Bool)
+    (hNoPanic : ∀ old, prevInv old = true → ∃ next, migrateFn old = some next)
+    (hPres : ∀ old next, prevInv old = true → migrateFn old = some next → inv next = true) :
+    (∀ old, prevInv old = true →
+      ∃ next, guardedMigrate migrateFn inv old = .ok next ∧ inv next = true) ∧
+    (∀ old next, guardedMigrate migrateFn inv old = .ok next → inv next = true) := by
+  constructor
+  · intro old hPrev
+    rcases hNoPanic old hPrev with ⟨next, hMig⟩
+    have hInv : inv next = true := hPres old next hPrev hMig
+    refine ⟨next, ?_, hInv⟩
+    simp [guardedMigrate, hMig, hInv]
+  · intro old next hOk
+    unfold guardedMigrate at hOk
+    cases hMig : migrateFn old with
+    | none =>
+        simp [hMig] at hOk
+    | some cand =>
+        simp [hMig] at hOk
+        cases hInv : inv cand with
+        | false =>
+            simp [hInv] at hOk
+        | true =>
+            simp [hInv] at hOk
+            subst hOk
+            exact hInv
+
 end TtsProofs.Verify

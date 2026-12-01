@@ -9,7 +9,7 @@ use super::cache::{out_kv_str, push_json_str};
 use super::symexec::{ActorProofReport, ObligationReport, ObligationStatus};
 use super::taint::ActorTaintAudit;
 
-const RULES: [(&str, &str, &str); 5] = [
+const RULES: [(&str, &str, &str); 6] = [
     (
         "TTS001",
         "handle_no_panic",
@@ -35,9 +35,17 @@ const RULES: [(&str, &str, &str); 5] = [
         "crossing_taint",
         "Labeled values must not cross unapproved capability or reply sinks",
     ),
+    (
+        "TTS006",
+        "migrate_safety",
+        "Actor migrate must not panic and must preserve exported invariant",
+    ),
 ];
 
 fn rule_id_for_obligation(name: &str) -> &'static str {
+    if matches!(name, "migrate_no_panic" | "migrate_preserves_invariant") {
+        return "TTS006";
+    }
     RULES
         .iter()
         .find_map(|&(id, n, _)| (n == name).then_some(id))

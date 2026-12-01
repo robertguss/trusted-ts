@@ -43,7 +43,7 @@ pub(crate) enum PendingKvOutcome {
     List(Vec<String>),
 }
 
-pub(crate) fn kv_get_in(
+pub(super) fn kv_get_in(
     conn: &Connection,
     store: &str,
     key: &str,
@@ -54,7 +54,7 @@ pub(crate) fn kv_get_in(
         .map_err(|e| format!("wal kv get failed: {e}"))
 }
 
-pub(crate) fn kv_put_in(
+pub(super) fn kv_put_in(
     conn: &Connection,
     store: &str,
     key: &str,
@@ -94,7 +94,7 @@ pub(crate) fn kv_put_in(
     Ok(Ok((existed, old_entry, new_entry)))
 }
 
-pub(crate) fn kv_delete_in(
+pub(super) fn kv_delete_in(
     conn: &Connection,
     store: &str,
     key: &str,
@@ -114,7 +114,7 @@ pub(crate) fn kv_delete_in(
     Ok(Some(key.len() as u64 + old_v.max(0) as u64))
 }
 
-pub(crate) fn kv_list_in(
+pub(super) fn kv_list_in(
     conn: &Connection,
     store: &str,
     prefix: &str,
@@ -155,7 +155,7 @@ pub(crate) fn kv_list_in(
     }
 }
 
-pub(crate) fn kv_op_in(conn: &Connection, op: &PendingKvOp) -> Result<PendingKvOutcome, String> {
+pub(super) fn kv_op_in(conn: &Connection, op: &PendingKvOp) -> Result<PendingKvOutcome, String> {
     match op {
         PendingKvOp::Get { store, key } => kv_get_in(conn, store, key).map(PendingKvOutcome::Get),
         PendingKvOp::Put {

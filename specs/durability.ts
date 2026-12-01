@@ -21,6 +21,9 @@ const snapshotAlignedToSeq = defineRule("snapshotAlignedToSeq", {
 const compactPreservesPendingAndSnapshot = defineRule("compactPreservesPendingAndSnapshot", {
   description: "Offline WAL compaction snapshots idle actors at latest seq and retains all WAL turns required for active pending workflows.",
 });
+const hashChainPreservesIntegrity = defineRule("hashChainPreservesIntegrity", {
+  description: "Every WAL turn chains prevHash -> rowHash, compaction anchors snapshots to turnHash, and chainHead pins the latest tip against tail truncation.",
+});
 
 type WalRecord = {
   seq: number;
@@ -29,13 +32,20 @@ type WalRecord = {
   answered: string | null;
   pending: "http" | "box" | null;
   done: boolean;
+  prevHash: string;
+  rowHash: string;
 };
 
 type SnapRecord = {
   seq: number;
   state: number;
   doneWfs: string[];
+  turnHash: string;
 };
+
+function turnHash(prev: string, seq: number, wf: string, delta: number): string {
+  return `h(${prev}|${seq}|${wf}|${delta})`;
+}
 
 function reconstructFromDisk(snap: SnapRecord | null, wal: WalRecord[], aligned: boolean): number {
   let restored = snap ? snap.state : 0;
@@ -69,6 +79,9 @@ const Host = defineActor({
     pendingStep: null as "http" | "box" | null,
     wal: [] as WalRecord[],
     snap: null as SnapRecord | null,
+    chainHead: "0",
+    anchorSeq: 0,
+    anchorHash: "0",
     answeredEver: [] as string[],
     recoveries: 0,
     compactions: 0,
@@ -95,7 +108,7 @@ const Host = defineActor({
       description: "Snapshots idle actors at latest seq and prunes superseded WAL turns outside active pending workflows.",
       sources: [
         "src/bin/tts-box/replay.rs#compact_wal",
-        "src/bin/tts-box/wal.rs#WalStore::save_snapshot",
+        "src/bin/tts-box/wal.rs#WalStore::save_snapshot_with_schema",
       ],
       when: (s) => s.wal.length > 0,
       run(state): void {
@@ -109,10 +122,15 @@ const Host = defineActor({
         if (openWf === null && last !== undefined) {
           const snapState = reconstructFromDisk(state.snap, state.wal, true);
           const doneWfs = collectDoneWfs(state.snap, state.wal, last.seq);
-          state.snap = { seq: last.seq, state: snapState, doneWfs };
+          state.snap = { seq: last.seq, state: snapState, doneWfs, turnHash: last.rowHash };
         }
         const snapSeq = state.snap ? state.snap.seq : 0;
+        const hadPruned = state.wal.some((rec) => rec.seq <= snapSeq && rec.wf !== openWf);
         state.wal = state.wal.filter((rec) => rec.seq > snapSeq || rec.wf === openWf);
+        if (hadPruned && state.snap !== null && hashChainPreservesIntegrity.on) {
+          state.anchorSeq = state.snap.seq;
+          state.anchorHash = state.snap.turnHash;
+        }
       },
     },
   },
@@ -122,7 +140,7 @@ const Host = defineActor({
       description: "Runs initial turn (+1), commits WAL before emitting outbound http call.",
       sources: [
         "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
-        "src/bin/tts-box/wal.rs#WalStore::record_turn",
+        "src/bin/tts-box/wal.rs#WalStore::commit_batch",
       ],
       sends: [ExtCall],
       run(state, msg, ctx): void {
@@ -133,6 +151,9 @@ const Host = defineActor({
         if (walBeforeEffect.on) {
           const seq = state.nextSeq++;
           state.fullHistorySum += 1;
+          const prevHash = hashChainPreservesIntegrity.on ? state.chainHead : "0";
+          const rowHash = turnHash(prevHash, seq, msg.wf, 1);
+          state.chainHead = rowHash;
           state.wal.push({
             seq,
             wf: msg.wf,
@@ -140,6 +161,8 @@ const Host = defineActor({
             answered: null,
             pending: "http",
             done: false,
+            prevHash,
+            rowHash,
           });
         }
         ctx.send(ctx.the(External), ExtCall, { wf: msg.wf, step: "http", epoch: state.recoveries });
@@ -150,8 +173,8 @@ const Host = defineActor({
       description: "Commits side-effect outcome to WAL, snapshots when due, and emits next effect or final reply.",
       sources: [
         "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
-        "src/bin/tts-box/wal.rs#WalStore::record_turn",
-        "src/bin/tts-box/wal.rs#WalStore::save_snapshot",
+        "src/bin/tts-box/wal.rs#WalStore::commit_batch",
+        "src/bin/tts-box/wal.rs#WalStore::save_snapshot_with_schema",
       ],
       sends: [ExtCall, WfDone],
       run(state, msg, ctx): void {
@@ -164,6 +187,9 @@ const Host = defineActor({
           if (persistsOutcomeAndSkipsAnswered.on) {
             const seq = state.nextSeq++;
             state.fullHistorySum += 10;
+            const prevHash = hashChainPreservesIntegrity.on ? state.chainHead : "0";
+            const rowHash = turnHash(prevHash, seq, msg.wf, 10);
+            state.chainHead = rowHash;
             state.wal.push({
               seq,
               wf: msg.wf,
@@ -171,9 +197,11 @@ const Host = defineActor({
               answered: key,
               pending: "box",
               done: false,
+              prevHash,
+              rowHash,
             });
             if (seq % SNAP_EVERY === 0) {
-              state.snap = { seq, state: state.memState, doneWfs: collectDoneWfs(state.snap, state.wal, seq) };
+              state.snap = { seq, state: state.memState, doneWfs: collectDoneWfs(state.snap, state.wal, seq), turnHash: rowHash };
             }
           }
           ctx.send(ctx.the(External), ExtCall, { wf: msg.wf, step: "box", epoch: state.recoveries });
@@ -186,6 +214,9 @@ const Host = defineActor({
           if (walBeforeEffect.on) {
             const seq = state.nextSeq++;
             state.fullHistorySum += 100;
+            const prevHash = hashChainPreservesIntegrity.on ? state.chainHead : "0";
+            const rowHash = turnHash(prevHash, seq, msg.wf, 100);
+            state.chainHead = rowHash;
             state.wal.push({
               seq,
               wf: msg.wf,
@@ -193,9 +224,11 @@ const Host = defineActor({
               answered: key,
               pending: null,
               done: true,
+              prevHash,
+              rowHash,
             });
             if (seq % SNAP_EVERY === 0) {
-              state.snap = { seq, state: state.memState, doneWfs: collectDoneWfs(state.snap, state.wal, seq) };
+              state.snap = { seq, state: state.memState, doneWfs: collectDoneWfs(state.snap, state.wal, seq), turnHash: rowHash };
             }
           }
           ctx.send(ctx.the(Caller), WfDone, { wf: msg.wf });
@@ -343,6 +376,24 @@ const compactionPreservesReconstruction = defineProperty("compactionPreservesRec
   needs: [compactPreservesPendingAndSnapshot],
 });
 
+const hashChainContinuity = defineProperty("hashChainContinuity", {
+  description: "From compaction anchor (or genesis) through chainHead, every retained WAL turn links prevHash -> rowHash without breaks or tail truncation.",
+  always: (w) => {
+    const h = w.the(Host).state;
+    if (!compactPreservesPendingAndSnapshot.on) return true;
+    let prev = h.anchorHash;
+    for (const r of h.wal) {
+      if (r.seq > h.anchorSeq) {
+        if (r.prevHash !== prev) return false;
+        if (r.rowHash !== turnHash(r.prevHash, r.seq, r.wf, r.delta)) return false;
+        prev = r.rowHash;
+      }
+    }
+    return prev === h.chainHead;
+  },
+  needs: [hashChainPreservesIntegrity],
+});
+
 const crashMidWorkflowRecovers = defineProperty("crashMidWorkflowRecovers", {
   description: "A workflow interrupted mid-flight by SIGKILL recovers from compacted snapshot + WAL and completes.",
   reachable: (w) =>
@@ -375,6 +426,7 @@ export default defineSpec({
     noDuplicateAnsweredEffects,
     recoveredStateMatchesHistory,
     compactionPreservesReconstruction,
+    hashChainContinuity,
     crashMidWorkflowRecovers,
   ],
   scenarios: [crashRecoveryScenario],
