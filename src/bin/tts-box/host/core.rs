@@ -30,7 +30,7 @@ use super::super::router::{ActorId, Frame, FrameId, Router};
 #[cfg(target_os = "linux")]
 use super::super::sandbox::group;
 use super::super::supervise::{self, Supervisor};
-use super::super::wal::WalStore;
+use super::super::wal::{PendingKvOp, PendingWalTurn, WalStore};
 use super::timer::{ScheduleState, TimerWheel};
 
 pub(super) enum EngineOp {
@@ -163,6 +163,42 @@ impl DurabilityConformLog {
     }
 }
 
+pub(super) enum PreparedKv {
+    BadReturn,
+    Denied { tag: String },
+    Error { tag: String, code: &'static str },
+    Op { tag: String, op: PendingKvOp },
+}
+
+pub(super) struct PendingWalEffect {
+    pub(super) actor_id: ActorId,
+    pub(super) frame_id: FrameId,
+    pub(super) item: (PendingWalTurn, Option<PendingKvOp>),
+    pub(super) action: PostCommitAction,
+}
+
+pub(super) enum PostKvAction {
+    BadReturn,
+    Denied { tag: String },
+    Error { tag: String, code: &'static str },
+    Apply { tag: String },
+}
+
+pub(super) enum PostCommitAction {
+    Ended {
+        detail: String,
+        peer_err: &'static str,
+    },
+    Reply,
+    Stop,
+    Ask,
+    Peer,
+    Http,
+    Timer,
+    Kv(PostKvAction),
+    Crypto,
+}
+
 pub(super) struct Host {
     pub(super) manifest_path: PathBuf,
     pub(super) manifest: Manifest,
@@ -206,6 +242,8 @@ pub(super) struct Host {
     pub(super) compact_quiesce_deadline: Option<Instant>,
     pub(super) deferred_inbound: Vec<InboundEvent>,
     pub(super) deferred_frames: Vec<(Frame, String)>,
+    pub(super) wal_batch: Vec<PendingWalEffect>,
+    pub(super) wal_batch_deadline: Option<Instant>,
     pub(super) mcp_calls_total: u64,
     pub(super) schedule_ticks_total: u64,
     pub(super) kv_ops_total: u64,
@@ -310,6 +348,12 @@ impl Host {
         self.chains
             .values()
             .any(|op| matches!(op, EngineOp::Snapshot { .. }))
+    }
+
+    pub(super) fn has_any_pending_send(&self) -> bool {
+        self.chains
+            .values()
+            .any(|op| matches!(op, EngineOp::Send { .. }))
     }
 
     pub(super) fn has_pending_send_for(&self, actor: ActorId) -> bool {

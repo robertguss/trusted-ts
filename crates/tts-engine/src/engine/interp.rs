@@ -2,7 +2,7 @@
 
 pub use super::machine::{Machine, Step};
 use tts_kernel::End;
-use tts_kernel::bytecode::{Op, Program};
+use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 use tts_kernel::value::Value;
 
@@ -32,32 +32,8 @@ impl Machine {
         names: &Names,
         fuel: &mut i64,
     ) -> Result<Option<Value>, End> {
-        loop {
-            if *fuel <= 0 {
-                return Ok(None);
-            }
-            *fuel -= 1;
-            let op = self.fetch_op(program);
-            if op == Op::Throw {
-                let thrown = self.pop();
-                self.unwind(program, thrown)?;
-                continue;
-            }
-            let step = match op {
-                Op::Builtin(builtin, argc) => self
-                    .builtin(program, names, builtin, argc, fuel)
-                    .map(|out| {
-                        self.push(out);
-                        None
-                    }),
-                other => self.step_core_op(other, program, fuel),
-            };
-            match step {
-                Ok(Some(value)) => return Ok(Some(value)),
-                Ok(None) => {}
-                Err(End::Error) => self.handle_runtime_error(program)?,
-                Err(end) => return Err(end),
-            }
-        }
+        self.execute_loop(program, fuel, |machine, builtin, argc, fuel| {
+            machine.builtin(program, names, builtin, argc, fuel)
+        })
     }
 }

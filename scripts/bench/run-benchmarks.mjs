@@ -9,10 +9,9 @@
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import http from "node:http";
-import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 
 const root = process.cwd();
 let ttsBin = path.join(root, "target/release/tts");
@@ -355,55 +354,28 @@ export async function handle(
 // ============================================================================
 // Suite 3: HTTP Edge & Sandbox Tax Ladder (Tier A..D at Concurrency 1 / 16 / 64)
 // ============================================================================
-async function benchHttpEndpoint({ port, httpsMode = false, ca = null, path: urlPath, method = "GET", body = null, concurrency, totalReqs }) {
-  const Agent = httpsMode ? https.Agent : http.Agent;
-  const mod = httpsMode ? https : http;
-  const agent = new Agent({ keepAlive: true, maxSockets: concurrency, ...(ca ? { ca } : {}) });
-  const doOne = () =>
-    new Promise((resolve, reject) => {
-      const t0 = performance.now();
-      const hdrs = body !== null ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) } : {};
-      const req = mod.request(
-        {
-          host: "127.0.0.1",
-          port,
-          method,
-          path: urlPath,
-          headers: hdrs,
-          agent,
-          ...(httpsMode ? { ca, servername: "localhost", rejectUnauthorized: true } : {}),
-        },
-        (res) => {
-          res.resume();
-          res.on("end", () => resolve({ status: res.statusCode, ms: performance.now() - t0 }));
-        },
-      );
-      req.on("error", reject);
-      if (body !== null) req.write(body);
-      req.end();
-    });
+const SATURATING = { workers: 4, warmup: 4000 };
 
-  // Warmup
-  for (let i = 0; i < Math.min(64, totalReqs); i++) {
-    const w = await doOne();
-    assert(w.status === 200, `bench warmup status=${w.status}`);
-  }
-  const lats = [];
-  let cursor = 0;
+async function benchHttpEndpoint({ port, httpsMode = false, ca = null, path: urlPath, method = "GET", body = null, concurrency, totalReqs, workers: maxWorkers = 1, warmup = Math.min(64, totalReqs) }) {
+  const workers = Math.min(concurrency, maxWorkers);
+  const share = (total, i) => Math.floor(total / workers) + (i < total % workers ? 1 : 0);
+  const runs = Array.from({ length: workers }, (_, i) => {
+    const worker = new Worker(new URL("./http-load-worker.mjs", import.meta.url), {
+      workerData: { port, httpsMode, ca, urlPath, method, body, connections: share(concurrency, i), warmup: share(warmup, i), reqs: share(totalReqs, i) },
+    });
+    const next = () =>
+      new Promise((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+      });
+    return { worker, ready: next(), next };
+  });
+  await Promise.all(runs.map((r) => r.ready));
+  const done = runs.map((r) => r.next());
   const t0 = performance.now();
-  await Promise.all(
-    Array.from({ length: concurrency }, async () => {
-      while (true) {
-        const idx = cursor++;
-        if (idx >= totalReqs) break;
-        const r = await doOne();
-        assert(r.status === 200, `bench status=${r.status}`);
-        lats.push(r.ms);
-      }
-    }),
-  );
+  for (const r of runs) r.worker.postMessage("go");
+  const lats = (await Promise.all(done)).flat();
   const totalMs = performance.now() - t0;
-  agent.destroy();
   lats.sort((a, b) => a - b);
   return {
     concurrency,
@@ -450,7 +422,7 @@ export async function handleHttp(req) {
 `);
 
   const concs = [1, 16, 64];
-  const reqCount = 2000;
+  const reqCount = (c) => (c === 1 ? 10000 : 40000);
   const ladder = {};
 
   // Tier A: Bare Node.js + Hono (unconfined baseline in child process for clean RSS measurement)
@@ -474,7 +446,7 @@ srv.listen(0, "127.0.0.1", () => process.stdout.write(String(srv.address().port)
   const barePort = await new Promise((resolve) => bareProc.stdout.once("data", (d) => resolve(Number(d.toString().trim()))));
   ladder.tierA_bareNodeHono = { measurements: [], rssMiB: 0 };
   for (const c of concs) {
-    ladder.tierA_bareNodeHono.measurements.push(await benchHttpEndpoint({ port: barePort, path: "/ping", concurrency: c, totalReqs: reqCount }));
+    ladder.tierA_bareNodeHono.measurements.push(await benchHttpEndpoint({ port: barePort, path: "/ping", concurrency: c, totalReqs: reqCount(c), ...SATURATING }));
   }
   ladder.tierA_bareNodeHono.rssMiB = Math.round((readRssKb(bareProc.pid) / 1024) * 100) / 100;
   bareProc.kill("SIGTERM");
@@ -501,7 +473,7 @@ export function handle(s: number, _m: HttpIn): [number, { readonly reply: { read
   const portB = portOf((await waitListen(lfB, procB, errB)).http);
   ladder.tierB_pureTtsServe = { measurements: [], rssMiB: 0 };
   for (const c of concs) {
-    ladder.tierB_pureTtsServe.measurements.push(await benchHttpEndpoint({ port: portB, path: "/ping", concurrency: c, totalReqs: reqCount }));
+    ladder.tierB_pureTtsServe.measurements.push(await benchHttpEndpoint({ port: portB, path: "/ping", concurrency: c, totalReqs: reqCount(c), ...SATURATING }));
   }
   ladder.tierB_pureTtsServe.rssMiB = Math.round((treeRssKb(procB.pid) / 1024) * 100) / 100;
   procB.kill("SIGTERM");
@@ -542,7 +514,7 @@ export async function handle(s: number, m: HttpIn, caps: Caps): Promise<[number,
   const portC = portOf((await waitListen(lfC, procC, errC)).http);
   ladder.tierC_ttsPlusHonoBox = { measurements: [], rssMiB: 0 };
   for (const c of concs) {
-    ladder.tierC_ttsPlusHonoBox.measurements.push(await benchHttpEndpoint({ port: portC, path: "/ping", concurrency: c, totalReqs: reqCount }));
+    ladder.tierC_ttsPlusHonoBox.measurements.push(await benchHttpEndpoint({ port: portC, path: "/ping", concurrency: c, totalReqs: reqCount(c), ...SATURATING }));
   }
   ladder.tierC_ttsPlusHonoBox.rssMiB = Math.round((treeRssKb(procC.pid) / 1024) * 100) / 100;
   procC.kill("SIGTERM");
@@ -639,7 +611,7 @@ export function handle(s: State, _m: HttpIn): [State, { readonly reply: { readon
     }),
   );
 
-  // Compare --db off vs --db on at concurrency=16, 2000 reqs
+  // Compare --db off vs --db on at concurrency=16, 20000 reqs
   const measureThroughput = async (dbPath) => {
     const lf = path.join(dir, `lf-wal-${Date.now()}.json`);
     const err = [];
@@ -647,7 +619,7 @@ export function handle(s: State, _m: HttpIn): [State, { readonly reply: { readon
     const p = spawn(ttsBoxBin, args, { env: { ...process.env, TTS_BOX_LISTEN_FILE: lf }, stdio: ["ignore", "ignore", "pipe"] });
     p.stderr.on("data", (d) => err.push(d.toString()));
     const port = portOf((await waitListen(lf, p, err)).http);
-    const res = await benchHttpEndpoint({ port, path: "/inc", concurrency: 16, totalReqs: 2000 });
+    const res = await benchHttpEndpoint({ port, path: "/inc", concurrency: 16, totalReqs: 20000, ...SATURATING });
     p.kill("SIGTERM");
     await new Promise((r) => p.once("exit", r));
     return res;

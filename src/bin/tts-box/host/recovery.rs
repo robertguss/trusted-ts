@@ -423,6 +423,8 @@ pub(super) fn build_host(
         compact_quiesce_deadline: None,
         deferred_inbound: Vec::new(),
         deferred_frames: Vec::new(),
+        wal_batch: Vec::new(),
+        wal_batch_deadline: None,
         mcp_calls_total: 0,
         schedule_ticks_total: 0,
         kv_ops_total: 0,
