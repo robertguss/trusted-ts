@@ -69,7 +69,8 @@ fn bin(name: &str) -> PathBuf {
 
 fn tts_dx_bin() -> PathBuf {
     let path = bin("tts-dx");
-    if !path.is_file() {
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    BUILT.call_once(|| {
         let target_dir = Path::new(env!("CARGO_BIN_EXE_tts"))
             .parent()
             .and_then(Path::parent)
@@ -85,7 +86,7 @@ fn tts_dx_bin() -> PathBuf {
             .status()
             .expect("build tts-dx");
         assert!(status.success(), "cargo build --bin tts-dx failed");
-    }
+    });
     static NEXT_COPY: AtomicUsize = AtomicUsize::new(0);
     let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "tts-dx-copy-{}-{}",

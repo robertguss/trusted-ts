@@ -45,7 +45,8 @@ impl Drop for TempDir {
 
 fn ensure_tts_dx() -> PathBuf {
     let dx = Path::new(TTS).with_file_name("tts-dx");
-    if !dx.is_file() {
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    BUILT.call_once(|| {
         let target_dir = Path::new(TTS)
             .parent()
             .and_then(Path::parent)
@@ -57,7 +58,7 @@ fn ensure_tts_dx() -> PathBuf {
             .status()
             .expect("build tts-dx");
         assert!(st.success(), "cargo build --bin tts-dx failed");
-    }
+    });
     static NEXT_COPY: AtomicUsize = AtomicUsize::new(0);
     let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "tts-dx-p2-{}-{}",

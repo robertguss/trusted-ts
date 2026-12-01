@@ -1,7 +1,7 @@
 //! Integration tests for `v0.24.0` PR 24.1 (Slice 24 — Engine Contract v20):
 //! `Caps.kv` and `Caps.crypto` typechecking, CPS lowering, line-protocol execution,
 //! compile-time refusals, `__label` crossing taint (async & sync, standalone & manifest),
-//! `tts sim` continuation envelopes, `tts prove --cert --sarif --cache` (`tts-prove-cache-v10`),
+//! `tts sim` continuation envelopes, `tts prove --cert --sarif --cache` (`tts-prove-cache-v11`),
 //! and manifest `kv[]`/`crypto[]` parsing.
 
 mod common;
@@ -401,8 +401,8 @@ fn crossing_taint_enforces_kv_and_crypto_allow_labels() {
     assert!(!cache_files.is_empty(), "expected cache files");
     let cache_raw = fs::read_to_string(cache_files[0].path()).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v10""#),
-        "expected tts-prove-cache-v10: {cache_raw}"
+        cache_raw.contains(r#""format":"tts-prove-cache-v11""#),
+        "expected tts-prove-cache-v11: {cache_raw}"
     );
     let (code2, stdout2, stderr2) = run_tts(&[
         "prove",
