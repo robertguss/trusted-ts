@@ -36,7 +36,7 @@ Every commit copies the new state into a fresh region and releases the old one w
 
 ## Solution
 
-Pending in PR #113.
+Merged in PR #113.
 
 - A process that still has a message waiting when its commit ends keeps the old region as a spare (`Process::spare` in `crates/tts-engine/src/runtime/sched.rs`). `Region::wipe` in `crates/tts-kernel/src/region.rs` zeroes the pages the region touched and leaves them resident. It refuses a region with more than `PIECE` (256 KiB) touched, and that region is released the old way.
 - The next commit takes the spare as its fresh region (`Commit::begin` in `crates/tts-engine/src/runtime/commit.rs`), so the busy process makes no `madvise` call and takes no page fault between its messages.
