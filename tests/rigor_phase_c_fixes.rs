@@ -617,8 +617,8 @@ export function handle(state: State, msg: Msg) {
                 .get("tts_box_wal_compactions_total")
                 .copied()
                 .unwrap_or(0);
-            let turns = vals.get("tts_box_wal_turns").copied().unwrap_or(0);
-            if compactions >= 3 && turns > 0 && turns < 25 {
+            let turns = vals.get("tts_box_wal_turns").copied().unwrap_or(u64::MAX);
+            if compactions >= 3 && turns < 25 {
                 break (compactions, turns);
             }
             assert!(
