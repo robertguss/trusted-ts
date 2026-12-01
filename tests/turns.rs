@@ -148,6 +148,49 @@ fn page_tables_stay_small_beside_many_small_processes() {
     assert!(tables < 2000, "page tables {tables} kB");
 }
 
+fn resident_after_two_adds_and_a_misfit_each(burst: bool) -> usize {
+    let mut session = Session::start(&[], &[Path::new("contract/smoke/counter.ts")]);
+    for n in 0..2000 {
+        let spawn = format!(r#""op":"spawn","kind":"counter","name":"c{n}","cap":65536"#);
+        assert_eq!(
+            ask(&mut session, n, &spawn),
+            format!(r#"{{"id":{n},"ok":true}}"#)
+        );
+    }
+    for n in 0..2000 {
+        let send = |msg: &str| format!(r#"{{"id":{n},"op":"send","to":"c{n}","msg":{msg}}}"#);
+        let add = send(r#"{"kind":"add","n":1}"#);
+        let lines = [add.clone(), add, send("7")];
+        let replies = [
+            format!(r#"{{"id":{n},"reply":1}}"#),
+            format!(r#"{{"id":{n},"reply":2}}"#),
+            format!(r#"{{"id":{n},"error":"bad_message","at":[]}}"#),
+        ];
+        if burst {
+            session.raw(format!("{}\n", lines.join("\n")).as_bytes());
+        }
+        for (line, reply) in lines.iter().zip(replies) {
+            if !burst {
+                session.write(line);
+            }
+            assert_eq!(session.read(), reply);
+        }
+    }
+    session.status("VmRSS:")
+}
+
+#[test]
+fn a_process_that_handled_a_burst_holds_no_more_memory_once_idle() {
+    let (burst, single) = (
+        resident_after_two_adds_and_a_misfit_each(true),
+        resident_after_two_adds_and_a_misfit_each(false),
+    );
+    assert!(
+        burst < single + 2048,
+        "resident after bursts {burst} kB, after single messages {single} kB"
+    );
+}
+
 #[test]
 fn a_busy_process_does_not_pile_up_memory_waiting_to_be_cleared() {
     let mut session = Session::of(&[], &wide(800));

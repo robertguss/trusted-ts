@@ -168,6 +168,7 @@ impl Runtime {
             state,
             backup: None,
             retired: Vec::new(),
+            spare: None,
             phase: Phase::Waiting,
             mailbox: Mailbox::default(),
             current: 0.0,

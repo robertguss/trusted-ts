@@ -21,6 +21,7 @@ pub struct Commit {
 impl Commit {
     pub fn begin(
         machine: &mut Machine,
+        spare: Option<Region>,
         result: Value,
         id: f64,
         fuel: &mut i64,
@@ -36,7 +37,10 @@ impl Commit {
             }
         };
         let (state, reply) = (part(0), part(1));
-        let mut fresh = machine.region.twin().ok_or(End::Memory)?;
+        let mut fresh = match spare {
+            Some(region) => region,
+            None => machine.region.twin().ok_or(End::Memory)?,
+        };
         let state = forward(
             &mut machine.region,
             &mut fresh,
