@@ -125,6 +125,7 @@ pub struct Process {
     pub state: Value,
     pub backup: Option<(Region, Value)>,
     pub retired: Vec<Region>,
+    pub spare: Option<Region>,
     pub phase: Phase,
     pub mailbox: Mailbox,
     pub current: f64,
@@ -320,6 +321,7 @@ impl Process {
                             } else {
                                 let commit = Commit::begin(
                                     &mut self.machine,
+                                    self.spare.take(),
                                     result,
                                     self.current,
                                     &mut self.fuel,
@@ -383,6 +385,7 @@ impl Process {
                                     self.retired.push(backup_region);
                                     let commit = Commit::begin(
                                         &mut self.machine,
+                                        self.spare.take(),
                                         boxed_inv.result,
                                         self.current,
                                         &mut self.fuel,
@@ -411,9 +414,13 @@ impl Process {
                         break;
                     };
                     if let Phase::Committing(commit) = mem::replace(&mut self.phase, Phase::Idle) {
-                        let (state, old) = commit.finish(&mut self.machine);
+                        let (state, mut old) = commit.finish(&mut self.machine);
                         self.state = state;
-                        self.phase = Release::of(old).map_or(Phase::Idle, Phase::Releasing);
+                        if self.mailbox.len() > 0 && old.wipe() {
+                            self.spare = Some(old);
+                        } else {
+                            self.phase = Release::of(old).map_or(Phase::Idle, Phase::Releasing);
+                        }
                     }
                     self.handled += u64::from(replied);
                     return Ok(Some(line));
@@ -470,7 +477,10 @@ impl Runtime {
             Err(end) => return self.end(id, end),
             Ok(line) => self.output.extend(line),
         }
-        if !process.resting() {
+        if process.resting() {
+            process.spare = None;
+            process.machine.region.cool();
+        } else {
             self.wake(id);
         }
     }

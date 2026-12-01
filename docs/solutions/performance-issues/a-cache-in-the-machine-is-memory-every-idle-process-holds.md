@@ -19,7 +19,7 @@ tags: [interpreter, inline-cache, per-process-memory, density, benchmarking, mea
 
 ## Problem
 
-Each process owns one `Machine` (`Process.machine` in `crates/tts-engine/src/runtime/sched.rs`). A field added to `Machine`, or a heap buffer it keeps between turns, is paid once per live process, idle or not. The first draft of the flat interpreter loop (PR #108, pending) added two such caches to make turns faster. One bought no speed, and both raised the cost of an idle process.
+Each process owns one `Machine` (`Process.machine` in `crates/tts-engine/src/runtime/sched.rs`). A field added to `Machine`, or a heap buffer it keeps between turns, is paid once per live process, idle or not. The first draft of the flat interpreter loop (PR #108) added two such caches to make turns faster. One bought no speed, and both raised the cost of an idle process.
 
 ## Symptoms
 

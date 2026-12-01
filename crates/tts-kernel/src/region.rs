@@ -178,6 +178,33 @@ impl Region {
         })
     }
 
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    pub fn wipe(&mut self) -> bool {
+        let (base, bytes) = (self.base as usize, self.words * 8);
+        let (low, high) = (pages(self.heap * 8), pages(self.deepest * 8));
+        if low + high > PIECE.min(bytes) {
+            return false;
+        }
+        // SAFETY: `low + high <= bytes`, so both ranges lie inside this owned mapping and do not
+        // overlap, and `&mut self` holds exclusive access to it.
+        unsafe {
+            ptr::write_bytes(base as *mut u8, 0, low);
+            ptr::write_bytes((base + bytes - high) as *mut u8, 0, high);
+        }
+        (self.heap, self.stack) = (0, 0);
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    pub fn cool(&mut self) {
+        let bytes = self.words * 8;
+        let high = pages(self.deepest * 8).min(bytes - pages(self.heap * 8).min(bytes));
+        if self.stack == 0 && high > 0 {
+            clear(self.base as usize + bytes - high, high);
+            self.deepest = 0;
+        }
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn get(&self, at: usize) -> u64 {
         debug_assert!(at < self.heap);
