@@ -554,6 +554,7 @@ impl WalStore {
         new_schema_hash: &str,
     ) -> Result<(), String> {
         let err = |e: rusqlite::Error| format!("snapshot migration write failed: {e}");
+        let last_seq = self.next_seq.saturating_sub(1);
         let tx = self.conn.transaction().map_err(err)?;
         tx.execute(
             "UPDATE wal_snapshots SET state_json = ?1, schema_hash = ?2 WHERE process = ?3 AND snap_seq = ?4",
@@ -564,12 +565,26 @@ impl WalStore {
             "INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)",
             params![
                 format!("migrated:{}:{}", snap.process, snap.snap_seq),
-                format!("{}->{new_schema_hash}", snap.schema_hash)
+                format!("{}->{new_schema_hash}@{last_seq}", snap.schema_hash)
             ],
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
         Ok(())
+    }
+
+    pub fn stamp_snapshot_schema(
+        &mut self,
+        snap: &SnapshotRow,
+        schema_hash: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE wal_snapshots SET schema_hash = ?1 WHERE process = ?2 AND snap_seq = ?3",
+                params![schema_hash, &snap.process, snap.snap_seq as i64],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("snapshot schema write failed: {e}"))
     }
 
     pub fn load_recovery_plan(&mut self) -> Result<RecoveryPlan, String> {
