@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(crate) const GENESIS_HASH: &str =
+pub(super) const GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_turn_hash(
+pub(super) fn compute_turn_hash(
     prev_hash: &str,
     seq: u64,
     workflow_id: u64,
@@ -62,7 +62,7 @@ pub(crate) fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn ensure_v26_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+pub(super) fn ensure_v26_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
     for (table, col) in [
         ("wal_turns", "prev_hash"),
         ("wal_turns", "row_hash"),
@@ -79,7 +79,7 @@ pub(crate) fn ensure_v26_columns(conn: &Connection) -> Result<(), rusqlite::Erro
     Ok(())
 }
 
-pub(crate) fn load_last_hashes(
+pub(super) fn load_last_hashes(
     conn: &Connection,
 ) -> Result<HashMap<String, String>, rusqlite::Error> {
     let mut out = HashMap::new();
@@ -108,7 +108,7 @@ pub(crate) fn load_last_hashes(
     Ok(out)
 }
 
-pub(crate) fn load_next_seq(conn: &Connection) -> Result<u64, rusqlite::Error> {
+pub(super) fn load_next_seq(conn: &Connection) -> Result<u64, rusqlite::Error> {
     let mut max_s: u64 = conn
         .query_row(
             "SELECT MAX(s) FROM (

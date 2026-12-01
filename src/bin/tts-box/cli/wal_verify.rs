@@ -12,8 +12,8 @@ use super::super::config::{self, Manifest};
 use super::super::json::{Json, Kind, quoted};
 use super::super::peer::{Lines, Writer};
 use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync_call};
+use super::super::wal::{SnapHashView, TurnHashView, has_column, verify_hash_chains};
 use super::super::wal::{SnapshotRow, TurnRow};
-use super::super::wal_chain::{SnapHashView, TurnHashView, has_column, verify_hash_chains};
 
 fn parse_verify_args(args: &[OsString]) -> Result<(bool, PathBuf, PathBuf), String> {
     let (mut json_mode, mut pos) = (false, Vec::new());

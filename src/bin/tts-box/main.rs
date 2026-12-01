@@ -11,8 +11,6 @@ mod router;
 mod sandbox;
 mod supervise;
 mod wal;
-mod wal_chain;
-mod wal_group;
 
 #[cfg(target_os = "linux")]
 use std::convert::Infallible;

@@ -18,7 +18,7 @@ use super::wal::{
     prune_turns_under_watermark, query_all_turns, snapshot_watermark, table_counts,
     validate_wal_schema,
 };
-use super::wal_chain::{has_column, write_compaction_anchor};
+use super::wal::{has_column, write_compaction_anchor};
 
 pub fn sync_call(
     engine: &mut Child,

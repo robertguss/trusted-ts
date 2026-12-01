@@ -6,17 +6,19 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use super::json::quoted;
-use super::sandbox::path::{beside, settled};
-use super::wal_chain::{
-    GENESIS_HASH, compute_turn_hash, ensure_v26_columns, has_column, load_last_hashes,
-    load_next_seq, write_compaction_anchor,
+mod chain;
+mod group;
+
+pub(crate) use chain::{
+    SnapHashView, TurnHashView, has_column, verify_hash_chains, write_compaction_anchor,
 };
 
-pub(crate) use super::wal_group::{
-    PendingKvOp, PendingKvOutcome, PendingWalTurn, kv_delete_in, kv_get_in, kv_list_in, kv_op_in,
-    kv_put_in, prefix_upper_bound,
-};
+use super::json::quoted;
+use super::sandbox::path::{beside, settled};
+use chain::{GENESIS_HASH, compute_turn_hash, ensure_v26_columns, load_last_hashes, load_next_seq};
+
+pub(crate) use group::{PendingKvOp, PendingKvOutcome, PendingWalTurn, prefix_upper_bound};
+use group::{kv_delete_in, kv_get_in, kv_list_in, kv_op_in, kv_put_in};
 
 #[derive(Clone, Debug)]
 pub struct SnapshotRow {
