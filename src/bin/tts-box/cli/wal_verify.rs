@@ -12,6 +12,7 @@ use super::super::config::{self, Manifest};
 use super::super::json::{Json, Kind, quoted};
 use super::super::peer::{Lines, Writer};
 use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync_call};
+use super::super::wal::{SnapHashView, TurnHashView, has_column, verify_hash_chains};
 use super::super::wal::{SnapshotRow, TurnRow};
 
 fn parse_verify_args(args: &[OsString]) -> Result<(bool, PathBuf, PathBuf), String> {
@@ -60,9 +61,15 @@ fn json_eq(a: &Json<'_>, b: &Json<'_>) -> bool {
     }
 }
 
-fn emit_report(json: bool, integrity: &str, counts: (u64, u64, u64), errors: &[String]) -> i32 {
+fn emit_report(
+    json: bool,
+    integrity: &str,
+    chain: &str,
+    counts: (u64, u64, u64),
+    errors: &[String],
+) -> i32 {
     let (turns, snaps, verified) = counts;
-    let ok = integrity == "ok" && errors.is_empty();
+    let ok = integrity == "ok" && chain != "broken" && errors.is_empty();
     if json {
         let errs = errors
             .iter()
@@ -70,13 +77,14 @@ fn emit_report(json: bool, integrity: &str, counts: (u64, u64, u64), errors: &[S
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            r#"{{"ok":{ok},"integrity":{},"turns":{turns},"snapshots":{snaps},"verifiedSnapshots":{verified},"errors":[{errs}]}}"#,
-            quoted(integrity)
+            r#"{{"ok":{ok},"integrity":{},"chain":{},"turns":{turns},"snapshots":{snaps},"verifiedSnapshots":{verified},"errors":[{errs}]}}"#,
+            quoted(integrity),
+            quoted(chain)
         );
     } else {
         let tag = if ok { "ok" } else { "FAILED" };
         println!(
-            "tts-box wal verify: {tag} (integrity={integrity}, turns={turns}, snapshots={snaps}, verifiedSnapshots={verified})"
+            "tts-box wal verify: {tag} (integrity={integrity}, chain={chain}, turns={turns}, snapshots={snaps}, verifiedSnapshots={verified})"
         );
         errors.iter().for_each(|e| println!("  error: {e}"));
     }
@@ -94,6 +102,8 @@ fn expected_actor_spec(m: &Manifest, process: &str) -> Option<(String, Option<u6
     }
 }
 
+type Migrations = HashMap<String, (u64, u64)>;
+
 struct VerifyEngine<'a> {
     manifest: &'a Manifest,
     engine: Child,
@@ -104,6 +114,7 @@ struct VerifyEngine<'a> {
     verified: u64,
     visited: BTreeSet<(String, u64)>,
     pending_snaps: BTreeMap<(u64, String), SnapshotRow>,
+    migrations: &'a Migrations,
     errors: Vec<String>,
 }
 
@@ -204,6 +215,11 @@ impl<'a> VerifyEngine<'a> {
 
     fn replay_turn(&mut self, t: &TurnRow) -> bool {
         let ctx = format!("turn seq {} on {:?}", t.seq, t.process);
+        let recorded_before_migration = self
+            .migrations
+            .get(&t.process)
+            .is_some_and(|(_, last_seq)| t.seq <= *last_seq);
+        let known_errors = self.errors.len();
         if !self.alive(&t.process)
             && let Err(e) = self.spawn(&t.process, &t.kind, t.cap, None)
         {
@@ -259,6 +275,9 @@ impl<'a> VerifyEngine<'a> {
             self.errors
                 .push(format!("{ctx}: unexpected engine response {resp}"));
         }
+        if recorded_before_migration {
+            self.errors.truncate(known_errors);
+        }
         true
     }
 
@@ -281,14 +300,18 @@ impl<'a> VerifyEngine<'a> {
         for (proc_name, list) in snaps {
             let ft = first_seq.get(proc_name).copied();
             for &s in list {
-                if s.snap_seq == 0 {
+                let migrated = self
+                    .migrations
+                    .get(proc_name)
+                    .is_some_and(|(snap_seq, _)| *snap_seq == s.snap_seq);
+                if s.snap_seq == 0 && !migrated {
                     let r = if self.alive(proc_name) {
                         Ok(())
                     } else {
                         self.spawn(proc_name, &s.kind, s.cap, None)
                     };
                     self.check_snap(s, r);
-                } else if ft.is_none_or(|f| s.snap_seq < f) {
+                } else if migrated || ft.is_none_or(|f| s.snap_seq < f) {
                     let r = self.spawn(proc_name, &s.kind, s.cap, Some(&s.state_json));
                     self.check_snap(s, r);
                 } else {
@@ -368,79 +391,93 @@ fn read_turns_and_snapshots(
     errors: &mut Vec<String>,
 ) -> (Vec<TurnRow>, Vec<SnapshotRow>) {
     let (mut turns, mut prev_seq, mut snaps) = (Vec::new(), 0u64, Vec::new());
-    read_table(
-        conn,
-        "wal_turns",
-        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns ORDER BY rowid ASC",
-        errors,
-        |r, errs| {
-            let (raw_seq, raw_wf): (i64, i64) = (r.get(0)?, r.get(1)?);
-            let (process, kind, raw_cap): (String, String, Option<i64>) =
-                (r.get(2)?, r.get(3)?, r.get(4)?);
-            let (envelope_json, effect_kind, effect_json) = (r.get(5)?, r.get(6)?, r.get(7)?);
-            if raw_seq < 1 {
-                errs.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
-                return Ok(());
-            }
-            let seq = raw_seq as u64;
-            if seq <= prev_seq {
-                errs.push(format!(
-                    "non-monotonic wal_turns.seq {seq} after {prev_seq}"
-                ));
-            } else {
-                prev_seq = seq;
-            }
-            if raw_wf < 1 {
-                errs.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
-            }
-            let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errs);
-            turns.push(TurnRow {
-                seq,
-                workflow_id: raw_wf.max(0) as u64,
-                process,
-                kind,
-                cap,
-                envelope_json,
-                effect_kind,
-                effect_json,
-            });
-            Ok(())
-        },
-    );
-    read_table(
-        conn,
-        "wal_snapshots",
-        "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC",
-        errors,
-        |r, errs| {
-            let (process, raw_seq, kind, raw_cap, state_json): (
-                String,
-                i64,
-                String,
-                Option<i64>,
-                String,
-            ) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-            if raw_seq < 0 {
-                errs.push(format!(
-                    "snapshot for {process:?} has negative snap_seq {raw_seq}"
-                ));
-                return Ok(());
-            }
-            let cap = check_opt_cap(
-                raw_cap,
-                &format!("snapshot for {process:?} at seq {raw_seq}"),
-                errs,
-            );
-            snaps.push(SnapshotRow {
-                process,
-                snap_seq: raw_seq as u64,
-                kind,
-                cap,
-                state_json,
-            });
-            Ok(())
-        },
-    );
+    let has_turn_hash = has_column(conn, "wal_turns", "row_hash");
+    let turns_sql = if has_turn_hash {
+        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash FROM wal_turns ORDER BY rowid ASC"
+    } else {
+        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns ORDER BY rowid ASC"
+    };
+    read_table(conn, "wal_turns", turns_sql, errors, |r, errs| {
+        let (raw_seq, raw_wf): (i64, i64) = (r.get(0)?, r.get(1)?);
+        let (process, kind, raw_cap): (String, String, Option<i64>) =
+            (r.get(2)?, r.get(3)?, r.get(4)?);
+        let (envelope_json, effect_kind, effect_json) = (r.get(5)?, r.get(6)?, r.get(7)?);
+        let (prev_hash, row_hash) = if has_turn_hash {
+            (r.get(8).unwrap_or_default(), r.get(9).unwrap_or_default())
+        } else {
+            (String::new(), String::new())
+        };
+        if raw_seq < 1 {
+            errs.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
+            return Ok(());
+        }
+        let seq = raw_seq as u64;
+        if seq <= prev_seq {
+            errs.push(format!(
+                "non-monotonic wal_turns.seq {seq} after {prev_seq}"
+            ));
+        } else {
+            prev_seq = seq;
+        }
+        if raw_wf < 1 {
+            errs.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
+        }
+        let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errs);
+        turns.push(TurnRow {
+            seq,
+            workflow_id: raw_wf.max(0) as u64,
+            process,
+            kind,
+            cap,
+            envelope_json,
+            effect_kind,
+            effect_json,
+            prev_hash,
+            row_hash,
+        });
+        Ok(())
+    });
+    let has_snap_hash = has_column(conn, "wal_snapshots", "turn_hash");
+    let snaps_sql = if has_snap_hash {
+        "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
+    } else {
+        "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
+    };
+    read_table(conn, "wal_snapshots", snaps_sql, errors, |r, errs| {
+        let (process, raw_seq, kind, raw_cap, state_json): (
+            String,
+            i64,
+            String,
+            Option<i64>,
+            String,
+        ) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let (turn_hash, schema_hash) = if has_snap_hash {
+            (r.get(5).unwrap_or_default(), r.get(6).unwrap_or_default())
+        } else {
+            (String::new(), String::new())
+        };
+        if raw_seq < 0 {
+            errs.push(format!(
+                "snapshot for {process:?} has negative snap_seq {raw_seq}"
+            ));
+            return Ok(());
+        }
+        let cap = check_opt_cap(
+            raw_cap,
+            &format!("snapshot for {process:?} at seq {raw_seq}"),
+            errs,
+        );
+        snaps.push(SnapshotRow {
+            process,
+            snap_seq: raw_seq as u64,
+            kind,
+            cap,
+            state_json,
+            turn_hash,
+            schema_hash,
+        });
+        Ok(())
+    });
     (turns, snaps)
 }
 
@@ -471,19 +508,55 @@ fn check_spec(
     }
 }
 
+fn read_migrations(conn: &Connection, snaps: &[SnapshotRow]) -> Migrations {
+    let mut migrations = Migrations::new();
+    let Ok(mut stmt) = conn.prepare("SELECT k, v FROM wal_meta WHERE k LIKE 'migrated:%'") else {
+        return migrations;
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    else {
+        return migrations;
+    };
+    for (key, value) in rows.flatten() {
+        let Some((process, snap_seq)) = key["migrated:".len()..]
+            .rsplit_once(':')
+            .and_then(|(process, seq)| Some((process, seq.parse::<u64>().ok()?)))
+        else {
+            continue;
+        };
+        let last_seq = value
+            .rsplit_once('@')
+            .and_then(|(_, seq)| seq.parse().ok())
+            .unwrap_or(snap_seq);
+        let stored = snaps
+            .iter()
+            .any(|s| s.process == process && s.snap_seq == snap_seq);
+        let newest = migrations
+            .get(process)
+            .is_none_or(|(known, _)| snap_seq > *known);
+        if stored && newest {
+            migrations.insert(process.to_string(), (snap_seq, last_seq));
+        }
+    }
+    migrations
+}
+
 fn replay_and_verify(
     m: &Manifest,
     turns: &[TurnRow],
     snaps: &[SnapshotRow],
+    migrations: &Migrations,
     errors: &mut Vec<String>,
 ) -> u64 {
+    let migrated_at = |process: &str| migrations.get(process).map_or(0, |(snap_seq, _)| *snap_seq);
     let mut first_seq: HashMap<String, u64> = HashMap::new();
+    let mut replayed = Vec::new();
     for t in turns {
         let lbl = format!("turn seq {} on {:?}", t.seq, t.process);
-        first_seq
-            .entry(t.process.clone())
-            .and_modify(|c| *c = (*c).min(t.seq))
-            .or_insert(t.seq);
+        if t.seq > migrated_at(&t.process) {
+            first_seq.entry(t.process.clone()).or_insert(t.seq);
+            replayed.push(t.clone());
+        }
         if Json::parse(&t.envelope_json, m.depth).is_none() {
             errors.push(format!("{lbl}: invalid JSON in envelope_json"));
         }
@@ -508,7 +581,9 @@ fn replay_and_verify(
             errors.push(format!("{lbl}: state_json is not valid JSON"));
         }
         check_spec(m, &s.process, &s.kind, s.cap, &lbl, s.snap_seq, errors);
-        by_proc.entry(s.process.clone()).or_default().push(s);
+        if s.snap_seq >= migrated_at(&s.process) {
+            by_proc.entry(s.process.clone()).or_default().push(s);
+        }
     }
     if !errors.is_empty() {
         return 0;
@@ -530,9 +605,10 @@ fn replay_and_verify(
         verified: 0,
         visited: BTreeSet::new(),
         pending_snaps: BTreeMap::new(),
+        migrations,
         errors: Vec::new(),
     };
-    v.verify_replay(turns, &first_seq, &by_proc);
+    v.verify_replay(&replayed, &first_seq, &by_proc);
     errors.extend(v.errors);
     let _ = (v.engine.kill(), v.engine.wait());
     v.verified
@@ -577,7 +653,7 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
             }
             let msg = e.to_string();
             errors.push(format!("SQLite integrity_check error: {msg}"));
-            return Ok(emit_report(json, &msg, (0, 0, 0), &errors));
+            return Ok(emit_report(json, &msg, "broken", (0, 0, 0), &errors));
         }
     };
     let tables: i64 = match conn.query_row(
@@ -588,7 +664,7 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
         Ok(n) => n,
         Err(e) => {
             errors.push(format!("failed reading sqlite_master: {e}"));
-            return Ok(emit_report(json, &integrity, (0, 0, 0), &errors));
+            return Ok(emit_report(json, &integrity, "broken", (0, 0, 0), &errors));
         }
     };
     if tables != 2 {
@@ -596,17 +672,47 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
             "{}: missing wal_turns or wal_snapshots table",
             db_path.display()
         ));
-        return Ok(emit_report(json, &integrity, (0, 0, 0), &errors));
+        return Ok(emit_report(json, &integrity, "broken", (0, 0, 0), &errors));
     }
     let (turns, snaps) = read_turns_and_snapshots(&conn, &mut errors);
     let verified = if integrity == "ok" {
-        replay_and_verify(&manifest, &turns, &snaps, &mut errors)
+        let migrations = read_migrations(&conn, &snaps);
+        replay_and_verify(&manifest, &turns, &snaps, &migrations, &mut errors)
     } else {
         0
+    };
+    let turn_views: Vec<TurnHashView<'_>> = turns
+        .iter()
+        .map(|t| TurnHashView {
+            seq: t.seq,
+            workflow_id: t.workflow_id,
+            process: &t.process,
+            kind: &t.kind,
+            cap: t.cap,
+            envelope_json: &t.envelope_json,
+            effect_kind: &t.effect_kind,
+            effect_json: &t.effect_json,
+            prev_hash: &t.prev_hash,
+            row_hash: &t.row_hash,
+        })
+        .collect();
+    let snap_views: Vec<SnapHashView<'_>> = snaps
+        .iter()
+        .map(|s| SnapHashView {
+            process: &s.process,
+            snap_seq: s.snap_seq,
+            turn_hash: &s.turn_hash,
+        })
+        .collect();
+    let chain = if integrity == "ok" {
+        verify_hash_chains(&conn, &turn_views, &snap_views, &mut errors)
+    } else {
+        "broken"
     };
     Ok(emit_report(
         json,
         &integrity,
+        chain,
         (turns.len() as u64, snaps.len() as u64, verified),
         &errors,
     ))

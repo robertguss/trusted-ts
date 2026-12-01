@@ -511,7 +511,7 @@ export async function handle(state: number, msg: HttpIn, caps: Caps) {
     delay = 150;
   }
   if (msg.path === "/long") {
-    delay = 800;
+    delay = 2000;
   }
   await caps.timer(delay);
   const counted = await caps.peer("tot", { bump: 1 });

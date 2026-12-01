@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { messageType, misfit } from "./fits.mjs";
+import { messageType, misfit, programSignature } from "./fits.mjs";
 import { runScript } from "./session.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -432,9 +432,8 @@ test("slice 9 export async function handle with Caps augments crossing envelopes
   assert.equal(misfit(mtAlias, { from: "timer", tag: "__k1", error: "no_timer" }), undefined);
   assert.deepEqual(misfit(mtAlias, { from: "timer", tag: "__k1", error: "other" }), ["error"]);
 
-  assert.throws(
-    () => messageType("async function helper() { return 1; }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }\n"),
-    /only exported entry function handle may be async/,
+  assert.doesNotThrow(() =>
+    messageType("async function helper() { return 1; }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }\n"),
   );
   assert.throws(
     () => messageType("export const start = 0;\nexport function handle(s: number, m: number, caps: { timer(ms: number): Promise<{ ok: true }> }) { return [s, m]; }\n"),
@@ -494,5 +493,58 @@ test("slice 9 export async function handle with Caps augments crossing envelopes
     '{"id":5,"error":"invariant_violated"}',
     '{"id":6,"reply":15}',
     '{"id":7,"state":{"balance":15}}',
+  ]);
+});
+
+
+test("async helper functions are ignored by module signature extraction", () => {
+  const source = `
+interface Caps { timer(afterMs: number): Promise<{ ok: true } | { error: string }>; }
+async function before(n: number): Promise<number> { return n + 1; }
+export const start = 0;
+export async function handle(state: number, msg: { n: number }, caps: Caps): Promise<[number, number]> {
+  const n = await before(msg.n);
+  return [state, n];
+}
+async function after(n: number): Promise<number> { return n; }
+`;
+  const sig = programSignature(source);
+  assert.equal(sig.isAsync, true);
+  assert.deepEqual([...sig.capsOps], ["timer"]);
+});
+
+test("Engine Contract v22 migrate prevStateType and spawn migrate parity in node-driver", async () => {
+  const migFile = join(work, "mig_v2.ts");
+  const migSource = [
+    "type PrevState = { balance: number };",
+    "type State = { balance: number; version: number };",
+    "export const start: State = { balance: 0, version: 2 };",
+    "export function invariant(s: State): boolean { return s.balance >= 0 && s.version === 2; }",
+    "export function migrate(old: PrevState): State {",
+    '  if (old.balance === -999) throw "boom";',
+    "  return { balance: old.balance, version: 2 };",
+    "}",
+    "export function handle(state: State, msg: number): [State, number] {",
+    "  return [{ balance: state.balance + msg, version: 2 }, state.balance + msg];",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(migFile, migSource);
+  const sig = programSignature(migSource, migFile);
+  assert.equal(misfit(sig.prevStateType, { balance: 5 }), undefined);
+  assert.deepEqual(misfit(sig.prevStateType, { balance: "bad" }), ["balance"]);
+  const replies = await runScript(`node ${driver}`, [migFile], [
+    '{"id":1,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":"bad"},"migrate":true}',
+    '{"id":2,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":-1},"migrate":true}',
+    '{"id":3,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":-999},"migrate":true}',
+    '{"id":4,"op":"spawn","kind":"mig_v2","name":"a","state":{"balance":10},"migrate":true}',
+    '{"id":5,"op":"snapshot","name":"a"}',
+  ]);
+  assert.deepEqual(replies, [
+    '{"id":1,"error":"bad_state"}',
+    '{"id":2,"error":"invariant_violated"}',
+    '{"id":3,"error":"migrate_failed"}',
+    '{"id":4,"ok":true}',
+    '{"id":5,"state":{"balance":10,"version":2}}',
   ]);
 });

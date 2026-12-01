@@ -1,24 +1,31 @@
 #!/bin/sh
 set -eu
 
-# POSIX installer for trusted-ts (tts + tts-box).
+# POSIX installer for trusted-ts (tts + tts-box + tts-dx + tts-studio).
 # Strictly verifies SHA-256 against SHA256SUMS before extracting or installing binaries.
 
 REPO="${TTS_REPO:-robertguss/trusted-ts}"
 VERSION="${TTS_VERSION:-}"
 INSTALL_DIR="${TTS_INSTALL_DIR:-${HOME}/.local/bin}"
 BASE_URL="${TTS_RELEASE_BASE_URL:-}"
+WITH_TOOLCHAIN=0
+TOOLCHAIN_DIR="${TTS_TOOLCHAIN_DIR:-${HOME}/.local/share/trusted-ts/toolchain/bin}"
+TOOLCHAIN_BASE_URL=""
 
 usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
 Options:
-  --version=<tag>     Release tag to install (e.g. v1.0.0-rc.1). Defaults to latest GitHub release.
-  --dir=<path>        Installation directory (default: ~/.local/bin or $TTS_INSTALL_DIR).
-  --base-url=<url>    Override download base URL (supports file:///path for offline verification).
-  --repo=<owner/repo> GitHub repository (default: robertguss/trusted-ts).
-  -h, --help          Show this help message.
+  --version=<tag>              Release tag to install (e.g. v1.0.0-rc.1). Defaults to latest GitHub release.
+  --dir=<path>                 Installation directory (default: ~/.local/bin or $TTS_INSTALL_DIR).
+  --base-url=<url>             Override download base URL (supports file:///path for offline verification).
+  --repo=<owner/repo>          GitHub repository (default: robertguss/trusted-ts).
+  --with-toolchain             Download and install SHA-256-verified tsgo and z3 binaries.
+  --no-toolchain               Do not download the optional tsgo/z3 toolchain (default).
+  --toolchain-dir=<path>       Toolchain installation directory (default: ~/.local/share/trusted-ts/toolchain/bin).
+  --toolchain-base-url=<url>   Override toolchain download base URL (supports file:///path).
+  -h, --help                   Show this help message.
 EOF
 }
 
@@ -28,6 +35,10 @@ for arg in "$@"; do
     --dir=*) INSTALL_DIR="${arg#--dir=}" ;;
     --base-url=*) BASE_URL="${arg#--base-url=}" ;;
     --repo=*) REPO="${arg#--repo=}" ;;
+    --with-toolchain) WITH_TOOLCHAIN=1 ;;
+    --no-toolchain) WITH_TOOLCHAIN=0 ;;
+    --toolchain-dir=*) TOOLCHAIN_DIR="${arg#--toolchain-dir=}" ;;
+    --toolchain-base-url=*) TOOLCHAIN_BASE_URL="${arg#--toolchain-base-url=}" ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'install.sh: unknown argument: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -66,6 +77,44 @@ fetch() {
   esac
 }
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  else
+    printf 'install.sh: sha256sum or shasum is required to verify download integrity\n' >&2
+    exit 2
+  fi
+}
+
+checksum_for() {
+  sums_file="$1"
+  artifact="$2"
+  plain="$3"
+  expected="$(awk -v name="$artifact" '$2 == name || $2 == "*" name { print $1; exit }' "$sums_file")"
+  if [ -z "$expected" ] && [ "$plain" != "$artifact" ]; then
+    expected="$(awk -v name="$plain" '$2 == name || $2 == "*" name { print $1; exit }' "$sums_file")"
+  fi
+  if [ -z "$expected" ]; then
+    printf 'install.sh: %s not found in %s\n' "$artifact" "$sums_file" >&2
+    exit 1
+  fi
+  printf '%s\n' "$expected"
+}
+
+verify_file() {
+  file="$1"
+  expected="$2"
+  label="$3"
+  actual="$(sha256_file "$file")"
+  if [ "$actual" != "$expected" ]; then
+    printf 'install.sh: SHA-256 mismatch for %s\n  expected: %s\n  actual:   %s\n' "$label" "$expected" "$actual" >&2
+    exit 1
+  fi
+  printf 'Verified SHA-256 for %s: %s\n' "$label" "$actual"
+}
+
 if [ -z "$VERSION" ]; then
   if [ -n "$BASE_URL" ]; then
     printf 'install.sh: --version is required when --base-url is set\n' >&2
@@ -87,6 +136,11 @@ if [ -z "$BASE_URL" ]; then
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 BASE_URL="${BASE_URL%/}"
+if [ -z "$TOOLCHAIN_BASE_URL" ]; then
+  TOOLCHAIN_BASE_URL="$BASE_URL"
+else
+  TOOLCHAIN_BASE_URL="${TOOLCHAIN_BASE_URL%/}"
+fi
 
 PKG_NAME="trusted-ts-${VERSION}-${TARGET}"
 ARCHIVE_NAME="${PKG_NAME}.tar.gz"
@@ -98,31 +152,13 @@ printf 'Downloading %s (%s)...\n' "$ARCHIVE_NAME" "$VERSION"
 fetch "${BASE_URL}/${ARCHIVE_NAME}" "${TMP_DIR}/${ARCHIVE_NAME}"
 fetch "${BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS"
 
-EXPECTED="$(awk -v name="$ARCHIVE_NAME" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP_DIR}/SHA256SUMS")"
-if [ -z "$EXPECTED" ]; then
-  printf 'install.sh: %s not found in SHA256SUMS\n' "$ARCHIVE_NAME" >&2
-  exit 1
-fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{ print $1 }')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{ print $1 }')"
-else
-  printf 'install.sh: sha256sum or shasum is required to verify download integrity\n' >&2
-  exit 2
-fi
-
-if [ "$ACTUAL" != "$EXPECTED" ]; then
-  printf 'install.sh: SHA-256 mismatch for %s\n  expected: %s\n  actual:   %s\n' "$ARCHIVE_NAME" "$EXPECTED" "$ACTUAL" >&2
-  exit 1
-fi
-printf 'Verified SHA-256: %s\n' "$ACTUAL"
+EXPECTED="$(checksum_for "${TMP_DIR}/SHA256SUMS" "$ARCHIVE_NAME" "$ARCHIVE_NAME")"
+verify_file "${TMP_DIR}/${ARCHIVE_NAME}" "$EXPECTED" "$ARCHIVE_NAME"
 
 tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
 
-for bin in tts tts-box; do
+for bin in tts tts-box tts-dx tts-studio; do
   SRC_BIN="${TMP_DIR}/${PKG_NAME}/${bin}"
   if [ ! -f "$SRC_BIN" ]; then
     printf 'install.sh: archive missing binary %s\n' "$bin" >&2
@@ -137,6 +173,43 @@ done
 printf 'Installed to %s:\n' "$INSTALL_DIR"
 "${INSTALL_DIR}/tts" --version
 "${INSTALL_DIR}/tts-box" --version
+"${INSTALL_DIR}/tts-dx" --version
+"${INSTALL_DIR}/tts-studio" --version
+
+if [ "$WITH_TOOLCHAIN" -eq 1 ]; then
+  mkdir -p "$TOOLCHAIN_DIR"
+  fetch "${TOOLCHAIN_BASE_URL}/TOOLCHAIN_SHA256SUMS" "${TMP_DIR}/TOOLCHAIN_SHA256SUMS"
+  for tool in tsgo z3; do
+    artifact="${tool}-${TARGET}"
+    fetch "${TOOLCHAIN_BASE_URL}/${artifact}" "${TMP_DIR}/${artifact}"
+    expected="$(checksum_for "${TMP_DIR}/TOOLCHAIN_SHA256SUMS" "$artifact" "$tool")"
+    verify_file "${TMP_DIR}/${artifact}" "$expected" "$artifact"
+    stage="${TOOLCHAIN_DIR}/.${tool}.new.$$"
+    cp "${TMP_DIR}/${artifact}" "$stage"
+    chmod 0755 "$stage"
+    mv -f "$stage" "${TOOLCHAIN_DIR}/${tool}"
+  done
+  printf 'Installed toolchain to %s:\n' "$TOOLCHAIN_DIR"
+  printf '  tsgo\n  z3\n'
+else
+  missing=""
+  if ! command -v tsgo >/dev/null 2>&1 \
+    && ! command -v tsc >/dev/null 2>&1 \
+    && [ ! -f "${TOOLCHAIN_DIR}/tsgo" ] \
+    && [ ! -f "${TOOLCHAIN_DIR}/tsc" ] \
+    && [ ! -f "${TOOLCHAIN_DIR}/bin/tsgo" ] \
+    && [ ! -f "${TOOLCHAIN_DIR}/bin/tsc" ]; then
+    missing="tsgo/tsc"
+  fi
+  if ! command -v z3 >/dev/null 2>&1 \
+    && [ ! -f "${TOOLCHAIN_DIR}/z3" ] \
+    && [ ! -f "${TOOLCHAIN_DIR}/bin/z3" ]; then
+    missing="${missing:+$missing }z3"
+  fi
+  if [ -n "$missing" ]; then
+    printf 'note: optional %s not found; rerun with --with-toolchain or install them separately\n' "$missing"
+  fi
+fi
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;

@@ -175,6 +175,7 @@ pub(crate) struct TaintAnalyzer<'a, 'm> {
     modules: &'m [Module<'a>],
     fn_asts: &'m [FnAst<'a>],
     local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+    async_fns: &'m [HashMap<&'a str, usize>],
     module_consts: &'m [HashMap<String, TaintVal>],
     caps_name: Option<String>,
     caps_ans_taint: HashMap<String, TaintVal>,
@@ -195,16 +196,18 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         modules: &'m [Module<'a>],
         fn_asts: &'m [FnAst<'a>],
         local_fns: &'m [HashMap<&'a str, (u32, u32)>],
+        async_fns: &'m [HashMap<&'a str, usize>],
         module_consts: &'m [HashMap<String, TaintVal>],
         caps: (Option<String>, HashMap<String, TaintVal>),
-        handle: (usize, TaintVal, TaintVal),
+        entries: ((usize, TaintVal, TaintVal), Option<(usize, TaintVal)>),
     ) -> (Vec<SanitizerCallSite>, Vec<HandleReturnSite>) {
         let (caps_name, caps_ans_taint) = caps;
-        let (handle_fn_id, state_seed, msg_seed) = handle;
+        let ((handle_fn_id, state_seed, msg_seed), migrate) = entries;
         let mut this = Self {
             modules,
             fn_asts,
             local_fns,
+            async_fns,
             module_consts,
             caps_name,
             caps_ans_taint,
@@ -226,6 +229,19 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 this.state_param_name = Some(id.name.to_string());
             }
             let _ = this.eval_function(handle_fn_id, &[sv(state_seed), sv(msg_seed)], true);
+        }
+        if let Some((migrate_fn_id, prev_seed)) = migrate
+            && let Some(entry) = this.fn_asts.get(migrate_fn_id)
+        {
+            this.state_param_name = None;
+            this.mod_idx = entry.mod_idx;
+            let migrated = this.eval_function(migrate_fn_id, &[sv(prev_seed)], false);
+            let site = this.make_return_site(
+                entry.func.span.start,
+                migrated.taint,
+                CrossingEffect::HostTimer,
+            );
+            this.handle_returns.push(site);
         }
         (this.sanitizer_calls, this.handle_returns)
     }
@@ -1370,6 +1386,27 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         let Expression::CallExpression(call) = &aw.argument else {
             return ValSummary::default();
         };
+        if let Expression::Identifier(id) = &call.callee
+            && let Some(&fn_id) = self.async_fns[self.mod_idx].get(id.name.as_str())
+        {
+            let arg_svs: Vec<ValSummary> = call
+                .arguments
+                .iter()
+                .filter_map(|a| a.as_expression())
+                .map(|e| self.eval_expr(e, env))
+                .collect();
+            let caps_param = self.fn_asts[fn_id].caps_param;
+            let saved_caps = self.caps_name.clone();
+            if let Some(pos) = caps_param
+                && let Some(param) = self.fn_asts[fn_id].func.params.items.get(pos)
+                && let BindingPattern::BindingIdentifier(pid) = &param.pattern
+            {
+                self.caps_name = Some(pid.name.to_string());
+            }
+            let out = self.eval_function(fn_id, &arg_svs, false);
+            self.caps_name = saved_caps;
+            return out;
+        }
         let (Expression::StaticMemberExpression(mem), Some(cname)) =
             (&call.callee, self.caps_name.as_deref())
         else {

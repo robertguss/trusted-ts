@@ -51,6 +51,31 @@ pub const SMT_PRELUDE: &str = r#"(set-logic ALL)
 (define-fun num-rem1 ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) num-nan (ite (is_int (nval a)) (num-finite 0.0) (ite (>= (nval a) 0.0) (mk-num 0 (- (nval a) (to_real (to_int (nval a))))) (mk-num 0 (- (to_real (to_int (- (nval a)))) (- (nval a))))))))
 "#;
 
+fn z3_candidates(
+    exe_dir: Option<&Path>,
+    toolchain_dir: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    path_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("toolchain/bin/z3"));
+    }
+    if let Some(dir) = toolchain_dir.filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(dir);
+        candidates.push(dir.join("z3"));
+        candidates.push(dir.join("bin/z3"));
+    }
+    if let Some(home) = home {
+        candidates.push(home.join(".local/share/trusted-ts/toolchain/bin/z3"));
+    }
+    candidates.extend(path_dirs.iter().map(|dir| dir.join("z3")));
+    if let Some(home) = home {
+        candidates.push(home.join(".verus/verus-x86-linux/z3"));
+    }
+    candidates
+}
+
 pub fn find_z3() -> Result<(PathBuf, String), String> {
     if let Some(explicit) = env::var_os("TTS_Z3").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(explicit);
@@ -58,14 +83,17 @@ pub fn find_z3() -> Result<(PathBuf, String), String> {
             .ok_or_else(|| format!("TTS_Z3={} could not be executed as Z3", p.display()))?;
         return Ok((p, ver));
     }
-    let path_candidates = env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| env::split_paths(&p).collect::<Vec<_>>())
-        .map(|dir| dir.join("z3"));
-    let verus_candidate = env::var_os("HOME")
-        .into_iter()
-        .map(|h| Path::new(&h).join(".verus/verus-x86-linux/z3"));
-    for candidate in path_candidates.chain(verus_candidate) {
+    let current_exe = env::current_exe().ok();
+    let path_dirs = env::var_os("PATH").map_or_else(Vec::new, |paths| {
+        env::split_paths(&paths).collect::<Vec<_>>()
+    });
+    let candidates = z3_candidates(
+        current_exe.as_deref().and_then(Path::parent),
+        env::var_os("TTS_TOOLCHAIN_DIR").as_deref(),
+        env::var_os("HOME").as_deref().map(Path::new),
+        &path_dirs,
+    );
+    for candidate in candidates {
         if candidate.is_file()
             && let Some(ver) = probe_z3(&candidate)
         {
@@ -73,7 +101,7 @@ pub fn find_z3() -> Result<(PathBuf, String), String> {
         }
     }
     Err(
-        "z3 solver not found (set TTS_Z3, add z3 to PATH, or install ~/.verus/verus-x86-linux/z3)"
+        "z3 solver not found (set TTS_Z3, install a bundled toolchain or set TTS_TOOLCHAIN_DIR, add z3 to PATH, or install ~/.verus/verus-x86-linux/z3)"
             .to_string(),
     )
 }
@@ -475,4 +503,44 @@ pub(crate) fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    use super::z3_candidates;
+
+    #[test]
+    fn z3_candidates_follow_bundled_path_then_verus_order() {
+        let exe = PathBuf::from("/exe");
+        let tool = PathBuf::from("/tool");
+        let home = PathBuf::from("/home");
+        let paths = [PathBuf::from("/bin"), PathBuf::from("/usr/bin")];
+        assert_eq!(
+            z3_candidates(Some(&exe), Some(tool.as_os_str()), Some(&home), &paths),
+            vec![
+                PathBuf::from("/exe/toolchain/bin/z3"),
+                PathBuf::from("/tool/z3"),
+                PathBuf::from("/tool/bin/z3"),
+                PathBuf::from("/home/.local/share/trusted-ts/toolchain/bin/z3"),
+                PathBuf::from("/bin/z3"),
+                PathBuf::from("/usr/bin/z3"),
+                PathBuf::from("/home/.verus/verus-x86-linux/z3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn z3_candidates_omit_empty_toolchain_and_missing_optional_inputs() {
+        assert_eq!(
+            z3_candidates(None, Some(OsStr::new("")), None, &[]),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            z3_candidates(None, None, None, &[PathBuf::from("/z")]),
+            vec![PathBuf::from("/z/z3")]
+        );
+    }
 }

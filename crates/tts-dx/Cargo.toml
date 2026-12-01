@@ -1,0 +1,22 @@
+[package]
+name = "tts-dx"
+version = "0.26.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tts-dx"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+tts-kernel = { path = "../tts-kernel" }
+tts-engine = { path = "../tts-engine" }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }

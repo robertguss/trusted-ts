@@ -246,6 +246,7 @@ function parseModule(list, requireHandle) {
   const twice = new Set();
   let message;
   let caps;
+  let prevState;
   let isAsync = false;
   let depth = 0;
   while (at < list.length) {
@@ -301,9 +302,6 @@ function parseModule(list, requireHandle) {
     } else if (token.text === "function") {
       const fnAsync = list[at - 2]?.text === "async";
       const fnExported = fnAsync ? list[at - 3]?.text === "export" : list[at - 2]?.text === "export";
-      if (fnAsync && !(requireHandle && fnExported && peek() === "handle")) {
-        throw new Error("only exported entry function handle may be async");
-      }
       if (requireHandle && fnExported && peek() === "handle") {
         const parameter = () => (word(), eat("?"), eat(":") ? type() : undefined);
         isAsync = fnAsync;
@@ -319,11 +317,20 @@ function parseModule(list, requireHandle) {
           caps = parameter();
           if (caps === undefined) throw new Error("the caps parameter of async handle has no type");
         }
+      } else if (requireHandle && fnExported && !fnAsync && peek() === "migrate") {
+        const parameter = () => (word(), eat("?"), eat(":") ? type() : undefined);
+        at += 1;
+        need("(");
+        depth += 1;
+        if (peek() === ")") throw new Error("migrate must take exactly one parameter");
+        prevState = parameter();
+        if (prevState === undefined) throw new Error("the parameter of migrate has no type");
+        if (eat(",")) throw new Error("migrate must take exactly one parameter");
       }
     }
   }
   if (requireHandle && message === undefined) throw new Error("no exported function handle was found");
-  return { aliases, exportedAliases, imports, twice, message, caps, isAsync };
+  return { aliases, exportedAliases, imports, twice, message, caps, prevState, isAsync };
 }
 
 function loadModuleGraph(source, filePath, stack = []) {
@@ -411,7 +418,7 @@ function renameAliases(node, fromAliases, intoAliases, prefix) {
 }
 
 export function programSignature(source, filePath) {
-  const { aliases, twice, message, caps, isAsync } = loadModuleGraph(source, filePath);
+  const { aliases, twice, message, caps, prevState, isAsync } = loadModuleGraph(source, filePath);
   const ready = new Map();
 
   function checkBrand(node, path) {
@@ -691,7 +698,8 @@ export function programSignature(source, filePath) {
   }
 
   const combined = envelopes.length > 0 ? { kind: "union", members: [message, ...envelopes] } : message;
-  return { type: prepare(combined), isAsync, capsOps };
+  const prevStateType = prevState !== undefined ? prepare(cloneNode(prevState)) : undefined;
+  return { type: prepare(combined), prevStateType, isAsync, capsOps };
 }
 
 export function messageType(source, filePath) {

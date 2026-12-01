@@ -7,6 +7,7 @@ use tts_kernel::message::Literal;
 use tts_kernel::names::Names;
 
 use super::bundle::Module;
+use super::check::async_helpers::{AsyncHelper, HelperMap};
 use super::check::cps_caps::promise_inner;
 use super::check::message::{
     flatten_interface_props, flatten_interface_sigs, literal_of, unwrap_alias_node,
@@ -111,6 +112,8 @@ impl ShapeSchema {
 pub struct ProgramMeta {
     pub module_sources: Vec<(String, Vec<u8>)>,
     pub state_schema: ShapeSchema,
+    pub prev_state_schema: Option<ShapeSchema>,
+    pub state_schema_hash: String,
     pub msg_schema: ShapeSchema,
     pub declared_labels: BTreeSet<String>,
     pub sanitizers: Vec<SanitizerInfo>,
@@ -119,6 +122,102 @@ pub struct ProgramMeta {
     pub loops: Vec<super::loop_meta::LoopMeta>,
     pub await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
     pub caps_ans_schemas: HashMap<String, ShapeSchema>,
+}
+
+fn encode_schema_node(
+    schema: &ShapeSchema,
+    id: u32,
+    seen: &mut HashMap<u32, usize>,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    if let Some(&idx) = seen.get(&id) {
+        let _ = write!(out, "@{idx};");
+        return;
+    }
+    let idx = seen.len();
+    seen.insert(id, idx);
+    let Some(node) = schema.nodes.get(id as usize) else {
+        out.push_str("any;");
+        return;
+    };
+    match &node.kind {
+        ShapeKind::Any => out.push_str("any"),
+        ShapeKind::Number => out.push_str("num"),
+        ShapeKind::String => out.push_str("str"),
+        ShapeKind::Boolean => out.push_str("bool"),
+        ShapeKind::Null => out.push_str("null"),
+        ShapeKind::Undefined => out.push_str("undef"),
+        ShapeKind::Literal(lit) => match lit {
+            Literal::Null => out.push_str("L:null"),
+            Literal::Bool(b) => {
+                let _ = write!(out, "L:b:{b}");
+            }
+            Literal::Number(n) => {
+                let _ = write!(out, "L:n:{}", n.to_bits());
+            }
+            Literal::Text(u) => {
+                let s = String::from_utf16_lossy(u);
+                let _ = write!(out, "L:s:{}:{s}", s.len());
+            }
+        },
+        ShapeKind::Array(el) => {
+            out.push_str("arr[");
+            encode_schema_node(schema, *el, seen, out);
+            out.push(']');
+        }
+        ShapeKind::Map(v) => {
+            out.push_str("map[");
+            encode_schema_node(schema, *v, seen, out);
+            out.push(']');
+        }
+        ShapeKind::Set(v) => {
+            out.push_str("set[");
+            encode_schema_node(schema, *v, seen, out);
+            out.push(']');
+        }
+        ShapeKind::Tuple(els) => {
+            out.push_str("tup[");
+            for &e in els {
+                encode_schema_node(schema, e, seen, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        ShapeKind::Union(ms) => {
+            out.push_str("uni[");
+            for &m in ms {
+                encode_schema_node(schema, m, seen, out);
+                out.push('|');
+            }
+            out.push(']');
+        }
+        ShapeKind::Object(fields) => {
+            out.push_str("obj{");
+            let mut sorted: Vec<&ShapeField> = fields.iter().collect();
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            for f in sorted {
+                let _ = write!(out, "{}:{}{}:", f.name.len(), f.name, u8::from(f.optional));
+                encode_schema_node(schema, f.ty, seen, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+    }
+    if !node.labels.is_empty() {
+        out.push('#');
+        for l in &node.labels {
+            let _ = write!(out, "{}:{l},", l.len());
+        }
+    }
+    out.push(';');
+}
+
+pub fn hash_shape_schema(schema: &ShapeSchema) -> String {
+    let mut buf = String::from("tts-state-schema-v1:");
+    let mut seen = HashMap::new();
+    encode_schema_node(schema, schema.root, &mut seen, &mut buf);
+    tts_kernel::crypto::sha256_hex(buf.as_bytes())
 }
 
 struct SchemaBuilder<'a, 's, 'n> {
@@ -362,10 +461,12 @@ fn build_schema<'a>(
     schema
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_meta<'a>(
     modules: &'a [Module<'a>],
     alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     local_fns: &[HashMap<&'a str, (u32, u32)>],
+    async_helpers: &[HelperMap<'a>],
     handle_fn_id: u32,
     loops: Vec<super::loop_meta::LoopMeta>,
     await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
@@ -378,9 +479,26 @@ pub(crate) fn extract_meta<'a>(
         .collect();
 
     let mut fn_asts: Vec<FnAst<'a>> = Vec::new();
+    let mut async_fn_ids = vec![HashMap::<&'a str, usize>::new(); modules.len()];
+    let mut canonical_async = HashMap::<(usize, &'a str), (usize, &AsyncHelper<'a>)>::new();
+    let sync_fn_count = local_fns
+        .iter()
+        .flat_map(|m| m.values())
+        .map(|e| e.0 as usize)
+        .max()
+        .map_or(0, |m| m + 1);
+    for (m_idx, helpers) in async_helpers.iter().enumerate() {
+        for (&local, helper) in helpers {
+            let key = (helper.module, helper.name);
+            let next = sync_fn_count + canonical_async.len();
+            let idx = canonical_async.entry(key).or_insert((next, helper)).0;
+            async_fn_ids[m_idx].insert(local, idx);
+        }
+    }
     let mut start_type_ann: Option<&'a TSType<'a>> = None;
     let mut handle_ast: Option<&'a Function<'a>> = None;
     let mut invariant_ast: Option<&'a Function<'a>> = None;
+    let mut migrate_ast: Option<&'a Function<'a>> = None;
     let mut exported_const_taints: Vec<HashMap<&'a str, TaintVal>> =
         vec![HashMap::new(); modules.len()];
     let mut module_const_taints: Vec<HashMap<String, TaintVal>> =
@@ -398,6 +516,10 @@ pub(crate) fn extract_meta<'a>(
         for stmt in &module.program.body {
             if let Some((f, exported)) = top_function(stmt) {
                 let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
+                let entry_handle = module.is_entry && fname == "handle" && f.r#async;
+                if f.r#async && !entry_handle {
+                    continue;
+                }
                 if exported {
                     if !module.is_entry && fname == "handle" && f.r#async {
                         continue;
@@ -407,6 +529,8 @@ pub(crate) fn extract_meta<'a>(
                             handle_ast = Some(f);
                         } else if fname == "invariant" {
                             invariant_ast = Some(f);
+                        } else if fname == "migrate" {
+                            migrate_ast = Some(f);
                         }
                     }
                 }
@@ -414,6 +538,7 @@ pub(crate) fn extract_meta<'a>(
                     mod_idx: m_idx,
                     func: f,
                     sanitizer: None,
+                    caps_param: None,
                 });
             } else if let Some((v, exported)) = top_var_decl(stmt)
                 && let [decl] = v.declarations.as_slice()
@@ -449,6 +574,17 @@ pub(crate) fn extract_meta<'a>(
         }
     }
 
+    let mut ordered_defs = canonical_async.values().collect::<Vec<_>>();
+    ordered_defs.sort_by_key(|(idx, _)| *idx);
+    for (_, helper) in ordered_defs {
+        fn_asts.push(FnAst {
+            mod_idx: helper.module,
+            func: helper.function,
+            sanitizer: None,
+            caps_param: helper.caps_param,
+        });
+    }
+
     let param_ty = |f: Option<&'a Function<'a>>, i: usize| {
         f?.params
             .items
@@ -464,6 +600,9 @@ pub(crate) fn extract_meta<'a>(
         .map_or_else(ShapeSchema::default, |ty| {
             build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
         });
+    let prev_state_schema = param_ty(migrate_ast, 0)
+        .map(|ty| build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels));
+    let state_schema_hash = hash_shape_schema(&state_schema);
     let msg_schema = param_ty(handle_ast, 1).map_or_else(ShapeSchema::default, |ty| {
         build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
     });
@@ -494,7 +633,10 @@ pub(crate) fn extract_meta<'a>(
     for (fn_id, entry) in fn_asts.iter_mut().enumerate() {
         let f = entry.func;
         let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
-        if fn_id as u32 == handle_fn_id || (entry.mod_idx == entry_idx && fname == "invariant") {
+        if fn_id as u32 == handle_fn_id
+            || (entry.mod_idx == entry_idx
+                && matches!(fname, "invariant" | "migrate" | "prevInvariant"))
+        {
             continue;
         }
         let mut param_labels = BTreeSet::new();
@@ -517,13 +659,9 @@ pub(crate) fn extract_meta<'a>(
             && let Some(ret_ann) = &f.return_type
         {
             let mut ret_labels = BTreeSet::new();
-            build_schema(
-                entry.mod_idx,
-                &ret_ann.type_annotation,
-                alias_maps,
-                names,
-                &mut ret_labels,
-            );
+            let ret_ty =
+                promise_inner(&ret_ann.type_annotation).unwrap_or(&ret_ann.type_annotation);
+            build_schema(entry.mod_idx, ret_ty, alias_maps, names, &mut ret_labels);
             declared_labels.extend(ret_labels.iter().cloned());
             let stripped: Vec<String> = param_labels.difference(&ret_labels).cloned().collect();
             if !stripped.is_empty() {
@@ -542,19 +680,33 @@ pub(crate) fn extract_meta<'a>(
     }
 
     let state_seed = schema_to_taint(&state_schema, state_schema.root, 0);
+    let migrate_seed = prev_state_schema.as_ref().and_then(|prev| {
+        let fn_id = fn_asts.iter().position(|entry| {
+            entry.mod_idx == entry_idx
+                && entry
+                    .func
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| id.name == "migrate")
+        })?;
+        Some((fn_id, schema_to_taint(prev, prev.root, 0)))
+    });
     let msg_seed = schema_to_taint(&msg_schema, msg_schema.root, 0);
     let (sanitizer_calls, handle_returns) = TaintAnalyzer::analyze(
         modules,
         &fn_asts,
         local_fns,
+        &async_fn_ids,
         &module_const_taints,
         (caps_name, caps_ans_taint),
-        (handle_fn_id as usize, state_seed, msg_seed),
+        ((handle_fn_id as usize, state_seed, msg_seed), migrate_seed),
     );
 
     ProgramMeta {
         module_sources,
         state_schema,
+        prev_state_schema,
+        state_schema_hash,
         msg_schema,
         declared_labels,
         sanitizers,

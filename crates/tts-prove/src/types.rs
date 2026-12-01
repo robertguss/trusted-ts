@@ -85,6 +85,7 @@ pub(crate) enum IntConstraint<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum InstSource<'a> {
     State(u32),
+    PrevState(u32),
     Msg(u32),
     CapAns(&'a str),
 }

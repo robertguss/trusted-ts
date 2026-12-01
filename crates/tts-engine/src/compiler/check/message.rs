@@ -47,6 +47,27 @@ pub fn build<'a>(
     build_with_envelopes(sources, entry_mod, handle, aliases, &[], names)
 }
 
+pub(crate) fn build_from_type<'a>(
+    sources: &[&'a str],
+    mod_id: usize,
+    ty: &'a TSType<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    names: &mut Names,
+) -> Allowed<MessageType> {
+    let mut b = Builder {
+        sources,
+        aliases,
+        names,
+        types: Vec::new(),
+        ready: HashMap::new(),
+    };
+    let root = b.prepare(mod_id, ty, 0)?;
+    Ok(MessageType {
+        root,
+        types: b.types,
+    })
+}
+
 pub(crate) fn validate_crossing_type<'a>(
     sources: &[&'a str],
     mod_id: usize,

@@ -197,8 +197,11 @@ pub struct Program {
     pub handle: u32,
     pub async_handle: bool,
     pub invariant: Option<u32>,
+    pub migrate: Option<u32>,
+    pub prev_invariant: Option<u32>,
     pub start: Image,
     pub message: MessageType,
+    pub prev_state: Option<MessageType>,
     pub numbers: Vec<f64>,
     pub texts: Vec<Box<[u16]>>,
     pub shapes: Vec<Box<[u32]>>,
@@ -308,10 +311,15 @@ impl Program {
 
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn verify_stack_safety(&self) -> bool {
-        (self.handle as usize) < self.functions.len()
-            && self.invariant.is_none_or(|inv| {
-                (inv as usize) < self.functions.len() && self.functions[inv as usize].params == 1
+        let unary = |opt: Option<u32>| {
+            opt.is_none_or(|idx| {
+                (idx as usize) < self.functions.len() && self.functions[idx as usize].params == 1
             })
+        };
+        (self.handle as usize) < self.functions.len()
+            && unary(self.invariant)
+            && unary(self.migrate)
+            && unary(self.prev_invariant)
             && self.functions.iter().all(|f| self.verify_function_stack(f))
     }
 }

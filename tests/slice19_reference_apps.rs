@@ -562,6 +562,12 @@ fn payments_webhook_reference_service_end_to_end() {
         app_dir.join("actor.ts"),
     )
     .unwrap();
+    fs::create_dir_all(app_dir.join(".tts")).unwrap();
+    fs::copy(
+        root.join("examples/payments-webhook/.tts/caps.ts"),
+        app_dir.join(".tts/caps.ts"),
+    )
+    .unwrap();
     let orig_manifest =
         fs::read_to_string(root.join("examples/payments-webhook/manifest.json")).unwrap();
     let local_manifest = orig_manifest

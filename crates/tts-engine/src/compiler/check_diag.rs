@@ -9,6 +9,7 @@ use std::process::Command;
 use tts_kernel::names::Names;
 
 use super::bundle::display_path_from;
+use super::hints::refusal_hint;
 use super::parse::{TSC_FLAGS, compile_file, compile_test_file, find_tsc};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,6 +20,7 @@ pub struct CheckDiagnostic {
     pub source: &'static str,
     pub code: String,
     pub message: String,
+    pub hint: Option<String>,
 }
 
 impl CheckDiagnostic {
@@ -30,6 +32,9 @@ impl CheckDiagnostic {
             source,
             code: code.to_string(),
             message: msg.trim().to_string(),
+            hint: (source == "tts")
+                .then(|| refusal_hint(msg.trim()).map(str::to_string))
+                .flatten(),
         }
     }
 }
@@ -148,6 +153,10 @@ pub fn format_check_json(diagnostics: &[CheckDiagnostic]) -> String {
         push_json_str(&mut out, &d.code);
         out.push_str(",\"message\":");
         push_json_str(&mut out, &d.message);
+        if let Some(hint) = &d.hint {
+            out.push_str(",\"hint\":");
+            push_json_str(&mut out, hint);
+        }
         out.push('}');
     }
     out.push_str("]}");

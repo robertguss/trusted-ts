@@ -69,24 +69,22 @@ fn run_version_cmd(bin: &Path) -> Result<String, String> {
     }
 }
 
-fn check_tts_binary() -> DoctorCheck {
+fn check_sibling_binary(name: &'static str, bin: &str, optional: bool) -> DoctorCheck {
     let expected = env!("TTS_COMMIT");
-    let exe = match env::current_exe() {
-        Ok(p) => p.with_file_name("tts"),
-        Err(e) => {
-            return DoctorCheck::req(
-                "tts_binary",
-                false,
-                format!("cannot locate current executable: {e}"),
-            );
-        }
-    };
+    let exe = env::current_exe()
+        .map(|p| p.with_file_name(bin))
+        .unwrap_or_else(|_| PathBuf::from(bin));
     if !exe.is_file() {
-        return DoctorCheck::req(
-            "tts_binary",
-            false,
-            format!("sibling tts binary not found at {}", exe.display()),
+        let suffix = if optional {
+            " (optional DX companion)"
+        } else {
+            ""
+        };
+        let detail = format!(
+            "sibling {bin} binary not found at {}{suffix}",
+            exe.display()
         );
+        return DoctorCheck::new(name, false, !optional, detail);
     }
     let (ok, msg) = match run_version_cmd(&exe) {
         Ok(got) if got == expected => (true, format!("{} ({got})", exe.display())),
@@ -99,7 +97,7 @@ fn check_tts_binary() -> DoctorCheck {
         ),
         Err(msg) => (false, msg),
     };
-    DoctorCheck::req("tts_binary", ok, msg)
+    DoctorCheck::new(name, ok, !optional || !ok, msg)
 }
 
 fn check_node(required: bool) -> DoctorCheck {
@@ -134,7 +132,7 @@ fn check_tsc() -> DoctorCheck {
         Ok(ver) => (true, format!("{} ({ver})", bin.display())),
         Err(_) => (
             false,
-            "tsc not found (install typescript for tts check)".into(),
+            "tsgo/tsc not found (set TTS_TSC or TTS_TOOLCHAIN_DIR, or install typescript for tts check)".into(),
         ),
     };
     DoctorCheck::new("tsc", ok, false, msg)
@@ -322,7 +320,9 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
         && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
     let mut checks = vec![
         DoctorCheck::req("platform", supported, platform.clone()),
-        check_tts_binary(),
+        check_sibling_binary("tts_binary", "tts", false),
+        check_sibling_binary("tts_dx_binary", "tts-dx", true),
+        check_sibling_binary("tts_studio_binary", "tts-studio", true),
         check_node(has_boxes),
         check_tsc(),
         check_z3(),

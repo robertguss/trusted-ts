@@ -44,8 +44,8 @@ impl Default for ProveOptions {
     }
 }
 
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 10;
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v10";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 11;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v11";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],
@@ -307,11 +307,13 @@ fn intern_static(val: &str, allowed: &[&'static str]) -> Option<&'static str> {
     allowed.iter().copied().find(|&s| s == val)
 }
 
-const OBLIGATION_NAMES: [&str; 4] = [
+const OBLIGATION_NAMES: [&str; 6] = [
     "init_invariant",
     "loop_invariant",
     "handle_no_panic",
     "inductive_invariant",
+    "migrate_no_panic",
+    "migrate_preserves_invariant",
 ];
 const LOOP_KINDS: [&str; 3] = [
     "explicit (@invariant)",

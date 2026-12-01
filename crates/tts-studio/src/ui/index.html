@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tts studio</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --hit: #2a7; --miss: #d44; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; display: grid; grid-template-columns: minmax(280px, 36%) 1fr; height: 100vh; }
+  header { grid-column: 1 / 3; padding: 8px 12px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  header input[type=range] { flex: 1; min-width: 160px; }
+  #list, #detail { overflow: auto; padding: 8px 12px; }
+  #list { border-right: 1px solid var(--line); }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr.turn { cursor: pointer; }
+  tr.turn:hover, tr.turn:focus { background: #8882; }
+  tr.selected { background: #48f3; }
+  pre, textarea, code { font: 12px/1.4 ui-monospace, monospace; }
+  pre { white-space: pre-wrap; word-break: break-word; background: #8881; padding: 8px; margin: 4px 0 12px; }
+  textarea { width: 100%; min-height: 90px; box-sizing: border-box; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .bad { color: var(--miss); } .good { color: var(--hit); }
+  h2 { font-size: 14px; margin: 14px 0 4px; }
+  @media (max-width: 760px) { body { grid-template-columns: 1fr; height: auto; } header { grid-column: 1; } }
+</style>
+</head>
+<body>
+<header>
+  <strong>tts studio</strong>
+  <label>Process <select id="process"><option value="">all</option></select></label>
+  <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Scrub through turns">
+  <span id="count"></span>
+  <button id="more" hidden>Load more</button>
+</header>
+<section id="list">
+  <table>
+    <thead><tr><th>seq</th><th>process</th><th>workflow</th><th>effect</th></tr></thead>
+    <tbody id="turns"></tbody>
+  </table>
+</section>
+<section id="detail"><p>Select a turn to see the state before and after it.</p></section>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, cls) => { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; };
+const pretty = (v) => JSON.stringify(v, null, 2);
+const api = async (path, init) => {
+  const res = await fetch(path, init);
+  const body = res.headers.get("content-type").startsWith("application/json") ? await res.json() : await res.text();
+  if (!res.ok) throw new Error(body.error || res.statusText);
+  return body;
+};
+let turns = [], total = 0;
+
+function block(parent, title, value) {
+  parent.append(el("h2", title), el("pre", typeof value === "string" ? value : pretty(value)));
+}
+
+function showRun(parent, run) {
+  const verdict = el("p", run.invariantOk ? (run.ok ? "Turn completed." : "Turn ended with an error.") : "The invariant was violated; the state was rolled back.", run.ok ? "good" : "bad");
+  parent.append(verdict);
+  parent.append(el("h2", "State changes"));
+  if (run.stateDiff.length === 0) parent.append(el("p", "No field changed."));
+  else {
+    const table = el("table");
+    const head = el("tr"); head.append(el("th", "path"), el("th", "before"), el("th", "after")); table.append(head);
+    for (const change of run.stateDiff) {
+      const row = el("tr");
+      row.append(el("td", change.path || "(root)"), el("td", "before" in change ? JSON.stringify(change.before) : "—"), el("td", "after" in change ? JSON.stringify(change.after) : "—"));
+      table.append(row);
+    }
+    parent.append(table);
+  }
+  const cols = el("div", undefined, "cols"), before = el("div"), after = el("div");
+  block(before, "State before", run.preState); block(after, "State after", run.postState);
+  cols.append(before, after); parent.append(cols);
+  block(parent, "Reply", run.reply);
+}
+
+async function select(index) {
+  const turn = turns[index];
+  if (!turn) return;
+  $("scrub").value = index;
+  for (const row of $("turns").children) row.classList.toggle("selected", row.dataset.seq == turn.seq);
+  const detail = $("detail");
+  detail.replaceChildren(el("p", "Replaying turn " + turn.seq + "…"));
+  try {
+    const run = await api("/api/state?seq=" + turn.seq);
+    detail.replaceChildren(el("h2", "Turn " + turn.seq + " · " + turn.process + " · workflow " + turn.workflowId));
+    block(detail, "Message", run.envelope);
+    block(detail, "Recorded effect (" + turn.effectKind + ")", turn.effect);
+    showRun(detail, run);
+
+    const copy = el("button", "Copy repro test");
+    copy.onclick = async () => {
+      const src = await api("/api/repro?seq=" + turn.seq);
+      try { await navigator.clipboard.writeText(src); copy.textContent = "Copied"; }
+      catch { block(detail, "Repro test", src); }
+    };
+    detail.append(el("h2", "Reproduce"), copy);
+
+    const box = el("textarea"); box.value = pretty(run.envelope); box.setAttribute("aria-label", "Message to run instead");
+    const go = el("button", "Run this message instead"), out = el("div");
+    go.onclick = async () => {
+      try { out.replaceChildren(); showRun(out, await api("/api/fork", { method: "POST", body: JSON.stringify({ seq: turn.seq, msg: JSON.parse(box.value) }) })); }
+      catch (e) { out.replaceChildren(el("p", String(e.message || e), "bad")); }
+    };
+    detail.append(el("h2", "Fork from turn " + turn.seq), box, go, out);
+  } catch (e) {
+    detail.replaceChildren(el("p", String(e.message || e), "bad"));
+  }
+}
+
+async function load(reset) {
+  if (reset) { turns = []; $("turns").replaceChildren(); }
+  const page = await api("/api/turns?limit=200&offset=" + turns.length + "&process=" + encodeURIComponent($("process").value));
+  total = page.total;
+  for (const turn of page.turns) {
+    const index = turns.push(turn) - 1;
+    const row = el("tr", undefined, "turn");
+    row.dataset.seq = turn.seq; row.tabIndex = 0;
+    row.append(el("td", turn.seq), el("td", turn.process), el("td", turn.workflowId), el("td", turn.effectKind));
+    row.onclick = () => select(index);
+    row.onkeydown = (e) => { if (e.key === "Enter") select(index); };
+    $("turns").append(row);
+  }
+  $("scrub").max = Math.max(turns.length - 1, 0);
+  $("count").textContent = turns.length + " of " + total + " turns";
+  $("more").hidden = turns.length >= total;
+}
+
+$("process").onchange = () => load(true);
+$("more").onclick = () => load(false);
+$("scrub").oninput = (e) => select(Number(e.target.value));
+(async () => {
+  try {
+    const meta = await api("/api/meta");
+    for (const p of meta.processes) { const o = el("option", p.name + " (" + p.turns + ")"); o.value = p.name; $("process").append(o); }
+    await load(true);
+  } catch (e) { $("detail").replaceChildren(el("p", String(e.message || e), "bad")); }
+})();
+</script>
+</body>
+</html>

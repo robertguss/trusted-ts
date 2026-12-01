@@ -1,3 +1,5 @@
+import type { ListenHeader, WebhookHttpOrigin } from "./.tts/caps.ts";
+
 const MAX_COUNT = 1_000_000_000;
 const MAX_CENTS = 100_000_000_000;
 
@@ -19,7 +21,7 @@ export interface StripeWebhookBody extends BaseStripeEvent {
 }
 
 interface LedgerSettlementReq {
-  readonly origin: "ledger";
+  readonly origin: WebhookHttpOrigin;
   readonly method: "PUT";
   readonly path: "/v1/settlements";
   readonly json: {
@@ -43,7 +45,7 @@ type LedgerHttpAns =
   | {
       readonly ok: {
         readonly status: number;
-        readonly headers: [string, string][];
+        readonly headers: ListenHeader[];
         readonly body: LedgerAck;
       };
     }
@@ -216,6 +218,48 @@ function buildStatusReply(status: number, state: State): HttpOut {
   };
 }
 
+interface SettlementAttempt {
+  readonly receiptId: string;
+  readonly failureCode: string;
+  readonly auditTurns: number;
+}
+
+async function settleWithLedger(caps: Caps, req: LedgerSettlementReq): Promise<LedgerHttpAns> {
+  const upstream = await caps.http(req);
+  return upstream;
+}
+
+async function attemptSettlement(
+  caps: Caps,
+  req: LedgerSettlementReq,
+  auditTurns: number,
+): Promise<SettlementAttempt> {
+  let receiptId = "";
+  let failureCode = "";
+  let audited = auditTurns;
+  try {
+    const upstream = await settleWithLedger(caps, req);
+    if ("error" in upstream) {
+      throw upstream.error;
+    }
+    if (
+      !Number.isInteger(upstream.ok.status) ||
+      upstream.ok.status < 200 ||
+      upstream.ok.status >= 300 ||
+      !upstream.ok.body.accepted ||
+      upstream.ok.body.receiptId.length === 0
+    ) {
+      throw "ledger_rejected";
+    }
+    receiptId = upstream.ok.body.receiptId;
+  } catch (err) {
+    failureCode = typeof err === "string" && err.length > 0 ? err : "ledger_error";
+  } finally {
+    audited = clampCount(auditTurns);
+  }
+  return { receiptId, failureCode, auditTurns: audited };
+}
+
 /**
  * Process HMAC-authenticated Stripe-style payment webhooks idempotently with durable ledger settlement.
  */
@@ -307,12 +351,9 @@ export async function handle(state: State, msg: ListenIn, caps: Caps): Promise<[
 
   const maskedPci = details.pciHint !== undefined ? sanitizePciHint(details.pciHint) : "pci:none";
 
-  let receiptId = "";
-  let failureCode = "";
-  let audited = state.auditTurns;
-
-  try {
-    const upstream = await caps.http({
+  const attempt = await attemptSettlement(
+    caps,
+    {
       origin: "ledger",
       method: "PUT",
       path: "/v1/settlements",
@@ -326,25 +367,12 @@ export async function handle(state: State, msg: ListenIn, caps: Caps): Promise<[
         maskedPci,
       },
       parse: "json",
-    });
-    if ("error" in upstream) {
-      throw upstream.error;
-    }
-    if (
-      !Number.isInteger(upstream.ok.status) ||
-      upstream.ok.status < 200 ||
-      upstream.ok.status >= 300 ||
-      !upstream.ok.body.accepted ||
-      upstream.ok.body.receiptId.length === 0
-    ) {
-      throw "ledger_rejected";
-    }
-    receiptId = upstream.ok.body.receiptId;
-  } catch (err) {
-    failureCode = typeof err === "string" && err.length > 0 ? err : "ledger_error";
-  } finally {
-    audited = clampCount(state.auditTurns);
-  }
+    },
+    state.auditTurns,
+  );
+  const receiptId = attempt.receiptId;
+  const failureCode = attempt.failureCode;
+  const audited = attempt.auditTurns;
 
   if (failureCode.length > 0) {
     const failedState: State = {

@@ -681,7 +681,7 @@ fn outbound_circuit_breaker_covers_5xx_network_error_half_open_retry_boundary_lo
                             continue;
                         }
                         if mode == 998 {
-                            thread::sleep(Duration::from_millis(180));
+                            thread::sleep(Duration::from_millis(1500));
                             let body = format!(r#"{{"hits":{h}}}"#);
                             let _ = write!(
                                 stream,
@@ -919,7 +919,7 @@ export function handle(state: number, msg: Msg): [number, unknown] {
     assert_eq!(reopened_fast.body, r#"{"err":"circuit_open"}"#);
     assert_eq!(svc_hits.load(Ordering::SeqCst), 5);
 
-    // 5. Wait past resetTimeoutMs again; slow 200 probe (`998`: 180ms) tests `halfOpenMaxCalls: 1`
+    // 5. Wait past resetTimeoutMs again; slow 200 probe (`998`: 1500ms) tests `halfOpenMaxCalls: 1`
     //    (excess concurrent probe gets `circuit_open`), then closes circuit when probe finishes!
     svc_mode.store(998, Ordering::SeqCst);
     thread::sleep(Duration::from_millis(260));
@@ -929,7 +929,7 @@ export function handle(state: number, msg: Msg): [number, unknown] {
             b"GET /svc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
     });
-    thread::sleep(Duration::from_millis(50));
+    thread::sleep(Duration::from_millis(300));
     let excess_probe = plain_request(
         api_addr,
         b"GET /svc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",

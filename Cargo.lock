@@ -928,6 +928,16 @@ dependencies = [
  "tts-engine",
  "tts-kernel",
  "tts-prove",
+ "tts-studio",
+]
+
+[[package]]
+name = "tts-dx"
+version = "0.26.0"
+dependencies = [
+ "rusqlite",
+ "tts-engine",
+ "tts-kernel",
 ]
 
 [[package]]
@@ -957,6 +967,14 @@ version = "0.26.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
+]
+
+[[package]]
+name = "tts-studio"
+version = "0.26.0"
+dependencies = [
+ "tts-dx",
+ "tts-engine",
 ]
 
 [[package]]

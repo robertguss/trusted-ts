@@ -516,12 +516,229 @@ pub fn verify_actor_program_with_session(
     if program.invariant.is_some() {
         obligations.push(ind.into_report("inductive_invariant"));
     }
+    if let Some(mig_fn) = program.migrate {
+        obligations.extend(check_migrate_obligations(
+            kind_name, env, session, unwind, timeout_ms, mig_fn,
+        )?);
+    }
 
     Ok(ActorProofReport {
         actor: actor_name.to_string(),
         obligations,
         loop_invariants: loop_certs,
     })
+}
+
+fn confirm_migrate_in_vm(
+    kind_name: &str,
+    program: &Program,
+    names: &Names,
+    old_state_json: Option<&str>,
+) -> Option<String> {
+    let old = old_state_json?;
+    let kind_units: Vec<u16> = kind_name.encode_utf16().collect();
+    let mut rt = Runtime::headless(
+        Config::default(),
+        vec![Kind {
+            name: kind_units.clone(),
+            program: program.clone(),
+        }],
+        names.clone(),
+    );
+    let kind_q = quote_utf16(&kind_units);
+    let spawn_line = format!(
+        r#"{{"id":1,"op":"spawn","kind":{kind_q},"name":"p","state":{old},"migrate":true}}"#
+    );
+    rt.execute_line(spawn_line.as_bytes(), 10_000)
+        .ok()?
+        .into_iter()
+        .next()
+}
+
+fn check_migrate_obligations(
+    kind_name: &str,
+    env: ProveEnv<'_>,
+    session: &mut Z3Session,
+    unwind: usize,
+    timeout_ms: u64,
+    mig_fn: u32,
+) -> Result<Vec<ObligationReport>, String> {
+    let mut ctx = SymCtx::new(env, session, timeout_ms);
+    let mut heap = SymHeap::default();
+    let root = env.meta.prev_state_schema.as_ref().map_or(0, |s| s.root);
+    let (old_val, old_tpl) = ctx.instantiate(InstSource::PrevState(root), &mut heap, true, 0);
+    let mut pre_unwind: Option<String> = None;
+    let pre_conds = if let Some(prev_inv_fn) = env.program.prev_invariant {
+        let pre = explore_fn(
+            env,
+            &mut ctx,
+            prev_inv_fn,
+            std::slice::from_ref(&old_val),
+            heap.clone(),
+            Vec::new(),
+            unwind,
+        );
+        pre_unwind =
+            first_non_unsat_unwind(&mut ctx, &[], &pre.unwinds)?.map(|u| u.location.clone());
+        let cond = returns_true_smt(&pre.returns);
+        if cond == "false" && pre_unwind.is_none() {
+            let mut out = vec![ObligationReport {
+                name: "migrate_no_panic",
+                paths_checked: 1,
+                status: ObligationStatus::Proved,
+                detail: "vacuously proved (prevInvariant is unsatisfiable)".to_string(),
+                counterexample: None,
+            }];
+            if env.program.invariant.is_some() {
+                out.push(ObligationReport {
+                    name: "migrate_preserves_invariant",
+                    paths_checked: 1,
+                    status: ObligationStatus::Proved,
+                    detail: "vacuously proved (prevInvariant is unsatisfiable)".to_string(),
+                    counterexample: None,
+                });
+            }
+            return Ok(out);
+        }
+        vec![cond]
+    } else {
+        Vec::new()
+    };
+
+    let mig_sum = explore_fn(
+        env,
+        &mut ctx,
+        mig_fn,
+        std::slice::from_ref(&old_val),
+        heap,
+        pre_conds,
+        unwind,
+    );
+    let mut no_panic = ObTrack::proved(
+        "0 `error` or `unsupported` faults across all reachable `PrevState` values in `migrate`",
+    );
+    no_panic.paths = mig_sum.paths_checked.max(1);
+    let build_cex = |ctx: &SymCtx<'_>, model: &SmtModel, location: String| {
+        let st_j = ctx.materialize(&old_tpl, model);
+        let vm_c = confirm_migrate_in_vm(kind_name, env.program, env.names, st_j.as_deref());
+        Counterexample {
+            location,
+            state_json: st_j,
+            msg_json: None,
+            vm_confirmation: vm_c,
+        }
+    };
+
+    if !mig_sum.faults.is_empty() {
+        let exprs: Vec<String> = mig_sum
+            .faults
+            .iter()
+            .map(|f| smt_and_all(&f.conds))
+            .collect();
+        match ctx.check_disjuncts(&exprs)? {
+            CheckResult::Unsat => {}
+            CheckResult::Unknown(r) => no_panic.fail(
+                ObligationStatus::Unproved,
+                format!("solver returned `{r}` checking `migrate` faults"),
+                None,
+            ),
+            CheckResult::Sat(_) => {
+                if let Some((f, model)) = first_sat_fault(&mut ctx, &[], &mig_sum.faults)? {
+                    no_panic.fail(
+                        ObligationStatus::Falsified,
+                        format!("reachable `{}` fault in `migrate`", f.reason.as_str()),
+                        Some(build_cex(&ctx, &model, f.location.clone())),
+                    );
+                }
+            }
+        }
+    }
+    if no_panic.is_proved()
+        && let Some(loc) = pre_unwind
+    {
+        no_panic.fail(
+            ObligationStatus::Unproved,
+            format!("loop bound (--unwind={unwind}) exceeded in `prevInvariant(old)` at {loc}"),
+            None,
+        );
+    }
+    if no_panic.is_proved()
+        && let Some(u) = first_non_unsat_unwind(&mut ctx, &[], &mig_sum.unwinds)?
+    {
+        no_panic.fail(
+            ObligationStatus::Unproved,
+            format!(
+                "loop in `migrate` exceeded --unwind={unwind} at {}",
+                u.location
+            ),
+            None,
+        );
+    }
+
+    let mut reports = vec![no_panic.into_report("migrate_no_panic")];
+    if let Some(inv_fn) = env.program.invariant {
+        let mut pres = ObTrack::proved(
+            "every `migrate(old)` result satisfies `invariant(migrate(old)) === true`",
+        );
+        pres.paths = mig_sum.returns.len().max(1);
+        let mut viols: Vec<String> = Vec::new();
+        for (ret_conds, ret_heap, ret_val) in &mig_sum.returns {
+            for (r_conds, new_state) in flatten_choices(ret_val) {
+                let mut conds = ret_conds.clone();
+                if !pres.is_proved() || !push_conds(&mut conds, &r_conds) {
+                    continue;
+                }
+                let inv_sum = explore_fn(
+                    env,
+                    &mut ctx,
+                    inv_fn,
+                    &[new_state],
+                    ret_heap.clone(),
+                    Vec::new(),
+                    unwind,
+                );
+                if let Some((f, model)) = first_sat_fault(&mut ctx, &conds, &inv_sum.faults)? {
+                    pres.fail(
+                        ObligationStatus::Falsified,
+                        format!(
+                            "`invariant(migrate(old))` faults with `{}`",
+                            f.reason.as_str()
+                        ),
+                        Some(build_cex(&ctx, &model, f.location.clone())),
+                    );
+                } else if let Some(u) = first_non_unsat_unwind(&mut ctx, &conds, &inv_sum.unwinds)?
+                {
+                    pres.fail(
+                        ObligationStatus::Unproved,
+                        format!(
+                            "loop bound (--unwind={unwind}) exceeded in `invariant(migrate(old))` at {}",
+                            u.location
+                        ),
+                        None,
+                    );
+                } else if push_conds(&mut conds, &[smt_not(&returns_true_smt(&inv_sum.returns))]) {
+                    viols.push(smt_and_all(&conds));
+                }
+            }
+        }
+        if pres.is_proved() && !viols.is_empty() {
+            match ctx.check_disjuncts(&viols)? {
+                CheckResult::Unsat => {}
+                CheckResult::Sat(model) => pres.fail(
+                    ObligationStatus::Falsified,
+                    "`migrate(old)` violates `invariant(state)`".to_string(),
+                    Some(build_cex(&ctx, &model, format_loc(env.program, mig_fn, 0))),
+                ),
+                CheckResult::Unknown(r) => pres.fail(
+                    ObligationStatus::Unproved,
+                    format!("solver returned `{r}` checking `migrate_preserves_invariant`"),
+                    None,
+                ),
+            }
+        }
+        reports.push(pres.into_report("migrate_preserves_invariant"));
+    }
+    Ok(reports)
 }
 
 fn load_image(image: &Image, val: Value, heap: &mut SymHeap) -> SymVal {

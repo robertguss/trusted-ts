@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::exit;
 
 use tts::compiler::check_diag::check_files_json;
-use tts::compiler::{compile_file, compile_test_file, typecheck_files};
+use tts::compiler::{compile_file, compile_test_file, print_refusal, typecheck_files};
 use tts::prove;
 use tts::runtime::{Config, Kind, serve};
 use tts::sim;
@@ -76,7 +76,7 @@ fn check(files: &[OsString]) -> bool {
                 load(file, &mut Names::default()).err()
             }
         })
-        .inspect(|m| eprintln!("{m}"))
+        .inspect(|m| print_refusal(m))
         .count();
     typed && refused == 0
 }
