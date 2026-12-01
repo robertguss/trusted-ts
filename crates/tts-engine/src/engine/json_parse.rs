@@ -1,24 +1,26 @@
 //! Region-metered ECMA-262 / RFC 8259 `JSON.parse` over VM UTF-16 strings (`contract/contract.md` §3.3, §3.5, §6).
 
+use std::borrow::Cow;
+
 use super::alloc::{check_str_capacity, require_tag};
 use super::machine::Machine;
 use tts_kernel::End;
 use tts_kernel::names::{Names, key_index};
 use tts_kernel::value::{Tag, Value};
 
-struct RawEntry {
-    units: Vec<u16>,
+struct RawEntry<'a> {
+    units: Cow<'a, [u16]>,
     key: u64,
     index: Option<u32>,
     position: usize,
     value: Value,
 }
 
-enum ParseFrame {
+enum ParseFrame<'a> {
     Array(Vec<Value>),
     Object {
-        entries: Vec<RawEntry>,
-        pending_units: Vec<u16>,
+        entries: Vec<RawEntry<'a>>,
+        pending_units: Cow<'a, [u16]>,
         pending_key: u64,
         pending_index: Option<u32>,
     },
@@ -69,15 +71,40 @@ impl<'a> Cursor<'a> {
         Ok(val)
     }
 
-    fn parse_string_units(&mut self, fuel: &mut i64) -> Result<Vec<u16>, End> {
+    fn parse_string_units(&mut self, fuel: &mut i64) -> Result<Cow<'a, [u16]>, End> {
         self.eat(u16::from(b'"'))?;
-        let mut out = Vec::new();
+        let start = self.pos;
+        let len = self.src.len();
+        while self.pos < len {
+            let u = self.src[self.pos];
+            if u == u16::from(b'"') {
+                let slice = &self.src[start..self.pos];
+                self.pos += 1;
+                check_str_capacity(slice.len(), self.max_alloc)?;
+                *fuel -= slice.len() as i64 / 8;
+                return Ok(Cow::Borrowed(slice));
+            }
+            if u < 0x0020 {
+                return Err(End::Error);
+            }
+            if u == u16::from(b'\\') {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos >= len {
+            return Err(End::Error);
+        }
+        let prefix = &self.src[start..self.pos];
+        check_str_capacity(prefix.len(), self.max_alloc)?;
+        let mut out = Vec::with_capacity(prefix.len() + 8);
+        out.extend_from_slice(prefix);
         loop {
             let u = *self.src.get(self.pos).ok_or(End::Error)?;
             self.pos += 1;
             if u == u16::from(b'"') {
                 *fuel -= out.len() as i64 / 8;
-                return Ok(out);
+                return Ok(Cow::Owned(out));
             }
             if u < 0x0020 {
                 return Err(End::Error);
@@ -120,9 +147,13 @@ impl<'a> Cursor<'a> {
 
     fn parse_number(&mut self, fuel: &mut i64) -> Result<Value, End> {
         let start = self.pos;
-        if self.src.get(self.pos) == Some(&u16::from(b'-')) {
+        let neg = if self.src.get(self.pos) == Some(&u16::from(b'-')) {
             self.pos += 1;
-        }
+            true
+        } else {
+            false
+        };
+        let digits_start = self.pos;
         match *self.src.get(self.pos).ok_or(End::Error)? {
             0x0030 => {
                 self.pos += 1;
@@ -135,11 +166,14 @@ impl<'a> Cursor<'a> {
             }
             _ => return Err(End::Error),
         }
+        let mut is_int = true;
         if self.src.get(self.pos) == Some(&u16::from(b'.')) {
+            is_int = false;
             self.pos += 1;
             self.req_digits()?;
         }
         if matches!(self.src.get(self.pos), Some(0x0065 | 0x0045)) {
+            is_int = false;
             self.pos += 1;
             if matches!(self.src.get(self.pos), Some(0x002B | 0x002D)) {
                 self.pos += 1;
@@ -148,6 +182,22 @@ impl<'a> Cursor<'a> {
         }
         let span = &self.src[start..self.pos];
         *fuel -= span.len() as i64 / 16;
+        if is_int && self.pos - digits_start <= 15 {
+            let mut acc = 0u64;
+            for &u in &self.src[digits_start..self.pos] {
+                acc = acc * 10 + u64::from(u - 0x0030);
+            }
+            let num = acc as f64;
+            return Ok(Value::number(if neg { -num } else { num }));
+        }
+        if span.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &u) in buf.iter_mut().zip(span) {
+                *dst = u as u8;
+            }
+            let ascii = std::str::from_utf8(&buf[..span.len()]).map_err(|_| End::Error)?;
+            return Ok(Value::number(ascii.parse::<f64>().map_err(|_| End::Error)?));
+        }
         let ascii: String = span.iter().map(|&u| char::from(u as u8)).collect();
         Ok(Value::number(ascii.parse::<f64>().map_err(|_| End::Error)?))
     }
@@ -157,13 +207,13 @@ impl Machine {
     fn intern_or_alloc_key(
         &mut self,
         names: &Names,
-        existing: &[RawEntry],
+        existing: &[RawEntry<'_>],
         units: &[u16],
     ) -> Result<(u64, Option<u32>), End> {
         if let Some(id) = names.find(units) {
             return Ok((u64::from(id), names.index(id)));
         }
-        if let Some(prev) = existing.iter().find(|e| e.units.as_slice() == units) {
+        if let Some(prev) = existing.iter().find(|e| e.units.as_ref() == units) {
             return Ok((prev.key, prev.index));
         }
         let str_val = self.region.new_string(&mut self.meter, units)?;
@@ -172,13 +222,15 @@ impl Machine {
 
     fn finish_parsed_object(
         &mut self,
-        mut entries: Vec<RawEntry>,
+        mut entries: Vec<RawEntry<'_>>,
         fuel: &mut i64,
     ) -> Result<Value, End> {
-        entries.sort_unstable_by_key(|e| match e.index {
-            Some(idx) => (0usize, idx as usize),
-            None => (1usize, e.position),
-        });
+        if entries.iter().any(|e| e.index.is_some()) {
+            entries.sort_unstable_by_key(|e| match e.index {
+                Some(idx) => (0usize, idx as usize),
+                None => (1usize, e.position),
+            });
+        }
         let n = entries.len();
         if n > u32::MAX as usize {
             return Err(End::Memory);
@@ -187,13 +239,13 @@ impl Machine {
         self.alloc_obj_entries(entries.into_iter().map(|e| (e.key, e.value)), n)
     }
 
-    fn parse_obj_frame(
+    fn parse_obj_frame<'a>(
         &mut self,
         names: &Names,
-        cur: &mut Cursor<'_>,
-        entries: Vec<RawEntry>,
+        cur: &mut Cursor<'a>,
+        entries: Vec<RawEntry<'a>>,
         fuel: &mut i64,
-    ) -> Result<ParseFrame, End> {
+    ) -> Result<ParseFrame<'a>, End> {
         let pending_units = cur.parse_string_units(fuel)?;
         cur.eat(u16::from(b':'))?;
         let (pending_key, pending_index) =

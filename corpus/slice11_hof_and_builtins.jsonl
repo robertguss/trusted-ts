@@ -5,4 +5,5 @@
 {"id":5,"op":"send","to":"p1","msg":{"kind":"tags","sample":null}}
 {"id":6,"op":"send","to":"p1","msg":{"kind":"tags","sample":"hi","opt":"present"}}
 {"id":7,"op":"snapshot","name":"p1"}
-{"id":8,"op":"send","to":"p1","msg":{"kind":"compute","nums":[1,2],"rows":[],"scale":1,"bag":{"alpha":1,"beta":2},"rawJson":"{\"unclosed\": [1, 2"}}
+{"id":8,"op":"send","to":"p1","msg":{"kind":"compute","nums":[1],"rows":[],"scale":1,"bag":{"alpha":1,"beta":2},"rawJson":"[999999999999999,-999999999999999,9007199254740993,-9007199254740993,12345678901234567890,1e21,0,\"plain\",\"pre\\nfix\\\\\",{\"b\":1,\"a\":2}]"}}
+{"id":9,"op":"send","to":"p1","msg":{"kind":"compute","nums":[1,2],"rows":[],"scale":1,"bag":{"alpha":1,"beta":2},"rawJson":"{\"unclosed\": [1, 2"}}
