@@ -75,7 +75,17 @@ fn tts_dx_bin() -> PathBuf {
 }
 
 fn run(cmd: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(cmd).args(args).output().unwrap();
+    let mut command = Command::new(cmd);
+    command.args(args);
+    let mut out = command.output();
+    for _ in 0..200 {
+        if !matches!(&out, Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        out = command.output();
+    }
+    let out = out.unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).to_string(),

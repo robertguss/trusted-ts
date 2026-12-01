@@ -51,8 +51,15 @@ impl Drop for TempDir {
 }
 
 fn output(cmd: &mut Command) -> (i32, String, String) {
-    let out = cmd.output().expect("run command");
-    finish(out)
+    for _ in 0..200 {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            out => return finish(out.expect("run command")),
+        }
+    }
+    finish(cmd.output().expect("run command"))
 }
 
 fn finish(out: Output) -> (i32, String, String) {
@@ -105,12 +112,9 @@ fn tts_dx_bin() -> PathBuf {
 }
 
 fn version(bin: &Path) -> String {
-    let out = Command::new(bin)
-        .arg("--version")
-        .output()
-        .expect("run --version");
-    assert!(out.status.success());
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    let (code, stdout, stderr) = output(Command::new(bin).arg("--version"));
+    assert_eq!(code, 0, "{stderr}");
+    stdout.trim().to_string()
 }
 
 fn make_executable(path: &Path) {
