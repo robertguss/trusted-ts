@@ -726,10 +726,18 @@ export function test_g2(): void {
     let (pc8, p8, _) = run_tts(&["test", "--jobs=8", d_str]);
     assert_eq!(pc1, 0);
     assert_eq!(pc8, 0);
+    let norm_plain = |s: &str| -> String {
+        s.split("ms)")
+            .map(|part| part.trim_end_matches(|c: char| c.is_ascii_digit()))
+            .collect::<Vec<_>>()
+            .join("ms)")
+    };
     assert_eq!(
-        p8, p1,
-        "--jobs=8 plain output must match --jobs=1 byte for byte"
+        norm_plain(&p8),
+        norm_plain(&p1),
+        "--jobs=8 plain output must match --jobs=1 up to wall-clock milliseconds"
     );
+    assert!(norm_plain(&p1).contains(":: test_b1 (ms)\n"), "{p1}");
 
     // Also verify failing suite sets `"ok":false` and preserves exact order across --jobs
     let fail_file = dir.0.join("04_fail.test.ts");
