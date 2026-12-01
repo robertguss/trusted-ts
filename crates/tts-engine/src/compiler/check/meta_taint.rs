@@ -199,11 +199,10 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         async_fns: &'m [HashMap<&'a str, usize>],
         module_consts: &'m [HashMap<String, TaintVal>],
         caps: (Option<String>, HashMap<String, TaintVal>),
-        handle: (usize, TaintVal, TaintVal),
-        migrate: Option<(usize, TaintVal)>,
+        entries: ((usize, TaintVal, TaintVal), Option<(usize, TaintVal)>),
     ) -> (Vec<SanitizerCallSite>, Vec<HandleReturnSite>) {
         let (caps_name, caps_ans_taint) = caps;
-        let (handle_fn_id, state_seed, msg_seed) = handle;
+        let ((handle_fn_id, state_seed, msg_seed), migrate) = entries;
         let mut this = Self {
             modules,
             fn_asts,

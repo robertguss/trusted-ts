@@ -699,8 +699,7 @@ pub(crate) fn extract_meta<'a>(
         &async_fn_ids,
         &module_const_taints,
         (caps_name, caps_ans_taint),
-        (handle_fn_id as usize, state_seed, msg_seed),
-        migrate_seed,
+        ((handle_fn_id as usize, state_seed, msg_seed), migrate_seed),
     );
 
     ProgramMeta {
