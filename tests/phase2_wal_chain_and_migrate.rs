@@ -377,6 +377,66 @@ export function handle(s: State, m: number): [State, number] { return [s, m]; }
 }
 
 #[test]
+fn migrate_cannot_launder_labels_or_hide_a_diverging_invariant() {
+    let tmp = TempDir::new("prove-mig-sound");
+    let labelled = |state_field: &str| {
+        format!(
+            r#"
+type PciBrand = {{ readonly __label?: "pci" }};
+type Card = string & PciBrand;
+type PrevState = {{ card: Card }};
+type State = {{ note: {state_field} }};
+export const start: State = {{ note: "" }};
+export function migrate(old: PrevState): State {{
+  return {{ note: old.card }};
+}}
+export function handle(state: State, msg: {{ kind: "get" }}): [State, number] {{
+  return [state, 0];
+}}
+"#
+        )
+    };
+    let launder = tmp.write("launder.ts", &labelled("string"));
+    let (rc, _, err) = run(TTS, &["prove", launder.to_str().unwrap()]);
+    assert_eq!(rc, 1, "{err}");
+    assert!(
+        err.contains(r#"label "pci" reaches unapproved crossing sink state.note"#),
+        "{err}"
+    );
+    let keeps = tmp.write("keeps.ts", &labelled("Card"));
+    let (rc, out, err) = run(TTS, &["prove", keeps.to_str().unwrap()]);
+    assert_eq!(rc, 0, "{out}{err}");
+
+    let diverges = tmp.write(
+        "diverges.ts",
+        r#"
+type PrevState = { n: number };
+type State = { n: number; ok: boolean };
+export const start: State = { n: 0, ok: true };
+export function invariant(s: State): boolean {
+  let i = 0;
+  while (!s.ok) {
+    i = i + 1;
+  }
+  return true;
+}
+export function migrate(old: PrevState): State {
+  return { n: old.n, ok: false };
+}
+export function handle(state: State, msg: { kind: "get" }): [State, number] {
+  return [state, 0];
+}
+"#,
+    );
+    let (rc, _, err) = run(TTS, &["prove", diverges.to_str().unwrap()]);
+    assert_eq!(rc, 1, "{err}");
+    assert!(
+        err.contains("UNPROVED obligation migrate_preserves_invariant"),
+        "{err}"
+    );
+}
+
+#[test]
 fn atomic_snapshot_migration_on_recovery_and_node_driver_parity() {
     let tmp = TempDir::new("rec-mig");
     let v2_parity = tmp.write(

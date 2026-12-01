@@ -567,6 +567,7 @@ fn check_migrate_obligations(
     let mut heap = SymHeap::default();
     let root = env.meta.prev_state_schema.as_ref().map_or(0, |s| s.root);
     let (old_val, old_tpl) = ctx.instantiate(InstSource::PrevState(root), &mut heap, true, 0);
+    let mut pre_unwind: Option<String> = None;
     let pre_conds = if let Some(prev_inv_fn) = env.program.prev_invariant {
         let pre = explore_fn(
             env,
@@ -577,8 +578,10 @@ fn check_migrate_obligations(
             Vec::new(),
             unwind,
         );
+        pre_unwind =
+            first_non_unsat_unwind(&mut ctx, &[], &pre.unwinds)?.map(|u| u.location.clone());
         let cond = returns_true_smt(&pre.returns);
-        if cond == "false" {
+        if cond == "false" && pre_unwind.is_none() {
             let mut out = vec![ObligationReport {
                 name: "migrate_no_panic",
                 paths_checked: 1,
@@ -651,6 +654,15 @@ fn check_migrate_obligations(
         }
     }
     if no_panic.is_proved()
+        && let Some(loc) = pre_unwind
+    {
+        no_panic.fail(
+            ObligationStatus::Unproved,
+            format!("loop bound (--unwind={unwind}) exceeded in `prevInvariant(old)` at {loc}"),
+            None,
+        );
+    }
+    if no_panic.is_proved()
         && let Some(u) = first_non_unsat_unwind(&mut ctx, &[], &mig_sum.unwinds)?
     {
         no_panic.fail(
@@ -670,12 +682,10 @@ fn check_migrate_obligations(
         );
         pres.paths = mig_sum.returns.len().max(1);
         let mut viols: Vec<String> = Vec::new();
-        let mut viol_loc = format_loc(env.program, mig_fn, 0);
-        let mut viol_msg = "`migrate(old)` violates `invariant(state)`";
         for (ret_conds, ret_heap, ret_val) in &mig_sum.returns {
             for (r_conds, new_state) in flatten_choices(ret_val) {
                 let mut conds = ret_conds.clone();
-                if !push_conds(&mut conds, &r_conds) {
+                if !pres.is_proved() || !push_conds(&mut conds, &r_conds) {
                     continue;
                 }
                 let inv_sum = explore_fn(
@@ -684,30 +694,40 @@ fn check_migrate_obligations(
                     inv_fn,
                     &[new_state],
                     ret_heap.clone(),
-                    conds,
+                    Vec::new(),
                     unwind,
                 );
-                for f in &inv_sum.faults {
-                    viols.push(smt_and_all(&f.conds));
-                    viol_loc = f.location.clone();
-                    viol_msg = "`invariant(migrate(old))` faults at runtime";
-                }
-                if !inv_sum.returns.is_empty() {
-                    let ok_smt = returns_true_smt(&inv_sum.returns);
-                    let mut c = ret_conds.clone();
-                    c.extend(r_conds);
-                    c.push(smt_not(&ok_smt));
-                    viols.push(smt_and_all(&c));
+                if let Some((f, model)) = first_sat_fault(&mut ctx, &conds, &inv_sum.faults)? {
+                    pres.fail(
+                        ObligationStatus::Falsified,
+                        format!(
+                            "`invariant(migrate(old))` faults with `{}`",
+                            f.reason.as_str()
+                        ),
+                        Some(build_cex(&ctx, &model, f.location.clone())),
+                    );
+                } else if let Some(u) = first_non_unsat_unwind(&mut ctx, &conds, &inv_sum.unwinds)?
+                {
+                    pres.fail(
+                        ObligationStatus::Unproved,
+                        format!(
+                            "loop bound (--unwind={unwind}) exceeded in `invariant(migrate(old))` at {}",
+                            u.location
+                        ),
+                        None,
+                    );
+                } else if push_conds(&mut conds, &[smt_not(&returns_true_smt(&inv_sum.returns))]) {
+                    viols.push(smt_and_all(&conds));
                 }
             }
         }
-        if !viols.is_empty() {
+        if pres.is_proved() && !viols.is_empty() {
             match ctx.check_disjuncts(&viols)? {
                 CheckResult::Unsat => {}
                 CheckResult::Sat(model) => pres.fail(
                     ObligationStatus::Falsified,
-                    viol_msg.to_string(),
-                    Some(build_cex(&ctx, &model, viol_loc)),
+                    "`migrate(old)` violates `invariant(state)`".to_string(),
+                    Some(build_cex(&ctx, &model, format_loc(env.program, mig_fn, 0))),
                 ),
                 CheckResult::Unknown(r) => pres.fail(
                     ObligationStatus::Unproved,

@@ -680,6 +680,17 @@ pub(crate) fn extract_meta<'a>(
     }
 
     let state_seed = schema_to_taint(&state_schema, state_schema.root, 0);
+    let migrate_seed = prev_state_schema.as_ref().and_then(|prev| {
+        let fn_id = fn_asts.iter().position(|entry| {
+            entry.mod_idx == entry_idx
+                && entry
+                    .func
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| id.name == "migrate")
+        })?;
+        Some((fn_id, schema_to_taint(prev, prev.root, 0)))
+    });
     let msg_seed = schema_to_taint(&msg_schema, msg_schema.root, 0);
     let (sanitizer_calls, handle_returns) = TaintAnalyzer::analyze(
         modules,
@@ -689,6 +700,7 @@ pub(crate) fn extract_meta<'a>(
         &module_const_taints,
         (caps_name, caps_ans_taint),
         (handle_fn_id as usize, state_seed, msg_seed),
+        migrate_seed,
     );
 
     ProgramMeta {
