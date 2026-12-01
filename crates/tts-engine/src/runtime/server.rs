@@ -116,6 +116,12 @@ impl Runtime {
         }
         let program = &self.kinds[kind].program;
         let start = request.state.as_ref().unwrap_or(&program.start);
+        let fits = self.table.len() < self.config.names
+            && self.reserved.saturating_add(cap) <= self.config.total
+            && OVERHEAD.saturating_add(start.bytes()) <= cap;
+        if !fits {
+            return Err("no_memory");
+        }
         if do_migrate {
             let prev_ty = program.prev_state.as_ref().ok_or("no_migrate")?;
             if program.migrate.is_none() {
@@ -131,13 +137,7 @@ impl Runtime {
                 }
             }
         }
-        let fits = self.table.len() < self.config.names
-            && self.reserved.saturating_add(cap) <= self.config.total
-            && OVERHEAD.saturating_add(start.bytes()) <= cap;
-        let mut region = fits
-            .then(|| Region::map(cap, program.spare(self.config.depth)))
-            .flatten()
-            .ok_or("no_memory")?;
+        let mut region = Region::map(cap, program.spare(self.config.depth)).ok_or("no_memory")?;
         let mut meter = Meter::new(cap, self.config.alloc);
         let state = if do_migrate {
             let mig_fn = program.migrate.ok_or("no_migrate")?;
