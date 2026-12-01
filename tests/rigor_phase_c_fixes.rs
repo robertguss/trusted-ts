@@ -617,13 +617,13 @@ export function handle(state: State, msg: Msg) {
                 .get("tts_box_wal_compactions_total")
                 .copied()
                 .unwrap_or(0);
-            let turns = vals.get("tts_box_wal_turns").copied();
-            if let Some(turns) = turns.filter(|&turns| compactions >= 3 && turns < 25) {
+            let turns = vals.get("tts_box_wal_turns").copied().unwrap_or(u64::MAX);
+            if compactions >= 3 && turns < 25 {
                 break (compactions, turns);
             }
             assert!(
                 Instant::now() < metrics_deadline,
-                "compactions={compactions} wal_turns={turns:?} metrics={body}"
+                "compactions={compactions} wal_turns={turns} metrics={body}"
             );
             thread::sleep(Duration::from_millis(30));
         };

@@ -684,11 +684,11 @@ export function test_g2(): void {
     )
     .unwrap();
 
-    let norm = |s: &str, key: &str| -> String {
+    let norm_ms = |s: &str| -> String {
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
-        while let Some(idx) = rest.find(key) {
-            let cut = idx + key.len();
+        while let Some(idx) = rest.find("\"durationMs\":") {
+            let cut = idx + "\"durationMs\":".len();
             out.push_str(&rest[..cut]);
             let after = &rest[cut..];
             let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -700,7 +700,6 @@ export function test_g2(): void {
     };
 
     let d_str = dir.0.to_str().unwrap();
-    let norm_ms = |s: &str| norm(s, "\"durationMs\":");
     let (c1, j1, e1) = run_tts(&["test", "--jobs=1", "--json", d_str]);
     let (c8, j8, e8) = run_tts(&["test", "--jobs=8", "--json", d_str]);
     let (c64, j64, _) = run_tts(&["test", "--jobs=64", "--json", d_str]);
@@ -727,11 +726,18 @@ export function test_g2(): void {
     let (pc8, p8, _) = run_tts(&["test", "--jobs=8", d_str]);
     assert_eq!(pc1, 0);
     assert_eq!(pc8, 0);
+    let norm_plain = |s: &str| -> String {
+        s.split("ms)")
+            .map(|part| part.trim_end_matches(|c: char| c.is_ascii_digit()))
+            .collect::<Vec<_>>()
+            .join("ms)")
+    };
     assert_eq!(
-        norm(&p8, " ("),
-        norm(&p1, " ("),
-        "--jobs=8 plain output must match --jobs=1 up to wall-clock durations"
+        norm_plain(&p8),
+        norm_plain(&p1),
+        "--jobs=8 plain output must match --jobs=1 up to wall-clock milliseconds"
     );
+    assert!(norm_plain(&p1).contains(":: test_b1 (ms)\n"), "{p1}");
 
     // Also verify failing suite sets `"ok":false` and preserves exact order across --jobs
     let fail_file = dir.0.join("04_fail.test.ts");
