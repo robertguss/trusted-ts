@@ -1,0 +1,21 @@
+[package]
+name = "tts-studio"
+version = "0.26.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tts-studio"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+tts-engine = { path = "../tts-engine" }
+tts-dx = { path = "../tts-dx" }
