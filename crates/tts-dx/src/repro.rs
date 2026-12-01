@@ -143,35 +143,7 @@ pub fn generate_repro_source(
     let Some(target) = wal.turn_by_seq(seq)? else {
         return Err(format!("turn seq {seq} not found in {}", db_path.display()));
     };
-    let snaps = wal.load_snapshots(Some(&target.process))?;
-    let proc_snaps = snaps.get(&target.process).map_or(&[][..], Vec::as_slice);
-    let turns = wal.load_turns(Some(&target.process), Some(seq))?;
-    let base_snap = proc_snaps.iter().rev().find(|s| s.snap_seq < seq);
-    let snap_seq = base_snap.map_or(0, |s| s.snap_seq);
-    let mut alive = false;
-    if let Some(s) = base_snap {
-        host.spawn_from_snap(&s.kind, &target.process, s.cap, Some(s))?;
-        alive = true;
-    }
-    for t in turns.iter().filter(|t| t.seq > snap_seq && t.seq < seq) {
-        if !alive {
-            host.spawn_from_snap(&t.kind, &target.process, t.cap, None)?;
-            alive = true;
-        }
-        let resp = host.send(&target.process, &t.envelope_json)?;
-        let parsed = parse_json(&resp).map_err(|e| format!("bad reply: {e}"))?;
-        if parsed.get("error").and_then(JsonVal::as_str) == Some("ended") || t.effect_kind == "stop"
-        {
-            host.stop(&target.process);
-            alive = false;
-        }
-    }
-    if !alive {
-        host.spawn_from_snap(&target.kind, &target.process, target.cap, None)?;
-    }
-    let pre_state = host
-        .snapshot(&target.process)?
-        .ok_or_else(|| format!("state before seq {seq} is not JSON-serializable"))?;
+    let (turns, pre_state) = host.rewind(&wal, &target)?;
     host.stop(&target.process);
 
     let info = host
