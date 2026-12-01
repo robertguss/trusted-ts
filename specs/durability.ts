@@ -140,7 +140,7 @@ const Host = defineActor({
       description: "Runs initial turn (+1), commits WAL before emitting outbound http call.",
       sources: [
         "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
-        "src/bin/tts-box/wal.rs#WalStore::record_turn",
+        "src/bin/tts-box/wal.rs#WalStore::commit_batch",
       ],
       sends: [ExtCall],
       run(state, msg, ctx): void {
@@ -173,7 +173,7 @@ const Host = defineActor({
       description: "Commits side-effect outcome to WAL, snapshots when due, and emits next effect or final reply.",
       sources: [
         "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
-        "src/bin/tts-box/wal.rs#WalStore::record_turn",
+        "src/bin/tts-box/wal.rs#WalStore::commit_batch",
         "src/bin/tts-box/wal.rs#WalStore::save_snapshot_with_schema",
       ],
       sends: [ExtCall, WfDone],
