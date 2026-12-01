@@ -140,13 +140,7 @@ fn tts_log_end_emits_exact_file_line_col_across_imported_modules_without_polluti
     write_file(
         &dir.0,
         "sub/boom.ts",
-        "function derefNull(x) {\n  return x.prop;\n}\nexport function trigger(mode: string): number {\n  if (mode === \"err\") {\n    return derefNull(null);\n  }\n  return 1 + (\"bad\" as unknown as number);\n}\n",
-    );
-    // Avoid `as` in sub/boom.ts so it compiles strictly under `tts`:
-    write_file(
-        &dir.0,
-        "sub/boom.ts",
-        "function derefNull(x) {\n  return x.prop;\n}\nfunction badAdd(x) {\n  return 1 + x;\n}\nexport function trigger(mode: string): number {\n  if (mode === \"err\") {\n    return derefNull(null);\n  }\n  return badAdd(true);\n}\n",
+        "function derefNull(x) {\n  return x.prop;\n}\nfunction badAdd(x) {\n  return 1 + x;\n}\nfunction badParse(text: string): number {\n  return JSON.parse(text);\n}\nexport function trigger(mode: string): number {\n  if (mode === \"err\") {\n    return derefNull(null);\n  }\n  if (mode === \"parse\") {\n    return badParse(\"{\");\n  }\n  if (mode === \"throw\") {\n    throw mode;\n  }\n  return badAdd(true);\n}\n",
     );
     let entry = write_file(
         &dir.0,
@@ -171,6 +165,10 @@ fn tts_log_end_emits_exact_file_line_col_across_imported_modules_without_polluti
         r#"{"id":2,"op":"send","to":"w1","msg":"err"}"#,
         r#"{"id":3,"op":"spawn","kind":"main","name":"w2"}"#,
         r#"{"id":4,"op":"send","to":"w2","msg":"unsup"}"#,
+        r#"{"id":5,"op":"spawn","kind":"main","name":"w3"}"#,
+        r#"{"id":6,"op":"send","to":"w3","msg":"parse"}"#,
+        r#"{"id":7,"op":"spawn","kind":"main","name":"w4"}"#,
+        r#"{"id":8,"op":"send","to":"w4","msg":"throw"}"#,
     ];
     let mut stdout_lines = Vec::new();
     for req in reqs {
@@ -201,6 +199,14 @@ fn tts_log_end_emits_exact_file_line_col_across_imported_modules_without_polluti
         stderr.contains("tts end w2: unsupported at ") && stderr.contains("sub/boom.ts:5:"),
         "expected sub/boom.ts:5:<col> in stderr, got: {stderr}"
     );
+    for (actor, line) in [("w3", 8), ("w4", 18)] {
+        let want = format!("tts end {actor}: error at ");
+        let found = stderr.lines().find(|l| l.starts_with(&want));
+        assert!(
+            found.is_some_and(|l| l.contains(&format!("sub/boom.ts:{line}:"))),
+            "expected {want}…sub/boom.ts:{line}:<col> in stderr, got: {stderr}"
+        );
+    }
 }
 
 #[test]

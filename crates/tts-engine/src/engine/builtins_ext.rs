@@ -48,6 +48,14 @@ fn append_substitution(
 fn quote_json_units(units: &[u16], out: &mut Vec<u16>, max_alloc: usize) -> Result<(), End> {
     check_str_capacity(out.len() + 2 + units.len(), max_alloc)?;
     out.push(u16::from(b'"'));
+    if units
+        .iter()
+        .all(|&u| u >= 0x20 && u != 0x22 && u != 0x5C && !(0xD800..=0xDFFF).contains(&u))
+    {
+        out.extend_from_slice(units);
+        out.push(u16::from(b'"'));
+        return Ok(());
+    }
     let mut hex_buf = String::with_capacity(6);
     for decoded in char::decode_utf16(units.iter().copied()) {
         let esc = match decoded {
