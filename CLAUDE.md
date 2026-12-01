@@ -9,7 +9,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
 - `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
-`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `82386d3c3b2f35e5c8217c314ec7845a5db53097` (`slices/25/conformance.mjs` `48/48`).
+`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `268541f3f77b81492319b8783f9e313583785e23` (`slices/25/conformance.mjs` `48/48`).
 
 ## Rules for any session working here
 
