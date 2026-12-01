@@ -928,6 +928,7 @@ dependencies = [
  "tts-engine",
  "tts-kernel",
  "tts-prove",
+ "tts-studio",
 ]
 
 [[package]]
@@ -966,6 +967,14 @@ version = "0.26.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
+]
+
+[[package]]
+name = "tts-studio"
+version = "0.26.0"
+dependencies = [
+ "tts-dx",
+ "tts-engine",
 ]
 
 [[package]]

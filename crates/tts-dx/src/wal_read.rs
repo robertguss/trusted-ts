@@ -244,6 +244,12 @@ impl HeadlessHost {
         self.actors.get(kind)
     }
 
+    pub fn actor_kinds(&self) -> Vec<&str> {
+        let mut kinds: Vec<&str> = self.actors.keys().map(String::as_str).collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
     pub fn from_manifest(manifest_path: &Path) -> Result<Self, String> {
         if !region::reserved() {
             return Err(format!(
@@ -361,6 +367,46 @@ impl HeadlessHost {
             return Err(format!("migrate spawn {name:?} failed: {mig_resp}"));
         }
         Err(format!("spawn {name:?} from snapshot failed: {resp}"))
+    }
+
+    pub fn rewind(
+        &mut self,
+        wal: &DxWal,
+        target: &DxTurn,
+    ) -> Result<(Vec<DxTurn>, String), String> {
+        let seq = target.seq;
+        let snaps = wal.load_snapshots(Some(&target.process))?;
+        let proc_snaps = snaps.get(&target.process).map_or(&[][..], Vec::as_slice);
+        let turns = wal.load_turns(Some(&target.process), Some(seq))?;
+        let base_snap = proc_snaps.iter().rev().find(|s| s.snap_seq < seq);
+        let snap_seq = base_snap.map_or(0, |s| s.snap_seq);
+        self.stop(&target.process);
+        let mut alive = false;
+        if let Some(s) = base_snap {
+            self.spawn_from_snap(&s.kind, &target.process, s.cap, Some(s))?;
+            alive = true;
+        }
+        for t in turns.iter().filter(|t| t.seq > snap_seq && t.seq < seq) {
+            if !alive {
+                self.spawn_from_snap(&t.kind, &target.process, t.cap, None)?;
+                alive = true;
+            }
+            let resp = self.send(&target.process, &t.envelope_json)?;
+            let parsed = parse_json(&resp).map_err(|e| format!("bad reply: {e}"))?;
+            if parsed.get("error").and_then(JsonVal::as_str) == Some("ended")
+                || t.effect_kind == "stop"
+            {
+                self.stop(&target.process);
+                alive = false;
+            }
+        }
+        if !alive {
+            self.spawn_from_snap(&target.kind, &target.process, target.cap, None)?;
+        }
+        let pre_state = self
+            .snapshot(&target.process)?
+            .ok_or_else(|| format!("state before seq {seq} is not JSON-serializable"))?;
+        Ok((turns, pre_state))
     }
 
     pub fn send(&mut self, name: &str, envelope_json: &str) -> Result<String, String> {

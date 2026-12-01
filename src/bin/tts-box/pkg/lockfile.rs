@@ -78,22 +78,22 @@ pub(crate) fn write_manifest_lockfile(
     fs::rename(&tmp, manifest).map_err(io(manifest))
 }
 
-pub(crate) fn tts_dx_bin() -> Result<PathBuf, String> {
-    let dx = env::current_exe()
+pub(crate) fn sibling_bin(name: &str) -> Result<PathBuf, String> {
+    let bin = env::current_exe()
         .map_err(|e| e.to_string())?
-        .with_file_name("tts-dx");
-    if dx.is_file() {
-        Ok(dx)
+        .with_file_name(name);
+    if bin.is_file() {
+        Ok(bin)
     } else {
         Err(format!(
-            "sibling tts-dx binary not found at {}",
-            dx.display()
+            "sibling {name} binary not found at {}",
+            bin.display()
         ))
     }
 }
 
 pub(crate) fn run_tts_dx_sync(manifest: &Path) -> Result<(), String> {
-    let dx = tts_dx_bin()?;
+    let dx = sibling_bin("tts-dx")?;
     let out = Command::new(&dx)
         .arg("sync")
         .arg(manifest)

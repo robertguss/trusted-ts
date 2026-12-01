@@ -322,6 +322,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
         DoctorCheck::req("platform", supported, platform.clone()),
         check_sibling_binary("tts_binary", "tts", false),
         check_sibling_binary("tts_dx_binary", "tts-dx", true),
+        check_sibling_binary("tts_studio_binary", "tts-studio", true),
         check_node(has_boxes),
         check_tsc(),
         check_z3(),

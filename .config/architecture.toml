@@ -31,6 +31,7 @@ rule = [
   { name = "tts-prove", allowed = ["tts-kernel", "tts-engine"], law = "tts-prove builds Z3 SMT verification, taint analysis, and proof certificates over tts-kernel and tts-engine" },
   { name = "tts", allowed = ["tts-kernel", "tts-engine", "tts-prove"], law = "tts provides the CLI facade and Linux tts-box sandbox host over tts-kernel, tts-engine, and tts-prove" },
   { name = "tts-dx", allowed = ["tts-kernel", "tts-engine", "tts-prove", "tts"], law = "tts-dx provides companion developer tooling outside the verified core" },
+  { name = "tts-studio", allowed = ["tts-kernel", "tts-engine", "tts-prove", "tts", "tts-dx"], law = "tts-studio serves the loopback debugger over tts-dx outside the verified core" },
 ]
 
 [[stage_order]]
