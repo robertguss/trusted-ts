@@ -301,9 +301,6 @@ function parseModule(list, requireHandle) {
     } else if (token.text === "function") {
       const fnAsync = list[at - 2]?.text === "async";
       const fnExported = fnAsync ? list[at - 3]?.text === "export" : list[at - 2]?.text === "export";
-      if (fnAsync && !(requireHandle && fnExported && peek() === "handle")) {
-        throw new Error("only exported entry function handle may be async");
-      }
       if (requireHandle && fnExported && peek() === "handle") {
         const parameter = () => (word(), eat("?"), eat(":") ? type() : undefined);
         isAsync = fnAsync;

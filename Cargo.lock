@@ -931,6 +931,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tts-dx"
+version = "0.26.0"
+dependencies = [
+ "tts-engine",
+ "tts-kernel",
+]
+
+[[package]]
 name = "tts-engine"
 version = "0.26.0"
 dependencies = [

@@ -1,5 +1,6 @@
 [workspace]
-members = [".", "crates/tts-kernel", "crates/tts-engine", "crates/tts-prove"]
+members = [".", "crates/tts-kernel", "crates/tts-engine", "crates/tts-prove", "crates/tts-dx"]
+default-members = [".", "crates/tts-dx"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -237,8 +237,10 @@ fn top_level_rules_are_enforced() {
             "default parameter initialisers are not allowed on entry handle",
         ),
         (
-            format!("export const start = 0;\nasync function f() {{}}\n{handle}"),
-            "async functions",
+            format!(
+                "export const start = 0;\nasync function invariant(state) {{ return true; }}\n{handle}"
+            ),
+            "async on invariant or test functions is not allowed",
         ),
         (
             format!("export const start = 0;\nfunction f() {{}}\nfunction f() {{}}\n{handle}"),

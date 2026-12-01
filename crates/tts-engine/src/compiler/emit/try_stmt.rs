@@ -133,6 +133,13 @@ impl<'a> Emitter<'a, '_, '_> {
                 if let Some(cb) = self.callback.as_mut() {
                     cb.return_jumps.push(j);
                 }
+            } else if let Some(res_slot) = self.inline_ret.as_ref().map(|ret| ret.res_slot) {
+                self.emit_opt_expr(argument)?;
+                self.emit(Op::Store(res_slot));
+                let j = self.jump(Op::Jump);
+                if let Some(ret) = self.inline_ret.as_mut() {
+                    ret.return_jumps.push(j);
+                }
             } else if self.cps.is_some() {
                 self.emit_terminal_return(argument)?;
             } else {
@@ -142,13 +149,14 @@ impl<'a> Emitter<'a, '_, '_> {
             return Ok(());
         }
 
-        if self.cps.is_some() && argument.is_none() {
+        if self.cps.is_some() && self.inline_ret.is_none() && argument.is_none() {
             self.emit_runtime_error();
             return Ok(());
         }
-        let dest_slot = match &self.callback {
-            Some(cb) => cb.res_slot,
-            None => self
+        let dest_slot = match (&self.callback, &self.inline_ret) {
+            (Some(cb), _) => cb.res_slot,
+            (None, Some(ret)) => ret.res_slot,
+            (None, None) => self
                 .fn_ret_slot
                 .expect("invariant: outermost finally allocated fn_ret_slot"),
         };
@@ -200,6 +208,11 @@ impl<'a> Emitter<'a, '_, '_> {
             let j = self.jump(Op::Jump);
             if let Some(cb) = self.callback.as_mut() {
                 cb.return_jumps.push(j);
+            }
+        } else if self.inline_ret.is_some() {
+            let j = self.jump(Op::Jump);
+            if let Some(ret) = self.inline_ret.as_mut() {
+                ret.return_jumps.push(j);
             }
         } else {
             let ret_slot = self.fn_ret_slot.unwrap();

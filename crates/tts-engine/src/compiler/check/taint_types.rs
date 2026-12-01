@@ -199,4 +199,5 @@ pub(crate) struct FnAst<'a> {
     pub mod_idx: usize,
     pub func: &'a Function<'a>,
     pub sanitizer: Option<SanitizerInfo>,
+    pub caps_param: Option<usize>,
 }

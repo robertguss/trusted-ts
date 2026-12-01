@@ -165,7 +165,7 @@ fn find_in_call<'a>(
     })
 }
 
-fn find_in_expr<'a>(
+pub(crate) fn find_in_expr<'a>(
     expr: &'a Expression<'a>,
     pred: &mut impl FnMut(&'a Expression<'a>) -> Option<Span>,
 ) -> Option<Span> {

@@ -62,11 +62,13 @@ jobs:
       - run: cargo test --doc
       - run: cargo llvm-cov --workspace --fail-under-lines 90
       - run: rm -rf target/llvm-cov-target
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --workspace
       - run: target/release/tts --version
       - run: target/release/tts-box --version
+      - run: target/release/tts-dx --version
       - run: target/release/tts --help
       - run: target/release/tts-box --help
+      - run: target/release/tts-dx --help
       - run: target/release/tts-box status
       - run: target/release/tts-box doctor --json | jq -e '.ok == true'
       - run: |
@@ -84,6 +86,7 @@ jobs:
       - run: target/release/tts sim --seeds=1..200 corpus/verified_escrow.ts
       - run: target/release/tts sim --seeds=1..100 examples/ops-desk/manifest.json
       - run: target/release/tts sim --seeds=1..100 examples/webhook-relay/manifest.json
+      - run: target/release/tts-box sync --check examples/payments-webhook/manifest.json
       - run: target/release/tts sim --seeds=1..50 examples/payments-webhook/manifest.json
       - run: target/release/tts sim --seeds=1..50 examples/tenant-mcp-hub/manifest.json
       - run: target/release/tts sim --seeds=1..50 examples/edge-tls-gateway/manifest.json
@@ -132,11 +135,13 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo build --release --locked --bin tts --bin tts-box
+      - run: cargo build --release --locked --workspace
       - run: target/release/tts --version
       - run: target/release/tts-box --version
+      - run: target/release/tts-dx --version
       - run: target/release/tts --help
       - run: target/release/tts-box --help
+      - run: target/release/tts-dx --help
       - run: |
           target/release/tts-box doctor --json | node -e 'const d=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!d.ok) process.exit(1);'
       - name: Verify macOS init, check --json, tts test --jobs, prove cache/SARIF, wal verify, audit, and Linux-only sandbox refusals
@@ -176,6 +181,8 @@ jobs:
       - run: cargo test --test slice10_ux_observability
       - run: cargo test --test slice10_redteam_and_soak
       - run: cargo test --test slice11_engine_and_test_runner
+      - run: cargo test --test phase1_dx_and_toolchain
+      - run: cargo test --test phase1_async_helpers_and_sync
       - run: cargo test --test slice11_cross_platform_box
       - run: cargo test --test slice12_prove_and_stdlib
       - run: cargo test --test slice12_ops_tls_and_doctor
@@ -205,3 +212,5 @@ jobs:
       - run: cargo test --test slice24_box_v23_kv_crypto
       - run: cargo test --test slice25_init_and_dev
       - run: cargo test --test slice25_sse_streaming
+      - run: cargo test --test phase1_dx_and_toolchain
+      - run: cargo test --test phase1_async_helpers_and_sync

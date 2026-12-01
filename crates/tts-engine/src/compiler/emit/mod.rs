@@ -15,6 +15,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 
 use super::check::allow;
+use super::check::async_helpers::HelperMap;
 use super::diag::{Allowed, MAX_NESTING, line_col, refuse, refuse_kind, too_deep};
 use super::loop_meta::{AwaitSiteMeta, LoopKindMeta, LoopMeta};
 use tts_kernel::bytecode::{self, Builtin, Op, Program};
@@ -37,6 +38,13 @@ pub(crate) struct Context<'a, 'n> {
     pub cur_fn_id: u32,
     pub loop_invs: Option<Vec<LoopMeta>>,
     pub await_sites: Option<Vec<AwaitSiteMeta>>,
+    pub async_helpers: Vec<HelperMap<'a>>,
+    pub module_functions: Vec<HashMap<&'a str, (u32, u32)>>,
+    pub module_consts: Vec<HashMap<&'a str, allow::PrimConst>>,
+    pub module_aliases: Vec<HashSet<&'a str>>,
+    pub module_disallowed_aliases: Vec<HashSet<&'a str>>,
+    pub module_sources: Vec<&'a str>,
+    pub module_comments: Vec<&'a [oxc_ast::Comment]>,
 }
 
 impl<'a, 'n> Context<'a, 'n> {
@@ -61,7 +69,24 @@ impl<'a, 'n> Context<'a, 'n> {
             cur_fn_id: 0,
             loop_invs: want_meta.then(Vec::new),
             await_sites: want_meta.then(Vec::new),
+            async_helpers: Vec::new(),
+            module_functions: Vec::new(),
+            module_consts: Vec::new(),
+            module_aliases: Vec::new(),
+            module_disallowed_aliases: Vec::new(),
+            module_sources: Vec::new(),
+            module_comments: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_module(&mut self, module: usize) {
+        self.functions = self.module_functions[module].clone();
+        self.consts = self.module_consts[module].clone();
+        self.aliases = self.module_aliases[module].clone();
+        self.disallowed_aliases = self.module_disallowed_aliases[module].clone();
+        self.source = self.module_sources[module];
+        self.comments = self.module_comments[module];
+        self.file_id = module as u32;
     }
 }
 
@@ -98,6 +123,11 @@ pub(super) struct CallbackCtx {
     pub return_jumps: Vec<usize>,
 }
 
+pub(super) struct InlineRetCtx {
+    pub res_slot: u32,
+    pub return_jumps: Vec<usize>,
+}
+
 pub(crate) struct Emitter<'a, 'c, 'n> {
     context: &'c mut Context<'a, 'n>,
     code: Vec<Op>,
@@ -107,7 +137,11 @@ pub(crate) struct Emitter<'a, 'c, 'n> {
     flows: Vec<Flow<'a>>,
     outer_cb_labels: HashSet<&'a str>,
     callback: Option<CallbackCtx>,
+    inline_ret: Option<InlineRetCtx>,
+    inline_depth: usize,
+    inline_sites: usize,
     caps_name: Option<&'a str>,
+    allow_await: bool,
     cps: Option<cps::CpsState<'a, 'c>>,
     slots: u32,
     most_slots: u32,
@@ -130,7 +164,11 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             flows: Vec::new(),
             outer_cb_labels: HashSet::new(),
             callback: None,
+            inline_ret: None,
+            inline_depth: 0,
+            inline_sites: 0,
             caps_name: None,
+            allow_await: false,
             cps: None,
             slots: 0,
             most_slots: 0,
@@ -561,11 +599,11 @@ impl<'a> Emitter<'a, '_, '_> {
         match statement {
             Statement::VariableDeclaration(declaration) => self.declaration(declaration)?,
             Statement::ExpressionStatement(statement) => match &statement.expression {
-                Expression::AwaitExpression(aw) if self.cps.is_some() => {
+                Expression::AwaitExpression(aw) if self.allow_await => {
                     self.emit_await_suspend(aw)?;
                 }
                 Expression::AssignmentExpression(assignment)
-                    if self.cps.is_some()
+                    if self.allow_await
                         && matches!(&assignment.right, Expression::AwaitExpression(_)) =>
                 {
                     self.await_assignment(assignment)?;
@@ -947,7 +985,7 @@ impl<'a> Emitter<'a, '_, '_> {
             return Ok(());
         }
         self.check_annotation(&declarator.type_annotation)?;
-        if self.cps.is_some()
+        if self.allow_await
             && let Expression::AwaitExpression(aw) = initialiser
         {
             self.emit_await_suspend(aw)?;

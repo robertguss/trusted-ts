@@ -11,6 +11,7 @@ use tts_kernel::crypto::sha256_hex;
 use super::super::json::{DEPTH, Json, quoted};
 use super::super::listen::log::LogFormat;
 use super::super::listen::{install_signal_handlers, stop_count};
+use super::super::pkg::lockfile::run_tts_dx_sync;
 #[cfg(target_os = "linux")]
 use super::super::pkg::{
     install::stamp,
@@ -23,7 +24,7 @@ use super::super::sandbox::path::real;
 type FpMap = BTreeMap<PathBuf, String>;
 type WatchBox = (String, PathBuf, PathBuf);
 type Plan = (BTreeSet<PathBuf>, BTreeSet<PathBuf>, Vec<WatchBox>);
-type Parsed = (PathBuf, Vec<OsString>, BTreeMap<String, PathBuf>);
+type Parsed = (PathBuf, Vec<OsString>, BTreeMap<String, PathBuf>, bool);
 
 fn ioe(p: &Path, e: std::io::Error) -> String {
     format!("{}: {e}", p.display())
@@ -31,6 +32,7 @@ fn ioe(p: &Path, e: std::io::Error) -> String {
 
 fn parse_args(args: &[OsString]) -> Result<Parsed, String> {
     let (mut m, mut db, mut fmt) = (None, false, false);
+    let mut sync = false;
     let (mut flags, mut srcs) = (Vec::new(), BTreeMap::new());
     for arg in args {
         let s = arg.to_str().ok_or("dev arguments must be valid UTF-8")?;
@@ -49,11 +51,12 @@ fn parse_args(args: &[OsString]) -> Result<Parsed, String> {
             if n.is_empty() || d.is_empty() || srcs.insert(n.into(), d.into()).is_some() {
                 return Err(format!("invalid --box-src {v:?}"));
             }
+        } else if s == "--sync" && !std::mem::replace(&mut sync, true) {
         } else if s.starts_with('-') || s.is_empty() || m.replace(s.into()).is_some() {
             return Err(format!("invalid dev argument {s:?}"));
         }
     }
-    Ok((m.ok_or("dev requires a <manifest>")?, flags, srcs))
+    Ok((m.ok_or("dev requires a <manifest>")?, flags, srcs, sync))
 }
 
 fn collect_ts(path: &Path, seen: &mut BTreeSet<PathBuf>) {
@@ -294,7 +297,7 @@ fn spawn_serve(exe: &Path, flags: &[OsString], m: &Path) -> Result<Child, String
 }
 
 pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
-    let (m_arg, flags, srcs) = parse_args(raw_args)?;
+    let (m_arg, flags, srcs, sync_flag) = parse_args(raw_args)?;
     let manifest = real(&m_arg)?;
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let tts = real(&exe.with_file_name("tts"))?;
@@ -307,6 +310,14 @@ pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
             Ok(())
         }
     };
+    let caps_path = manifest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".tts/caps.ts");
+    let should_sync = || sync_flag || caps_path.is_file();
+    if should_sync() {
+        run_tts_dx_sync(&manifest)?;
+    }
     let mut plan = parse_plan(&manifest, &srcs)?;
     check(&plan.0)?;
 
@@ -345,6 +356,9 @@ pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
             #[cfg(not(target_os = "linux"))]
             let _ = &old;
             if core_chg {
+                if should_sync() {
+                    run_tts_dx_sync(&manifest)?;
+                }
                 let new_plan = parse_plan(&manifest, &srcs)?;
                 check(&new_plan.0)?;
                 plan = new_plan;
@@ -377,7 +391,7 @@ mod tests {
 
     #[test]
     fn parses_dev_cli_args_and_rewrites_manifest() {
-        let (m, flags, srcs) = parse_args(&[
+        let (m, flags, srcs, sync) = parse_args(&[
             OsString::from("--db=state.db"),
             OsString::from("--log-format=json"),
             OsString::from("--box-src=web=box"),
@@ -387,6 +401,7 @@ mod tests {
         assert_eq!(m.to_str(), Some("manifest.json"));
         assert_eq!(flags.len(), 2);
         assert_eq!(srcs.get("web").and_then(|p| p.to_str()), Some("box"));
+        assert!(!sync);
 
         for bad in [
             vec![],

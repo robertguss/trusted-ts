@@ -7,6 +7,7 @@ use tts_kernel::message::Literal;
 use tts_kernel::names::Names;
 
 use super::bundle::Module;
+use super::check::async_helpers::{AsyncHelper, HelperMap};
 use super::check::cps_caps::promise_inner;
 use super::check::message::{
     flatten_interface_props, flatten_interface_sigs, literal_of, unwrap_alias_node,
@@ -362,10 +363,12 @@ fn build_schema<'a>(
     schema
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_meta<'a>(
     modules: &'a [Module<'a>],
     alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     local_fns: &[HashMap<&'a str, (u32, u32)>],
+    async_helpers: &[HelperMap<'a>],
     handle_fn_id: u32,
     loops: Vec<super::loop_meta::LoopMeta>,
     await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
@@ -378,6 +381,22 @@ pub(crate) fn extract_meta<'a>(
         .collect();
 
     let mut fn_asts: Vec<FnAst<'a>> = Vec::new();
+    let mut async_fn_ids = vec![HashMap::<&'a str, usize>::new(); modules.len()];
+    let mut canonical_async = HashMap::<(usize, &'a str), (usize, &AsyncHelper<'a>)>::new();
+    let sync_fn_count = local_fns
+        .iter()
+        .flat_map(|m| m.values())
+        .map(|e| e.0 as usize)
+        .max()
+        .map_or(0, |m| m + 1);
+    for (m_idx, helpers) in async_helpers.iter().enumerate() {
+        for (&local, helper) in helpers {
+            let key = (helper.module, helper.name);
+            let next = sync_fn_count + canonical_async.len();
+            let idx = canonical_async.entry(key).or_insert((next, helper)).0;
+            async_fn_ids[m_idx].insert(local, idx);
+        }
+    }
     let mut start_type_ann: Option<&'a TSType<'a>> = None;
     let mut handle_ast: Option<&'a Function<'a>> = None;
     let mut invariant_ast: Option<&'a Function<'a>> = None;
@@ -398,6 +417,10 @@ pub(crate) fn extract_meta<'a>(
         for stmt in &module.program.body {
             if let Some((f, exported)) = top_function(stmt) {
                 let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
+                let entry_handle = module.is_entry && fname == "handle" && f.r#async;
+                if f.r#async && !entry_handle {
+                    continue;
+                }
                 if exported {
                     if !module.is_entry && fname == "handle" && f.r#async {
                         continue;
@@ -414,6 +437,7 @@ pub(crate) fn extract_meta<'a>(
                     mod_idx: m_idx,
                     func: f,
                     sanitizer: None,
+                    caps_param: None,
                 });
             } else if let Some((v, exported)) = top_var_decl(stmt)
                 && let [decl] = v.declarations.as_slice()
@@ -447,6 +471,17 @@ pub(crate) fn extract_meta<'a>(
                 }
             }
         }
+    }
+
+    let mut ordered_defs = canonical_async.values().collect::<Vec<_>>();
+    ordered_defs.sort_by_key(|(idx, _)| *idx);
+    for (_, helper) in ordered_defs {
+        fn_asts.push(FnAst {
+            mod_idx: helper.module,
+            func: helper.function,
+            sanitizer: None,
+            caps_param: helper.caps_param,
+        });
     }
 
     let param_ty = |f: Option<&'a Function<'a>>, i: usize| {
@@ -517,13 +552,9 @@ pub(crate) fn extract_meta<'a>(
             && let Some(ret_ann) = &f.return_type
         {
             let mut ret_labels = BTreeSet::new();
-            build_schema(
-                entry.mod_idx,
-                &ret_ann.type_annotation,
-                alias_maps,
-                names,
-                &mut ret_labels,
-            );
+            let ret_ty =
+                promise_inner(&ret_ann.type_annotation).unwrap_or(&ret_ann.type_annotation);
+            build_schema(entry.mod_idx, ret_ty, alias_maps, names, &mut ret_labels);
             declared_labels.extend(ret_labels.iter().cloned());
             let stripped: Vec<String> = param_labels.difference(&ret_labels).cloned().collect();
             if !stripped.is_empty() {
@@ -547,6 +578,7 @@ pub(crate) fn extract_meta<'a>(
         modules,
         &fn_asts,
         local_fns,
+        &async_fn_ids,
         &module_const_taints,
         (caps_name, caps_ans_taint),
         (handle_fn_id as usize, state_seed, msg_seed),

@@ -75,6 +75,13 @@ impl<'a> Emitter<'a, '_, '_> {
             cur_fn_id: self.context.cur_fn_id,
             loop_invs: None,
             await_sites: None,
+            async_helpers: Vec::new(),
+            module_functions: Vec::new(),
+            module_consts: Vec::new(),
+            module_aliases: Vec::new(),
+            module_disallowed_aliases: Vec::new(),
+            module_sources: Vec::new(),
+            module_comments: Vec::new(),
         };
 
         let emit_res = {

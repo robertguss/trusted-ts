@@ -22,11 +22,12 @@ use std::io::{Write, stderr};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::exit;
+use std::process::{Command, Stdio, exit};
 
 use listen::log::LogFormat;
 #[cfg(target_os = "linux")]
 use pkg::lockfile::Failed;
+use pkg::lockfile::tts_dx_bin;
 #[cfg(target_os = "linux")]
 use sandbox::grant::Grant;
 #[cfg(target_os = "linux")]
@@ -38,9 +39,10 @@ usage: tts-box <command> [flags] [args]
 Commands:
   tts-box init <dir> [--template=basic|webhook|mcp|hono|express]
                                                      Scaffold a strict TypeScript project
-  tts-box dev [--db=<file>] [--log-format=plain|json] [--box-src=<name>=<dir>]... <manifest>
+  tts-box dev [--sync] [--db=<file>] [--log-format=plain|json] [--box-src=<name>=<dir>]... <manifest>
                                                      Watch, check, and reload actors and boxes
   tts-box doctor [--json] [<manifest>]               Run host and manifest preflight checks
+  tts-box sync [--check] [--out=<path>] <manifest>   Generate typed .tts/caps.ts capabilities
   tts-box add <source> <spec> [<spec>...] [flags]    Resolve npm packages under the install lock
   tts-box install <source> <folder>                  Build a locked box folder from a lockfile
   tts-box audit <source> [flags]                     Audit lockfile packages against OSV advisories
@@ -60,7 +62,7 @@ Commands:
   tts-box --help | -h                                Print this subcommand help summary
   tts-box --version                                  Print the 40-character build commit hash";
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [<spec>...] [--before=<cutoff>] [--adapter=<file>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp|hono|express] | tts-box dev [--db=<file>] [--log-format=plain|json] [--box-src=<name>=<dir>]... <manifest> | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box wal verify [--json] <manifest> <db> | tts-box status | tts-box --help | tts-box --version";
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [<spec>...] [--before=<cutoff>] [--adapter=<file>] [--manifest=<path> --box=<name>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp|hono|express] | tts-box dev [--sync] [--db=<file>] [--log-format=plain|json] [--box-src=<name>=<dir>]... <manifest> | tts-box sync [--check] [--out=<path>] <manifest> | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box wal verify [--json] <manifest> <db> | tts-box status | tts-box --help | tts-box --version";
 
 fn parse_host_args(
     args: &[OsString],
@@ -117,6 +119,19 @@ fn exit_failed(failed: Failed) -> i32 {
     }
 }
 
+fn sync_cli(arguments: &[OsString]) -> i32 {
+    let dx = tts_dx_bin().unwrap_or_else(|message| exit(err_exit(message)));
+    match Command::new(&dx)
+        .arg("sync")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(2),
+        Err(error) => err_exit(format!("{}: {error}", dx.display())),
+    }
+}
+
 fn main() {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let status = match arguments.first().and_then(|command| command.to_str()) {
@@ -149,6 +164,7 @@ fn main() {
             pkg::install::install(Path::new(&arguments[1]), Path::new(&arguments[2]))
                 .map_or_else(exit_failed, |()| 0)
         }
+        Some("sync") => sync_cli(&arguments[1..]),
         Some("audit") => pkg::audit::cli(&arguments[1..], USAGE),
         Some("dev") => cli::dev::run_cli(&arguments[1..]).unwrap_or_else(err_exit),
         Some("doctor") => cli::doctor::cli(&arguments[1..]),

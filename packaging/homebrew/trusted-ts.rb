@@ -25,6 +25,7 @@ class TrustedTs < Formula
   def install
     bin.install "tts"
     bin.install "tts-box"
+    bin.install "tts-dx"
     doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"
     (doc/"contract").install Dir["contract/*"] if Dir.exist?("contract")
     (doc/"docs").install Dir["docs/*"] if Dir.exist?("docs")
@@ -39,13 +40,14 @@ class TrustedTs < Formula
       non-empty `boxes`) require Linux with Landlock ABI v6+, 64-bit seccomp-BPF, and user systemd
       cgroup v2 delegation; they refuse cleanly with exit 2 on macOS.
 
-      Run `tts-box doctor` to check optional toolchain prerequisites (Node.js 24+ and Z3).
+      Run `tts-box doctor` to check optional toolchain prerequisites (tsgo/TypeScript, Node.js 24+, and Z3).
     EOS
   end
 
   test do
     assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts --version"))
     assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts-box --version"))
+    assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts-dx --version"))
     assert_match(/"platform"/, shell_output("#{bin}/tts-box doctor --json", 0))
   end
 end
