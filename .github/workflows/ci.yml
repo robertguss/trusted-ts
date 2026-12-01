@@ -218,3 +218,4 @@ jobs:
       - run: cargo test --test phase1_async_helpers_and_sync
       - run: cargo test --test phase2_wal_chain_and_migrate
       - run: cargo test --test phase2_time_machine
+      - run: cargo test --test phase2_studio
