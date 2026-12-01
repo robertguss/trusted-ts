@@ -68,7 +68,11 @@ fn bin(name: &str) -> PathBuf {
 }
 
 fn tts_dx_bin() -> PathBuf {
-    let path = bin("tts-dx");
+    sibling_bin("tts-dx")
+}
+
+fn sibling_bin(name: &str) -> PathBuf {
+    let path = bin(name);
     static BUILT: std::sync::Once = std::sync::Once::new();
     BUILT.call_once(|| {
         let target_dir = Path::new(env!("CARGO_BIN_EXE_tts"))
@@ -78,24 +82,23 @@ fn tts_dx_bin() -> PathBuf {
         let status = Command::new("cargo")
             .arg("build")
             .arg("--locked")
-            .arg("--bin")
-            .arg("tts-dx")
+            .args(["--bin", "tts-dx", "--bin", "tts-studio"])
             .arg("--target-dir")
             .arg(target_dir)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .status()
-            .expect("build tts-dx");
-        assert!(status.success(), "cargo build --bin tts-dx failed");
+            .expect("build sibling binaries");
+        assert!(status.success(), "cargo build of sibling binaries failed");
     });
     static NEXT_COPY: AtomicUsize = AtomicUsize::new(0);
     let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "tts-dx-copy-{}-{}",
+        "{name}-copy-{}-{}",
         std::process::id(),
         NEXT_COPY.fetch_add(1, Ordering::Relaxed)
     ));
     for _ in 0..20 {
         let _ = fs::remove_file(&copy);
-        fs::copy(&path, &copy).expect("copy tts-dx");
+        fs::copy(&path, &copy).expect("copy sibling binary");
         if fs::metadata(&copy).map(|m| m.len()).ok() == fs::metadata(&path).map(|m| m.len()).ok() {
             return copy;
         }
@@ -128,6 +131,7 @@ fn copy_binaries(dir: &Path, include_dx: bool) {
     fs::copy(env!("CARGO_BIN_EXE_tts-box"), dir.join("tts-box")).expect("copy tts-box");
     if include_dx {
         fs::copy(tts_dx_bin(), dir.join("tts-dx")).expect("copy tts-dx");
+        fs::copy(sibling_bin("tts-studio"), dir.join("tts-studio")).expect("copy tts-studio");
     }
 }
 
@@ -380,12 +384,13 @@ fn package_release_and_installer_verify_binaries_and_toolchain() {
     let (code, stdout, stderr) =
         run_install(&dist, &install_plain, &["--no-toolchain".to_string()]);
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    let versions = ["tts", "tts-box", "tts-dx"]
+    let versions = ["tts", "tts-box", "tts-dx", "tts-studio"]
         .iter()
         .map(|name| version(&install_plain.join(name)))
         .collect::<Vec<_>>();
     assert_eq!(versions[0], versions[1]);
     assert_eq!(versions[0], versions[2]);
+    assert_eq!(versions[0], versions[3]);
     assert_eq!(versions[0].len(), 40);
 
     let toolchain_dist = temp.path("toolchain-dist");
