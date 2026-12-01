@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -494,7 +494,7 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
     let m_v1 = v1_dir.join("manifest.json");
     fs::write(
         &m_v1,
-        r#"{"processes":[{"name":"ledger","program":"ledger.ts"}],"boxes":[],"limits":{"snapshotEvery":1}}"#,
+        r#"{"processes":[{"name":"ledger","program":"ledger.ts"}],"boxes":[],"limits":{"snapshotEvery":2}}"#,
     )
     .unwrap();
 
@@ -506,9 +506,10 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
         &[
             r#"{"id":1,"op":"send","to":"ledger","msg":25}"#,
             r#"{"id":2,"op":"send","to":"ledger","msg":15}"#,
+            r#"{"id":3,"op":"send","to":"ledger","msg":0}"#,
         ],
     );
-    assert_eq!(rep1.last().unwrap(), r#"{"id":2,"reply":40}"#);
+    assert_eq!(rep1.last().unwrap(), r#"{"id":3,"reply":40}"#);
 
     // Upgrade to v2 WITHOUT migrate -> must fail closed (exit 2)
     fs::write(
@@ -569,14 +570,14 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
     let conn = Connection::open(&db).unwrap();
     let mig_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM wal_meta WHERE k LIKE 'migrated:ledger:%'",
+            "SELECT COUNT(*) FROM wal_meta WHERE k = 'migrated:ledger:2' AND v LIKE '%@3'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(
-        mig_count >= 1,
-        "expected migration audit record in wal_meta"
+    assert_eq!(
+        mig_count, 1,
+        "expected the migration of snapshot 2 with turn 3 as the last earlier turn"
     );
     drop(conn);
 
@@ -586,5 +587,46 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
         &[r#"{"id":4,"op":"send","to":"ledger","msg":8}"#],
     );
     assert_eq!(rep3[0], r#"{"id":4,"reply":{"balance":50,"version":2}}"#);
-    let _ = Path::new(&db);
+
+    let db_s = db.to_str().unwrap();
+    let (rc_ok, out_ok, _) = run(
+        TTS_BOX,
+        &["wal", "verify", "--json", m_v2.to_str().unwrap(), db_s],
+    );
+    assert_eq!(rc_ok, 0, "{out_ok}");
+    assert!(out_ok.contains(r#""ok":true"#), "{out_ok}");
+    assert!(out_ok.contains(r#""chain":"verified""#), "{out_ok}");
+
+    let drift_dir = tmp.0.join("v2_drift");
+    fs::create_dir_all(&drift_dir).unwrap();
+    let drifted = fs::read_to_string(v2_dir.join("ledger.ts"))
+        .unwrap()
+        .replace("s.balance + msg.msg,", "s.balance + msg.msg + 1,");
+    fs::write(drift_dir.join("ledger.ts"), drifted).unwrap();
+    let m_drift = drift_dir.join("manifest.json");
+    fs::copy(&m_v2, &m_drift).unwrap();
+    let (rc_drift, out_drift, _) = run(
+        TTS_BOX,
+        &["wal", "verify", "--json", m_drift.to_str().unwrap(), db_s],
+    );
+    assert_eq!(rc_drift, 1, "{out_drift}");
+    assert!(out_drift.contains(r#""chain":"verified""#), "{out_drift}");
+    assert!(out_drift.contains("turn seq 4 on"), "{out_drift}");
+    for earlier in ["turn seq 1 on", "turn seq 2 on", "turn seq 3 on"] {
+        assert!(!out_drift.contains(earlier), "{out_drift}");
+    }
+
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE wal_turns SET envelope_json = '{\"from\":\"caller\",\"msg\":26}' WHERE seq = 1",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let (rc_edit, out_edit, _) = run(
+        TTS_BOX,
+        &["wal", "verify", "--json", m_v2.to_str().unwrap(), db_s],
+    );
+    assert_eq!(rc_edit, 1, "{out_edit}");
+    assert!(out_edit.contains(r#""chain":"broken""#), "{out_edit}");
 }

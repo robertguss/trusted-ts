@@ -102,6 +102,8 @@ fn expected_actor_spec(m: &Manifest, process: &str) -> Option<(String, Option<u6
     }
 }
 
+type Migrations = HashMap<String, (u64, u64)>;
+
 struct VerifyEngine<'a> {
     manifest: &'a Manifest,
     engine: Child,
@@ -112,6 +114,7 @@ struct VerifyEngine<'a> {
     verified: u64,
     visited: BTreeSet<(String, u64)>,
     pending_snaps: BTreeMap<(u64, String), SnapshotRow>,
+    migrations: &'a Migrations,
     errors: Vec<String>,
 }
 
@@ -212,6 +215,11 @@ impl<'a> VerifyEngine<'a> {
 
     fn replay_turn(&mut self, t: &TurnRow) -> bool {
         let ctx = format!("turn seq {} on {:?}", t.seq, t.process);
+        let recorded_before_migration = self
+            .migrations
+            .get(&t.process)
+            .is_some_and(|(_, last_seq)| t.seq <= *last_seq);
+        let known_errors = self.errors.len();
         if !self.alive(&t.process)
             && let Err(e) = self.spawn(&t.process, &t.kind, t.cap, None)
         {
@@ -267,6 +275,9 @@ impl<'a> VerifyEngine<'a> {
             self.errors
                 .push(format!("{ctx}: unexpected engine response {resp}"));
         }
+        if recorded_before_migration {
+            self.errors.truncate(known_errors);
+        }
         true
     }
 
@@ -289,14 +300,18 @@ impl<'a> VerifyEngine<'a> {
         for (proc_name, list) in snaps {
             let ft = first_seq.get(proc_name).copied();
             for &s in list {
-                if s.snap_seq == 0 {
+                let migrated = self
+                    .migrations
+                    .get(proc_name)
+                    .is_some_and(|(snap_seq, _)| *snap_seq == s.snap_seq);
+                if s.snap_seq == 0 && !migrated {
                     let r = if self.alive(proc_name) {
                         Ok(())
                     } else {
                         self.spawn(proc_name, &s.kind, s.cap, None)
                     };
                     self.check_snap(s, r);
-                } else if ft.is_none_or(|f| s.snap_seq < f) {
+                } else if migrated || ft.is_none_or(|f| s.snap_seq < f) {
                     let r = self.spawn(proc_name, &s.kind, s.cap, Some(&s.state_json));
                     self.check_snap(s, r);
                 } else {
@@ -493,19 +508,55 @@ fn check_spec(
     }
 }
 
+fn read_migrations(conn: &Connection, snaps: &[SnapshotRow]) -> Migrations {
+    let mut migrations = Migrations::new();
+    let Ok(mut stmt) = conn.prepare("SELECT k, v FROM wal_meta WHERE k LIKE 'migrated:%'") else {
+        return migrations;
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    else {
+        return migrations;
+    };
+    for (key, value) in rows.flatten() {
+        let Some((process, snap_seq)) = key["migrated:".len()..]
+            .rsplit_once(':')
+            .and_then(|(process, seq)| Some((process, seq.parse::<u64>().ok()?)))
+        else {
+            continue;
+        };
+        let last_seq = value
+            .rsplit_once('@')
+            .and_then(|(_, seq)| seq.parse().ok())
+            .unwrap_or(snap_seq);
+        let stored = snaps
+            .iter()
+            .any(|s| s.process == process && s.snap_seq == snap_seq);
+        let newest = migrations
+            .get(process)
+            .is_none_or(|(known, _)| snap_seq > *known);
+        if stored && newest {
+            migrations.insert(process.to_string(), (snap_seq, last_seq));
+        }
+    }
+    migrations
+}
+
 fn replay_and_verify(
     m: &Manifest,
     turns: &[TurnRow],
     snaps: &[SnapshotRow],
+    migrations: &Migrations,
     errors: &mut Vec<String>,
 ) -> u64 {
+    let migrated_at = |process: &str| migrations.get(process).map_or(0, |(snap_seq, _)| *snap_seq);
     let mut first_seq: HashMap<String, u64> = HashMap::new();
+    let mut replayed = Vec::new();
     for t in turns {
         let lbl = format!("turn seq {} on {:?}", t.seq, t.process);
-        first_seq
-            .entry(t.process.clone())
-            .and_modify(|c| *c = (*c).min(t.seq))
-            .or_insert(t.seq);
+        if t.seq > migrated_at(&t.process) {
+            first_seq.entry(t.process.clone()).or_insert(t.seq);
+            replayed.push(t.clone());
+        }
         if Json::parse(&t.envelope_json, m.depth).is_none() {
             errors.push(format!("{lbl}: invalid JSON in envelope_json"));
         }
@@ -530,7 +581,9 @@ fn replay_and_verify(
             errors.push(format!("{lbl}: state_json is not valid JSON"));
         }
         check_spec(m, &s.process, &s.kind, s.cap, &lbl, s.snap_seq, errors);
-        by_proc.entry(s.process.clone()).or_default().push(s);
+        if s.snap_seq >= migrated_at(&s.process) {
+            by_proc.entry(s.process.clone()).or_default().push(s);
+        }
     }
     if !errors.is_empty() {
         return 0;
@@ -552,9 +605,10 @@ fn replay_and_verify(
         verified: 0,
         visited: BTreeSet::new(),
         pending_snaps: BTreeMap::new(),
+        migrations,
         errors: Vec::new(),
     };
-    v.verify_replay(turns, &first_seq, &by_proc);
+    v.verify_replay(&replayed, &first_seq, &by_proc);
     errors.extend(v.errors);
     let _ = (v.engine.kill(), v.engine.wait());
     v.verified
@@ -622,7 +676,8 @@ pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
     }
     let (turns, snaps) = read_turns_and_snapshots(&conn, &mut errors);
     let verified = if integrity == "ok" {
-        replay_and_verify(&manifest, &turns, &snaps, &mut errors)
+        let migrations = read_migrations(&conn, &snaps);
+        replay_and_verify(&manifest, &turns, &snaps, &migrations, &mut errors)
     } else {
         0
     };

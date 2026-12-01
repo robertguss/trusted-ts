@@ -223,7 +223,7 @@ fn restore_with_migration(
             if let Some(store) = wal
                 && !cur_hash.is_empty()
             {
-                store.update_migrated_snapshot(s, &s.state_json, cur_hash)?;
+                store.stamp_snapshot_schema(s, cur_hash)?;
             }
             return Ok(());
         }
