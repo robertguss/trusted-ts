@@ -2,18 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::fs::File;
 use std::path::PathBuf;
-use std::process::Child;
 
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use tts_engine::runtime::Runtime;
+use tts_wal::{SnapshotRow, StrictIntegrity, StrictVerifyReader, TurnRow};
 
 use super::super::config::{self, Manifest};
 use super::super::json::{Json, Kind, quoted};
-use super::super::peer::{Lines, Writer};
-use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync_call};
-use super::super::wal::{SnapHashView, TurnHashView, has_column, verify_hash_chains};
-use super::super::wal::{SnapshotRow, TurnRow};
+use super::super::replay::{engine_ok, format_spawn_body, start_in_process_engine, sync_call};
 
 fn parse_verify_args(args: &[OsString]) -> Result<(bool, PathBuf, PathBuf), String> {
     let (mut json_mode, mut pos) = (false, Vec::new());
@@ -106,9 +102,7 @@ type Migrations = HashMap<String, (u64, u64)>;
 
 struct VerifyEngine<'a> {
     manifest: &'a Manifest,
-    engine: Child,
-    input: Writer,
-    output: Lines,
+    engine: Runtime,
     req_id: u64,
     alive: HashMap<String, bool>,
     verified: u64,
@@ -123,13 +117,7 @@ impl<'a> VerifyEngine<'a> {
         let id = self.req_id;
         self.req_id += 1;
         let line = format!(r#"{{"id":{id},{body}}}"#);
-        sync_call(
-            &mut self.engine,
-            &mut self.input,
-            &mut self.output,
-            &line,
-            self.manifest.depth,
-        )
+        sync_call(&mut self.engine, &line, self.manifest.depth)
     }
 
     fn alive(&self, name: &str) -> bool {
@@ -344,143 +332,6 @@ impl<'a> VerifyEngine<'a> {
     }
 }
 
-fn check_opt_cap(raw: Option<i64>, ctx: &str, errors: &mut Vec<String>) -> Option<u64> {
-    match raw {
-        None => None,
-        Some(c) if c >= 1 => Some(c as u64),
-        Some(c) => {
-            errors.push(format!("{ctx}: invalid cap {c}"));
-            None
-        }
-    }
-}
-
-fn read_table(
-    conn: &Connection,
-    table: &str,
-    sql: &str,
-    errors: &mut Vec<String>,
-    mut on_row: impl FnMut(&rusqlite::Row<'_>, &mut Vec<String>) -> rusqlite::Result<()>,
-) {
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(e) => return errors.push(format!("failed preparing {table} query: {e}")),
-    };
-    let mut rows = match stmt.query([]) {
-        Ok(r) => r,
-        Err(e) => return errors.push(format!("failed querying {table}: {e}")),
-    };
-    loop {
-        match rows.next() {
-            Ok(Some(r)) => {
-                if let Err(e) = on_row(r, errors) {
-                    errors.push(format!("failed reading {table} row: {e}"));
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                errors.push(format!("failed reading {table} row: {e}"));
-                break;
-            }
-        }
-    }
-}
-
-fn read_turns_and_snapshots(
-    conn: &Connection,
-    errors: &mut Vec<String>,
-) -> (Vec<TurnRow>, Vec<SnapshotRow>) {
-    let (mut turns, mut prev_seq, mut snaps) = (Vec::new(), 0u64, Vec::new());
-    let has_turn_hash = has_column(conn, "wal_turns", "row_hash");
-    let turns_sql = if has_turn_hash {
-        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash FROM wal_turns ORDER BY rowid ASC"
-    } else {
-        "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns ORDER BY rowid ASC"
-    };
-    read_table(conn, "wal_turns", turns_sql, errors, |r, errs| {
-        let (raw_seq, raw_wf): (i64, i64) = (r.get(0)?, r.get(1)?);
-        let (process, kind, raw_cap): (String, String, Option<i64>) =
-            (r.get(2)?, r.get(3)?, r.get(4)?);
-        let (envelope_json, effect_kind, effect_json) = (r.get(5)?, r.get(6)?, r.get(7)?);
-        let (prev_hash, row_hash) = if has_turn_hash {
-            (r.get(8).unwrap_or_default(), r.get(9).unwrap_or_default())
-        } else {
-            (String::new(), String::new())
-        };
-        if raw_seq < 1 {
-            errs.push(format!("invalid non-positive wal_turns.seq {raw_seq}"));
-            return Ok(());
-        }
-        let seq = raw_seq as u64;
-        if seq <= prev_seq {
-            errs.push(format!(
-                "non-monotonic wal_turns.seq {seq} after {prev_seq}"
-            ));
-        } else {
-            prev_seq = seq;
-        }
-        if raw_wf < 1 {
-            errs.push(format!("turn seq {seq}: invalid workflow_id {raw_wf}"));
-        }
-        let cap = check_opt_cap(raw_cap, &format!("turn seq {seq}"), errs);
-        turns.push(TurnRow {
-            seq,
-            workflow_id: raw_wf.max(0) as u64,
-            process,
-            kind,
-            cap,
-            envelope_json,
-            effect_kind,
-            effect_json,
-            prev_hash,
-            row_hash,
-        });
-        Ok(())
-    });
-    let has_snap_hash = has_column(conn, "wal_snapshots", "turn_hash");
-    let snaps_sql = if has_snap_hash {
-        "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
-    } else {
-        "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
-    };
-    read_table(conn, "wal_snapshots", snaps_sql, errors, |r, errs| {
-        let (process, raw_seq, kind, raw_cap, state_json): (
-            String,
-            i64,
-            String,
-            Option<i64>,
-            String,
-        ) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-        let (turn_hash, schema_hash) = if has_snap_hash {
-            (r.get(5).unwrap_or_default(), r.get(6).unwrap_or_default())
-        } else {
-            (String::new(), String::new())
-        };
-        if raw_seq < 0 {
-            errs.push(format!(
-                "snapshot for {process:?} has negative snap_seq {raw_seq}"
-            ));
-            return Ok(());
-        }
-        let cap = check_opt_cap(
-            raw_cap,
-            &format!("snapshot for {process:?} at seq {raw_seq}"),
-            errs,
-        );
-        snaps.push(SnapshotRow {
-            process,
-            snap_seq: raw_seq as u64,
-            kind,
-            cap,
-            state_json,
-            turn_hash,
-            schema_hash,
-        });
-        Ok(())
-    });
-    (turns, snaps)
-}
-
 fn check_spec(
     m: &Manifest,
     process: &str,
@@ -506,39 +357,6 @@ fn check_spec(
             ));
         }
     }
-}
-
-fn read_migrations(conn: &Connection, snaps: &[SnapshotRow]) -> Migrations {
-    let mut migrations = Migrations::new();
-    let Ok(mut stmt) = conn.prepare("SELECT k, v FROM wal_meta WHERE k LIKE 'migrated:%'") else {
-        return migrations;
-    };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    else {
-        return migrations;
-    };
-    for (key, value) in rows.flatten() {
-        let Some((process, snap_seq)) = key["migrated:".len()..]
-            .rsplit_once(':')
-            .and_then(|(process, seq)| Some((process, seq.parse::<u64>().ok()?)))
-        else {
-            continue;
-        };
-        let last_seq = value
-            .rsplit_once('@')
-            .and_then(|(_, seq)| seq.parse().ok())
-            .unwrap_or(snap_seq);
-        let stored = snaps
-            .iter()
-            .any(|s| s.process == process && s.snap_seq == snap_seq);
-        let newest = migrations
-            .get(process)
-            .is_none_or(|(known, _)| snap_seq > *known);
-        if stored && newest {
-            migrations.insert(process.to_string(), (snap_seq, last_seq));
-        }
-    }
-    migrations
 }
 
 fn replay_and_verify(
@@ -588,18 +406,16 @@ fn replay_and_verify(
     if !errors.is_empty() {
         return 0;
     }
-    let (engine, input, output) = match start_pure_engine(m) {
+    let (engine, _) = match start_in_process_engine(m) {
         Ok(e) => e,
         Err(e) => {
-            errors.push(format!("failed starting tts run for verification: {e}"));
+            errors.push(format!("failed starting engine for verification: {e}"));
             return 0;
         }
     };
     let mut v = VerifyEngine {
         manifest: m,
         engine,
-        input,
-        output,
         req_id: 1,
         alive: HashMap::new(),
         verified: 0,
@@ -610,102 +426,30 @@ fn replay_and_verify(
     };
     v.verify_replay(&replayed, &first_seq, &by_proc);
     errors.extend(v.errors);
-    let _ = (v.engine.kill(), v.engine.wait());
     v.verified
 }
 
 pub(crate) fn run_verify_cli(args: &[OsString]) -> Result<i32, String> {
     let (json, m_path, db_path) = parse_verify_args(args)?;
     let manifest = config::read_with_db(&m_path, Some(&db_path))?;
-    if !db_path.is_file() {
-        return Err(format!(
-            "{}: database file does not exist",
-            db_path.display()
-        ));
-    }
-    File::open(&db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("{}: {e}", db_path.display()))?;
     let mut errors = Vec::new();
-    let check_res: Result<Vec<String>, _> = conn
-        .prepare("PRAGMA integrity_check")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect());
-    let integrity = match check_res {
-        Ok(rows) if rows.len() == 1 && rows[0] == "ok" => "ok".to_string(),
-        Ok(rows) => {
-            let msg = if rows.is_empty() {
-                "empty integrity_check result".into()
-            } else {
-                rows.join("; ")
-            };
-            errors.push(format!("SQLite integrity_check failed: {msg}"));
-            msg
-        }
-        Err(e) => {
-            if matches!(
-                e.sqlite_error_code(),
-                Some(ErrorCode::NotADatabase | ErrorCode::CannotOpen)
-            ) {
-                return Err(format!("{}: {e}", db_path.display()));
-            }
-            let msg = e.to_string();
-            errors.push(format!("SQLite integrity_check error: {msg}"));
-            return Ok(emit_report(json, &msg, "broken", (0, 0, 0), &errors));
-        }
-    };
-    let tables: i64 = match conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('wal_turns', 'wal_snapshots')",
-        [],
-        |r| r.get(0),
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            errors.push(format!("failed reading sqlite_master: {e}"));
+    let (reader, integrity) = match StrictVerifyReader::open(&db_path, &mut errors)? {
+        StrictIntegrity::Ready { reader, integrity } => (reader, integrity),
+        StrictIntegrity::Broken { integrity } => {
             return Ok(emit_report(json, &integrity, "broken", (0, 0, 0), &errors));
         }
     };
-    if tables != 2 {
-        errors.push(format!(
-            "{}: missing wal_turns or wal_snapshots table",
-            db_path.display()
-        ));
-        return Ok(emit_report(json, &integrity, "broken", (0, 0, 0), &errors));
-    }
-    let (turns, snaps) = read_turns_and_snapshots(&conn, &mut errors);
+    let (turns, snaps) = reader.read_turns_and_snapshots(&mut errors);
     let verified = if integrity == "ok" {
-        let migrations = read_migrations(&conn, &snaps);
+        let migrations = reader.read_migrations(&snaps);
         replay_and_verify(&manifest, &turns, &snaps, &migrations, &mut errors)
     } else {
         0
     };
-    let turn_views: Vec<TurnHashView<'_>> = turns
-        .iter()
-        .map(|t| TurnHashView {
-            seq: t.seq,
-            workflow_id: t.workflow_id,
-            process: &t.process,
-            kind: &t.kind,
-            cap: t.cap,
-            envelope_json: &t.envelope_json,
-            effect_kind: &t.effect_kind,
-            effect_json: &t.effect_json,
-            prev_hash: &t.prev_hash,
-            row_hash: &t.row_hash,
-        })
-        .collect();
-    let snap_views: Vec<SnapHashView<'_>> = snaps
-        .iter()
-        .map(|s| SnapHashView {
-            process: &s.process,
-            snap_seq: s.snap_seq,
-            turn_hash: &s.turn_hash,
-        })
-        .collect();
     let chain = if integrity == "ok" {
-        verify_hash_chains(&conn, &turn_views, &snap_views, &mut errors)
+        reader
+            .verify_hash_chains(&turns, &snaps, &mut errors)
+            .as_str()
     } else {
         "broken"
     };

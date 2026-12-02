@@ -111,13 +111,20 @@ def ObjEntries.findKey? : ObjEntries → Nat → Option Val
   | .nil, _ => none
   | .cons k v t, target => if k == target then some v else t.findKey? target
 
+def normFloatBits (bits : UInt64) : UInt64 :=
+  if bits == 0x8000000000000000 then 0 else bits
+
 def fitsLiteral (v : Val) (lit : Literal) : Bool :=
   match lit, v with
   | .null, .null => true
   | .bool b₁, .bool b₂ => b₁ == b₂
-  | .number n₁, .number n₂ => n₁ == n₂
+  | .number n₁, .number n₂ => normFloatBits n₁ == normFloatBits n₂
   | .text u₁, .str u₂ => u₁ == u₂
   | _, _ => false
+
+theorem fitsLiteral_neg_zero_iff_pos_zero (lit : Literal) :
+    fitsLiteral (.number 0x8000000000000000) lit = fitsLiteral (.number 0) lit := by
+  cases lit <;> simp [fitsLiteral, normFloatBits]
 
 def literalExtraFuel : Literal → Nat
   | .text units => units.length / 64
@@ -1845,6 +1852,81 @@ theorem check_fuel_schedule_equiv_and_sound
   refine ⟨hsound, fun hfits => ?_⟩
   rw [hsound] at hfits
   exact checkTotal_fits_sound mt hwf v hfits
+
+/-!
+## Large-Object `present` Map Correspondence (`check.rs:177,284,307-331`)
+When `image.object_len(value) > 8`, `Check` populates `present : HashMap<u32, Value>` mapping
+`field_idx -> val` during `ObjectScan` and queries `present.get(&fidx)` during `ObjectWalk`.
+On deduplicated `Image` objects (`runtime/json.rs::order`) and unique schema field keys, this
+lookup is observationally identical to `entries.findKey? obj.fields[fidx].key`.
+-/
+
+def NoDupKeys : ObjEntries → Prop
+  | .nil => True
+  | .cons k _ tl => tl.findKey? k = none ∧ NoDupKeys tl
+
+def NoDupFieldKeys (obj : ObjectSpec) : Prop :=
+  ∀ i j : Nat, (h1 : i < obj.fields.size) → (h2 : j < obj.fields.size) →
+    obj.fields[i].key = obj.fields[j].key → i = j
+
+def buildPresentMap (obj : ObjectSpec) : ObjEntries → Option (List (Nat × Val))
+  | .nil => some []
+  | .cons k v tl =>
+      match obj.findFieldIdx? k, buildPresentMap obj tl with
+      | some fidx, some rest => some ((fidx, v) :: rest)
+      | _, _ => none
+
+def presentLookup : List (Nat × Val) → Nat → Option Val
+  | [], _ => none
+  | (fidx, v) :: tl, target => if fidx == target then some v else presentLookup tl target
+
+private theorem findFieldIdxGo_spec (obj : ObjectSpec) (key i ridx : Nat)
+    (hgo : ObjectSpec.findFieldIdx?.go obj key i = some ridx) :
+    ∃ hlt : ridx < obj.fields.size, obj.fields[ridx].key = key := by
+  unfold ObjectSpec.findFieldIdx?.go at hgo
+  split at hgo
+  · rename_i hlt
+    split at hgo
+    · rename_i heq
+      cases hgo
+      exact ⟨hlt, Nat.eq_of_beq_eq_true heq⟩
+    · exact findFieldIdxGo_spec obj key (i + 1) ridx hgo
+  · cases hgo
+termination_by obj.fields.size - i
+
+theorem findFieldIdx_eq_some_spec (obj : ObjectSpec) (key ridx : Nat)
+    (hfind : obj.findFieldIdx? key = some ridx) :
+    ∃ hlt : ridx < obj.fields.size, obj.fields[ridx].key = key :=
+  findFieldIdxGo_spec obj key 0 ridx hfind
+
+theorem presentLookup_eq_findKey_of_noDup (obj : ObjectSpec)
+    (hNoDupFields : NoDupFieldKeys obj) :
+    ∀ (entries : ObjEntries) (_ : NoDupKeys entries) (map : List (Nat × Val)),
+      buildPresentMap obj entries = some map →
+      ∀ (fidx : Nat) (hf : fidx < obj.fields.size),
+        presentLookup map fidx = entries.findKey? obj.fields[fidx].key
+  | .nil, _, map, hbuild, fidx, hf => by
+      simp [buildPresentMap] at hbuild
+      subst hbuild
+      rfl
+  | .cons k v tl, ⟨_, hNoDupTl⟩, map, hbuild, fidx, hf => by
+      simp only [buildPresentMap] at hbuild
+      cases hfind : obj.findFieldIdx? k <;> simp only [hfind] at hbuild
+      · cases hbuild
+      · cases hrest : buildPresentMap obj tl <;> simp only [hrest] at hbuild
+        · cases hbuild
+        · rename_i ridx rest
+          cases hbuild
+          simp only [presentLookup, ObjEntries.findKey?]
+          rcases findFieldIdx_eq_some_spec obj k ridx hfind with ⟨hrlt, hrkey⟩
+          by_cases hk : k = obj.fields[fidx].key
+          · have hsame : ridx = fidx := hNoDupFields ridx fidx hrlt hf (hrkey.trans hk)
+            simp [hk, hsame]
+          · have hne : ridx ≠ fidx := fun heq => hk (hrkey.symm.trans (by simp [heq]))
+            have hbeq1 : (ridx == fidx) = false := beq_false_of_ne hne
+            have hbeq2 : (k == obj.fields[fidx].key) = false := beq_false_of_ne hk
+            simp only [hbeq1, hbeq2, Bool.false_eq_true, ↓reduceIte]
+            exact presentLookup_eq_findKey_of_noDup obj hNoDupFields tl hNoDupTl rest hrest fidx hf
 
 end TtsProofs.Crossing
 

@@ -18,6 +18,13 @@ use super::{Config, Kind, OVERHEAD, Runtime, Slot};
 
 impl Runtime {
     pub fn headless(config: Config, kinds: Vec<Kind>, names: Names) -> Runtime {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`1, 0, 0, 0`) and mutates
+        // only the current process's transparent-hugepage attribute so 16 MiB sparse actor
+        // regions do not fault 2 MiB hugepages and breach the 32 MiB host `VmHWM` bound.
+        unsafe {
+            libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+        }
         Runtime {
             config,
             names,
@@ -33,30 +40,66 @@ impl Runtime {
         }
     }
 
-    pub fn execute_line(
-        &mut self,
-        line: &[u8],
-        max_slices: usize,
-    ) -> Result<Vec<String>, &'static str> {
+    pub fn poll_lines(&self) -> usize {
+        self.config.poll_lines
+    }
+
+    pub fn has_work(&self) -> bool {
+        !self.ready.is_empty() || !self.releases.is_empty()
+    }
+
+    pub fn ingest_line(&mut self, line: &[u8]) {
         let reply = if line.len() > self.config.line {
             Some(failure(None, "too_large"))
         } else {
             self.request(line)
         };
         self.output.extend(reply);
+    }
+
+    pub fn step_slice(&mut self) {
+        self.releases.step();
+        if let Some((id, generation)) = self.ready.pop_front() {
+            self.turn(id, generation);
+        }
+    }
+
+    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        self.output.take_buffered()
+    }
+
+    pub fn run_line_until_idle(&mut self, line: &[u8]) -> Vec<String> {
+        self.ingest_line(line);
+        while self.has_work() {
+            self.step_slice();
+        }
+        self.take_replies()
+            .into_iter()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect()
+    }
+
+    pub fn execute_line(
+        &mut self,
+        line: &[u8],
+        max_slices: usize,
+    ) -> Result<Vec<String>, &'static str> {
+        self.ingest_line(line);
         let mut slices = 0usize;
-        while let Some((id, generation)) = self.ready.pop_front() {
+        while !self.ready.is_empty() {
             if slices >= max_slices {
                 return Err("non_terminating_turn");
             }
+            let Some((id, generation)) = self.ready.pop_front() else {
+                break;
+            };
             slices += 1;
             self.releases.step();
             self.turn(id, generation);
         }
         self.releases.step();
         Ok(self
-            .output
-            .take_buffered()
+            .take_replies()
             .into_iter()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .collect())

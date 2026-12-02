@@ -62,10 +62,6 @@ impl Lines {
         }
     }
 
-    pub fn unblock(&self) {
-        unblock(&self.fd);
-    }
-
     pub fn poll_fd(&self, events: i16) -> libc::pollfd {
         poll_fd_opt(Some(&self.fd), events)
     }
@@ -114,10 +110,6 @@ impl Writer {
             queue: Vec::new(),
             sent: 0,
         }
-    }
-
-    pub fn unblock(&self) {
-        unblock(&self.fd);
     }
 
     pub fn poll_fd_if_pending(&self) -> libc::pollfd {

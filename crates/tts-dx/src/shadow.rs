@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
 
-use crate::wal_read::{DxSnap, DxTurn, DxWal, HeadlessHost, format_json_val, json_eq, json_quote};
+use crate::wal_read::{
+    HeadlessHost, SnapshotRow, TurnRow, WalReader, format_json_val, json_eq, json_quote,
+};
 
 const USAGE: &str = "usage: tts-box shadow [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--fail-on-diff] [--json] <candidate-manifest> <db>";
 
@@ -91,8 +93,8 @@ struct DiffItem {
 fn replay_process(
     host: &mut HeadlessHost,
     proc_name: &str,
-    turns: &[DxTurn],
-    snaps: &[DxSnap],
+    turns: &[TurnRow],
+    snaps: &[SnapshotRow],
     from_seq: u64,
     out: &mut ShadowSummary,
 ) -> Result<(), String> {
@@ -260,7 +262,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
         }
     };
     let start = Instant::now();
-    let wal = match DxWal::open(&args.db) {
+    let wal = match WalReader::open(&args.db) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("tts-box: {e}");
@@ -289,7 +291,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
         }
     };
 
-    let mut by_proc: BTreeMap<String, Vec<DxTurn>> = BTreeMap::new();
+    let mut by_proc: BTreeMap<String, Vec<TurnRow>> = BTreeMap::new();
     for t in turns {
         by_proc.entry(t.process.clone()).or_default().push(t);
     }

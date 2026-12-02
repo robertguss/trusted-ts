@@ -5,7 +5,7 @@ use std::env;
 use std::io::{self, stdin};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -19,18 +19,17 @@ use super::super::listen::{ListenHub, ListenHubConfig};
 use super::super::net::http;
 use super::super::net::http_cb::CircuitBreaker;
 use super::super::net::http_pool::HttpPool;
-use super::super::peer::{Lines, Writer};
+use super::super::peer::Lines;
 #[cfg(target_os = "linux")]
 use super::super::pkg::lockfile::node;
-use super::super::replay::{engine_ok, format_spawn_body, start_pure_engine, sync_call};
+use super::super::replay::{engine_ok, format_spawn_body, start_in_process_engine, sync_call};
 use super::super::router::{FrameId, Router};
-use super::super::wal::{PendingWorkflow, SnapshotRow, WalStore};
 #[cfg(target_os = "linux")]
 use super::core::trial;
 use super::core::{ConformLog, DurabilityConformLog, Host, Mode, StartMode, boxed, wake_pipe};
 use super::timer::{ScheduleState, TimerWheel};
-use tts_engine::compiler::compile_file_with_meta;
-use tts_kernel::names::Names;
+use tts_engine::runtime::Runtime;
+use tts_wal::{PendingWorkflow, SnapshotRow, WalStore};
 
 impl Host {
     fn redrive_pending(&mut self, pending: Vec<PendingWorkflow>) {
@@ -102,9 +101,7 @@ impl Host {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_checked(
-    engine: &mut Child,
-    input: &mut Writer,
-    output: &mut Lines,
+    engine: &mut Runtime,
     depth: usize,
     kind: &str,
     name: &str,
@@ -118,34 +115,16 @@ fn spawn_checked(
         r#"{{"id":0,{}{mig}}}"#,
         format_spawn_body(kind, name, cap, state)
     );
-    let resp = sync_call(engine, input, output, &spawn_line, depth)?;
+    let resp = sync_call(engine, &spawn_line, depth)?;
     if !engine_ok(&resp, depth) {
-        let _ = engine.kill();
         return Err(format!("{err_prefix}: {resp}"));
     }
     Ok(())
 }
 
-fn compile_actor_schemas(manifest: &Manifest) -> HashMap<String, (String, bool)> {
-    let mut out = HashMap::new();
-    let mut names = Names::default();
-    for path in manifest.unique_programs() {
-        let Some(file) = path.file_name().map(|f| f.to_string_lossy()) else {
-            continue;
-        };
-        let kind = file.strip_suffix(".ts").unwrap_or(&file).to_string();
-        if let Ok((prog, meta)) = compile_file_with_meta(path, &mut names) {
-            out.insert(kind, (meta.state_schema_hash, prog.migrate.is_some()));
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_snapshot_migration(
-    engine: &mut Child,
-    input: &mut Writer,
-    output: &mut Lines,
+    engine: &mut Runtime,
     depth: usize,
     kind: &str,
     name: &str,
@@ -156,8 +135,6 @@ fn run_snapshot_migration(
 ) -> Result<(), String> {
     spawn_checked(
         engine,
-        input,
-        output,
         depth,
         kind,
         name,
@@ -167,7 +144,7 @@ fn run_snapshot_migration(
         &format!("snapshot migration failed for {name}"),
     )?;
     let snap_req = format!(r#"{{"id":0,"op":"snapshot","name":{}}}"#, quoted(name));
-    let snap_resp = sync_call(engine, input, output, &snap_req, depth)?;
+    let snap_resp = sync_call(engine, &snap_req, depth)?;
     let parsed = Json::parse(&snap_resp, depth)
         .ok_or_else(|| format!("malformed snapshot reply after migrating {name}"))?;
     let state_val = parsed
@@ -181,9 +158,7 @@ fn run_snapshot_migration(
 
 #[allow(clippy::too_many_arguments)]
 fn restore_with_migration(
-    engine: &mut Child,
-    input: &mut Writer,
-    output: &mut Lines,
+    engine: &mut Runtime,
     depth: usize,
     kind: &str,
     name: &str,
@@ -194,31 +169,26 @@ fn restore_with_migration(
     err_prefix: &str,
 ) -> Result<(), String> {
     let Some(s) = snap else {
-        return spawn_checked(
-            engine, input, output, depth, kind, name, cap, None, false, err_prefix,
-        );
+        return spawn_checked(engine, depth, kind, name, cap, None, false, err_prefix);
     };
     let (cur_hash, has_migrate) = schemas
         .get(kind)
         .map_or(("", false), |(h, m)| (h.as_str(), *m));
     if !cur_hash.is_empty() && !s.schema_hash.is_empty() && s.schema_hash != cur_hash {
         if !has_migrate {
-            let _ = engine.kill();
             return Err(format!(
                 "snapshot for {name} has schema {} != current {cur_hash}; export function migrate(old: PrevState): State",
                 s.schema_hash
             ));
         }
-        return run_snapshot_migration(
-            engine, input, output, depth, kind, name, cap, s, cur_hash, wal,
-        );
+        return run_snapshot_migration(engine, depth, kind, name, cap, s, cur_hash, wal);
     }
     if s.schema_hash.is_empty() && has_migrate {
         let plain_line = format!(
             r#"{{"id":0,{}}}"#,
             format_spawn_body(kind, name, cap, Some(&s.state_json))
         );
-        let resp = sync_call(engine, input, output, &plain_line, depth)?;
+        let resp = sync_call(engine, &plain_line, depth)?;
         if engine_ok(&resp, depth) {
             if let Some(store) = wal
                 && !cur_hash.is_empty()
@@ -227,14 +197,10 @@ fn restore_with_migration(
             }
             return Ok(());
         }
-        return run_snapshot_migration(
-            engine, input, output, depth, kind, name, cap, s, cur_hash, wal,
-        );
+        return run_snapshot_migration(engine, depth, kind, name, cap, s, cur_hash, wal);
     }
     spawn_checked(
         engine,
-        input,
-        output,
         depth,
         kind,
         name,
@@ -245,13 +211,14 @@ fn restore_with_migration(
     )
 }
 
+type RecoveredEngine = (Runtime, HashMap<String, String>, Vec<PendingWorkflow>, bool);
+
 fn engine_with_recovery(
     manifest: &Manifest,
     router: &mut Router,
     mut wal: Option<&mut WalStore>,
-    schemas: &HashMap<String, (String, bool)>,
-) -> Result<(Child, Writer, Lines, Vec<PendingWorkflow>, bool), String> {
-    let (mut engine, mut input, mut output) = start_pure_engine(manifest)?;
+) -> Result<RecoveredEngine, String> {
+    let (mut engine, schemas) = start_in_process_engine(manifest)?;
 
     let plan = match wal.as_deref_mut() {
         Some(store) => Some(store.load_recovery_plan()?),
@@ -268,14 +235,12 @@ fn engine_with_recovery(
         let snap = plan.as_ref().and_then(|p| p.snapshots.get(&process.name));
         restore_with_migration(
             &mut engine,
-            &mut input,
-            &mut output,
             manifest.depth,
             kind,
             &process.name,
             None,
             snap,
-            schemas,
+            &schemas,
             wal.as_deref_mut(),
             "the engine did not start a process",
         )?;
@@ -292,14 +257,12 @@ fn engine_with_recovery(
                 router.mark_live(actor_id);
                 restore_with_migration(
                     &mut engine,
-                    &mut input,
-                    &mut output,
                     manifest.depth,
                     &snap.kind,
                     proc_name,
                     snap.cap,
                     Some(snap),
-                    schemas,
+                    &schemas,
                     wal.as_deref_mut(),
                     &format!("the engine failed to restore pool actor {proc_name}"),
                 )?;
@@ -311,20 +274,16 @@ fn engine_with_recovery(
                 Some(id) => id,
                 None => {
                     let Some((pool_name, _)) = turn.process.split_once(':') else {
-                        let _ = engine.kill();
                         return Err(format!("WAL references unknown process {}", turn.process));
                     };
                     let Some(pool_idx) = manifest.pools.iter().position(|p| p.name == pool_name)
                     else {
-                        let _ = engine.kill();
                         return Err(format!("WAL references unknown pool {pool_name}"));
                     };
                     let id = router.allocate_pool_actor(pool_idx, turn.process.clone());
                     router.mark_live(id);
                     spawn_checked(
                         &mut engine,
-                        &mut input,
-                        &mut output,
                         manifest.depth,
                         &turn.kind,
                         &turn.process,
@@ -342,13 +301,7 @@ fn engine_with_recovery(
                 quoted(&turn.process),
                 turn.envelope_json
             );
-            let resp = sync_call(
-                &mut engine,
-                &mut input,
-                &mut output,
-                &send_line,
-                manifest.depth,
-            )?;
+            let resp = sync_call(&mut engine, &send_line, manifest.depth)?;
             let parsed_resp = Json::parse(&resp, manifest.depth).unwrap();
             let ended = parsed_resp.get("error").and_then(Json::text) == Some("ended");
             if ended {
@@ -357,13 +310,7 @@ fn engine_with_recovery(
             if (ended && router.is_pool(actor_id)) || (!ended && turn.effect_kind == "stop") {
                 let stop_line =
                     format!(r#"{{"id":0,"op":"stop","name":{}}}"#, quoted(&turn.process));
-                let _ = sync_call(
-                    &mut engine,
-                    &mut input,
-                    &mut output,
-                    &stop_line,
-                    manifest.depth,
-                )?;
+                let _ = sync_call(&mut engine, &stop_line, manifest.depth)?;
                 if ended {
                     router.reclaim_pool_actor(actor_id);
                 } else {
@@ -374,9 +321,11 @@ fn engine_with_recovery(
         pending = plan.pending_workflows;
     }
 
-    input.unblock();
-    output.unblock();
-    Ok((engine, input, output, pending, had_prior_history))
+    let schema_hashes = schemas
+        .into_iter()
+        .map(|(k, (h, _))| (k, h))
+        .collect::<HashMap<_, _>>();
+    Ok((engine, schema_hashes, pending, had_prior_history))
 }
 
 pub(super) fn build_host(
@@ -456,14 +405,9 @@ pub(super) fn build_host(
             next_caller: 1,
         },
     };
-    let schemas = compile_actor_schemas(&manifest);
     let mut router = Router::new(&manifest);
-    let (engine, input, output, pending, had_prior_history) =
-        engine_with_recovery(&manifest, &mut router, wal.as_mut(), &schemas)?;
-    let schema_hashes = schemas
-        .into_iter()
-        .map(|(k, (h, _))| (k, h))
-        .collect::<HashMap<_, _>>();
+    let (engine, schema_hashes, pending, had_prior_history) =
+        engine_with_recovery(&manifest, &mut router, wal.as_mut())?;
     let mut boxes = Vec::new();
     if !manifest.boxes.is_empty() {
         let node_path = node
@@ -525,13 +469,13 @@ pub(super) fn build_host(
         mem_kv: BTreeMap::new(),
         kv_bytes,
         engine,
-        input,
-        output,
+        engine_in: VecDeque::new(),
         boxes,
         http_rx,
         http_tx,
         http_done: Arc::new(Mutex::new(VecDeque::new())),
         http_pool: Arc::new(HttpPool::new()),
+        http_live_workers: Arc::new(AtomicUsize::new(0)),
         http_open: BTreeMap::new(),
         http_counts,
         http_breakers,

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Superseded on 2026-12-01** by [2026-12-01-goat-master-roadmap.md](2026-12-01-goat-master-roadmap.md). Kept for historical reference.
+
 # `trusted-ts` Master 6-Phase Roadmap (v0.26 -> v1.0+)
 
 Date: 2026-11-30

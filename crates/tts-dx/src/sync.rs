@@ -177,32 +177,38 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Generates deterministic `.tts/caps.ts` beside `manifest` atomically.
+pub fn sync_manifest_file(manifest: &Path) -> Result<(), String> {
+    let (rendered, default_path) = render_manifest(manifest)?;
+    write_atomic(&default_path, rendered.as_bytes())
+}
+
 pub fn cli(arguments: &[OsString]) -> i32 {
     let mut check = false;
     let mut out_path: Option<PathBuf> = None;
     let mut manifest: Option<PathBuf> = None;
     for arg in arguments {
         let Some(text) = arg.to_str() else {
-            eprintln!("tts-dx sync: invalid non-UTF-8 argument");
+            eprintln!("tts-box: invalid non-UTF-8 argument");
             return 2;
         };
         if text == "--check" && !check {
             check = true;
         } else if let Some(value) = text.strip_prefix("--out=") {
             if out_path.is_some() || value.is_empty() {
-                eprintln!("tts-dx sync: duplicate or empty --out");
+                eprintln!("tts-box: duplicate or empty --out");
                 return 2;
             }
             out_path = Some(PathBuf::from(value));
         } else if text.starts_with("--") || manifest.is_some() {
-            eprintln!("usage: tts-dx sync [--check] [--out=<path>] <manifest>");
+            eprintln!("usage: tts-box sync [--check] [--out=<path>] <manifest>");
             return 2;
         } else {
             manifest = Some(PathBuf::from(text));
         }
     }
     let Some(manifest) = manifest else {
-        eprintln!("usage: tts-dx sync [--check] [--out=<path>] <manifest>");
+        eprintln!("usage: tts-box sync [--check] [--out=<path>] <manifest>");
         return 2;
     };
     let (rendered, default_path) = match render_manifest(&manifest) {

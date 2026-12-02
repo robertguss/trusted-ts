@@ -23,23 +23,21 @@ pub(crate) struct RateLimitSpec {
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
-    last_seq: u64,
 }
 
 impl Bucket {
-    fn new(burst: f64, now: Instant, seq: u64) -> Self {
+    fn new(burst: f64, now: Instant) -> Self {
         Self {
             tokens: burst,
             last_refill: now,
-            last_seq: seq,
         }
     }
 
-    fn take(&mut self, rate: f64, burst: f64, seq: u64, now: Instant) -> Result<(), u64> {
+    fn take(&mut self, rate: f64, burst: f64, now: Instant) -> Result<(), u64> {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        (self.last_refill, self.last_seq) = (now, seq);
+        self.last_refill = now;
         self.tokens = (self.tokens + elapsed * rate).min(burst);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -54,13 +52,51 @@ impl Bucket {
     }
 }
 
+struct LruSlot {
+    ip: IpAddr,
+    bucket: Bucket,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 enum LimiterState {
     Global(Bucket),
     PerIp {
-        buckets: HashMap<IpAddr, Bucket>,
+        map: HashMap<IpAddr, usize>,
+        slots: Vec<LruSlot>,
+        head: Option<usize>,
+        tail: Option<usize>,
         max_keys: usize,
-        next_seq: u64,
     },
+}
+
+fn touch_mru(
+    slots: &mut [LruSlot],
+    head: &mut Option<usize>,
+    tail: &mut Option<usize>,
+    idx: usize,
+) {
+    if *head == Some(idx) {
+        return;
+    }
+    let (prev, next) = (slots[idx].prev, slots[idx].next);
+    if let Some(p) = prev {
+        slots[p].next = next;
+    }
+    if let Some(n) = next {
+        slots[n].prev = prev;
+    } else {
+        *tail = prev;
+    }
+    slots[idx].prev = None;
+    slots[idx].next = *head;
+    if let Some(h) = *head {
+        slots[h].prev = Some(idx);
+    }
+    *head = Some(idx);
+    if tail.is_none() {
+        *tail = Some(idx);
+    }
 }
 
 pub(crate) struct RateLimiter {
@@ -73,11 +109,13 @@ impl RateLimiter {
     pub(crate) fn new(spec: RateLimitSpec, now: Instant) -> Self {
         let burst = spec.burst as f64;
         let state = match spec.key {
-            RateLimitKey::Global => LimiterState::Global(Bucket::new(burst, now, 0)),
+            RateLimitKey::Global => LimiterState::Global(Bucket::new(burst, now)),
             RateLimitKey::Ip { max_keys } => LimiterState::PerIp {
-                buckets: HashMap::new(),
+                map: HashMap::new(),
+                slots: Vec::with_capacity(max_keys.min(4096)),
+                head: None,
+                tail: None,
                 max_keys,
-                next_seq: 0,
             },
         };
         Self {
@@ -89,28 +127,49 @@ impl RateLimiter {
 
     pub(crate) fn check_and_take(&mut self, peer_ip: IpAddr, now: Instant) -> Result<(), u64> {
         match &mut self.state {
-            LimiterState::Global(b) => b.take(self.rate, self.burst, 0, now),
+            LimiterState::Global(b) => b.take(self.rate, self.burst, now),
             LimiterState::PerIp {
-                buckets,
+                map,
+                slots,
+                head,
+                tail,
                 max_keys,
-                next_seq,
             } => {
+                if *max_keys == 0 {
+                    return Ok(());
+                }
                 let ip = normalize_ip(peer_ip);
-                *next_seq += 1;
-                let seq = *next_seq;
-                if let Some(b) = buckets.get_mut(&ip) {
-                    return b.take(self.rate, self.burst, seq, now);
+                if let Some(&idx) = map.get(&ip) {
+                    let res = slots[idx].bucket.take(self.rate, self.burst, now);
+                    touch_mru(slots, head, tail, idx);
+                    return res;
                 }
-                if buckets.len() >= *max_keys
-                    && let Some((&v, _)) = buckets
-                        .iter()
-                        .min_by_key(|(_, b)| (b.last_refill, b.last_seq))
-                {
-                    buckets.remove(&v);
+                let mut bucket = Bucket::new(self.burst, now);
+                let res = bucket.take(self.rate, self.burst, now);
+                if slots.len() < *max_keys {
+                    let idx = slots.len();
+                    slots.push(LruSlot {
+                        ip,
+                        bucket,
+                        prev: None,
+                        next: *head,
+                    });
+                    if let Some(h) = *head {
+                        slots[h].prev = Some(idx);
+                    }
+                    *head = Some(idx);
+                    if tail.is_none() {
+                        *tail = Some(idx);
+                    }
+                    map.insert(ip, idx);
+                } else if let Some(lru) = *tail {
+                    let evicted_ip = slots[lru].ip;
+                    map.remove(&evicted_ip);
+                    slots[lru].ip = ip;
+                    slots[lru].bucket = bucket;
+                    map.insert(ip, lru);
+                    touch_mru(slots, head, tail, lru);
                 }
-                let mut b = Bucket::new(self.burst, now, seq);
-                let res = b.take(self.rate, self.burst, seq, now);
-                buckets.insert(ip, b);
                 res
             }
         }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
 
-use crate::wal_read::{DxSnap, DxTurn, DxWal, HeadlessHost, json_eq, json_quote};
+use crate::wal_read::{HeadlessHost, SnapshotRow, TurnRow, WalReader, json_eq, json_quote};
 
 const USAGE: &str = "usage: tts-box bisect [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--json] (--invariant-fail | --effect=<kind> | --status=<op><code> | --state-path=<path><op><json>) <manifest> <db>";
 
@@ -188,8 +188,8 @@ fn resolve_path(mut cur: &JsonVal, segs: &[String]) -> Option<JsonVal> {
 fn state_at_turn_index(
     host: &mut HeadlessHost,
     proc_name: &str,
-    turns: &[DxTurn],
-    snaps: &[DxSnap],
+    turns: &[TurnRow],
+    snaps: &[SnapshotRow],
     target_idx: usize,
 ) -> Result<(Option<String>, Option<String>), String> {
     let target_seq = turns[target_idx].seq;
@@ -259,8 +259,8 @@ fn eval_state_pred(state_json: Option<&str>, segs: &[String], op: CmpOp, target:
 fn find_culprit_for_process(
     host: &mut HeadlessHost,
     proc_name: &str,
-    turns: &[DxTurn],
-    snaps: &[DxSnap],
+    turns: &[TurnRow],
+    snaps: &[SnapshotRow],
     from_seq: u64,
     pred: &Predicate,
 ) -> Result<Option<Culprit>, String> {
@@ -383,7 +383,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
             return 2;
         }
     };
-    let wal = match DxWal::open(&args.db) {
+    let wal = match WalReader::open(&args.db) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("tts-box: {e}");
@@ -411,7 +411,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
             return 2;
         }
     };
-    let mut by_proc: BTreeMap<String, Vec<DxTurn>> = BTreeMap::new();
+    let mut by_proc: BTreeMap<String, Vec<TurnRow>> = BTreeMap::new();
     for t in turns {
         by_proc.entry(t.process.clone()).or_default().push(t);
     }

@@ -642,9 +642,68 @@ export function handle(state: { count: number; history: number[] }, msg: Expr) {
     let verify_lean = fs::read_to_string("lean/TtsProofs/Verify.lean").unwrap();
     assert!(verify_lean.contains("theorem hoare_loop_sound"));
     assert!(verify_lean.contains("theorem cps_frame_isolation_sound"));
+    assert!(verify_lean.contains("theorem migrate_preserves_invariant_sound"));
     assert!(!verify_lean.contains("sorry"));
+    let crossing_lean = fs::read_to_string("lean/TtsProofs/Crossing.lean").unwrap();
+    assert!(crossing_lean.contains("theorem fitsLiteral_neg_zero_iff_pos_zero"));
+    assert!(crossing_lean.contains("theorem presentLookup_eq_findKey_of_noDup"));
+    assert!(!crossing_lean.contains("sorry"));
     let audit_lean = fs::read_to_string("lean/AxiomAudit.lean").unwrap();
     assert!(audit_lean.contains("#print axioms TtsProofs.StackSafety.unwindFrames_preserves_inv"));
     assert!(audit_lean.contains("#print axioms TtsProofs.Verify.hoare_loop_sound"));
     assert!(audit_lean.contains("#print axioms TtsProofs.Verify.cps_frame_isolation_sound"));
+    assert!(
+        audit_lean.contains("#print axioms TtsProofs.Verify.migrate_preserves_invariant_sound")
+    );
+    assert!(
+        audit_lean.contains("#print axioms TtsProofs.Crossing.fitsLiteral_neg_zero_iff_pos_zero")
+    );
+    assert!(
+        audit_lean.contains("#print axioms TtsProofs.Crossing.presentLookup_eq_findKey_of_noDup")
+    );
+}
+
+#[test]
+fn signed_zero_literals_and_wide_object_present_map_match_crossing_proofs() {
+    let wide_src = r#"
+type WideMsg =
+  | {
+      tag: 0;
+      f1: number; f2: number; f3: number; f4: number;
+      f5: number; f6: number; f7: number; f8: number;
+      f9: number; f10: number; f11: number; f12?: string;
+    }
+  | { tag: 1; zero: 0; value: number };
+
+export const start = 0;
+
+export function handle(state: number, msg: WideMsg): [number, number] {
+  const delta = msg.tag === 0
+    ? msg.f1 + msg.f2 + msg.f9 + msg.f11
+    : msg.value;
+  return [state + delta, state + delta];
+}
+"#;
+    let _ = compile_ok(wide_src);
+    let neg_zero_wide = r#"{"tag":-0,"f1":-0.0,"f2":2,"f3":3,"f4":4,"f5":5,"f6":6,"f7":7,"f8":8,"f9":9,"f10":10,"f11":11,"f11":21,"f12":"opt"}"#;
+    let neg_zero_branch = r#"{"tag":1,"zero":-0.0,"value":7}"#;
+    let bad_wide =
+        r#"{"tag":0,"f1":1,"f2":2,"f3":3,"f4":4,"f5":5,"f6":6,"f7":7,"f8":8,"f9":9,"f10":10}"#;
+
+    let mut s1 = Session::of(&["--fuel=1"], wide_src);
+    let mut s_full = Session::of(&["--fuel=100000"], wide_src);
+
+    for (idx, msg) in [neg_zero_wide, neg_zero_branch, bad_wide]
+        .iter()
+        .enumerate()
+    {
+        let r1 = s1.send(msg);
+        let rf = s_full.send(msg);
+        assert_eq!(r1, rf, "fuel preemption divergence on case {idx}: {msg}");
+        match idx {
+            0 => assert!(rf.contains(r#""reply":32"#), "case 0 got: {rf}"),
+            1 => assert!(rf.contains(r#""reply":39"#), "case 1 got: {rf}"),
+            _ => assert!(rf.contains("bad_message"), "case {idx} got: {rf}"),
+        }
+    }
 }

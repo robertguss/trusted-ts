@@ -134,6 +134,15 @@ pub(super) fn pump_tls_read(
     TlsReadStep::Ok { saw_eof }
 }
 
+pub(super) fn write_tls_interim(
+    tls: &mut rustls::ServerConnection,
+    fd: &OwnedFd,
+    bytes: &[u8],
+) -> Result<(), ()> {
+    tls.writer().write_all(bytes).map_err(|_| ())?;
+    flush_tls_socket(tls, fd)
+}
+
 pub(super) fn advance_tls_write(
     tls: &mut rustls::ServerConnection,
     fd: &OwnedFd,

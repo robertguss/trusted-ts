@@ -12,6 +12,8 @@ import TtsProofs
 #print axioms TtsProofs.Crossing.checkTotal_terminates_decisively
 #print axioms TtsProofs.Crossing.checkTotal_fits_sound
 #print axioms TtsProofs.Crossing.check_fuel_schedule_equiv_and_sound
+#print axioms TtsProofs.Crossing.fitsLiteral_neg_zero_iff_pos_zero
+#print axioms TtsProofs.Crossing.presentLookup_eq_findKey_of_noDup
 #print axioms TtsProofs.StackSafety.emitter_frame_bound
 #print axioms TtsProofs.StackSafety.unwindFrames_preserves_inv
 #print axioms TtsProofs.StackSafety.stepMach_preserves_inv

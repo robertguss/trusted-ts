@@ -5,7 +5,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use super::super::json::{DEPTH, Json, Kind};
 use super::super::sandbox::path::{guard_settled, real};
@@ -78,33 +77,8 @@ pub(crate) fn write_manifest_lockfile(
     fs::rename(&tmp, manifest).map_err(io(manifest))
 }
 
-pub(crate) fn sibling_bin(name: &str) -> Result<PathBuf, String> {
-    let bin = env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name(name);
-    if bin.is_file() {
-        Ok(bin)
-    } else {
-        Err(format!(
-            "sibling {name} binary not found at {}",
-            bin.display()
-        ))
-    }
-}
-
 pub(crate) fn run_tts_dx_sync(manifest: &Path) -> Result<(), String> {
-    let dx = sibling_bin("tts-dx")?;
-    let out = Command::new(&dx)
-        .arg("sync")
-        .arg(manifest)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", dx.display()))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    tts_dx::sync::sync_manifest_file(manifest)
 }
 
 pub(crate) fn linux_only_refusal(subject: &str) -> String {

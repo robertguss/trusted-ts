@@ -43,33 +43,6 @@ impl Drop for TempDir {
     }
 }
 
-fn ensure_tts_dx() -> PathBuf {
-    let dx = Path::new(TTS).with_file_name("tts-dx");
-    static BUILT: std::sync::Once = std::sync::Once::new();
-    BUILT.call_once(|| {
-        let target_dir = Path::new(TTS)
-            .parent()
-            .and_then(Path::parent)
-            .expect("cargo target dir");
-        let st = Command::new("cargo")
-            .args(["build", "--locked", "--bin", "tts-dx", "--target-dir"])
-            .arg(target_dir)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
-            .expect("build tts-dx");
-        assert!(st.success(), "cargo build --bin tts-dx failed");
-    });
-    static NEXT_COPY: AtomicUsize = AtomicUsize::new(0);
-    let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "tts-dx-p2-{}-{}",
-        std::process::id(),
-        NEXT_COPY.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_file(&copy);
-    fs::copy(&dx, &copy).expect("copy tts-dx");
-    copy
-}
-
 fn run(cmd: &Path, args: &[&str]) -> (i32, String, String) {
     let mut command = Command::new(cmd);
     command.args(args);
@@ -120,7 +93,7 @@ fn run_lines(cmd: &str, args: &[&str], lines: &[&str]) -> Vec<String> {
 
 #[test]
 fn shadow_replays_10000_turns_offline_and_detects_diffs_migrations_and_invariants() {
-    let dx = ensure_tts_dx();
+    let box_bin = Path::new(TTS_BOX);
     let tmp = TempDir::new("shadow-10k");
 
     let v1_dir = tmp.0.join("v1");
@@ -195,7 +168,7 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
 
     let t0 = Instant::now();
     let (rc, out, err) = run(
-        &dx,
+        box_bin,
         &[
             "shadow",
             "--json",
@@ -237,7 +210,7 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
     .unwrap();
 
     let (rc2, out2, _) = run(
-        &dx,
+        box_bin,
         &[
             "shadow",
             "--json",
@@ -255,7 +228,7 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
 
 #[test]
 fn bisect_pinpoints_culprit_and_repro_generates_passing_tts_test() {
-    let dx = ensure_tts_dx();
+    let box_bin = Path::new(TTS_BOX);
     let tmp = TempDir::new("bisect-repro");
     tmp.write(
         "vault.ts",
@@ -297,7 +270,7 @@ export function handle(
 
     // 1. O(log N) binary search on monotonic state-path predicate
     let (rc, out, err) = run(
-        &dx,
+        box_bin,
         &["bisect", "--json", "--state-path=corrupt==true", mf, db_s],
     );
     assert_eq!(rc, 0, "{out} {err}");
@@ -306,14 +279,14 @@ export function handle(
     assert!(out.contains(r#""nonMonotonicFallback":false"#), "{out}");
 
     // 2. HTTP status predicate
-    let (rc_st, out_st, err_st) = run(&dx, &["bisect", "--json", "--status=>=500", mf, db_s]);
+    let (rc_st, out_st, err_st) = run(box_bin, &["bisect", "--json", "--status=>=500", mf, db_s]);
     assert_eq!(rc_st, 0, "{out_st} {err_st}");
     assert!(out_st.contains(r#""seq":27"#), "{out_st}");
 
     // 3. Repro test synthesis -> < 35 lines, passes `tts check` AND `tts test`!
     let repro_file = tmp.0.join("repro_27.test.ts");
     let (rc_rep, out_rep, err_rep) = run(
-        &dx,
+        box_bin,
         &[
             "repro",
             "--seq=27",
@@ -336,7 +309,7 @@ export function handle(
 
 #[test]
 fn shadow_bisect_repro_usage_refusals_and_non_matching_bisect() {
-    let dx = ensure_tts_dx();
+    let box_bin = Path::new(TTS_BOX);
     for bad in [
         &["shadow"][..],
         &["shadow", "--bogus", "m.json", "d.db"][..],
@@ -351,7 +324,7 @@ fn shadow_bisect_repro_usage_refusals_and_non_matching_bisect() {
         &["repro", "m.json", "d.db"][..],
         &["repro", "--seq=0", "m.json", "d.db"][..],
     ] {
-        let (rc, _, _) = run(&dx, bad);
+        let (rc, _, _) = run(box_bin, bad);
         assert_eq!(rc, 2, "expected exit 2 for {bad:?}");
     }
 }

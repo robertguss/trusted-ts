@@ -70,50 +70,6 @@ fn finish(out: Output) -> (i32, String, String) {
     )
 }
 
-fn bin(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_tts")).with_file_name(name)
-}
-
-fn tts_dx_bin() -> PathBuf {
-    sibling_bin("tts-dx")
-}
-
-fn sibling_bin(name: &str) -> PathBuf {
-    let path = bin(name);
-    static BUILT: std::sync::Once = std::sync::Once::new();
-    BUILT.call_once(|| {
-        let target_dir = Path::new(env!("CARGO_BIN_EXE_tts"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("cargo target dir");
-        let status = Command::new("cargo")
-            .arg("build")
-            .arg("--locked")
-            .args(["--bin", "tts-dx", "--bin", "tts-studio"])
-            .arg("--target-dir")
-            .arg(target_dir)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
-            .expect("build sibling binaries");
-        assert!(status.success(), "cargo build of sibling binaries failed");
-    });
-    static NEXT_COPY: AtomicUsize = AtomicUsize::new(0);
-    let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "{name}-copy-{}-{}",
-        std::process::id(),
-        NEXT_COPY.fetch_add(1, Ordering::Relaxed)
-    ));
-    for _ in 0..20 {
-        let _ = fs::remove_file(&copy);
-        fs::copy(&path, &copy).expect("copy sibling binary");
-        if fs::metadata(&copy).map(|m| m.len()).ok() == fs::metadata(&path).map(|m| m.len()).ok() {
-            return copy;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    copy
-}
-
 fn version(bin: &Path) -> String {
     let (code, stdout, stderr) = output(Command::new(bin).arg("--version"));
     assert_eq!(code, 0, "{stderr}");
@@ -130,97 +86,65 @@ fn make_executable(path: &Path) {
     }
 }
 
-fn copy_binaries(dir: &Path, include_dx: bool) {
+fn copy_binaries(dir: &Path) {
     fs::copy(env!("CARGO_BIN_EXE_tts"), dir.join("tts")).expect("copy tts");
     fs::copy(env!("CARGO_BIN_EXE_tts-box"), dir.join("tts-box")).expect("copy tts-box");
-    if include_dx {
-        fs::copy(tts_dx_bin(), dir.join("tts-dx")).expect("copy tts-dx");
-        fs::copy(sibling_bin("tts-studio"), dir.join("tts-studio")).expect("copy tts-studio");
-    }
 }
 
 #[test]
-fn tts_dx_version_help_and_unknown_subcommand() {
-    let dx = tts_dx_bin();
-    assert_eq!(version(&dx), version(Path::new(env!("CARGO_BIN_EXE_tts"))));
-    assert_eq!(
-        version(&dx),
-        version(Path::new(env!("CARGO_BIN_EXE_tts-box")))
-    );
-    let (help_code, help_out, _) = output(Command::new(&dx).arg("--help"));
+fn two_binaries_version_help_and_in_process_subcommands() {
+    let tts = Path::new(env!("CARGO_BIN_EXE_tts"));
+    let tts_box = Path::new(env!("CARGO_BIN_EXE_tts-box"));
+    assert_eq!(version(tts), version(tts_box));
+    let (help_code, help_out, _) = output(Command::new(tts_box).arg("--help"));
     assert_eq!(help_code, 0);
-    assert!(help_out.contains("usage: tts-dx"), "{help_out}");
-    let (short_code, short_out, _) = output(Command::new(&dx).arg("-h"));
-    assert_eq!(short_code, 0);
-    assert!(short_out.contains("--version"), "{short_out}");
-    let (bad_code, bad_out, bad_err) = output(Command::new(&dx).arg("bogus"));
-    assert_eq!(bad_code, 2);
-    assert!(bad_out.is_empty());
-    assert!(bad_err.contains("usage: tts-dx"), "{bad_err}");
-    let (missing_code, _, missing_err) = output(&mut Command::new(&dx));
-    assert_eq!(missing_code, 2);
-    assert!(missing_err.contains("usage: tts-dx"), "{missing_err}");
+    assert!(help_out.contains("tts-box sync"), "{help_out}");
+    assert!(help_out.contains("tts-box shadow"), "{help_out}");
+    assert!(help_out.contains("tts-box bisect"), "{help_out}");
+    assert!(help_out.contains("tts-box repro"), "{help_out}");
+    assert!(help_out.contains("tts-box studio"), "{help_out}");
+    let (sync_code, sync_out, sync_err) = output(Command::new(tts_box).arg("sync"));
+    assert_eq!(sync_code, 2);
+    assert!(sync_out.is_empty());
+    assert!(sync_err.contains("usage: tts-box sync"), "{sync_err}");
 }
 
 #[test]
-fn doctor_accepts_matching_sibling_tts_dx() {
-    tts_dx_bin();
+fn doctor_checks_tts_binary_without_legacy_dx_or_studio_siblings() {
+    let temp = TempDir::new();
+    let bin_dir = temp.path("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    copy_binaries(&bin_dir);
     let (code, stdout, stderr) = output(
-        Command::new(env!("CARGO_BIN_EXE_tts-box"))
+        Command::new(bin_dir.join("tts-box"))
             .arg("doctor")
             .arg("--json"),
     );
     assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
     assert!(stdout.starts_with(r#"{"ok":true"#), "{stdout}");
     assert!(
-        stdout.contains(r#"{"name":"tts_dx_binary","ok":true"#),
+        stdout.contains(r#"{"name":"tts_binary","ok":true"#),
         "{stdout}"
     );
-}
+    assert!(!stdout.contains("tts_dx_binary"), "{stdout}");
+    assert!(!stdout.contains("tts_studio_binary"), "{stdout}");
 
-#[test]
-fn doctor_fails_loudly_on_mismatched_tts_dx() {
-    let temp = TempDir::new();
-    let bin_dir = temp.path("bin");
-    fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    copy_binaries(&bin_dir, false);
-    let fake = temp.write(
-        "bin/tts-dx",
+    let fake_tts = temp.write(
+        "bin/tts",
         "#!/bin/sh\necho 0000000000000000000000000000000000000000\n",
     );
-    make_executable(&fake);
-    let (code, stdout, _) = output(
+    make_executable(&fake_tts);
+    let (bad_code, bad_out, _) = output(
         Command::new(bin_dir.join("tts-box"))
             .arg("doctor")
             .arg("--json"),
     );
-    assert_eq!(code, 1, "{stdout}");
-    assert!(stdout.starts_with(r#"{"ok":false"#), "{stdout}");
+    assert_eq!(bad_code, 1, "{bad_out}");
+    assert!(bad_out.starts_with(r#"{"ok":false"#), "{bad_out}");
     assert!(
-        stdout.contains(r#"{"name":"tts_dx_binary","ok":false"#),
-        "{stdout}"
+        bad_out.contains(r#"{"name":"tts_binary","ok":false"#),
+        "{bad_out}"
     );
-    assert!(stdout.contains("does not match tts-box"), "{stdout}");
-}
-
-#[test]
-fn doctor_treats_absent_tts_dx_as_optional() {
-    let temp = TempDir::new();
-    let bin_dir = temp.path("bin");
-    fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    copy_binaries(&bin_dir, false);
-    let (code, stdout, stderr) = output(
-        Command::new(bin_dir.join("tts-box"))
-            .arg("doctor")
-            .arg("--json"),
-    );
-    assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
-    assert!(stdout.starts_with(r#"{"ok":true"#), "{stdout}");
-    assert!(
-        stdout.contains(r#"{"name":"tts_dx_binary","ok":false"#),
-        "{stdout}"
-    );
-    assert!(stdout.contains("optional DX companion"), "{stdout}");
 }
 
 #[test]
@@ -364,7 +288,7 @@ fn package_release_and_installer_verify_binaries_and_toolchain() {
     let temp = TempDir::new();
     let release_bins = temp.path("release-bins");
     fs::create_dir_all(&release_bins).expect("mkdir release bins");
-    copy_binaries(&release_bins, true);
+    copy_binaries(&release_bins);
     let dist = temp.path("dist");
     let target = host_target();
     let (code, stdout, stderr) = output(
@@ -388,14 +312,14 @@ fn package_release_and_installer_verify_binaries_and_toolchain() {
     let (code, stdout, stderr) =
         run_install(&dist, &install_plain, &["--no-toolchain".to_string()]);
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    let versions = ["tts", "tts-box", "tts-dx", "tts-studio"]
+    let versions = ["tts", "tts-box"]
         .iter()
         .map(|name| version(&install_plain.join(name)))
         .collect::<Vec<_>>();
     assert_eq!(versions[0], versions[1]);
-    assert_eq!(versions[0], versions[2]);
-    assert_eq!(versions[0], versions[3]);
     assert_eq!(versions[0].len(), 40);
+    assert!(!install_plain.join("tts-dx").exists());
+    assert!(!install_plain.join("tts-studio").exists());
 
     let toolchain_dist = temp.path("toolchain-dist");
     fs::create_dir_all(&toolchain_dist).expect("mkdir toolchain dist");

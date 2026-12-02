@@ -1,0 +1,14 @@
+[package]
+name = "tts-wal"
+version = "0.26.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+tts-kernel = { path = "../tts-kernel" }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
+
+[lints]
+workspace = true

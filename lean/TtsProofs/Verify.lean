@@ -1,9 +1,11 @@
 namespace TtsProofs.Verify
 
 /-!
-# Soundness of `tts prove`: Inductive Verification Conditions, Floyd-Hoare Loop Invariants, Transactional Rollback, Crossing Taint Non-Interference & CPS Frame Isolation
+# Soundness of `tts prove`: Inductive Verification Conditions, Floyd-Hoare Loop Invariants, Transactional Rollback, Crossing Taint Non-Interference, CPS Frame Isolation & State Migration
 
-Mechanizes five core meta-theorems for `tts prove` and the async CPS runtime:
+Mechanizes six core meta-theorems over standalone abstract transition and VC models for `tts prove`
+and the runtime (abstract-model soundness; Rust AST/SMT-LIB2 emission refinement is checked via
+adversarial test suites rather than mechanized end-to-end):
 1. **`rollback_preserves_invariant`**: Runtime invariant gating with transactional pre-turn rollback
    (`src/runtime/sched.rs`, `src/engine/copy.rs::PreservingCopier`) guarantees `inv s = true` across
    arbitrary message traces—even for unverified `handle` implementations.
@@ -12,17 +14,21 @@ Mechanizes five core meta-theorems for `tts prove` and the async CPS runtime:
    zero runtime faults, zero invariant rollbacks, `inv` preservation, and exact observational
    agreement with unguarded execution across all finite valid message traces.
 3. **`taint_crossing_noninterference`**: Static capability-crossing label tracking with explicit
-   redacting sanitizers (`src/compiler/meta.rs`, `src/prove/taint.rs`) enforces relational
-   non-interference at every crossing sink (`reply`, `stop`, `ask`, `http`, `peer`).
+   redacting sanitizers (`src/compiler/check/meta_taint.rs`, `src/prove/taint.rs`) enforces
+   explicit-flow relational non-interference at every crossing sink.
 4. **`hoare_loop_sound`**: Discharging the Floyd-Hoare loop verification conditions—Initiation
    (`Inv s₀`), Consecution (`Inv s ∧ guard s = true → Inv (step s)`), and Body No-Panic
-   (`Inv s ∧ guard s = true → ¬ fault s`) (`src/prove/loop_inv.rs`)—guarantees zero runtime faults
-   and `Inv` preservation across arbitrary iteration counts `n`, and `Inv sₙ ∧ guard sₙ = false`
+   (`Inv s ∧ guard s = true → ¬ fault s`) (`src/prove/exec/loop_inv.rs`)—guarantees zero runtime
+   faults and `Inv` preservation across arbitrary iteration counts `n`, and `Inv sₙ ∧ guard sₙ = false`
    upon loop exit.
 5. **`cps_frame_isolation_sound`**: Concurrent suspended continuation frames `(userState, seq, frames)`
-   (`src/compiler/cps.rs`, `src/runtime/sched.rs`) isolate per-turn `workingState` from every existing
-   frame's captured `locals`, unwrap back to plain `userState` with `seq = 0` when the last open frame
-   completes, and restore `(userState, seq, frames)` identically on `invariant_violated` rollback.
+   (`src/compiler/emit/cps.rs`, `src/runtime/sched.rs`) isolate per-turn `workingState` from every
+   existing frame's captured `locals`, unwrap back to plain `userState` with `seq = 0` when the last
+   open frame completes, and restore `(userState, seq, frames)` identically on `invariant_violated`
+   rollback.
+6. **`migrate_preserves_invariant_sound`**: Discharging `migrate_no_panic` and
+   `migrate_preserves_invariant` guarantees guarded schema migration succeeds on every valid prior
+   snapshot and preserves `inv`.
 -/
 
 /-- Outcome of one invariant-guarded actor turn (`src/runtime/sched.rs`). -/

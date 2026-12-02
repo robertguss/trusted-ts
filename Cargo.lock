@@ -925,19 +925,21 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "tts-dx",
  "tts-engine",
  "tts-kernel",
  "tts-prove",
  "tts-studio",
+ "tts-wal",
 ]
 
 [[package]]
 name = "tts-dx"
 version = "0.26.0"
 dependencies = [
- "rusqlite",
  "tts-engine",
  "tts-kernel",
+ "tts-wal",
 ]
 
 [[package]]
@@ -975,6 +977,15 @@ version = "0.26.0"
 dependencies = [
  "tts-dx",
  "tts-engine",
+ "tts-wal",
+]
+
+[[package]]
+name = "tts-wal"
+version = "0.26.0"
+dependencies = [
+ "rusqlite",
+ "tts-kernel",
 ]
 
 [[package]]

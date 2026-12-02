@@ -28,8 +28,8 @@ Every entry below was tested live through `tts-box add` → `tts-box audit --off
 
 | Framework / Stack | Bridge Pattern | Verified Features | Status |
 |---|---|---|---|
-| **Hono** (`hono`, `zod`, `@hono/zod-validator`, `hono/compress`) | Zero-socket WinterCG Fetch (`app.fetch`) — built into `tts-box init --template=hono` | Routing, HTML templates, multiple `Set-Cookie`, Zod validation, gzip/brotli `content-encoding` binary preservation (`bodyBase64`), live `streamSSE` (`streamHttp`), `Caps.kv` + `Caps.crypto` | **Verified** |
-| **Express v5** (`express`, `helmet`, `cors`, `compression`, `express-rate-limit`, `multer`, `busboy`, `cookie-parser`) | Zero-socket `VirtualSocket` (`IncomingMessage`/`ServerResponse`) — built into `tts-box init --template=express` | `express.json`/`urlencoded`/`raw`/`text`, `helmet`, `cors`, `compression` (gzip `content-encoding` → `bodyBase64`), `express-rate-limit`, `multer`+`busboy` binary multipart uploads (`parse: "base64"`), `cookie-parser`, 4-arg error middleware, `res.redirect`, `204`, `trust proxy`, chunked & SSE (`streamHttp`) | **Verified** |
+| **Hono** (`hono`, `zod`, `@hono/zod-validator`, `hono/compress`) | Zero-socket WinterCG Fetch (`app.fetch`) — built into `tts-box init --template=hono` | Routing, HTML templates, multiple `Set-Cookie`, Zod validation, gzip/brotli `content-encoding` binary preservation (`bodyBase64`), live `streamSSE` (`streamBox`), `Caps.kv` + `Caps.crypto` | **Verified** |
+| **Express v5** (`express`, `helmet`, `cors`, `compression`, `express-rate-limit`, `multer`, `busboy`, `cookie-parser`) | Zero-socket `VirtualSocket` (`IncomingMessage`/`ServerResponse`) — built into `tts-box init --template=express` | `express.json`/`urlencoded`/`raw`/`text`, `helmet`, `cors`, `compression` (gzip `content-encoding` → `bodyBase64`), `express-rate-limit`, `multer`+`busboy` binary multipart uploads (`parse: "base64"`), `cookie-parser`, 4-arg error middleware, `res.redirect`, `204`, `trust proxy`, chunked & SSE (`streamBox`) | **Verified** |
 | **Fastify** (`fastify`) | Zero-socket `fastify.inject(...)` | Plugins, `onRequest` hooks, AJV schema validation, zero open sockets | **Verified** |
 | **Koa** (`koa`, `@koa/router`, `koa-bodyparser`) | Zero-socket `VirtualSocket` (`app.callback()`) | Router params, JSON body parsing, middleware chain | **Verified** |
 | **NestJS** (`@nestjs/core`, `@nestjs/common`, `@nestjs/platform-express`, `reflect-metadata`, `rxjs`) | Zero-socket `VirtualSocket` (`nestApp.getHttpAdapter().getInstance()`) | DI container, controllers/providers, RxJS observables, Express adapter (95 transitive deps) | **Verified** |
@@ -59,7 +59,7 @@ Every entry below was tested live through `tts-box add` → `tts-box audit --off
 
 ## Payload, Meta-Framework Deployment & App Asset Limits
 
-- **HTTP / NDJSON payload size (`limits.maxLine`)**: Defaults to **`1 MiB` (`1048576` bytes)** in `tts-box` manifests (configurable via `"limits": { "maxLine": <1024..=16777216> }`, or per-listener via `listen[].maxBodyBytes`). Oversized requests return `413 Payload Too Large` with a JSON hint. Unless explicitly overridden in `flags`, `tts-box` automatically scales `tts run`'s `--alloc` (`max(1 MiB, 4 * maxLine)`) and `--cap` (`max(4 MiB, 8 * maxLine)`) so large UTF-8 and Base64 uploads/downloads fit in UTF-16 actor memory. Standalone `tts run` keeps its `64 KiB` `--line` default.
+- **HTTP / NDJSON payload size (`limits.maxLine`)**: Defaults to **`1 MiB` (`1048576` bytes)** in `tts-box` manifests (configurable via `"limits": { "maxLine": <1024..=16777216> }`, or per-listener via `listen[].maxBodyBytes`). Oversized requests return `413 Payload Too Large` with a JSON hint. Unless explicitly overridden in `flags`, `tts-box` automatically scales in-process `tts-engine`'s `--alloc` (`max(1 MiB, 4 * maxLine)`) and `--cap` (`max(4 MiB, 8 * maxLine)`) so large UTF-8 and Base64 uploads/downloads fit in UTF-16 actor memory. Standalone `tts run` keeps its `64 KiB` `--line` default.
 - **`localhost` resolution under `grant.connectTcp`**: Per `contract/boxes.md`, network grants never implicitly grant host files. Connecting to `127.0.0.1` works with `read: []`; if your client uses `localhost` (e.g. `postgres://...@localhost:5432/db` or `redis://localhost:6379`), grant `"read": ["/etc/hosts", "/etc/nsswitch.conf"]` (no `net: true` or UDP DNS required). For external hostnames under `net: true`, also grant `"/etc/resolv.conf"`.
 - **Meta-framework deployment patterns (`box/app/` vs `grant.read`)**:
   - **Self-contained `.stamp`-pinned bundle (`box/app/`, `grant.read: []`)**: Best for **Astro**, **SvelteKit**, and **TanStack Start**. Copy `dist/` or `build/` directly into `box/app/` (strip build-time `.vite/` metadata directories since hidden dot-entries are refused). Node resolves bare package imports straight from the box's locked `installed/node_modules/` with zero host FS exposure.
@@ -113,7 +113,7 @@ Every pattern below was verified end to end combining Z3/taint-verified `tts` po
     | { readonly ok: { readonly value?: string | null; readonly existed?: boolean; readonly keys?: string[] } }
     | { readonly error: string };
 
-  // Caps.crypto (hmacSign / hmacVerify / randomBytes / sha256)
+  // Caps.crypto (hmacSign / hmacVerify / sha256 / ctEqual)
   type CryptoAns =
     | { readonly ok: { readonly hex?: string; readonly base64?: string; readonly valid?: boolean } }
     | { readonly error: string };

@@ -8,7 +8,8 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tts_dx::wal_read::{DxWal, HeadlessHost};
+use tts_dx::wal_read::HeadlessHost;
+use tts_wal::WalReader;
 
 use api::Reply;
 
@@ -217,7 +218,7 @@ pub fn serve(listener: &TcpListener, manifest: &Path, db: &Path, allow_remote: b
 }
 
 fn check_inputs(manifest: &Path, db: &Path) -> Result<(), String> {
-    DxWal::open(db)?;
+    WalReader::open(db)?;
     HeadlessHost::from_manifest(manifest).map(|_| ())
 }
 

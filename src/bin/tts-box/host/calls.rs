@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::super::json::{Json, Kind, fits, quoted};
 use super::super::listen;
 use super::super::listen::sse::{ParsedReply, StreamBoxSpec, parse_actor_reply, parse_sse_event};
-use super::super::net::http::{self, HttpOutcome, HttpResult, HttpSpec};
+use super::super::net::http::{self, HttpOutcome, HttpResult, HttpSpec, LiveWorkerPermit};
 use super::super::net::http_cb::CircuitTransition;
 use super::super::net::http_util::{
     is_header_token, is_header_value, is_reserved_header, valid_path,
@@ -444,7 +444,7 @@ impl Host {
         );
         self.chains.insert(self.next, EngineOp::StopActor);
         self.next += 1;
-        self.input.push(&line);
+        self.engine_in.push_back(line);
 
         self.router.stop_or_reclaim(actor_id);
         let stranded = self.router.take_frames_of_actor(actor_id);
@@ -485,7 +485,7 @@ impl Host {
             },
         );
         self.next += 1;
-        self.input.push(&line);
+        self.engine_in.push_back(line);
         Ok(())
     }
 
@@ -783,7 +783,7 @@ impl Host {
         if !held.alive {
             return self.answer(frame, tag_raw, r#""error":"box_dead""#, false);
         }
-        if held.open.len() >= self.manifest.waiting {
+        if held.open.len() + held.streams.len() >= self.manifest.waiting {
             return self.answer(frame, tag_raw, r#""error":"box_busy""#, false);
         }
         let Some(input) = held.input.as_mut() else {
@@ -877,7 +877,7 @@ impl Host {
                     self.chains
                         .insert(self.next, EngineOp::SpawnPool { actor: actor_id });
                     self.next += 1;
-                    self.input.push(&spawn_line);
+                    self.engine_in.push_back(spawn_line);
                     return;
                 }
             }
@@ -1021,17 +1021,23 @@ impl Host {
             Arc::clone(&self.http_done),
             Arc::clone(&self.http_tx),
         );
-        let spawned = thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let outcome = http::execute(spec, tls.as_ref(), &pool);
-                done.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push_back((call_id, outcome));
-                // SAFETY: `wake` is an `Arc<OwnedFd>` keeping the pipe write end open across this call.
-                let _ = unsafe { libc::write(wake.as_raw_fd(), b"!".as_ptr().cast(), 1) };
+        let worker_limit = self.manifest.waiting.saturating_mul(4).max(64);
+        let spawned = LiveWorkerPermit::try_acquire(&self.http_live_workers, worker_limit)
+            .and_then(|permit| {
+                thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let _permit = permit;
+                        let outcome = http::execute(spec, tls.as_ref(), &pool);
+                        done.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push_back((call_id, outcome));
+                        // SAFETY: `wake` is an `Arc<OwnedFd>` keeping the pipe write end open across this call.
+                        let _ = unsafe { libc::write(wake.as_raw_fd(), b"!".as_ptr().cast(), 1) };
+                    })
+                    .ok()
             });
-        if spawned.is_err() {
+        if spawned.is_none() {
             self.http_open.remove(&call_id);
             self.http_counts[oid] -= 1;
             self.record_http_failure(oid, Instant::now());

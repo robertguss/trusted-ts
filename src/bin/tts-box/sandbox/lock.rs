@@ -229,5 +229,10 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         grant.descriptors,
         "the limit on open descriptors cannot be set",
     )?;
+    // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`0, 0, 0, 0`) so sandboxed
+    // child boxes reset any parent in-process runtime `PR_SET_THP_DISABLE` flag before `exec`.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0);
+    }
     Err(format!("{}: {}", program.display(), command.exec()))
 }

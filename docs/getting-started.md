@@ -136,4 +136,4 @@ WEBHOOK_SECRET="$PROD_WEBHOOK_SECRET" \
 - [docs/security-model.md](security-model.md) — Defense-in-depth architecture, `unsafe` inventory, and Verus/Lean/Kani/Z3 proof map.
 - [docs/security-audit-v1.0.md](security-audit-v1.0.md) — Full pre-1.0 security audit across every trust boundary.
 - [docs/hands-on-testing.md](hands-on-testing.md) — 15-minute copy-paste evaluation playbook (including intentional bug & taint-leak controls).
-- [contract/contract.md](../contract/contract.md) & [contract/boxes.md](../contract/boxes.md) — Normative Engine Contract v20 and Box Contract v24 specifications.
+- [contract/contract.md](../contract/contract.md) & [contract/boxes.md](../contract/boxes.md) — Normative Engine Contract v22 and Box Contract v27 specifications.

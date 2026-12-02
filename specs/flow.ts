@@ -75,8 +75,8 @@ const Machine = defineActor({
       },
     },
     hostFlushes: {
-      description: "The host writes a line it kept into the engine's pipe.",
-      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::serve", "src/bin/tts-box/peer.rs#Writer::flush"],
+      description: "The host ingests a line it kept into the in-process engine mailbox.",
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::drive_engine_once", "crates/tts-engine/src/runtime/server.rs#Runtime::ingest_line"],
       when: (s) => !s.saying && s.pending.length > 0 && s.input.length < PIPE,
       run(state): void {
         state.input.push(state.pending.shift()!);
@@ -114,7 +114,7 @@ const Machine = defineActor({
     },
     engineReads: {
       description: "The engine reads a line into a mailbox.",
-      sources: ["crates/tts-engine/src/runtime/mod.rs#serve", "crates/tts-engine/src/runtime/server.rs#Runtime::send"],
+      sources: ["crates/tts-engine/src/runtime/server.rs#Runtime::ingest_line", "crates/tts-engine/src/runtime/server.rs#Runtime::send"],
       when: (s) => s.writing === null && s.input.length > 0 && s.mailbox.length < MAILBOX,
       run(state): void {
         state.mailbox.push(state.input.shift()!);
@@ -140,8 +140,8 @@ const Machine = defineActor({
       },
     },
     engineWrites: {
-      description: "The host's pipe has room again, and the engine's write returns.",
-      sources: ["crates/tts-engine/src/runtime/mod.rs#serve"],
+      description: "The host drains the engine's buffered replies.",
+      sources: ["crates/tts-engine/src/runtime/server.rs#Runtime::take_replies"],
       when: (s) => s.writing !== null && s.output.length < PIPE,
       run(state): void {
         state.output.push(state.writing!);

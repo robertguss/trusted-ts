@@ -9,13 +9,10 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "tts-studio"
-path = "src/main.rs"
-
 [lints]
 workspace = true
 
 [dependencies]
+tts-wal = { path = "../tts-wal" }
 tts-engine = { path = "../tts-engine" }
 tts-dx = { path = "../tts-dx" }

@@ -9,8 +9,9 @@ pub(crate) mod wal_verify;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use tts_wal::WalReader;
+
 use super::replay::compact_wal;
-use super::wal::{wal_backup, wal_status};
 
 pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<i32, String> {
     let (sub, rest) = arguments.split_first().ok_or(usage)?;
@@ -24,7 +25,7 @@ pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<i32, St
                 .to_str()
                 .filter(|s| !s.is_empty() && !s.starts_with("--"))
                 .ok_or(usage)?;
-            wal_status(Path::new(arg))?
+            WalReader::open(Path::new(arg))?.status_json()?
         }
         Some("compact") => {
             let (mut pos, mut keep) = (Vec::new(), None);
@@ -57,7 +58,7 @@ pub(crate) fn run_wal_cli(arguments: &[OsString], usage: &str) -> Result<i32, St
             fn ok(o: &OsString) -> Option<&str> {
                 o.to_str().filter(|s| !s.is_empty() && !s.starts_with('-'))
             }
-            wal_backup(ok(a).ok_or(usage)?, ok(b).ok_or(usage)?)?
+            WalReader::backup(ok(a).ok_or(usage)?, ok(b).ok_or(usage)?)?
         }
         _ => return Err(usage.into()),
     };
