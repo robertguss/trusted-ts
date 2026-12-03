@@ -39,7 +39,7 @@ All **`137` `unsafe` sites** (`67` in `crates/` and `src/` outside Kani, `3` in 
 
 | Module | `unsafe` Sites | Audited Scope & Proof Coverage |
 | :--- | ---: | :--- |
-| `crates/tts-kernel/src/region.rs` | `13` | OS page discovery, aligned `mmap` reservation and `munmap` trimming, `madvise(MADV_DONTNEED)`, partial-page zeroing, and heap/stack word accesses. Verus covers region word bounds and buddy block alignment. Kani covers bounded heap/stack separation and buddy allocation. |
+| `crates/tts-kernel/src/region.rs` | `13` | OS page discovery, aligned `mmap` reservation and `munmap` trimming, `madvise(MADV_DONTNEED)` / POSIX `mmap(MAP_FIXED)` zero-page reset, partial-page zeroing, and heap/stack word accesses. Verus covers region word bounds and buddy block alignment. Kani covers bounded heap/stack separation and buddy allocation. |
 | `crates/tts-kernel/src/object.rs` | `6` | Bounded `from_raw_parts` / `copy_nonoverlapping` within allocated `Region` words (Verus marks helper `external`/`external_body` trusted wrappers + Kani covers `kani_object_chunk_set_get_consistency`, `kani_object_utf16_str_join_and_slice`, `kani_array_push_bounds_and_len`, `kani_map_*`). |
 | `crates/tts-kernel/src/image.rs` | `1` | UTF-16 slice view over validated `Image` word buffer. |
 | `crates/tts-kernel/src/crypto.rs` | `1` | `String::from_utf8_unchecked` in `encode_base64` over ASCII `LUT`/`b'='` (`ct_eq` itself uses safe `core::hint::black_box`). Proved by Kani `kani_crypto_sha256_hmac_ct_eq_properties` + NIST/RFC 4231 vectors. |

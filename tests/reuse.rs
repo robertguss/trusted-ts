@@ -1,7 +1,12 @@
+use std::sync::{Mutex, PoisonError};
+
 use tts_kernel::region::{PIECE, Region, Releases};
+
+static ARENA_TEST: Mutex<()> = Mutex::new(());
 
 #[test]
 fn a_block_taken_again_reads_zero_at_both_ends() {
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     let (cap, words) = (4 << 20, 40_000);
     for paced in [true, false] {
         let mut region = Region::map(cap, 0).unwrap();
@@ -31,6 +36,7 @@ fn a_block_taken_again_reads_zero_at_both_ends() {
 
 #[test]
 fn a_wiped_region_reads_zero_at_both_ends_and_keeps_a_heap_that_grows_over_them() {
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     let words = 4_000;
     let mut region = Region::map(64 << 10, 0).unwrap();
     let heap = region.bump(words).unwrap();
@@ -55,6 +61,7 @@ fn a_wiped_region_reads_zero_at_both_ends_and_keeps_a_heap_that_grows_over_them(
 
 #[test]
 fn a_region_with_more_than_a_piece_touched_is_not_wiped() {
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     let mut region = Region::map(4 << 20, 0).unwrap();
     let heap = region.bump(PIECE / 8 + 1).unwrap();
     region.set(heap, 7);

@@ -211,3 +211,7 @@ jobs:
       - run: cargo test --test phase2_wal_chain_and_migrate
       - run: cargo test --test phase2_time_machine
       - run: cargo test --test phase2_studio
+      - run: cargo test --test region
+      - run: cargo test --test reuse
+      - run: cargo test --test phase0_consolidation_and_wire
+      - run: cargo test --test phase1_kernel_pages_and_bounds

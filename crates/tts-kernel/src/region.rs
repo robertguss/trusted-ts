@@ -130,12 +130,16 @@ fn give(address: usize, bytes: usize) {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn clear(address: usize, bytes: usize) {
+fn clear(address: usize, bytes: usize, page: usize) {
     if bytes == 0 {
         return;
     }
-    let page = page_bytes();
-    assert!(address.is_multiple_of(page) && bytes.is_multiple_of(page));
+    assert!(
+        page >= page_bytes()
+            && page.is_power_of_two()
+            && address.is_multiple_of(page)
+            && bytes.is_multiple_of(page)
+    );
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `address` and `bytes` designate a page-aligned subrange of an owned `Region`
@@ -146,12 +150,20 @@ fn clear(address: usize, bytes: usize) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // SAFETY: `address` and `bytes` designate a writable subrange of an owned `Region` being
-        // retired; macOS/BSD `MADV_DONTNEED` does not guarantee zero-fill, so zero explicitly.
-        unsafe {
-            ptr::write_bytes(address as *mut u8, 0, bytes);
-            let _ = libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED);
-        }
+        // SAFETY: `address` and `bytes` designate a host-page-aligned subrange of an owned
+        // `Region` being retired; `MAP_FIXED` atomically replaces those pages in-place with
+        // fresh zero-fill anonymous RW pages without unmapping the surrounding reservation.
+        let mapped = unsafe {
+            libc::mmap(
+                address as *mut libc::c_void,
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(mapped, address as *mut libc::c_void);
     }
 }
 
@@ -249,7 +261,7 @@ impl Region {
         }
         let (base, bytes) = (self.base as usize, self.words * 8);
         let [_, (discard, high)] = self.dirty_parts();
-        clear(discard, high);
+        clear(discard, high, self.page);
         let tail_start = (self.heap * 8).max(bytes - self.deepest * 8);
         let tail_end = bytes - high;
         if tail_start < tail_end {
@@ -640,7 +652,7 @@ impl Drop for Region {
     fn drop(&mut self) {
         let (base, bytes) = (self.base as usize, self.words * 8);
         for (address, len) in self.dirty_parts() {
-            clear(address, len);
+            clear(address, len, self.page);
         }
         give(base, bytes);
     }
@@ -682,7 +694,7 @@ impl Release {
         for (at, bytes) in &mut self.parts {
             let now = (*bytes).min(budget - cleared);
             if now > 0 {
-                clear(*at, now);
+                clear(*at, now, self.page);
             }
             (*at, *bytes) = (*at + now, *bytes - now);
             cleared += now;

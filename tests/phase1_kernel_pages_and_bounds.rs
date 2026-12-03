@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use tts_kernel::crypto::ct_eq;
 use tts_kernel::object::{Part, STR, header, str_words};
@@ -12,7 +12,7 @@ static ARENA_TEST: Mutex<()> = Mutex::new(());
 
 #[test]
 fn simulated_os_pages_isolate_neighbours_during_drop_and_release() {
-    let _arena = ARENA_TEST.lock().unwrap();
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     assert!(tts_kernel::region::reserved());
     for page in [16_384, MAX_OS_PAGE]
         .into_iter()
@@ -76,7 +76,7 @@ fn simulated_os_pages_isolate_neighbours_during_drop_and_release() {
 
 #[test]
 fn cool_and_wipe_zero_the_shared_heap_and_stack_page() {
-    let _arena = ARENA_TEST.lock().unwrap();
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     let page = MAX_OS_PAGE;
     let half = page / 16;
     for cool in [false, true] {
@@ -100,7 +100,7 @@ fn cool_and_wipe_zero_the_shared_heap_and_stack_page() {
 
 #[test]
 fn region_capacity_clamps_spare_to_the_word_address_limit() {
-    let _arena = ARENA_TEST.lock().unwrap();
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     for spare in [SPARE, usize::MAX] {
         let mut r = Region::map(MAX_BYTES, spare).unwrap();
         assert_eq!(r.bump(MAX_BYTES / 8 + 1), Err(End::Memory));
@@ -110,7 +110,7 @@ fn region_capacity_clamps_spare_to_the_word_address_limit() {
 
 #[test]
 fn utf16_join_rejects_length_overflow_before_charging() {
-    let _arena = ARENA_TEST.lock().unwrap();
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     let units = 1usize << 31;
     let words = str_words(units);
     let mut r = Region::map(words * 8, 0).unwrap();
@@ -120,8 +120,7 @@ fn utf16_join_rejects_length_overflow_before_charging() {
     let mut meter = Meter::new(MAX_BYTES, MAX_BYTES);
     let result = r.join(&mut meter, [Part::Held(text), Part::Held(text)]);
     let heap = r.heap_words();
-    #[cfg(target_os = "macos")]
-    std::mem::forget(r);
+    drop(r);
     assert_eq!(result, Err(End::Memory));
     assert_eq!(meter.used(), 0);
     assert_eq!(heap, words);
@@ -139,7 +138,7 @@ fn ct_eq_checks_the_entire_secret_and_rejects_matching_prefixes() {
 
 #[test]
 fn utf16_copies_preserve_units_and_zero_padding_on_dirty_words() {
-    let _arena = ARENA_TEST.lock().unwrap();
+    let _arena = ARENA_TEST.lock().unwrap_or_else(PoisonError::into_inner);
     let mut r = Region::map(4096, 0).unwrap();
     let mut meter = Meter::new(4096, 4096);
     let words = page_bytes() / 8;
