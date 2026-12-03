@@ -196,6 +196,8 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub handle: u32,
     pub async_handle: bool,
+    pub caps_from_mask: u8,
+    pub invariant_mutates: bool,
     pub invariant: Option<u32>,
     pub migrate: Option<u32>,
     pub prev_invariant: Option<u32>,
@@ -208,7 +210,49 @@ pub struct Program {
     pub files: Vec<String>,
 }
 
+pub const CAPS_FROM: [&str; 6] = ["box", "peer", "http", "timer", "kv", "crypto"];
+
 impl Program {
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    pub fn compute_invariant_mutates(&mut self) {
+        let mut pending: Vec<_> = self.invariant.into_iter().collect();
+        let mut visited = vec![false; self.functions.len()];
+        self.invariant_mutates = false;
+        while let Some(index) = pending.pop() {
+            let index = index as usize;
+            if std::mem::replace(&mut visited[index], true) {
+                continue;
+            }
+            for &op in &self.functions[index].code {
+                match op {
+                    Op::Call(callee) => pending.push(callee),
+                    Op::Set(_)
+                    | Op::SetIndex
+                    | Op::Push
+                    | Op::Builtin(
+                        Builtin::Pop
+                        | Builtin::MapSet
+                        | Builtin::MapDelete
+                        | Builtin::MapClear
+                        | Builtin::ObjAssign
+                        | Builtin::ArrReverse
+                        | Builtin::ArrShift
+                        | Builtin::ArrUnshift
+                        | Builtin::ArrSort
+                        | Builtin::ArrFill
+                        | Builtin::ArrSplice
+                        | Builtin::SetAdd,
+                        _,
+                    ) => {
+                        self.invariant_mutates = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn spare(&self, depth: u32) -> usize {
         let over =
             |function: &Function| (function.frame as usize * 8).saturating_sub(bound(function));

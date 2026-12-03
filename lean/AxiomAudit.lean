@@ -29,3 +29,4 @@ import TtsProofs
 #print axioms TtsProofs.Verify.hoare_loop_sound
 #print axioms TtsProofs.Verify.cps_frame_isolation_sound
 #print axioms TtsProofs.Verify.migrate_preserves_invariant_sound
+#print axioms TtsProofs.Verify.serial_workflow_no_lost_update

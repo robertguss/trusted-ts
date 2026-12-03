@@ -1,7 +1,8 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -547,4 +548,42 @@ test("Engine Contract v22 migrate prevStateType and spawn migrate parity in node
     '{"id":4,"ok":true}',
     '{"id":5,"state":{"balance":10,"version":2}}',
   ]);
+});
+
+test("async triggers wait FIFO while malformed answers fail without consuming the frame", { timeout: 5000 }, async (t) => {
+  const file = join(work, "serial.ts");
+  writeFileSync(file, `
+interface Caps { ask(box: string, fn: string, args: [number]): Promise<{ ok: number } | { error: string }> }
+export const start = 0;
+export async function handle(state: number, msg: number, caps: Caps): Promise<[number, number]> {
+  if (msg === 1) await caps.ask("box", "run", [msg]);
+  return [state + msg, state + msg];
+}
+`);
+  const child = spawn(process.execPath, [driver, "--mailbox=2", file]);
+  t.after(() => child.kill());
+  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const write = (req) => child.stdin.write(JSON.stringify(req) + "\n");
+  const send = (id, msg) => write({ id, op: "send", to: "p", msg });
+  const read = async () => JSON.parse((await replies.next()).value);
+  write({ id: 1, op: "spawn", kind: "serial", name: "p" });
+  assert.deepEqual(await read(), { id: 1, ok: true });
+  send(2, 1);
+  assert.equal((await read()).reply.ask.tag, "__k1");
+  send(3, 2);
+  send(4, 3);
+  send(5, 4);
+  assert.deepEqual(await read(), { id: 5, error: "mailbox_full" });
+  send(6, { from: "box", tag: "__k1", ok: false });
+  assert.deepEqual(await read(), { id: 6, error: "bad_message", at: ["ok"] });
+  write({ id: 8, op: "stats", name: "p" });
+  const { stats } = await read();
+  assert.equal(stats.state, "ready");
+  assert.equal(stats.queued, 2);
+  write({ id: 9, op: "snapshot", name: "p" });
+  assert.deepEqual(await read(), { id: 9, error: "busy" });
+  send(7, { from: "box", tag: "__k1", ok: 0 });
+  assert.deepEqual(await read(), { id: 7, reply: 1 });
+  assert.deepEqual(await read(), { id: 3, reply: 3 });
+  assert.deepEqual(await read(), { id: 4, reply: 6 });
 });

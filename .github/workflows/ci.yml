@@ -133,6 +133,7 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --test phase1_async_serialization
       - run: cargo build --release --locked --workspace
       - run: target/release/tts --version
       - run: target/release/tts-box --version

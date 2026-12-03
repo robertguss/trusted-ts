@@ -38,6 +38,34 @@ pub fn sync_call(engine: &mut Runtime, line: &str, depth: usize) -> Result<Strin
     Ok(lines.pop().expect("length checked"))
 }
 
+pub(crate) fn replay_turn(
+    engine: &mut Runtime,
+    turn: &tts_wal::TurnRow,
+    depth: usize,
+) -> Result<String, String> {
+    if turn.effect_kind == "abort" {
+        if !engine.abort_suspended_workflow(&turn.process) {
+            return Err(format!(
+                "turn seq {} has no suspended workflow to abort",
+                turn.seq
+            ));
+        }
+        return Ok(format!(
+            r#"{{"id":0,"reply":{{"abort":{}}}}}"#,
+            turn.effect_json
+        ));
+    }
+    sync_call(
+        engine,
+        &format!(
+            r#"{{"id":0,"op":"send","to":{},"msg":{}}}"#,
+            quoted(&turn.process),
+            turn.envelope_json
+        ),
+        depth,
+    )
+}
+
 pub(crate) fn engine_ok(resp: &str, depth: usize) -> bool {
     Json::parse(resp, depth)
         .is_some_and(|j| matches!(j.get("ok").map(|v| &v.kind), Some(JsonKind::Bool(true))))
@@ -134,6 +162,10 @@ impl PureEngineClient {
         let line = format!(r#"{{"id":{},{body}}}"#, self.req_id);
         self.req_id += 1;
         sync_call(&mut self.engine, &line, self.depth)
+    }
+
+    fn replay(&mut self, turn: &tts_wal::TurnRow) -> Result<String, String> {
+        replay_turn(&mut self.engine, turn, self.depth)
     }
 
     fn spawn_checked(
@@ -256,10 +288,7 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
                 ended_reason = None;
             }
 
-            let resp = client.call(&format!(
-                r#""op":"send","to":{q_proc},"msg":{}"#,
-                turn.envelope_json
-            ))?;
+            let resp = client.replay(turn)?;
             let parsed_resp = Json::parse(&resp, manifest.depth).unwrap();
             if parsed_resp.get("error").and_then(Json::text) == Some("ended") {
                 ended_reason = Some(
@@ -366,11 +395,7 @@ pub(crate) fn compact_wal(
                             )?;
                             alive = true;
                         }
-                        let resp = client.call(&format!(
-                            r#""op":"send","to":{},"msg":{}"#,
-                            quoted(proc_name),
-                            turn.envelope_json
-                        ))?;
+                        let resp = client.replay(turn)?;
                         let parsed_resp = Json::parse(&resp, manifest.depth).unwrap();
                         if parsed_resp.get("error").and_then(Json::text) == Some("ended")
                             || turn.effect_kind == "stop"

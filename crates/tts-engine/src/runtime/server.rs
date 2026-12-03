@@ -3,20 +3,80 @@ use std::mem;
 
 use crate::engine::copy::PreservingCopier;
 use crate::engine::interp::{Machine, Step};
+use tts_kernel::bytecode::{CAPS_FROM, Program};
+use tts_kernel::image::Image;
 use tts_kernel::names::Names;
 use tts_kernel::region::{Region, Releases};
-use tts_kernel::value::Value;
+use tts_kernel::value::{Tag, Value};
 use tts_kernel::{End, Meter};
 
 use super::check::{Check, Outcome};
 use super::encode;
 use super::io::Output;
-use super::mailbox::{Mailbox, Message};
+use super::mailbox::Message;
 use super::protocol::{self, Field, Request, done, ended, failure, is, valid_id};
-use super::sched::{self, Phase, Process};
+use super::sched::Process;
 use super::{Config, Kind, OVERHEAD, Runtime, Slot};
 
+fn is_capability_answer(program: &Program, names: &Names, image: &Image) -> bool {
+    let root = image.root();
+    if !program.async_handle || root.tag() != Tag::Obj {
+        return false;
+    }
+    const FROM: [u16; 4] = [b'f' as u16, b'r' as u16, b'o' as u16, b'm' as u16];
+    const TAG: [u16; 3] = [b't' as u16, b'a' as u16, b'g' as u16];
+    const PEER: [u16; 4] = [b'p' as u16, b'e' as u16, b'e' as u16, b'r' as u16];
+
+    let mut from = Value::UNDEFINED;
+    let mut tag = Value::UNDEFINED;
+    for index in 0..image.object_len(root) {
+        let (key, value) = image.object_entry(root, index);
+        let key = match u32::try_from(key) {
+            Ok(name) => names.units(name),
+            Err(_) => image.units(Value::from_bits(key)),
+        };
+        if key == FROM {
+            from = value;
+        } else if key == TAG {
+            tag = value;
+        } else if key == PEER {
+            return false;
+        }
+    }
+    from.tag() == Tag::Str
+        && tag.tag() == Tag::Str
+        && CAPS_FROM.iter().enumerate().any(|(bit, kind)| {
+            program.caps_from_mask & (1 << bit) != 0
+                && kind.encode_utf16().eq(image.units(from).iter().copied())
+        })
+}
+
 impl Runtime {
+    pub fn serializes_workflows(&self, name: &str) -> bool {
+        let units: Vec<_> = name.encode_utf16().collect();
+        self.table.get(&units).is_some_and(|&slot| {
+            matches!(&self.slots[slot], Slot::Live { process, .. }
+                if self.kinds[process.kind].program.async_handle)
+        })
+    }
+
+    pub fn abort_suspended_workflow(&mut self, name: &str) -> bool {
+        let units: Vec<_> = name.encode_utf16().collect();
+        let Some(&slot) = self.table.get(&units) else {
+            return false;
+        };
+        let Slot::Live { process, .. } = &mut self.slots[slot] else {
+            return false;
+        };
+        if !process.abort_suspended_workflow(&self.kinds[process.kind].program, &self.names) {
+            return false;
+        }
+        if process.needs_turn() {
+            self.wake(slot);
+        }
+        true
+    }
+
     pub fn headless(config: Config, kinds: Vec<Kind>, names: Names) -> Runtime {
         #[cfg(target_os = "linux")]
         // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`1, 0, 0, 0`) and mutates
@@ -319,21 +379,8 @@ impl Runtime {
         }
         let mut machine = Machine::new(region, meter, self.config.depth);
         machine.set_json_depth(self.config.json_depth);
-        let process = Process {
-            machine,
-            kind,
-            state,
-            backup: None,
-            retired: Vec::new(),
-            spare: None,
-            phase: Phase::Waiting,
-            mailbox: Mailbox::default(),
-            current: 0.0,
-            fuel: 0,
-            handled: 0,
-            cap,
-            queued: false,
-        };
+        let mut process = Process::new(machine, kind, state, cap);
+        process.refresh_suspension(&self.kinds[kind].program, &self.names);
         let (slot, generation) = match self.free.pop() {
             Some(slot) => match self.slots[slot] {
                 Slot::Free { generation } => (slot, generation),
@@ -364,17 +411,18 @@ impl Runtime {
         match &mut self.slots[slot] {
             Slot::Ended { reason, .. } => return Ok(Some(ended(id, *reason))),
             Slot::Live { process, .. } => {
-                if !process.mailbox.put(
-                    &mut process.machine.meter,
-                    self.config.mailbox,
-                    Message { id, image },
-                ) {
+                let program = &self.kinds[process.kind].program;
+                if !process.enqueue(Message { id, image }, self.config.mailbox, |image| {
+                    is_capability_answer(program, &self.names, image)
+                }) {
                     return Err("mailbox_full");
+                }
+                if process.needs_turn() {
+                    self.wake(slot);
                 }
             }
             Slot::Free { .. } => unreachable!(),
         }
-        self.wake(slot);
         Ok(None)
     }
 
@@ -395,7 +443,7 @@ impl Runtime {
                 self.live -= 1;
                 self.reserved -= process.cap;
                 let inflight = process.has_inflight().then_some(process.current);
-                let queued_ids: Vec<f64> = process.mailbox.ids().collect();
+                let queued_ids: Vec<f64> = process.queued_ids().collect();
                 let waiting = inflight.into_iter().chain(queued_ids);
                 self.output
                     .extend(waiting.map(|req_id| ended(req_id, End::Stopped)));
@@ -426,17 +474,7 @@ impl Runtime {
         };
         let (state, cap, used, queued, handled, reason) =
             match &self.slots[*self.table.get(name).ok_or("unknown_name")?] {
-                Slot::Live { process, .. } => {
-                    let queued = process.mailbox.len();
-                    (
-                        process.status(),
-                        process.cap,
-                        process.machine.meter.used(),
-                        queued,
-                        process.handled,
-                        String::new(),
-                    )
-                }
+                Slot::Live { process, .. } => process.stats(),
                 Slot::Ended {
                     reason,
                     cap,
@@ -465,21 +503,14 @@ impl Runtime {
         match &self.slots[slot] {
             Slot::Ended { reason, .. } => Ok(Some(ended(id, *reason))),
             Slot::Live { process, .. } => {
-                if process.status() != "idle" {
-                    return Err("busy");
-                }
                 let limits = encode::Limits {
                     line: self.config.line,
                     depth: self.config.json_depth,
                     names: &self.names,
                 };
-                let snap_val = sched::unwrap_async_snapshot(
-                    &self.kinds[process.kind].program,
-                    &self.names,
-                    &process.machine.region,
-                    process.state,
-                );
-                encode::snapshot(id, &process.machine.region, &limits, snap_val).map(Some)
+                process
+                    .snapshot(id, &self.kinds[process.kind].program, &limits)
+                    .map(Some)
             }
             Slot::Free { .. } => unreachable!(),
         }

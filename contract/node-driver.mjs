@@ -8,6 +8,7 @@ const kinds = new Map();
 const processes = new Map();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const maxId = 2 ** 53;
+const mailboxLimit = Number(process.argv.slice(2).find((arg) => arg.startsWith("--mailbox="))?.slice("--mailbox=".length) ?? Infinity);
 
 function refuse(message) {
   process.stderr.write(message + "\n");
@@ -112,6 +113,7 @@ function spawn(request) {
     handled: 0,
     nextTag: 0,
     frames: new Map(),
+    pendingTriggers: [],
   });
   return JSON.stringify({ id, ok: true });
 }
@@ -124,7 +126,7 @@ function isCapabilityAnswer(target, msg) {
     !Array.isArray(msg) &&
     target.answerFroms.has(msg.from) &&
     typeof msg.tag === "string" &&
-    !("peer" in msg)
+    !Object.hasOwn(msg, "peer")
   );
 }
 
@@ -342,13 +344,37 @@ async function send(request) {
   const target = processes.get(to);
   if (target === undefined) return fail(id, "unknown_name");
   if (target.reason !== null) return ended(id, target.reason);
-  const at = misfit(target.type, request.msg);
+  const { msg } = request;
+  if (target.frames.size > 0 && !isCapabilityAnswer(target, msg)) {
+    if (target.pendingTriggers.length >= mailboxLimit) return fail(id, "mailbox_full");
+    target.pendingTriggers.push({ id, msg });
+    return;
+  }
+  writeReply(await runTurn(id, target, msg));
+  while (target.reason === null && target.frames.size === 0 && target.pendingTriggers.length > 0) {
+    const next = target.pendingTriggers.shift();
+    writeReply(await runTurn(next.id, target, next.msg));
+  }
+  if (target.reason !== null) endQueued(target, target.reason);
+}
+
+function writeReply(line) {
+  if (line !== undefined) process.stdout.write(line + "\n");
+}
+
+function endQueued(target, reason) {
+  for (const { id } of target.pendingTriggers) writeReply(ended(id, reason));
+  target.pendingTriggers.length = 0;
+}
+
+async function runTurn(id, target, msg) {
+  const at = misfit(target.type, msg);
   if (at !== undefined) return JSON.stringify({ id, error: "bad_message", at });
-  if (target.isAsync) return sendAsync(id, target, request.msg);
+  if (target.isAsync) return sendAsync(id, target, msg);
   const working = target.invariant !== undefined ? structuredClone(target.state) : target.state;
   let result;
   try {
-    result = target.handle(working, request.msg);
+    result = target.handle(working, msg);
   } catch (error) {
     target.reason = error instanceof RangeError ? "stack" : "error";
     return ended(id, target.reason);
@@ -382,7 +408,9 @@ async function send(request) {
 function stop(request) {
   const { id, name } = request;
   if (typeof name !== "string") return fail(id, "bad_request");
-  if (!processes.has(name)) return fail(id, "unknown_name");
+  const target = processes.get(name);
+  if (target === undefined) return fail(id, "unknown_name");
+  endQueued(target, "stopped");
   processes.delete(name);
   return JSON.stringify({ id, ok: true });
 }
@@ -398,10 +426,10 @@ function stats(request) {
   const target = processes.get(name);
   if (target === undefined) return fail(id, "unknown_name");
   const report = {
-    state: target.reason === null ? "idle" : "ended",
+    state: target.reason !== null ? "ended" : target.pendingTriggers.length > 0 ? "ready" : "idle",
     cap: null,
     used: null,
-    queued: 0,
+    queued: target.pendingTriggers.length,
     handled: target.handled,
   };
   if (target.reason !== null) report.reason = target.reason;
@@ -414,6 +442,7 @@ function snapshot(request) {
   const target = processes.get(name);
   if (target === undefined) return fail(id, "unknown_name");
   if (target.reason !== null) return ended(id, target.reason);
+  if (target.pendingTriggers.length > 0) return fail(id, "busy");
   if (hasMap(target.state)) return fail(id, "bad_reply");
   try {
     return JSON.stringify({ id, state: target.state });
@@ -451,7 +480,7 @@ async function drain() {
   if (draining) return;
   draining = true;
   while (inbox.length > 0) {
-    process.stdout.write((await answer(inbox.shift())) + "\n");
+    writeReply(await answer(inbox.shift()));
   }
   draining = false;
 }

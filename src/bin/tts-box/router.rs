@@ -1,6 +1,6 @@
 //! Actor topology, on-demand pool instances, and bounded multi-hop peer call frames (`contract/boxes.md` §5, §6.3, §6.6).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 
 use super::config::{Manifest, PeerGrant};
 
@@ -75,6 +75,8 @@ pub struct Router {
     free_actors: Vec<ActorId>,
     by_name: HashMap<String, ActorId>,
     frames: HashMap<FrameId, Frame>,
+    active_actor_frame: HashMap<ActorId, FrameId>,
+    actor_wait_q: HashMap<ActorId, VecDeque<(FrameId, String)>>,
     next_frame: FrameId,
 }
 
@@ -101,6 +103,8 @@ impl Router {
             free_actors: Vec::new(),
             by_name,
             frames: HashMap::new(),
+            active_actor_frame: HashMap::new(),
+            actor_wait_q: HashMap::new(),
             next_frame: 1,
         }
     }
@@ -157,7 +161,9 @@ impl Router {
     }
 
     pub(crate) fn peer_readiness(&self, target: ActorId, max_waiting: usize) -> PeerReadiness {
-        if self.actors[target].open_peers >= max_waiting {
+        if self.actors[target].open_peers >= max_waiting
+            || (self.active_actor_frame.contains_key(&target) && !self.admit_external(max_waiting))
+        {
             return PeerReadiness::Busy;
         }
         match &self.actors[target].state {
@@ -187,7 +193,7 @@ impl Router {
             .filter(|&(id, actor)| {
                 actor.occupied
                     && matches!(actor.state, ActorState::Live)
-                    && !self.actor_has_frames(id)
+                    && !self.actor_has_inflight_frames(id)
             })
             .map(|(id, actor)| (id, actor.name.clone()))
             .collect()
@@ -200,7 +206,7 @@ impl Router {
             .filter(|&(id, actor)| {
                 actor.occupied
                     && matches!(actor.state, ActorState::Live)
-                    && self.actor_has_frames(id)
+                    && self.actor_has_inflight_frames(id)
             })
             .map(|(id, actor)| (id, actor.name.clone()))
             .collect()
@@ -272,8 +278,10 @@ impl Router {
             .any(|(&id, f)| id != except && f.actor == actor)
     }
 
-    pub(crate) fn actor_has_frames(&self, actor: ActorId) -> bool {
-        self.frames.values().any(|f| f.actor == actor)
+    pub(crate) fn actor_has_inflight_frames(&self, actor: ActorId) -> bool {
+        self.active_actor_frame.contains_key(&actor)
+            || (!self.actor_wait_q.contains_key(&actor)
+                && self.frames.values().any(|f| f.actor == actor))
     }
 
     pub fn resolve_peer_target(
@@ -462,8 +470,63 @@ impl Router {
             .len()
     }
 
+    pub fn activate_frame(&mut self, actor: ActorId, frame: FrameId) -> bool {
+        if let Entry::Vacant(active) = self.active_actor_frame.entry(actor) {
+            active.insert(frame);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_active_frame(&self, actor: ActorId, frame: FrameId) -> bool {
+        self.active_actor_frame.get(&actor) == Some(&frame)
+    }
+
+    pub fn queue_actor_frame(&mut self, actor: ActorId, frame: FrameId, envelope: &str) {
+        self.actor_wait_q
+            .entry(actor)
+            .or_default()
+            .push_back((frame, envelope.into()));
+    }
+
+    pub fn next_actor_frame(&mut self, actor: ActorId) -> Option<(FrameId, String)> {
+        if !self.is_live(actor) || self.active_actor_frame.contains_key(&actor) {
+            return None;
+        }
+        let queue = self.actor_wait_q.get_mut(&actor)?;
+        let next = queue.pop_front()?;
+        if queue.is_empty() {
+            self.actor_wait_q.remove(&actor);
+        }
+        self.active_actor_frame.insert(actor, next.0);
+        Some(next)
+    }
+
+    pub fn has_suspended_ancestor(&self, mut start_frame: FrameId, target: &ActorId) -> bool {
+        for _ in 0..=MAX_PEER_DEPTH {
+            let Some(frame) = self.frame(start_frame) else {
+                break;
+            };
+            if frame.actor == *target && self.is_active_frame(*target, start_frame) {
+                return true;
+            }
+            let Origin::Peer { parent, .. } = frame.origin else {
+                break;
+            };
+            start_frame = parent;
+        }
+        false
+    }
+
+    pub fn admit_external(&self, limit: usize) -> bool {
+        self.frames.len() < limit
+    }
+
     pub fn take_frame(&mut self, id: FrameId) -> Option<Frame> {
         let frame = self.frames.remove(&id)?;
+        if self.is_active_frame(frame.actor, id) {
+            self.active_actor_frame.remove(&frame.actor);
+        }
         if matches!(frame.origin, Origin::Peer { .. }) && self.actors[frame.actor].open_peers > 0 {
             self.actors[frame.actor].open_peers -= 1;
         }
@@ -471,11 +534,14 @@ impl Router {
     }
 
     pub fn take_frames_of_actor(&mut self, actor: ActorId) -> Vec<Frame> {
-        let ids: Vec<FrameId> = self
+        self.active_actor_frame.remove(&actor);
+        self.actor_wait_q.remove(&actor);
+        let mut ids: Vec<FrameId> = self
             .frames
             .iter()
             .filter_map(|(&id, f)| (f.actor == actor).then_some(id))
             .collect();
+        ids.sort_unstable();
         ids.into_iter()
             .filter_map(|id| self.take_frame(id))
             .collect()

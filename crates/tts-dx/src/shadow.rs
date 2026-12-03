@@ -120,7 +120,7 @@ fn replay_process(
             out.skipped_diverged_answers += 1;
             continue;
         }
-        let resp = host.send(proc_name, &t.envelope_json)?;
+        let resp = host.replay_turn(t)?;
         let parsed = parse_json(&resp).map_err(|e| format!("bad engine reply: {e}"))?;
         let in_window = t.seq >= from_seq;
         if in_window {

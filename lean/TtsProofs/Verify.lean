@@ -3,7 +3,7 @@ namespace TtsProofs.Verify
 /-!
 # Soundness of `tts prove`: Inductive Verification Conditions, Floyd-Hoare Loop Invariants, Transactional Rollback, Crossing Taint Non-Interference, CPS Frame Isolation & State Migration
 
-Mechanizes six core meta-theorems over standalone abstract transition and VC models for `tts prove`
+Mechanizes seven core meta-theorems over standalone abstract transition and VC models for `tts prove`
 and the runtime (abstract-model soundness; Rust AST/SMT-LIB2 emission refinement is checked via
 adversarial test suites rather than mechanized end-to-end):
 1. **`rollback_preserves_invariant`**: Runtime invariant gating with transactional pre-turn rollback
@@ -29,6 +29,8 @@ adversarial test suites rather than mechanized end-to-end):
 6. **`migrate_preserves_invariant_sound`**: Discharging `migrate_no_panic` and
    `migrate_preserves_invariant` guarantees guarded schema migration succeeds on every valid prior
    snapshot and preserves `inv`.
+7. **`serial_workflow_no_lost_update`**: A queued trigger starts on the state committed by
+   the matching resume of the active workflow.
 -/
 
 /-- Outcome of one invariant-guarded actor turn (`src/runtime/sched.rs`). -/
@@ -650,5 +652,46 @@ theorem migrate_preserves_invariant_sound
             simp [hInv] at hOk
             subst hOk
             exact hInv
+
+structure SerialMailbox (State Msg Ans : Type) where
+  state : State
+  frame : Option (Nat × (Ans → State))
+  queued : List (Nat × Msg)
+
+def serialTrigger (start : State → Msg → Ans → State)
+    (box : SerialMailbox State Msg Ans) (tag : Nat) (msg : Msg) :
+    SerialMailbox State Msg Ans :=
+  match box.frame with
+  | none => { box with frame := some (tag, start box.state msg) }
+  | some _ => { box with queued := box.queued ++ [(tag, msg)] }
+
+def serialResume (start : State → Msg → Ans → State)
+    (box : SerialMailbox State Msg Ans) (tag : Nat) (ans : Ans) :
+    SerialMailbox State Msg Ans :=
+  match box.frame with
+  | none => box
+  | some (expected, complete) =>
+      if expected = tag then
+        let next := complete ans
+        match box.queued with
+        | [] => ⟨next, none, []⟩
+        | (nextTag, msg) :: rest => ⟨next, some (nextTag, start next msg), rest⟩
+      else box
+
+theorem serial_workflow_no_lost_update
+    (start : State → Msg → Ans → State)
+    (s₀ : State) (m₁ m₂ : Msg) (a₁ a₂ : Ans)
+    (t₁ t₂ other : Nat) (hOther : t₁ ≠ other) :
+    let active := serialTrigger start ⟨s₀, none, []⟩ t₁ m₁
+    let queued := serialTrigger start active t₂ m₂
+    let afterFirst := serialResume start queued t₁ a₁
+    let afterSecond := serialResume start afterFirst t₂ a₂
+    let s₁ := start s₀ m₁ a₁
+    let s₂ := start s₁ m₂ a₂
+    queued = ⟨s₀, some (t₁, start s₀ m₁), [(t₂, m₂)]⟩ ∧
+      serialResume start queued other a₁ = queued ∧
+      afterFirst = ⟨s₁, some (t₂, start s₁ m₂), []⟩ ∧
+      afterSecond = ⟨s₂, none, []⟩ := by
+  simp [serialTrigger, serialResume, hOther]
 
 end TtsProofs.Verify

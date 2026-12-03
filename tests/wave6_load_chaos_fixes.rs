@@ -30,7 +30,7 @@ fn fresh_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn cps_dead_slot_pruning_prevents_concurrent_large_payload_oom() {
+fn cps_dead_slot_pruning_limits_serial_workflow_memory() {
     let dir = fresh_dir("cps-dead-slot-oom");
     let actor = dir.join("uploader.ts");
     fs::write(
@@ -56,9 +56,6 @@ export async function handle(
     )
     .unwrap();
 
-    // Tight 2 MiB cap + 512 KiB line: 12 concurrent suspended turns with 160 KiB payloads
-    // (= 320 KiB UTF-16 each = 3.84 MiB total if dead `msg` were retained in `__tts_frames`!).
-    // With dead-slot pruning, each suspended frame holds only `len` (8 bytes) instead of `msg`.
     let mut child = Command::new(tts_bin())
         .args([
             "run",
@@ -91,8 +88,6 @@ export async function handle(
     assert!(read_line().contains(r#""ok":true"#));
 
     let payload = "A".repeat(160 * 1024);
-    let mut tags = Vec::new();
-    // Open 12 concurrent suspended turns simultaneously before resuming ANY of them!
     for i in 0..12u64 {
         let id = 100 + i;
         writeln!(
@@ -102,28 +97,21 @@ export async function handle(
         .unwrap();
         stdin.flush().unwrap();
         let reply = read_line();
-        assert!(
-            reply.contains(r#""timer""#),
-            "turn {i} should suspend on timer without End::Memory, got: {reply}"
+        assert_eq!(
+            reply.trim_end(),
+            format!(r#"{{"id":{id},"reply":{{"timer":{{"afterMs":1,"tag":"__k1"}}}}}}"#)
         );
-        let tag_start = reply.find(r#""tag":""#).expect("timer tag") + 7;
-        let tag_end = reply[tag_start..].find('"').unwrap() + tag_start;
-        tags.push(reply[tag_start..tag_end].to_string());
-    }
-
-    // Resume all 12 suspended turns and confirm every single one replies 163840!
-    for (i, tag) in tags.iter().enumerate() {
-        let id = 200 + i as u64;
+        let id = 200 + i;
         writeln!(
             stdin,
-            r#"{{"id":{id},"op":"send","to":"u","msg":{{"from":"timer","tag":"{tag}"}}}}"#
+            r#"{{"id":{id},"op":"send","to":"u","msg":{{"from":"timer","tag":"__k1"}}}}"#
         )
         .unwrap();
         stdin.flush().unwrap();
         let reply = read_line();
-        assert!(
-            reply.contains(r#""reply":163840"#),
-            "resume {i} failed: {reply}"
+        assert_eq!(
+            reply.trim_end(),
+            format!(r#"{{"id":{id},"reply":{{"reply":163840}}}}"#)
         );
     }
 

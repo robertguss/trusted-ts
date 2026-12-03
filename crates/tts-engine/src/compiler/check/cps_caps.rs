@@ -5,6 +5,7 @@ use oxc_ast::ast::{
     TSType, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
+use tts_kernel::bytecode::CAPS_FROM;
 
 use super::super::diag::{
     AliasEntry, AliasTarget, Allowed, MAX_NESTING, ResolvedNode, SynthEnvelope, SynthField,
@@ -23,32 +24,32 @@ pub(crate) enum CapOp {
     Crypto,
 }
 
-const CAP_TABLE: [(CapOp, &str, &str, usize); 6] = [
-    (CapOp::Ask, "ask", "box", 3),
-    (CapOp::Peer, "peer", "peer", 2),
-    (CapOp::Http, "http", "http", 1),
-    (CapOp::Timer, "timer", "timer", 1),
-    (CapOp::Kv, "kv", "kv", 1),
-    (CapOp::Crypto, "crypto", "crypto", 1),
+const CAP_TABLE: [(CapOp, &str, usize); 6] = [
+    (CapOp::Ask, "ask", 3),
+    (CapOp::Peer, "peer", 2),
+    (CapOp::Http, "http", 1),
+    (CapOp::Timer, "timer", 1),
+    (CapOp::Kv, "kv", 1),
+    (CapOp::Crypto, "crypto", 1),
 ];
 
 impl CapOp {
-    fn row(self) -> &'static (CapOp, &'static str, &'static str, usize) {
+    fn row(self) -> &'static (CapOp, &'static str, usize) {
         &CAP_TABLE[self as usize]
     }
     pub(crate) fn parse(name: &str) -> Option<Self> {
         CAP_TABLE
             .iter()
-            .find_map(|&(op, n, _, _)| (n == name).then_some(op))
+            .find_map(|&(op, n, _)| (n == name).then_some(op))
     }
     pub(crate) fn envelope_from(self) -> &'static str {
-        self.row().2
+        CAPS_FROM[self as usize]
     }
     pub(crate) fn as_str(self) -> &'static str {
         self.row().1
     }
     pub(crate) fn arity(self) -> usize {
-        self.row().3
+        self.row().2
     }
 }
 
@@ -59,6 +60,14 @@ pub(crate) struct CapsInfo<'a> {
     pub caps_ops: BTreeSet<CapOp>,
     pub ask_err_keys: Vec<&'a str>,
     pub envelopes: Vec<SynthEnvelope<'a>>,
+}
+
+impl CapsInfo<'_> {
+    pub(crate) fn caps_from_mask(&self) -> u8 {
+        self.caps_ops
+            .iter()
+            .fold(0, |mask, &op| mask | 1 << op as u8)
+    }
 }
 
 type FlatNode<'a> = (usize, ResolvedNode<'a>);

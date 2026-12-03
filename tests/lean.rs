@@ -643,6 +643,7 @@ export function handle(state: { count: number; history: number[] }, msg: Expr) {
     assert!(verify_lean.contains("theorem hoare_loop_sound"));
     assert!(verify_lean.contains("theorem cps_frame_isolation_sound"));
     assert!(verify_lean.contains("theorem migrate_preserves_invariant_sound"));
+    assert!(verify_lean.contains("theorem serial_workflow_no_lost_update"));
     assert!(!verify_lean.contains("sorry"));
     let crossing_lean = fs::read_to_string("lean/TtsProofs/Crossing.lean").unwrap();
     assert!(crossing_lean.contains("theorem fitsLiteral_neg_zero_iff_pos_zero"));
@@ -652,6 +653,7 @@ export function handle(state: { count: number; history: number[] }, msg: Expr) {
     assert!(audit_lean.contains("#print axioms TtsProofs.StackSafety.unwindFrames_preserves_inv"));
     assert!(audit_lean.contains("#print axioms TtsProofs.Verify.hoare_loop_sound"));
     assert!(audit_lean.contains("#print axioms TtsProofs.Verify.cps_frame_isolation_sound"));
+    assert!(audit_lean.contains("#print axioms TtsProofs.Verify.serial_workflow_no_lost_update"));
     assert!(
         audit_lean.contains("#print axioms TtsProofs.Verify.migrate_preserves_invariant_sound")
     );

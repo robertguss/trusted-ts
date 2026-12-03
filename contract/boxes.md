@@ -1,6 +1,6 @@
 # The box contract
 
-Box contract version: 27
+Box contract version: 28
 
 This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/`, the guard pass line in `slices/2/guard/`, the slice 4 pass line in `slices/4/pass-line.md`, the slice 5a pass line in `slices/5a/pass-line.md`, the slice 5b pass line in `slices/5b/pass-line.md`, the slice 6 pass line in `slices/6/pass-line.md`, the slice 7 pass line in `slices/7/pass-line.md`, the slice 8 pass line in `slices/8/pass-line.md`, the slice 9 pass line in `slices/9/pass-line.md`, the slice 10 pass line in `slices/10/pass-line.md`, the slice 11 pass line in `slices/11/pass-line.md`, the slice 12 pass line in `slices/12/pass-line.md`, the slice 13 pass line in `slices/13/pass-line.md`, the slice 14 pass line in `slices/14/pass-line.md`, the slice 15 pass line in `slices/15/pass-line.md`, the slice 16 pass line in `slices/16/pass-line.md`, the slice 17 pass line in `slices/17/pass-line.md`, the slice 18 pass line in `slices/18/pass-line.md`, the slice 19 pass line in `slices/19/pass-line.md`, the slice 20 pass line in `slices/20/pass-line.md`, the slice 21 pass line in `slices/21/pass-line.md`, the slice 22 pass line in `slices/22/pass-line.md`, the slice 24 pass line in `slices/24/pass-line.md` and the slice 25 pass line in `slices/25/pass-line.md`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -669,6 +669,8 @@ Anything else ends the current caller request with `bad_return` (or the awaiting
 
 ### 6.4 An ask
 
+For an async capability handler, the box answer resumes the actor’s active workflow directly while later triggers wait in the host queue (§6.10).
+
 A caller's request stays open across asks. The host sends the answer to an ask to the same process as a new message. What the process returns for that message is the next step of the same request: a reply ends it, and another ask goes on.
 
 For every ask exactly one envelope reaches `handle`, or the caller's request ends with an error. `tag` comes back unchanged, and the process uses it to tell its open asks apart.
@@ -756,7 +758,7 @@ For every `{ peer: … }` return of section 6.3, the host checks the call in ord
 |---|---|
 | `no_peer` | The sender's `peers` grant does not cover `to`, or `<key>` in `<pool>:<key>` is invalid. Nothing is spawned or sent. |
 | `depth_exceeded` | This peer ask would exceed the maximum peer call-chain depth of `16`. |
-| `peer_busy` | The target process already has `limits.waiting` peer asks open on it. |
+| `peer_busy` | The target already has `limits.waiting` peer asks open, or the target actor is the caller itself or an active ancestor on its peer call chain. The host immediately answers a cyclic call with `{"from":"peer","tag":<tag>,"error":"peer_busy"}`. |
 | `no_memory` | Spawning a pool instance `<pool>:<key>` failed with `no_memory` in the engine. |
 | `too_large` | The engine line carrying `{"from":"peer","peer":"<sender>","msg":<msg>}` (or carrying the `ok` envelope back to the sender) would exceed `--line` or `--json-depth`. |
 | `bad_call` | `{"from":"peer","peer":"<sender>","msg":<msg>}` did not fit the target peer's declared message type (`tts` answered `bad_message`), leaving the target peer untouched. |
@@ -849,6 +851,9 @@ When `tts-box host`, `tts-box serve` or `tts-box mcp` is started with `--db=<fil
 5. **Online WAL auto-compaction (`limits.compactEvery`).** When `limits.compactEvery` (`10..=1_000_000`) is set under `--db=<file>`, after every `compactEvery` committed WAL turns in the host session, the host ensures eligible idle JSON-snapshottable actors have fresh snapshots and runs a non-blocking online compaction pass: computing the exact safe pending-workflow retention watermark of section 8.2, pruning superseded `wal_turns` (`seq <= latest_snap_seq` outside any open pending workflow) and older `wal_snapshots` (keeping the latest snapshot per actor; actors holding non-snapshottable `Map` state retain all of their `wal_turns`), running `PRAGMA wal_checkpoint(PASSIVE)`, incrementing `tts_box_wal_compactions_total` by `1`, and logging `"event":"wal_compact"` when JSON logging is enabled (section 7.3).
 
 ### 6.10 Order and ending
+
+- Each actor with an async capability handler serves one workflow at a time. While it is active, incoming caller, listen, MCP, schedule and non-cyclic peer triggers wait in FIFO order. The host counts queued frames against `limits.waiting`. HTTP and MCP requests refused at admission get HTTP `503` or JSON-RPC `-32000`, respectively. Capability answers go straight to the active workflow.
+- If a turn rolls back and the host fails a suspended async workflow, it discards that workflow's continuation before starting the next queued trigger on the rolled-back user state. On actor stop or crash, the host fails all queued requests for that actor. With a WAL, the host records the continuation discard as an `abort` effect before releasing the next trigger or reporting the failure. The reverted turn itself still writes no WAL entry.
 
 - Replies may come in any order. A caller matches each reply to its request by `id`.
 - A write to the caller may block, so a caller must keep reading.
@@ -979,7 +984,7 @@ Any `listen` entry with `"mode": "admin"` serves read-only operational inspectio
 - **Hash-chained WAL and atomic snapshot migration on recovery:**
   - `wal_turns` stores `prev_hash` and `row_hash` (SHA-256 hex over an injective length-prefixed canonical encoding of `(prev_hash, seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json)`), chained per process from 64 `'0'` genesis digits and pinned atomically in `wal_meta['chain_head:<process>']`.
   - `wal_snapshots` stores `turn_hash` (the exact `row_hash` at `snap_seq`) and `schema_hash` (SHA-256 hex of the actor's canonical `State` shape). Online and offline compaction preserve `wal_meta['chain_anchor:<process>'] = "<snap_seq>:<turn_hash>"` when pruning prefix turns.
-  - On startup recovery (`tts-box host`/`serve`/`mcp --db=<db>`), when a stored snapshot's `schema_hash` differs from the compiled actor's current `State` schema hash (or a legacy empty `schema_hash` fails current `State` restoration) and the actor exports `migrate(old: PrevState): State` (`contract.md` Engine Contract v22), the host spawns the actor with `"migrate": true`, snapshots the migrated state, and atomically updates `wal_snapshots` (`state_json`, `schema_hash`, `turn_hash`) and writes `wal_meta['migrated:<process>:<snap_seq>'] = "<old schema_hash>-><new schema_hash>@<last recorded seq>"` in SQLite before replaying post-snapshot turns or opening listeners. When schema drift occurs without `migrate` (or `migrate` fails), startup refuses with status `2`.
+  - On startup recovery (`tts-box host`/`serve`/`mcp --db=<db>`), when a stored snapshot's `schema_hash` differs from the compiled actor's current `State` schema hash (or a legacy empty `schema_hash` fails current `State` restoration) and the actor exports `migrate(old: PrevState): State` (`contract.md` Engine Contract v23), the host spawns the actor with `"migrate": true`, snapshots the migrated state, and atomically updates `wal_snapshots` (`state_json`, `schema_hash`, `turn_hash`) and writes `wal_meta['migrated:<process>:<snap_seq>'] = "<old schema_hash>-><new schema_hash>@<last recorded seq>"` in SQLite before replaying post-snapshot turns or opening listeners. When schema drift occurs without `migrate` (or `migrate` fails), startup refuses with status `2`.
 - **`tts-box shadow [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--fail-on-diff] [--json] <candidate-manifest> <db>`**:
   - Cross-platform (built into `tts-box`). Opens `<db>` strictly read-only, replays recorded WAL turns offline through `<candidate-manifest>` with zero boxes and zero network sockets (applying `migrate` on lagged snapshots and isolating mid-workflow async divergences), and reports behavioral diffs (reply/status/effect changes, new/fixed errors, invariant violations) and fuel/memory stats. Exits `0` cleanly, `1` when `--fail-on-diff` detects any behavioral diff or new error, and `2` on invalid usage or unreadable inputs.
 - **`tts-box bisect [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--json] (<predicate>) <manifest> <db>`**:

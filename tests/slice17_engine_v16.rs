@@ -229,38 +229,42 @@ export async function handle(
         r#"{"id":20,"state":10}"#
     );
 
-    // 2. Concurrent interleaved workflows: frames settled above so seq resets to __k1 (`throw_try` = __k1, `json_err` = __k2)!
     assert_eq!(
         s.send(r#"{"mode":"throw_try"}"#),
         r#""reply":{"timer":{"afterMs":1,"tag":"__k1"}}"#
     );
+    s.write(r#"{"id":21,"op":"send","to":"p","msg":{"mode":"json_err"}}"#);
     assert_eq!(
-        s.send(r#"{"mode":"json_err"}"#),
-        r#""reply":{"timer":{"afterMs":1,"tag":"__k2"}}"#
+        s.send(r#"{"from":"timer","tag":"__k1"}"#),
+        r#""reply":{"timer":{"afterMs":2,"tag":"__k2"}}"#
     );
     assert_eq!(
         s.send(r#"{"from":"timer","tag":"__k2"}"#),
-        r#""reply":{"timer":{"afterMs":2,"tag":"__k3"}}"#
-    );
-    assert_eq!(
-        s.send(r#"{"from":"timer","tag":"__k1"}"#),
-        r#""reply":{"timer":{"afterMs":2,"tag":"__k4"}}"#
-    );
-    assert_eq!(
-        s.send(r#"{"from":"timer","tag":"__k4"}"#),
-        r#""reply":{"timer":{"afterMs":3,"tag":"__k5"}}"#
-    );
-    assert_eq!(
-        s.send(r#"{"from":"timer","tag":"__k5"}"#),
-        r#""reply":"try1,try2,catch:boom,catch2,fin1,fin2""#
+        r#""reply":{"timer":{"afterMs":3,"tag":"__k3"}}"#
     );
     assert_eq!(
         s.send(r#"{"from":"timer","tag":"__k3"}"#),
-        r#""reply":{"timer":{"afterMs":3,"tag":"__k6"}}"#
+        r#""reply":"try1,try2,catch:boom,catch2,fin1,fin2""#
     );
     assert_eq!(
-        s.send(r#"{"from":"timer","tag":"__k6"}"#),
+        s.read(),
+        r#"{"id":21,"reply":{"timer":{"afterMs":1,"tag":"__k1"}}}"#
+    );
+    assert_eq!(
+        s.send(r#"{"from":"timer","tag":"__k1"}"#),
+        r#""reply":{"timer":{"afterMs":2,"tag":"__k2"}}"#
+    );
+    assert_eq!(
+        s.send(r#"{"from":"timer","tag":"__k2"}"#),
+        r#""reply":{"timer":{"afterMs":3,"tag":"__k3"}}"#
+    );
+    assert_eq!(
+        s.send(r#"{"from":"timer","tag":"__k3"}"#),
         r#""reply":"try1,try2,catch:err,catch2,fin1,fin2""#
+    );
+    assert_eq!(
+        s.ask(r#"{"id":22,"op":"snapshot","name":"p"}"#),
+        r#"{"id":22,"state":12}"#
     );
 
     // 3. Nested try/catch/finally where catch throws after await -> inner finally awaits -> outer catch awaits!

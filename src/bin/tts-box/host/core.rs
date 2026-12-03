@@ -186,6 +186,10 @@ pub(super) enum PostKvAction {
 }
 
 pub(super) enum PostCommitAction {
+    Abort {
+        detail: String,
+        peer_err: &'static str,
+    },
     Ended {
         detail: String,
         peer_err: &'static str,
@@ -304,6 +308,61 @@ impl Host {
             let _ = child.wait();
         }
         exit(status);
+    }
+
+    pub(super) fn admit_actor_trigger(&self, actor: ActorId) -> bool {
+        self.router.admit_external(self.manifest.waiting)
+            || !self
+                .engine
+                .serializes_workflows(self.router.actor_name(actor))
+    }
+
+    pub(super) fn make_wal_effect(
+        &self,
+        frame_id: FrameId,
+        actor_id: ActorId,
+        envelope: String,
+        effect_json: &str,
+        action: PostCommitAction,
+        kv_op: Option<tts_wal::PendingKvOp>,
+    ) -> Option<PendingWalEffect> {
+        let frame = self.router.frame(frame_id)?;
+        let process = self.router.actor_name(actor_id).to_string();
+        let (kind, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
+        let effect_kind = match action {
+            PostCommitAction::Abort { .. } => "abort",
+            PostCommitAction::Ended { .. } => "ended",
+            PostCommitAction::Reply => "reply",
+            PostCommitAction::Stop => "stop",
+            PostCommitAction::Ask => "ask",
+            PostCommitAction::Peer => "peer",
+            PostCommitAction::Http => "http",
+            PostCommitAction::Timer => "timer",
+            PostCommitAction::Kv(_) => "kv",
+            PostCommitAction::Crypto => "crypto",
+        };
+        Some(PendingWalEffect {
+            actor_id,
+            frame_id,
+            item: (
+                PendingWalTurn {
+                    workflow_id: frame.workflow_id,
+                    process,
+                    kind,
+                    cap,
+                    envelope_json: envelope,
+                    effect_kind: effect_kind.to_string(),
+                    effect_json: effect_json.to_string(),
+                },
+                kv_op,
+            ),
+            action,
+        })
+    }
+    pub(super) fn stage_wal_effect(&mut self, effect: PendingWalEffect) {
+        self.wal_batch.push(effect);
+        self.wal_batch_deadline
+            .get_or_insert_with(|| Instant::now() + std::time::Duration::from_millis(1));
     }
 
     pub(super) fn alloc_workflow(&mut self) -> u64 {

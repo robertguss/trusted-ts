@@ -15,7 +15,7 @@ Starting with **`v1.0.0-rc.1`**, the following two contracts are frozen as the *
 | **Engine Contract** | **v22** | [contract/contract.md](../contract/contract.md) | `trusted-ts-checks` `slices/25/conformance.mjs` (`48 / 48`) + `contract/smoke/` + `contract/compare.mjs` |
 | **Box Contract** | **v27** | [contract/boxes.md](../contract/boxes.md) | `trusted-ts-checks` `slices/25/conformance.mjs` (`48 / 48`) + `tests/slice*.rs` + `tests/phase*.rs` |
 
-Between `v1.0.0-rc.1` and `v1.0.0`, only bug fixes, security fixes, documentation improvements, and packaging/release refinements may land; **no breaking changes** to Engine Contract v22 or Box Contract v27 are permitted without issuing a new release candidate (`v1.0.0-rc.2`) and updating the conformance suite first.
+Between `v1.0.0-rc.1` and `v1.0.0`, only bug fixes, security fixes, documentation improvements, and packaging/release refinements may land; **no breaking changes** to Engine Contract v23 or Box Contract v28 are permitted without issuing a new release candidate (`v1.0.0-rc.2`) and updating the conformance suite first.
 
 ---
 
@@ -24,7 +24,7 @@ Between `v1.0.0-rc.1` and `v1.0.0`, only bug fixes, security fixes, documentatio
 Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
 
 ### 2.1 `tts` Language Subset & Semantics
-- Any TypeScript program accepted by `tts check` and `tts run` in `v1.0.0` (Engine Contract v22) continues to compile and produce identical replies, state transitions, error codes, and `invariant(state)` rollbacks in all `1.x` releases.
+- Any TypeScript program accepted by `tts check` and `tts run` in `v1.0.0` (Engine Contract v23) continues to compile and produce identical replies, state transitions, error codes, and `invariant(state)` rollbacks in all `1.x` releases.
 - New language constructs, built-ins, or `Caps` operations may be **added** in `1.MINOR.0` releases only when they preserve strict `"refused unless listed"` determinism and do not alter the semantics of existing valid programs.
 - **Security bug fixes** (e.g., closing a sound-checking hole or rejecting a previously mis-accepted unsafe construct) may tighten acceptance in a `1.x.y` patch release with an explicit note in `CHANGELOG.md` and `SECURITY.md`.
 
@@ -49,7 +49,7 @@ Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
 - **Proof Cache Format (`--cache` / `TTS_PROVE_CACHE`)**: Cache keys include an explicit format version tag (`tts-prove-cache-v11`), exact `TTS_COMMIT`, and exact `z3 --version`. Upgrading `tts` safely misses stale cache entries without corrupting or reusing incompatible entries; **only `VERIFIED`** verdicts are ever cached.
 
 ### 2.4 `manifest.json` Schema
-- All valid Box Contract v27 manifests (`processes`, `pools`, `boxes`, `listen`, `http`, `kv`, `crypto`, `schedule`, `limits`) continue to validate and run with identical defaults throughout `1.x`.
+- All valid Box Contract v28 manifests (`processes`, `pools`, `boxes`, `listen`, `http`, `kv`, `crypto`, `schedule`, `limits`) continue to validate and run with identical defaults throughout `1.x`.
 - Strict unknown-field rejection (`exit 2`) remains enforced for typo safety; new manifest keys introduced in `1.MINOR.0` are always optional with backwards-compatible defaults.
 
 ### 2.5 SQLite WAL Schema & Upgrades (`--db`)
