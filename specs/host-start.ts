@@ -107,8 +107,8 @@ const Host = defineActor({
   initialState: () => ({ written: 0, read: 0, waits: "nothing" as "nothing" | "write" | "read" }),
   transitions: {
     writeSpawn: {
-      description: "Writes the spawn line of the next process.",
-      sources: ["src/bin/tts-box/host/recovery.rs#engine_with_recovery", "src/bin/tts-box/peer.rs#Writer::flush"],
+      description: "Submits the spawn line of the next process to the in-process engine.",
+      sources: ["src/bin/tts-box/host/recovery.rs#engine_with_recovery", "src/bin/tts-box/replay.rs#sync_call"],
       when: (s) => s.waits === "nothing" && s.written < PROCESSES && (!readsEachReply.on || s.read === s.written),
       sends: [WriteSpawn],
       run(state, _, ctx): void {
@@ -127,7 +127,7 @@ const Host = defineActor({
     },
     readReply: {
       description: "Reads the engine's reply to a spawn line.",
-      sources: ["src/bin/tts-box/host/recovery.rs#engine_with_recovery", "src/bin/tts-box/peer.rs#Lines::pull"],
+      sources: ["src/bin/tts-box/host/recovery.rs#engine_with_recovery", "src/bin/tts-box/replay.rs#sync_call"],
       when: (s) => s.waits === "nothing" && s.read < s.written && (readsEachReply.on || s.written === PROCESSES),
       sends: [ReadReply],
       run(state, _, ctx): void {
@@ -156,7 +156,7 @@ const Engine = defineActor({
   transitions: {
     readSpawn: {
       description: "Reads the next request.",
-      sources: ["crates/tts-engine/src/runtime/mod.rs#serve"],
+      sources: ["crates/tts-engine/src/runtime/server.rs#Runtime::run_line_until_idle"],
       when: (s) => s.waits === "nothing",
       sends: [ReadSpawn],
       run(state, _, ctx): void {
@@ -178,7 +178,7 @@ const Engine = defineActor({
     replyWritten: {
       on: ReplyWritten,
       description: "The write returned.",
-      sources: ["crates/tts-engine/src/runtime/mod.rs#serve"],
+      sources: ["crates/tts-engine/src/runtime/server.rs#Runtime::take_replies"],
       run(state): void {
         state.waits = "nothing";
       },

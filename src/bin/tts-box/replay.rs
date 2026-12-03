@@ -1,55 +1,46 @@
 //! Offline deterministic time-travel replay and WAL compaction (`tts-box replay`, `tts-box wal compact`, `contract/boxes.md` §8).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, params};
+use tts_engine::compiler::compile_file_with_meta;
+use tts_engine::runtime::{Config, Kind, Runtime};
+use tts_kernel::names::Names;
+use tts_kernel::region::{self, RESERVE};
+use tts_wal::{WalReader, WalStore};
 
 use super::config::{self, Manifest};
-use super::json::{Json, Kind, quoted};
-use super::listen::http_resp::Listener;
-use super::peer::{Lines, Writer};
-use super::wal::{
-    ReadOnlyWal, SnapshotRow, index_pending_turns, load_snapshots_by_proc, path_err,
-    prune_turns_under_watermark, query_all_turns, snapshot_watermark, table_counts,
-    validate_wal_schema,
-};
-use super::wal::{has_column, write_compaction_anchor};
+use super::json::{Json, Kind as JsonKind, quoted};
 
-pub fn sync_call(
-    engine: &mut Child,
-    input: &mut Writer,
-    output: &mut Lines,
-    line: &str,
-    depth: usize,
-) -> Result<String, String> {
-    input.push(line);
-    let mut open = input.flush();
-    loop {
-        if !open {
-            let _ = engine.wait();
-            return Err("the engine did not start".to_string());
-        }
-        let (lines, more) = output.pull();
-        open = more;
-        if let Some(first) = lines.into_iter().next() {
-            let raw = first.ok_or_else(|| "engine reply exceeded line limit".to_string())?;
-            let text = String::from_utf8(raw).map_err(|_| "invalid UTF-8 from engine")?;
-            if Json::parse(&text, depth).is_none() {
-                return Err("malformed JSON from engine".to_string());
-            }
-            return Ok(text);
+fn sync_replies(engine: &mut Runtime, line: &str, depth: usize) -> Result<Vec<String>, String> {
+    let lines = engine.run_line_until_idle(line.as_bytes());
+    if lines.is_empty() {
+        return Err("the engine did not start".to_string());
+    }
+    for text in &lines {
+        if Json::parse(text, depth).is_none() {
+            return Err("malformed JSON from engine".to_string());
         }
     }
+    Ok(lines)
+}
+
+pub fn sync_call(engine: &mut Runtime, line: &str, depth: usize) -> Result<String, String> {
+    let mut lines = sync_replies(engine, line, depth)?;
+    if lines.len() != 1 {
+        return Err(format!(
+            "expected one engine reply, got {} replies",
+            lines.len()
+        ));
+    }
+    Ok(lines.pop().expect("length checked"))
 }
 
 pub(crate) fn engine_ok(resp: &str, depth: usize) -> bool {
     Json::parse(resp, depth)
-        .is_some_and(|j| matches!(j.get("ok").map(|v| &v.kind), Some(Kind::Bool(true))))
+        .is_some_and(|j| matches!(j.get("ok").map(|v| &v.kind), Some(JsonKind::Bool(true))))
 }
 
 pub(crate) fn format_spawn_body(
@@ -67,50 +58,73 @@ pub(crate) fn format_spawn_body(
     )
 }
 
-pub(crate) fn start_pure_engine(manifest: &Manifest) -> Result<(Child, Writer, Lines), String> {
-    let mut cmd = Command::new(&manifest.tts);
-    cmd.arg("run")
-        .args(&manifest.flags)
-        .args(manifest.unique_programs());
-    for origin in &manifest.http {
-        for secret_var in &origin.secret_envs {
-            cmd.env_remove(secret_var);
-        }
+fn single_line_engine_err(err: impl std::fmt::Display) -> String {
+    let flat = err
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("the engine did not start: {flat}")
+}
+
+pub(crate) type ProcessSchemas = HashMap<String, (String, bool)>;
+
+pub(crate) fn start_in_process_engine(
+    manifest: &Manifest,
+) -> Result<(Runtime, ProcessSchemas), String> {
+    let mut config = Config::default();
+    for flag in &manifest.flags {
+        config
+            .set(flag)
+            .ok_or_else(|| single_line_engine_err(format!("{flag}: not a flag of tts run")))?;
     }
-    for auth in manifest.listen.iter().flat_map(Listener::auth_entries) {
-        cmd.env_remove(auth.env_name());
-        if let Some(prev) = auth.prev_env_name() {
-            cmd.env_remove(prev);
-        }
+    if !region::reserved() {
+        return Err(single_line_engine_err(format!(
+            "cannot reserve {RESERVE} bytes of address space for process memory"
+        )));
     }
-    for grant in &manifest.crypto {
-        cmd.env_remove(&grant.env_name);
-        if let Some(prev) = grant.prev_env_name.as_deref() {
-            cmd.env_remove(prev);
+    let mut names = Names::default();
+    let mut kinds: Vec<Kind> = Vec::new();
+    let mut schemas = HashMap::new();
+    for path in manifest.unique_programs() {
+        let stem = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let kind_str = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
+        let kind_u16: Vec<u16> = kind_str.encode_utf16().collect();
+        if kinds.iter().any(|k| k.name == kind_u16) {
+            return Err(single_line_engine_err(format!(
+                "{}: the kind {stem} is defined twice",
+                path.display()
+            )));
         }
+        let (program, meta) =
+            compile_file_with_meta(path, &mut names).map_err(single_line_engine_err)?;
+        schemas.insert(
+            kind_str,
+            (meta.state_schema_hash, program.migrate.is_some()),
+        );
+        kinds.push(Kind {
+            name: kind_u16,
+            program,
+        });
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let input = Writer::new(child.stdin.take().unwrap().into());
-    let output = Lines::new(child.stdout.take().unwrap().into(), manifest.line);
-    Ok((child, input, output))
+    Ok((Runtime::headless(config, kinds, names), schemas))
 }
 
 struct PureEngineClient {
-    engine: Child,
-    input: Writer,
-    output: Lines,
+    engine: Runtime,
     depth: usize,
     req_id: u64,
 }
 
 impl PureEngineClient {
     fn start(manifest: &Manifest) -> Result<Self, String> {
-        let (engine, input, output) = start_pure_engine(manifest)?;
+        let (engine, _) = start_in_process_engine(manifest)?;
         Ok(Self {
             engine,
-            input,
-            output,
             depth: manifest.depth,
             req_id: 1,
         })
@@ -119,13 +133,7 @@ impl PureEngineClient {
     fn call(&mut self, body: &str) -> Result<String, String> {
         let line = format!(r#"{{"id":{},{body}}}"#, self.req_id);
         self.req_id += 1;
-        sync_call(
-            &mut self.engine,
-            &mut self.input,
-            &mut self.output,
-            &line,
-            self.depth,
-        )
+        sync_call(&mut self.engine, &line, self.depth)
     }
 
     fn spawn_checked(
@@ -141,13 +149,6 @@ impl PureEngineClient {
             return Err(format!("{err_ctx}: {resp}"));
         }
         Ok(())
-    }
-}
-
-impl Drop for PureEngineClient {
-    fn drop(&mut self) {
-        let _ = self.engine.kill();
-        let _ = self.engine.wait();
     }
 }
 
@@ -185,7 +186,7 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
     let db_path = &positional[1];
 
     let manifest = config::read_with_db(manifest_path, Some(db_path))?;
-    let wal = ReadOnlyWal::open(db_path)?;
+    let wal = WalReader::open(db_path)?;
     let target_seq = match want_seq {
         Some(n) => n,
         None => wal.max_seq()?,
@@ -314,37 +315,19 @@ pub(crate) fn compact_wal(
     keep_snapshots: usize,
 ) -> Result<String, String> {
     let manifest = config::read_with_db(manifest_path, Some(db_path))?;
-    if !db_path.is_file() {
-        return Err(format!(
-            "{}: database file does not exist",
-            db_path.display()
-        ));
-    }
-    let err = path_err(db_path);
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(&err)?;
-    conn.busy_timeout(Duration::from_millis(100))
-        .map_err(&err)?;
-    validate_wal_schema(&conn, db_path)?;
-    conn.execute_batch("BEGIN EXCLUSIVE").map_err(&err)?;
-
-    let (compacted_turns, compacted_snapshots, retained_turns, retained_snapshots) = {
-        let mut snaps_by_proc = load_snapshots_by_proc(&conn, db_path)?;
-        let all_turns = query_all_turns(&conn, None)?;
-        let idx = index_pending_turns(&all_turns);
-
-        let mut all_procs: BTreeSet<String> = BTreeSet::new();
-        all_procs.extend(snaps_by_proc.keys().cloned());
-        all_procs.extend(idx.turns_by_proc.keys().cloned());
-
-        let mut unprunable_actors: HashSet<String> = HashSet::new();
-        if !all_procs.is_empty() {
+    let mut compactor = WalStore::begin_offline_compaction(db_path)?;
+    let mut unprunable_actors: HashSet<String> = HashSet::new();
+    let mut fresh_snaps = Vec::new();
+    {
+        let plan = compactor.plan();
+        if !plan.actors.is_empty() {
             let mut client = PureEngineClient::start(&manifest)?;
-            for proc_name in &all_procs {
-                let latest_snap = snaps_by_proc.get(proc_name).and_then(|v| v.last()).cloned();
+            for proc_name in &plan.actors {
+                let latest_snap = plan
+                    .snaps_by_proc
+                    .get(proc_name)
+                    .and_then(|v| v.last())
+                    .cloned();
                 let after_seq = latest_snap.as_ref().map_or(0, |s| s.snap_seq);
                 let mut alive = false;
                 let mut last_seq = after_seq;
@@ -364,8 +347,12 @@ pub(crate) fn compact_wal(
                     alive = true;
                 }
 
-                if let Some(proc_turns) = idx.turns_by_proc.get(proc_name) {
-                    for turn in proc_turns.iter().filter(|t| t.seq > after_seq) {
+                if let Some(indices) = plan.turns_by_proc.get(proc_name) {
+                    for turn in indices
+                        .iter()
+                        .map(|&idx| &plan.all_turns[idx])
+                        .filter(|t| t.seq > after_seq)
+                    {
                         last_seq = turn.seq;
                         last_kind.clone_from(&turn.kind);
                         last_cap = turn.cap;
@@ -402,114 +389,37 @@ pub(crate) fn compact_wal(
                     if parsed_snap.get("error").is_some() {
                         unprunable_actors.insert(proc_name.clone());
                     } else if let Some(state_val) = parsed_snap.get("state")
-                        && !idx.pending_actors.contains(proc_name)
+                        && !plan.pending_actors.contains(proc_name)
                         && last_seq > after_seq
                     {
-                        let cap_i64 = last_cap.map(|c| c as i64);
-                        let has_v26 = has_column(&conn, "wal_snapshots", "turn_hash");
-                        let turn_hash = idx
-                            .turns_by_proc
-                            .get(proc_name)
-                            .and_then(|ts| ts.iter().rev().find(|t| t.seq == last_seq))
-                            .map_or_else(String::new, |t| t.row_hash.clone());
                         let schema_hash = latest_snap
                             .as_ref()
                             .map_or_else(String::new, |s| s.schema_hash.clone());
-                        if has_v26 {
-                            conn.execute(
-                                "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json, turn_hash, schema_hash)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                                params![proc_name, last_seq as i64, &last_kind, cap_i64, state_val.raw, &turn_hash, &schema_hash],
-                            )
-                            .map_err(&err)?;
-                        } else {
-                            conn.execute(
-                                "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                                params![proc_name, last_seq as i64, &last_kind, cap_i64, state_val.raw],
-                            )
-                            .map_err(&err)?;
-                        }
-                        snaps_by_proc
-                            .entry(proc_name.clone())
-                            .or_default()
-                            .push(SnapshotRow {
-                                process: proc_name.clone(),
-                                snap_seq: last_seq,
-                                kind: last_kind,
-                                cap: last_cap,
-                                state_json: state_val.raw.to_string(),
-                                turn_hash,
-                                schema_hash,
-                            });
+                        fresh_snaps.push((
+                            proc_name.clone(),
+                            last_seq,
+                            last_kind,
+                            last_cap,
+                            state_val.raw.to_string(),
+                            schema_hash,
+                        ));
                     }
                 }
             }
         }
+    }
 
-        let mut compacted_snapshots: u64 = 0;
-        for (proc_name, snaps) in &mut snaps_by_proc {
-            if unprunable_actors.contains(proc_name) || snaps.len() <= keep_snapshots {
-                continue;
-            }
-            let cutoff_seq = snaps[snaps.len() - keep_snapshots].snap_seq;
-            let watermark = snapshot_watermark(snaps, idx.min_pending_seq.get(proc_name).copied());
-            let deleted = conn
-                .execute(
-                    "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq < ?2 AND snap_seq != ?3",
-                    params![
-                        proc_name,
-                        cutoff_seq as i64,
-                        watermark.map_or(-1, |seq| seq as i64)
-                    ],
-                )
-                .map_err(&err)?;
-            snaps.retain(|s| s.snap_seq >= cutoff_seq || Some(s.snap_seq) == watermark);
-            compacted_snapshots += deleted as u64;
-        }
+    for (proc_name, snap_seq, kind, cap, state_json, schema_hash) in fresh_snaps {
+        compactor.record_fresh_snapshot(
+            &proc_name,
+            snap_seq,
+            &kind,
+            cap,
+            &state_json,
+            &schema_hash,
+        )?;
+    }
 
-        let mut compacted_turns: u64 = 0;
-        for (proc_name, snaps) in &snaps_by_proc {
-            if unprunable_actors.contains(proc_name) || snaps.is_empty() {
-                continue;
-            }
-            let Some(watermark_seq) =
-                snapshot_watermark(snaps, idx.min_pending_seq.get(proc_name).copied())
-            else {
-                continue;
-            };
-            if let Some(proc_turns) = idx.turns_by_proc.get(proc_name) {
-                let pruned = prune_turns_under_watermark(
-                    &conn,
-                    db_path,
-                    proc_turns,
-                    watermark_seq,
-                    &idx.pending_wf_ids,
-                )?;
-                compacted_turns += pruned;
-                if pruned > 0
-                    && let Some(wm_snap) = snaps.iter().find(|s| s.snap_seq == watermark_seq)
-                {
-                    write_compaction_anchor(&conn, proc_name, watermark_seq, &wm_snap.turn_hash)
-                        .map_err(&err)?;
-                }
-            }
-        }
-
-        let (retained_turns, retained_snapshots) = table_counts(&conn).map_err(&err)?;
-        conn.execute_batch("COMMIT").map_err(&err)?;
-        (
-            compacted_turns,
-            compacted_snapshots,
-            retained_turns,
-            retained_snapshots,
-        )
-    };
-
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
-        .map_err(&err)?;
-
-    Ok(format!(
-        r#"{{"compactedTurns":{compacted_turns},"compactedSnapshots":{compacted_snapshots},"retainedTurns":{retained_turns},"retainedSnapshots":{retained_snapshots}}}"#
-    ))
+    let result = compactor.finish(&unprunable_actors, keep_snapshots)?;
+    Ok(result.to_json())
 }

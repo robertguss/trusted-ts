@@ -208,15 +208,7 @@ fn studio_replays_forks_and_reproduces_turns_without_changing_the_wal() {
 }
 
 #[test]
-fn tts_box_studio_runs_the_sibling_and_refuses_a_non_loopback_address() {
-    let target_dir = Path::new(TTS_BOX).parent().and_then(Path::parent).unwrap();
-    let built = Command::new("cargo")
-        .args(["build", "--locked", "--bin", "tts-studio", "--target-dir"])
-        .arg(target_dir)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .unwrap();
-    assert!(built.success());
+fn tts_box_studio_runs_in_process_and_refuses_a_non_loopback_address() {
     let (manifest, db) = record_vault("cli");
 
     let refused = Command::new(TTS_BOX)
@@ -237,9 +229,10 @@ fn tts_box_studio_runs_the_sibling_and_refuses_a_non_loopback_address() {
         .unwrap();
     let report = String::from_utf8_lossy(&doctor.stdout);
     assert!(
-        report.contains(r#"{"name":"tts_studio_binary","ok":true"#),
+        report.contains(r#"{"name":"tts_binary","ok":true"#),
         "{report}"
     );
+    assert!(!report.contains("tts_studio_binary"), "{report}");
 
     let mut studio = Command::new(TTS_BOX)
         .args(["studio", "--listen=127.0.0.1:0"])

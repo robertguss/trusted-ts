@@ -25,8 +25,6 @@ class TrustedTs < Formula
   def install
     bin.install "tts"
     bin.install "tts-box"
-    bin.install "tts-dx"
-    bin.install "tts-studio"
     doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"
     (doc/"contract").install Dir["contract/*"] if Dir.exist?("contract")
     (doc/"docs").install Dir["docs/*"] if Dir.exist?("docs")
@@ -48,8 +46,6 @@ class TrustedTs < Formula
   test do
     assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts --version"))
     assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts-box --version"))
-    assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts-dx --version"))
-    assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts-studio --version"))
     assert_match(/"platform"/, shell_output("#{bin}/tts-box doctor --json", 0))
   end
 end

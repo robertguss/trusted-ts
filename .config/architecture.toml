@@ -12,14 +12,15 @@ authority = [
 ]
 
 [population]
-core = ["tts-kernel", "tts-engine", "tts-prove", "tts"]
+core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-core_token_lines = 51735
-crate = { "tts-kernel" = 6272, "tts-engine" = 20296, "tts-prove" = 9234, tts = 15933 }
+core_token_lines = 52935
+crate = { "tts-kernel" = 6272, "tts-wal" = 1200, "tts-engine" = 20296, "tts-prove" = 9234, tts = 15933 }
 
 [surface]
 "tts-kernel" = 210
+"tts-wal" = 80
 "tts-engine" = 250
 "tts-prove" = 120
 tts = 200
@@ -27,11 +28,12 @@ tts = 200
 [crate_graph]
 rule = [
   { name = "tts-kernel", allowed = [], law = "tts-kernel is the verified zero-dependency representation and seccomp kernel" },
+  { name = "tts-wal", allowed = ["tts-kernel"], law = "tts-wal provides the single canonical SQLite WAL store, hash chain, compaction, and read-only verifier" },
   { name = "tts-engine", allowed = ["tts-kernel"], law = "tts-engine builds compiler, bytecode VM, line-protocol runtime, and simulator over tts-kernel" },
   { name = "tts-prove", allowed = ["tts-kernel", "tts-engine"], law = "tts-prove builds Z3 SMT verification, taint analysis, and proof certificates over tts-kernel and tts-engine" },
-  { name = "tts", allowed = ["tts-kernel", "tts-engine", "tts-prove"], law = "tts provides the CLI facade and Linux tts-box sandbox host over tts-kernel, tts-engine, and tts-prove" },
-  { name = "tts-dx", allowed = ["tts-kernel", "tts-engine", "tts-prove", "tts"], law = "tts-dx provides companion developer tooling outside the verified core" },
-  { name = "tts-studio", allowed = ["tts-kernel", "tts-engine", "tts-prove", "tts", "tts-dx"], law = "tts-studio serves the loopback debugger over tts-dx outside the verified core" },
+  { name = "tts-dx", allowed = ["tts-kernel", "tts-wal", "tts-engine"], law = "tts-dx provides companion developer tooling linked into tts-box outside the verified core" },
+  { name = "tts-studio", allowed = ["tts-wal", "tts-engine", "tts-dx"], law = "tts-studio serves the loopback debugger library linked into tts-box outside the verified core" },
+  { name = "tts", allowed = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts-dx", "tts-studio"], law = "tts provides the two-binary CLI facade (tts + tts-box) and Linux sandbox host" },
 ]
 
 [[stage_order]]
@@ -48,8 +50,8 @@ crate = "tts"
 stages = ["bin"]
 
 [concentration]
-population = ["tts-kernel", "tts-engine", "tts-prove", "tts"]
+population = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 entry_lines = 300
 file_lines = 1200
 conventional_names = ["json", "message", "common"]
-header_uncited = { "tts-kernel" = 10, "tts-engine" = 10, "tts-prove" = 5, tts = 15 }
+header_uncited = { "tts-kernel" = 10, "tts-wal" = 0, "tts-engine" = 10, "tts-prove" = 5, tts = 15 }

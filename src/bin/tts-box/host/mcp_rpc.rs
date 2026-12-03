@@ -12,17 +12,16 @@ use super::super::listen::{
 use super::super::net::http::HttpOutcome;
 use super::super::peer::{Lines, Writer, empty_poll_fd, poll_fd_opt, read};
 use super::super::router::{ActorId, FrameId, Origin};
-use super::super::wal::PendingWalTurn;
 use super::core::{
     EngineOp, Host, Mode, PendingWalEffect, PostCommitAction, PostKvAction, PreparedKv,
     write_stdout_line,
 };
+use tts_wal::PendingWalTurn;
 
 const CALLER: usize = 0;
-const ENGINE: usize = 1;
-const HTTP_WAKE: usize = 3;
-const OUTPUT: usize = 4;
-const ERROR: usize = 5;
+const HTTP_WAKE: usize = 1;
+const OUTPUT: usize = 2;
+const ERROR: usize = 3;
 const EACH: usize = 3;
 const REAP: i32 = 5;
 const WAL_BATCH_MAX: usize = 64;
@@ -54,19 +53,45 @@ fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
 }
 
 impl Host {
-    fn gone(&mut self) -> ! {
+    fn fatal_desync(&mut self) -> ! {
         for caller in self.router.caller_ids() {
-            self.fail(caller, "engine_gone");
+            self.fail(caller, "internal_error");
         }
         for conn_id in self.router.listen_conn_ids() {
             self.listen.respond_status(conn_id, 502);
         }
         for (conn_id, rpc_id, session_id) in self.router.mcp_http_frames() {
-            let body = mcp_tool_result_json(&rpc_id, r#"{"error":"engine_gone"}"#, true);
+            let body = mcp_tool_result_json(&rpc_id, r#"{"error":"internal_error"}"#, true);
             self.listen
                 .respond_mcp_json(conn_id, session_id.as_deref(), &body);
         }
         self.finish(1);
+    }
+
+    fn engine_in_bytes(&self) -> usize {
+        self.engine_in.iter().map(String::len).sum()
+    }
+
+    fn drive_engine_once(&mut self) {
+        let max_lines = self.engine.poll_lines();
+        for _ in 0..max_lines {
+            let Some(line) = self.engine_in.pop_front() else {
+                break;
+            };
+            self.engine.ingest_line(line.as_bytes());
+        }
+        for reply in self.engine.take_replies() {
+            self.replied(Some(reply));
+            self.flush_deferred_inbound();
+        }
+        if self.engine.has_work() {
+            self.engine.step_slice();
+            for reply in self.engine.take_replies() {
+                self.replied(Some(reply));
+                self.flush_deferred_inbound();
+            }
+        }
+        self.maybe_flush_wal_batch(Instant::now());
     }
 
     pub(super) fn log_durability_conform(&mut self, envelope_str: &str) {
@@ -109,7 +134,7 @@ impl Host {
         envelope: String,
         effect_json: &str,
         action: PostCommitAction,
-        kv_op: Option<super::super::wal::PendingKvOp>,
+        kv_op: Option<tts_wal::PendingKvOp>,
     ) -> Option<PendingWalEffect> {
         let frame = self.router.frame(frame_id)?;
         let process = self.router.actor_name(actor_id).to_string();
@@ -147,7 +172,7 @@ impl Host {
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
         let (Some(json), Some(op)) = (json, id.and_then(|id| self.chains.remove(&id))) else {
-            self.gone();
+            self.fatal_desync();
         };
         let (frame_id, envelope, crossing) = match op {
             EngineOp::StopActor => return,
@@ -652,6 +677,8 @@ impl Host {
         });
         if (self.listen.active_traffic_conns() == 0
             && self.router.open_frames() == 0
+            && self.engine_in.is_empty()
+            && !self.engine.has_work()
             && self.wal_batch.is_empty()
             && !self.compact_armed)
             || now >= deadline
@@ -676,9 +703,7 @@ impl Host {
             if drain_until.is_none() {
                 self.fire_schedules(Instant::now());
             }
-            if !self.input.flush() {
-                self.gone();
-            }
+            self.drive_engine_once();
             for index in 0..self.boxes.len() {
                 if self.boxes[index]
                     .input
@@ -688,17 +713,12 @@ impl Host {
                     self.kill(index);
                 }
             }
-            let room = self.input.pending() < 4 * self.manifest.line;
+            let room = self.engine_in_bytes() < 4 * self.manifest.line;
             let caller_pfd = caller
                 .as_ref()
                 .filter(|_| room && self.compact_quiescing.is_empty())
                 .map_or_else(empty_poll_fd, |c| c.poll_fd(libc::POLLIN));
-            let mut fds = vec![
-                caller_pfd,
-                self.output.poll_fd(libc::POLLIN),
-                self.input.poll_fd_if_pending(),
-                poll_fd_opt(Some(&self.http_rx), libc::POLLIN),
-            ];
+            let mut fds = vec![caller_pfd, poll_fd_opt(Some(&self.http_rx), libc::POLLIN)];
             for held in &self.boxes {
                 fds.push(
                     held.output
@@ -761,6 +781,11 @@ impl Host {
             });
             let wait = if dying && !(0..REAP).contains(&wait) {
                 REAP
+            } else {
+                wait
+            };
+            let wait = if self.engine.has_work() || !self.engine_in.is_empty() {
+                0
             } else {
                 wait
             };
@@ -835,18 +860,6 @@ impl Host {
                     self.dispatch_inbound_event(ev);
                 }
             }
-            if ready(ENGINE) {
-                let (lines, open) = self.output.pull();
-                for line in lines {
-                    self.replied(line);
-                    self.flush_deferred_inbound();
-                }
-                self.maybe_flush_wal_batch(Instant::now());
-                if !open {
-                    self.flush_wal_batch();
-                    self.gone();
-                }
-            }
             if ready(CALLER)
                 && let Some(caller_lines) = caller.as_mut()
             {
@@ -875,7 +888,9 @@ impl Host {
         }
         if immediate
             || self.wal_batch.len() >= WAL_BATCH_MAX
-            || (!self.has_any_pending_send() && self.input.pending() == 0)
+            || (!self.has_any_pending_send()
+                && self.engine_in.is_empty()
+                && !self.engine.has_work())
         {
             self.flush_wal_batch();
         }
@@ -885,7 +900,9 @@ impl Host {
         if !self.wal_batch.is_empty()
             && (self.wal_batch.len() >= WAL_BATCH_MAX
                 || self.wal_batch_deadline.is_some_and(|d| now >= d)
-                || (!self.has_any_pending_send() && self.input.pending() == 0)
+                || (!self.has_any_pending_send()
+                    && self.engine_in.is_empty()
+                    && !self.engine.has_work())
                 || self.compact_armed)
         {
             self.flush_wal_batch();

@@ -92,7 +92,9 @@ function emitSseBlock(id, block) {
       dataLines.push(val);
     } else if (field === 'event') {
       sawField = true;
-      ev.event = val;
+      if (!val.includes('\0')) {
+        ev.event = val;
+      }
     } else if (field === 'id') {
       sawField = true;
       if (!val.includes('\0')) {
@@ -116,14 +118,54 @@ function emitSseBlock(id, block) {
   }
 }
 
+const MAX_SSE_BUFFER_BYTES = 1048576;
+const MAX_SSE_RETRY_MS = 86400000;
+
+function validateStreamChunk(item) {
+  if (typeof item === 'string') {
+    return { data: item };
+  }
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+    return null;
+  }
+  for (const key of Object.keys(item)) {
+    if (key !== 'data' && key !== 'event' && key !== 'id' && key !== 'retry') {
+      return null;
+    }
+  }
+  if (typeof item.data !== 'string') {
+    return null;
+  }
+  const chunk = { data: item.data };
+  if (item.event !== undefined) {
+    if (typeof item.event !== 'string' || /[\r\n\0]/.test(item.event)) {
+      return null;
+    }
+    chunk.event = item.event;
+  }
+  if (item.id !== undefined) {
+    if (typeof item.id !== 'string' || /[\r\n\0]/.test(item.id)) {
+      return null;
+    }
+    chunk.id = item.id;
+  }
+  if (item.retry !== undefined) {
+    if (
+      typeof item.retry !== 'number' ||
+      !Number.isInteger(item.retry) ||
+      item.retry < 0 ||
+      item.retry > MAX_SSE_RETRY_MS
+    ) {
+      return null;
+    }
+    chunk.retry = item.retry;
+  }
+  return chunk;
+}
+
 async function streamIterable(id, iterable) {
   for await (const item of iterable) {
-    const chunk =
-      typeof item === 'string'
-        ? { data: item }
-        : item !== null && typeof item === 'object' && typeof item.data === 'string'
-          ? item
-          : null;
+    const chunk = validateStreamChunk(item);
     if (chunk === null) {
       return send(JSON.stringify({ id, error: 'bad_value' }));
     }
@@ -149,33 +191,58 @@ async function streamResponse(id, resp) {
   if (resp.body !== null) {
     const decoder = new TextDecoder();
     let buf = '';
+    let bufBytes = 0;
     let pendingCr = false;
+    let overflowed = false;
     const drainBlocks = () => {
       let sep;
       while ((sep = buf.indexOf('\n\n')) !== -1) {
-        emitSseBlock(id, buf.slice(0, sep));
+        const block = buf.slice(0, sep);
+        emitSseBlock(id, block);
         buf = buf.slice(sep + 2);
+        bufBytes -= Buffer.byteLength(block, 'utf8') + 2;
       }
     };
     const pushText = (piece) => {
       if (!piece) {
-        return;
+        return true;
       }
       let text = pendingCr ? '\r' + piece : piece;
       pendingCr = text.endsWith('\r');
       if (pendingCr) {
         text = text.slice(0, -1);
       }
-      buf += text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      buf += normalized;
+      bufBytes += Buffer.byteLength(normalized, 'utf8');
       drainBlocks();
+      if (bufBytes > MAX_SSE_BUFFER_BYTES) {
+        overflowed = true;
+        return false;
+      }
+      return true;
     };
     for await (const raw of resp.body) {
-      pushText(typeof raw === 'string' ? raw : decoder.decode(raw, { stream: true }));
+      if (!pushText(typeof raw === 'string' ? raw : decoder.decode(raw, { stream: true }))) {
+        try {
+          await resp.body.return?.();
+        } catch {}
+        break;
+      }
     }
-    pushText(decoder.decode());
+    if (overflowed) {
+      return send(JSON.stringify({ id, error: 'bad_value' }));
+    }
+    if (!pushText(decoder.decode())) {
+      return send(JSON.stringify({ id, error: 'bad_value' }));
+    }
     if (pendingCr) {
       buf += '\n';
+      bufBytes += 1;
       drainBlocks();
+    }
+    if (bufBytes > MAX_SSE_BUFFER_BYTES) {
+      return send(JSON.stringify({ id, error: 'bad_value' }));
     }
     if (buf.length > 0) {
       emitSseBlock(id, buf.endsWith('\n') ? buf.slice(0, -1) : buf);

@@ -1,228 +1,15 @@
-//! Read-only SQLite WAL reader and in-process `Runtime::headless` runner for offline Time Machine tools.
+//! In-process `Runtime::headless` runner over shared `tts_wal::WalReader` for offline Time Machine tools.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, params};
 use tts_engine::compiler::compile_file_with_meta;
 use tts_engine::runtime::{Kind, Runtime};
 use tts_engine::sim::manifest_spec::{JsonVal, ManifestSpec, load_manifest_spec, parse_json};
 use tts_kernel::names::Names;
 use tts_kernel::region::{self, RESERVE};
-
-#[derive(Clone, Debug)]
-pub struct DxTurn {
-    pub seq: u64,
-    pub workflow_id: u64,
-    pub process: String,
-    pub kind: String,
-    pub cap: Option<u64>,
-    pub envelope_json: String,
-    pub effect_kind: String,
-    pub effect_json: String,
-    pub prev_hash: String,
-    pub row_hash: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct DxSnap {
-    pub process: String,
-    pub snap_seq: u64,
-    pub kind: String,
-    pub cap: Option<u64>,
-    pub state_json: String,
-    pub turn_hash: String,
-    pub schema_hash: String,
-}
-
-pub struct DxWal {
-    conn: Connection,
-}
-
-fn has_col(conn: &Connection, table: &str, col: &str) -> bool {
-    let sql = format!("PRAGMA table_info({table})");
-    conn.prepare(&sql)
-        .and_then(|mut st| {
-            let mut rows = st.query([])?;
-            while let Some(r) = rows.next()? {
-                if r.get::<_, String>(1)? == col {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        })
-        .unwrap_or(false)
-}
-
-impl DxWal {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        if !path.is_file() {
-            return Err(format!("{}: database file does not exist", path.display()));
-        }
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let tables: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('wal_turns', 'wal_snapshots')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if tables != 2 {
-            return Err(format!("{}: not a tts-box WAL database", path.display()));
-        }
-        Ok(Self { conn })
-    }
-
-    pub fn load_turns(
-        &self,
-        process: Option<&str>,
-        max_seq: Option<u64>,
-    ) -> Result<Vec<DxTurn>, String> {
-        let limit = max_seq.unwrap_or(i64::MAX as u64) as i64;
-        let has_hash = has_col(&self.conn, "wal_turns", "row_hash");
-        let cols = if has_hash {
-            "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash"
-        } else {
-            "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json"
-        };
-        let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DxTurn> {
-            Ok(DxTurn {
-                seq: r.get::<_, i64>(0)? as u64,
-                workflow_id: r.get::<_, i64>(1)? as u64,
-                process: r.get(2)?,
-                kind: r.get(3)?,
-                cap: r.get::<_, Option<i64>>(4)?.map(|c| c as u64),
-                envelope_json: r.get(5)?,
-                effect_kind: r.get(6)?,
-                effect_json: r.get(7)?,
-                prev_hash: if has_hash {
-                    r.get(8).unwrap_or_default()
-                } else {
-                    String::new()
-                },
-                row_hash: if has_hash {
-                    r.get(9).unwrap_or_default()
-                } else {
-                    String::new()
-                },
-            })
-        };
-        if let Some(p) = process {
-            let sql = format!(
-                "SELECT {cols} FROM wal_turns WHERE process = ?1 AND seq <= ?2 ORDER BY seq ASC"
-            );
-            let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = st
-                .query_map(params![p, limit], mapper)
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())
-        } else {
-            let sql = format!("SELECT {cols} FROM wal_turns WHERE seq <= ?1 ORDER BY seq ASC");
-            let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = st
-                .query_map(params![limit], mapper)
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())
-        }
-    }
-
-    pub fn load_snapshots(
-        &self,
-        process: Option<&str>,
-    ) -> Result<BTreeMap<String, Vec<DxSnap>>, String> {
-        let has_hash = has_col(&self.conn, "wal_snapshots", "turn_hash");
-        let cols = if has_hash {
-            "process, snap_seq, kind, cap, state_json, turn_hash, schema_hash"
-        } else {
-            "process, snap_seq, kind, cap, state_json"
-        };
-        let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DxSnap> {
-            Ok(DxSnap {
-                process: r.get(0)?,
-                snap_seq: r.get::<_, i64>(1)? as u64,
-                kind: r.get(2)?,
-                cap: r.get::<_, Option<i64>>(3)?.map(|c| c as u64),
-                state_json: r.get(4)?,
-                turn_hash: if has_hash {
-                    r.get(5).unwrap_or_default()
-                } else {
-                    String::new()
-                },
-                schema_hash: if has_hash {
-                    r.get(6).unwrap_or_default()
-                } else {
-                    String::new()
-                },
-            })
-        };
-        let mut by_proc: BTreeMap<String, Vec<DxSnap>> = BTreeMap::new();
-        if let Some(p) = process {
-            let sql = format!(
-                "SELECT {cols} FROM wal_snapshots WHERE process = ?1 ORDER BY snap_seq ASC"
-            );
-            let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            for row in st
-                .query_map(params![p], mapper)
-                .map_err(|e| e.to_string())?
-            {
-                let s = row.map_err(|e| e.to_string())?;
-                by_proc.entry(s.process.clone()).or_default().push(s);
-            }
-        } else {
-            let sql =
-                format!("SELECT {cols} FROM wal_snapshots ORDER BY process ASC, snap_seq ASC");
-            let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            for row in st.query_map([], mapper).map_err(|e| e.to_string())? {
-                let s = row.map_err(|e| e.to_string())?;
-                by_proc.entry(s.process.clone()).or_default().push(s);
-            }
-        }
-        Ok(by_proc)
-    }
-
-    pub fn turn_by_seq(&self, seq: u64) -> Result<Option<DxTurn>, String> {
-        let has_hash = has_col(&self.conn, "wal_turns", "row_hash");
-        let cols = if has_hash {
-            "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash"
-        } else {
-            "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json"
-        };
-        let sql = format!("SELECT {cols} FROM wal_turns WHERE seq = ?1");
-        let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut rows = st.query(params![seq as i64]).map_err(|e| e.to_string())?;
-        let Some(r) = rows.next().map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        Ok(Some(DxTurn {
-            seq: r.get::<_, i64>(0).map_err(|e| e.to_string())? as u64,
-            workflow_id: r.get::<_, i64>(1).map_err(|e| e.to_string())? as u64,
-            process: r.get(2).map_err(|e| e.to_string())?,
-            kind: r.get(3).map_err(|e| e.to_string())?,
-            cap: r
-                .get::<_, Option<i64>>(4)
-                .map_err(|e| e.to_string())?
-                .map(|c| c as u64),
-            envelope_json: r.get(5).map_err(|e| e.to_string())?,
-            effect_kind: r.get(6).map_err(|e| e.to_string())?,
-            effect_json: r.get(7).map_err(|e| e.to_string())?,
-            prev_hash: if has_hash {
-                r.get(8).unwrap_or_default()
-            } else {
-                String::new()
-            },
-            row_hash: if has_hash {
-                r.get(9).unwrap_or_default()
-            } else {
-                String::new()
-            },
-        }))
-    }
-}
+pub use tts_wal::{SnapshotRow, TurnRow, WalReader};
 
 pub struct ActorCompileInfo {
     pub program_path: PathBuf,
@@ -295,13 +82,18 @@ impl HeadlessHost {
         let id = self.next_id;
         self.next_id += 1;
         let line = format!(r#"{{"id":{id},{body}}}"#);
-        let lines = self
+        let mut lines = self
             .rt
             .execute_line(line.as_bytes(), 1_000_000)
             .map_err(|e| format!("engine error: {e}"))?;
+        if lines.len() != 1 {
+            return Err(format!(
+                "expected one engine reply, got {} replies",
+                lines.len()
+            ));
+        }
         lines
-            .into_iter()
-            .next()
+            .pop()
             .ok_or_else(|| "engine produced no reply".to_string())
     }
 
@@ -328,7 +120,7 @@ impl HeadlessHost {
         kind: &str,
         name: &str,
         cap: Option<u64>,
-        snap: Option<&DxSnap>,
+        snap: Option<&SnapshotRow>,
     ) -> Result<bool, String> {
         let Some(s) = snap else {
             let resp = self.spawn_raw(kind, name, cap, None, false)?;
@@ -371,9 +163,9 @@ impl HeadlessHost {
 
     pub fn rewind(
         &mut self,
-        wal: &DxWal,
-        target: &DxTurn,
-    ) -> Result<(Vec<DxTurn>, String), String> {
+        wal: &WalReader,
+        target: &TurnRow,
+    ) -> Result<(Vec<TurnRow>, String), String> {
         let seq = target.seq;
         let snaps = wal.load_snapshots(Some(&target.process))?;
         let proc_snaps = snaps.get(&target.process).map_or(&[][..], Vec::as_slice);

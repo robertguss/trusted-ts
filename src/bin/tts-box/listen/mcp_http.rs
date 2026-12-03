@@ -283,7 +283,13 @@ impl McpEndpoint {
         }
         let active_sid = match session_hdr {
             Ok(None) => None,
-            Ok(Some(sid)) if !sid.is_empty() && self.sessions.iter().any(|s| s == sid) => {
+            Ok(Some(sid)) if !sid.is_empty() => {
+                let Some(pos) = self.sessions.iter().position(|s| s == sid) else {
+                    return McpDispatch::empty(404);
+                };
+                if let Some(promoted) = self.sessions.remove(pos) {
+                    self.sessions.push_back(promoted);
+                }
                 Some(sid.into())
             }
             _ => return McpDispatch::empty(404),

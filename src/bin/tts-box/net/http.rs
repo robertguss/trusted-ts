@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -13,6 +14,31 @@ use super::http_util::{
     connection_allows_keep_alive, is_header_token, is_header_value, load_default_roots,
 };
 use super::tls_load::LoadedOutboundTls;
+
+const MAX_INTERIM_RESPONSES: usize = 8;
+
+pub(crate) struct LiveWorkerPermit(Arc<AtomicUsize>);
+
+impl LiveWorkerPermit {
+    pub(crate) fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for LiveWorkerPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RetrySpec {
@@ -223,28 +249,40 @@ fn is_idempotent(m: &str) -> bool {
 }
 
 struct Reader<'r> {
-    stream: &'r mut dyn Read,
+    stream: &'r mut PooledStream,
     buf: Vec<u8>,
     deadline: Instant,
 }
 
 impl Reader<'_> {
     fn pull(&mut self, scratch: &mut [u8]) -> Result<usize, &'static str> {
+        let wait = remaining(self.deadline).ok_or("timeout")?;
+        self.stream.set_timeouts(wait);
         self.stream
             .read(scratch)
             .map_err(|e| classify_io(&e, self.deadline))
     }
 
-    fn fill_until(&mut self, needle: &[u8], cap: usize) -> Result<usize, ExchangeErr> {
+    fn fill_until(
+        &mut self,
+        needle: &[u8],
+        cap: usize,
+        over_cap_err: &'static str,
+        allow_pre_retry: bool,
+    ) -> Result<usize, ExchangeErr> {
         let mut scratch = [0u8; 4096];
         loop {
-            if let Some(pos) = self.buf.windows(needle.len()).position(|w| w == needle) {
+            let search_end = self.buf.len().min(cap);
+            if let Some(pos) = self.buf[..search_end]
+                .windows(needle.len())
+                .position(|w| w == needle)
+            {
                 return Ok(pos);
             }
             if self.buf.len() >= cap {
-                return Err((false, "too_large"));
+                return Err((false, over_cap_err));
             }
-            let pre = self.buf.is_empty();
+            let pre = allow_pre_retry && self.buf.is_empty();
             let n = self.pull(&mut scratch).map_err(|c| (pre, c))?;
             if n == 0 {
                 return Err((pre, "network_error"));
@@ -288,18 +326,31 @@ impl Reader<'_> {
     fn read_chunked(&mut self, cap: usize) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();
         loop {
-            let end = self.fill_until(b"\r\n", 4096).map_err(|e| e.1)?;
+            let end = self
+                .fill_until(b"\r\n", 4096, "network_error", false)
+                .map_err(|e| e.1)?;
             let raw: Vec<u8> = self.buf.drain(..end + 2).collect();
             let line = std::str::from_utf8(&raw[..end]).map_err(|_| "network_error")?;
-            let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| "network_error")?;
+            let (sz, ext) = line
+                .split_once(';')
+                .map_or((line, None), |(s, e)| (s, Some(e)));
+            let hex = sz.trim_end_matches([' ', '\t']);
+            if ext.is_some_and(|e| !is_header_value(e))
+                || hex.is_empty()
+                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err("network_error");
+            }
+            let size = usize::from_str_radix(hex, 16).map_err(|_| "network_error")?;
             if size == 0 {
                 let mut trailer = 0usize;
                 loop {
-                    let tend = self.fill_until(b"\r\n", 16384).map_err(|e| e.1)?;
+                    let tend = self
+                        .fill_until(b"\r\n", 16384, "network_error", false)
+                        .map_err(|e| e.1)?;
                     trailer = trailer.saturating_add(tend + 2);
                     if trailer > 16384 {
-                        return Err("too_large");
+                        return Err("network_error");
                     }
                     self.buf.drain(..tend + 2);
                     if tend == 0 {
@@ -321,21 +372,24 @@ impl Reader<'_> {
 
 fn parse_response_head(
     header_bytes: &[u8],
-) -> Result<(u16, &str, HeaderPairs, Option<usize>, bool), &'static str> {
+) -> Result<(u16, &'static str, HeaderPairs, Option<usize>, bool), &'static str> {
     let mut lines = std::str::from_utf8(header_bytes)
         .map_err(|_| "network_error")?
         .split("\r\n");
     let mut parts = lines.next().ok_or("network_error")?.split_whitespace();
-    let version = parts
-        .next()
-        .filter(|&v| v == "HTTP/1.1" || v == "HTTP/1.0")
-        .ok_or("network_error")?;
+    let version = match parts.next() {
+        Some("HTTP/1.1") => "HTTP/1.1",
+        Some("HTTP/1.0") => "HTTP/1.0",
+        _ => return Err("network_error"),
+    };
     let status: u16 = parts
         .next()
+        .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|c| c.parse().ok())
         .filter(|c| (100..=599).contains(c))
         .ok_or("network_error")?;
-    let (mut headers, mut content_length, mut chunked) = (Vec::new(), None, false);
+    let (mut headers, mut content_length, mut chunked, mut saw_te) =
+        (Vec::new(), None, false, false);
     for line in lines {
         let (rk, rv) = line.split_once(':').ok_or("network_error")?;
         let (name, value) = (
@@ -345,9 +399,23 @@ fn parse_response_head(
         if !is_header_token(&name) || !is_header_value(&value) {
             return Err("network_error");
         }
-        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+        if name == "transfer-encoding" {
+            if saw_te || content_length.is_some() {
+                return Err("network_error");
+            }
+            let mut tokens = value.split(',').map(|t| t.trim_matches([' ', '\t']));
+            let Some(tok) = tokens.next() else {
+                return Err("network_error");
+            };
+            if !tok.eq_ignore_ascii_case("chunked") || tokens.next().is_some() {
+                return Err("network_error");
+            }
+            saw_te = true;
             chunked = true;
         } else if name == "content-length" {
+            if saw_te || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("network_error");
+            }
             let len: usize = value.parse().map_err(|_| "network_error")?;
             if content_length.is_some_and(|p| p != len) {
                 return Err("network_error");
@@ -360,10 +428,12 @@ fn parse_response_head(
 }
 
 fn exchange(
-    stream: &mut (impl Read + Write),
+    stream: &mut PooledStream,
     spec: &HttpSpec,
     wire: &[u8],
 ) -> Result<ExchangeOk, ExchangeErr> {
+    let wait = remaining(spec.deadline).ok_or((true, "timeout"))?;
+    stream.set_timeouts(wait);
     stream
         .write_all(wire)
         .and_then(|()| stream.flush())
@@ -373,12 +443,26 @@ fn exchange(
         buf: Vec::new(),
         deadline: spec.deadline,
     };
-    let head_end = reader.fill_until(b"\r\n\r\n", 65536)?;
-    let head_blk: Vec<u8> = reader.buf.drain(..head_end + 4).collect();
-    let (status, ver, headers, cl, chunked) =
-        parse_response_head(&head_blk[..head_end]).map_err(|c| (false, c))?;
-    let bodyless =
-        spec.method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304;
+    let (status, ver, headers, cl, chunked) = {
+        let mut interim = 0usize;
+        loop {
+            let head_end = reader.fill_until(b"\r\n\r\n", 65536, "too_large", interim == 0)?;
+            let head_blk: Vec<u8> = reader.buf.drain(..head_end + 4).collect();
+            let parsed = parse_response_head(&head_blk[..head_end]).map_err(|c| (false, c))?;
+            if (100..200).contains(&parsed.0) {
+                if parsed.0 == 101 || parsed.4 || parsed.3.is_some_and(|n| n > 0) {
+                    return Err((false, "network_error"));
+                }
+                interim += 1;
+                if interim > MAX_INTERIM_RESPONSES {
+                    return Err((false, "network_error"));
+                }
+                continue;
+            }
+            break parsed;
+        }
+    };
+    let bodyless = spec.method == "HEAD" || status == 204 || status == 304;
     let body_bytes = if bodyless {
         Ok(Vec::new())
     } else if chunked {
@@ -550,9 +634,11 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::super::http_util::valid_path;
-    use super::{check_resolved_ips, is_blocked_ip};
+    use super::{LiveWorkerPermit, check_resolved_ips, is_blocked_ip};
 
     #[test]
     fn post_dns_policy_blocks_imds_always_and_private_by_default() {
@@ -694,5 +780,23 @@ mod tests {
             pooled.is_none(),
             "worker dispatched under pre-SIGHUP tls_gen must not insert socket into post-SIGHUP pool"
         );
+    }
+
+    #[test]
+    fn live_worker_permit_caps_at_limit_and_releases_on_drop() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let p1 = LiveWorkerPermit::try_acquire(&count, 2).expect("first permit");
+        let p2 = LiveWorkerPermit::try_acquire(&count, 2).expect("second permit");
+        assert!(
+            LiveWorkerPermit::try_acquire(&count, 2).is_none(),
+            "third permit must be refused while cap=2 is saturated"
+        );
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        drop(p1);
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let p3 = LiveWorkerPermit::try_acquire(&count, 2).expect("permit released on Drop");
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        drop((p2, p3));
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 }

@@ -25,12 +25,12 @@ use cors::{CorsSpec, append_cors_headers};
 use http_resp::{
     BoundRoute, HstsSpec, HttpDurationHistogram, ListenParse, ListenTarget, ListenerNetPolicy,
     RouteOverride, build_http_response, build_preflight_response, cors_headers, encode_http_body,
-    extract_request_id, extract_traceparent, format_listen_envelope, peek_effective_ip,
-    peek_raw_request_id, peek_request_line, plain_response_cors, rate_limited_response,
-    status_forces_close, try_write_bytes,
+    extract_request_id, extract_traceparent, flush_interim_bytes, format_listen_envelope,
+    peek_effective_ip, peek_raw_request_id, peek_request_line, plain_response_cors,
+    rate_limited_response, status_forces_close, try_write_bytes,
 };
 use http_wire::{
-    ParseOutcome, ParsedRequest, parse_http_request_for_peer, read_plain_socket,
+    ParsedRequest, ReadOutcome, ReadStage, advance_http_read, read_plain_socket,
     route_prefix_matches,
 };
 use log::{LogFormat, Logger};
@@ -133,6 +133,7 @@ impl BoundListener {
 enum ConnPhase {
     Reading {
         buf: Vec<u8>,
+        stage: ReadStage,
     },
     WaitingActor {
         is_head: bool,
@@ -174,6 +175,7 @@ struct Conn {
     ready_buffered: bool,
     requests_handled: usize,
     req: ReqMeta,
+    pending_interim: Vec<u8>,
     phase: ConnPhase,
 }
 
@@ -183,17 +185,28 @@ impl Conn {
             (ConnPhase::Reading { .. }, Some(t)) => {
                 libc::POLLIN | if t.wants_write() { libc::POLLOUT } else { 0 }
             }
-            (ConnPhase::Writing { .. }, Some(t)) => {
-                libc::POLLOUT
-                    | if t.is_handshaking() && t.wants_read() {
-                        libc::POLLIN
-                    } else {
-                        0
-                    }
+            (ConnPhase::Writing { buf, pos, .. }, Some(t)) => {
+                (if t.wants_write() || *pos < buf.len() {
+                    libc::POLLOUT
+                } else {
+                    0
+                }) | if t.is_handshaking() && t.wants_read() {
+                    libc::POLLIN
+                } else {
+                    0
+                }
             }
             (ConnPhase::WaitingActor { .. }, Some(t)) if t.wants_write() => libc::POLLOUT,
             (ConnPhase::Streaming(s), t) => s.poll_events(t.as_ref()),
-            (ConnPhase::Reading { .. } | ConnPhase::Draining, _) => libc::POLLIN,
+            (ConnPhase::Reading { .. }, None) => {
+                libc::POLLIN
+                    | if self.pending_interim.is_empty() {
+                        0
+                    } else {
+                        libc::POLLOUT
+                    }
+            }
+            (ConnPhase::Draining, _) => libc::POLLIN,
             (ConnPhase::Writing { .. }, None) => libc::POLLOUT,
             (ConnPhase::WaitingActor { .. }, _) => 0,
         };
@@ -230,6 +243,7 @@ pub(crate) struct ListenHub {
     listeners: Vec<BoundListener>,
     conns: BTreeMap<u64, Conn>,
     next_conn: u64,
+    uncounted_open: usize,
     max_waiting: usize,
     max_line: usize,
     json_depth: usize,
@@ -307,6 +321,7 @@ impl ListenHub {
             listeners,
             conns: BTreeMap::new(),
             next_conn: 1,
+            uncounted_open: 0,
             max_waiting: cfg.max_waiting,
             max_line: cfg.max_line,
             json_depth: cfg.json_depth,
@@ -360,8 +375,11 @@ impl ListenHub {
             .iter()
             .filter_map(|(&id, c)| {
                 let admin = matches!(self.listeners[c.listener_idx].kind, ListenerKind::Admin);
-                (matches!(&c.phase, ConnPhase::Reading { buf } if buf.is_empty())
-                    && (!admin || c.requests_handled > 0))
+                (matches!(
+                    &c.phase,
+                    ConnPhase::Reading { buf, stage }
+                        if buf.is_empty() && matches!(stage, ReadStage::Headers { .. })
+                ) && (!admin || c.requests_handled > 0))
                     .then_some(id)
             })
             .collect();
@@ -435,9 +453,10 @@ impl ListenHub {
         let c = self.conns.get(&conn_id)?;
         let l = &self.listeners[c.listener_idx];
         let ip = match &c.phase {
-            ConnPhase::Reading { buf } => {
-                peek_effective_ip(c.peer_ip, buf, l.trusted_proxies.as_deref())
-            }
+            ConnPhase::Reading {
+                buf,
+                stage: ReadStage::Headers { .. },
+            } => peek_effective_ip(c.peer_ip, buf, l.trusted_proxies.as_deref()),
             _ => c.effective_ip,
         };
         if l.allow_cidrs
@@ -450,7 +469,13 @@ impl ListenHub {
             .cors_origin
             .clone()
             .or_else(|| match (&c.phase, &l.cors) {
-                (ConnPhase::Reading { buf }, Some(cors)) => cors.peek_raw_origin(buf),
+                (
+                    ConnPhase::Reading {
+                        buf,
+                        stage: ReadStage::Headers { .. },
+                    },
+                    Some(cors),
+                ) => cors.peek_raw_origin(buf),
                 _ => None,
             })
     }
@@ -736,7 +761,8 @@ impl ListenHub {
     fn fail_parse(&mut self, id: u64, status: u16) {
         let cors = self.cors_origin_for(id);
         if let Some(c) = self.conns.get_mut(&id)
-            && let ConnPhase::Reading { buf } = &c.phase
+            && let ConnPhase::Reading { buf, stage } = &c.phase
+            && matches!(stage, ReadStage::Headers { .. })
         {
             if let Some((m, p)) = peek_request_line(buf) {
                 (c.req.method, c.req.path) = (Some(m), Some(p));
@@ -816,7 +842,10 @@ impl ListenHub {
                 c.req = ReqMeta::default();
                 c.ready_buffered =
                     !leftover.is_empty() || c.tls.as_mut().is_some_and(tls::has_buffered_plaintext);
-                c.phase = ConnPhase::Reading { buf: leftover };
+                c.phase = ConnPhase::Reading {
+                    buf: leftover,
+                    stage: ReadStage::default(),
+                };
                 return;
             }
         }
@@ -829,6 +858,7 @@ impl ListenHub {
         };
         if std::mem::replace(&mut c.counted, false) {
             self.listeners[c.listener_idx].dec_open();
+            self.uncounted_open += 1;
         }
         // SAFETY: `c.fd` is a live `OwnedFd` socket descriptor owned by `self.conns`.
         unsafe { libc::shutdown(c.fd.as_raw_fd(), libc::SHUT_WR) };
@@ -841,10 +871,12 @@ impl ListenHub {
     }
 
     fn close_conn(&mut self, id: u64) {
-        if let Some(c) = self.conns.remove(&id)
-            && c.counted
-        {
-            self.listeners[c.listener_idx].dec_open();
+        if let Some(c) = self.conns.remove(&id) {
+            if c.counted {
+                self.listeners[c.listener_idx].dec_open();
+            } else {
+                self.uncounted_open = self.uncounted_open.saturating_sub(1);
+            }
         }
     }
 
@@ -913,6 +945,12 @@ impl ListenHub {
             .as_ref()
             .map(TcpListener::accept)
         {
+            if self.listeners[idx].open >= self.max_waiting
+                && self.uncounted_open >= self.max_waiting.saturating_mul(4).max(64)
+            {
+                drop(stream);
+                continue;
+            }
             let fd: OwnedFd = stream.into();
             unblock(&fd);
             let tls = match &self.listeners[idx].tls {
@@ -938,14 +976,20 @@ impl ListenHub {
                 ready_buffered: false,
                 requests_handled: 0,
                 req: ReqMeta::default(),
-                phase: ConnPhase::Reading { buf: Vec::new() },
+                pending_interim: Vec::new(),
+                phase: ConnPhase::Reading {
+                    buf: Vec::new(),
+                    stage: ReadStage::default(),
+                },
             };
             if self.listeners[idx].open >= self.max_waiting {
                 (conn.counted, conn.req.observed) = (false, true);
+                self.uncounted_open += 1;
                 let hsts = self.listeners[idx].hsts.as_deref();
                 let resp = plain_response_cors(503, &conn.request_id, false, None, hsts);
+                let ms = if conn.tls.is_some() { 500 } else { 200 };
+                let dl = now + Duration::from_millis(ms).min(self.deadline);
                 self.conns.insert(id, conn);
-                let dl = now + Duration::from_millis(200);
                 self.start_response(id, 503, resp, false, Vec::new(), dl);
                 continue;
             }
@@ -965,7 +1009,9 @@ impl ListenHub {
             .collect();
         for id in expired {
             match self.conns.get(&id).map(|c| (&c.phase, c.requests_handled)) {
-                Some((ConnPhase::Reading { buf }, n)) if n > 0 && buf.is_empty() => {
+                Some((ConnPhase::Reading { buf, stage }, n))
+                    if n > 0 && buf.is_empty() && matches!(stage, ReadStage::Headers { .. }) =>
+                {
                     self.close_conn(id)
                 }
                 Some((ConnPhase::Reading { .. } | ConnPhase::WaitingActor { .. }, _)) => {
@@ -1004,7 +1050,31 @@ impl ListenHub {
         events
     }
 
+    fn flush_interim(&mut self, id: u64) -> bool {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return false;
+        };
+        flush_interim_bytes(&c.fd, &mut c.pending_interim).is_ok()
+    }
+
     fn advance_conn(&mut self, id: u64, now: Instant) -> Option<InboundEvent> {
+        if self
+            .conns
+            .get(&id)
+            .is_some_and(|c| !c.pending_interim.is_empty())
+        {
+            if !self.flush_interim(id) {
+                self.begin_drain(id);
+                return None;
+            }
+            if self
+                .conns
+                .get(&id)
+                .is_some_and(|c| !c.pending_interim.is_empty())
+            {
+                return None;
+            }
+        }
         let c = self.conns.get_mut(&id)?;
         c.ready_buffered = false;
         let idx = c.listener_idx;
@@ -1024,47 +1094,80 @@ impl ListenHub {
                 return None;
             }
             ConnPhase::WaitingActor { .. } => return None,
-            ConnPhase::Reading { buf } => {
-                let was_empty = buf.is_empty();
+            ConnPhase::Reading { buf, stage } => {
+                let was_empty = buf.is_empty() && matches!(stage, ReadStage::Headers { .. });
+                let rem_budget = self.max_line.saturating_sub(stage.wire_consumed());
                 let saw_eof = match c.tls.as_mut() {
-                    Some(t) => match tls::pump_tls_read(t, &c.fd, buf, self.max_line) {
+                    Some(t) => match tls::pump_tls_read(t, &c.fd, buf, rem_budget) {
                         tls::TlsReadStep::Ok { saw_eof } => saw_eof,
                         tls::TlsReadStep::Fatal => {
                             self.begin_drain(id);
                             return None;
                         }
                     },
-                    None => read_plain_socket(&c.fd, buf, self.max_line),
+                    None => read_plain_socket(&c.fd, buf, rem_budget),
                 };
                 if was_empty && !buf.is_empty() {
                     (c.req_started_at, c.deadline) = (now, now + self.deadline);
                 }
                 let l = &self.listeners[idx];
-                match parse_http_request_for_peer(
+                let outcome = advance_http_read(
                     buf,
+                    stage,
                     self.max_line,
                     l.max_body_bytes,
                     c.peer_ip,
                     l.trusted_proxies.as_deref(),
                     l.allow_cidrs.as_deref(),
-                ) {
-                    ParseOutcome::NeedMore => {
+                );
+                if !matches!(outcome, ReadOutcome::Ready(_))
+                    && let Some(head) = stage.head()
+                {
+                    c.effective_ip = head.effective_ip;
+                    c.req.method = Some(head.method.clone());
+                    c.req.path = Some(head.path.clone());
+                    if let Some(rid) = extract_request_id(&head.headers) {
+                        c.request_id = rid.into();
+                    }
+                    if let Some(cors) = &l.cors {
+                        c.req.cors_origin = cors.match_origin(&head.headers).map(str::to_string);
+                    }
+                }
+                match outcome {
+                    ReadOutcome::NeedMore { send_100_continue } => {
+                        let mut queued_interim = false;
+                        if send_100_continue {
+                            const CONTINUE_100: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+                            if let Some(t) = c.tls.as_mut() {
+                                if tls::write_tls_interim(t, &c.fd, CONTINUE_100).is_err() {
+                                    self.begin_drain(id);
+                                    return None;
+                                }
+                            } else {
+                                c.pending_interim.extend_from_slice(CONTINUE_100);
+                                queued_interim = true;
+                            }
+                        }
                         if saw_eof {
                             self.close_conn(id);
+                            return None;
+                        }
+                        if queued_interim && !self.flush_interim(id) {
+                            self.begin_drain(id);
                         }
                         return None;
                     }
-                    ParseOutcome::BadRequest => {
+                    ReadOutcome::BadRequest => {
                         self.fail_parse(id, 400);
                         return None;
                     }
-                    ParseOutcome::TooLarge => {
+                    ReadOutcome::TooLarge => {
                         self.fail_parse(id, 413);
                         return None;
                     }
-                    ParseOutcome::Ready(r) => {
-                        let rem = buf[r.consumed..].to_vec();
-                        (r, rem)
+                    ReadOutcome::Ready(r) => {
+                        let rem = std::mem::take(buf);
+                        (*r, rem)
                     }
                 }
             }

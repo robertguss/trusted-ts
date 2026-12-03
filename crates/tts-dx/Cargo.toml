@@ -9,14 +9,10 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "tts-dx"
-path = "src/main.rs"
-
 [lints]
 workspace = true
 
 [dependencies]
 tts-kernel = { path = "../tts-kernel" }
+tts-wal = { path = "../tts-wal" }
 tts-engine = { path = "../tts-engine" }
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }

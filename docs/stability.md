@@ -12,10 +12,10 @@ Starting with **`v1.0.0-rc.1`**, the following two contracts are frozen as the *
 
 | Contract | Frozen Baseline | Specification | Verification Suite |
 | :--- | :--- | :--- | :--- |
-| **Engine Contract** | **v20** | [contract/contract.md](../contract/contract.md) | `trusted-ts-checks` `slices/25/conformance.mjs` (`48 / 48`) + `contract/smoke/` + `contract/compare.mjs` |
-| **Box Contract** | **v24** | [contract/boxes.md](../contract/boxes.md) | `trusted-ts-checks` `slices/25/conformance.mjs` (`48 / 48`) + `tests/slice*.rs` |
+| **Engine Contract** | **v22** | [contract/contract.md](../contract/contract.md) | `trusted-ts-checks` `slices/25/conformance.mjs` (`48 / 48`) + `contract/smoke/` + `contract/compare.mjs` |
+| **Box Contract** | **v27** | [contract/boxes.md](../contract/boxes.md) | `trusted-ts-checks` `slices/25/conformance.mjs` (`48 / 48`) + `tests/slice*.rs` + `tests/phase*.rs` |
 
-Between `v1.0.0-rc.1` and `v1.0.0`, only bug fixes, security fixes, documentation improvements, and packaging/release refinements may land; **no breaking changes** to Engine Contract v20 or Box Contract v24 are permitted without issuing a new release candidate (`v1.0.0-rc.2`) and updating the conformance suite first.
+Between `v1.0.0-rc.1` and `v1.0.0`, only bug fixes, security fixes, documentation improvements, and packaging/release refinements may land; **no breaking changes** to Engine Contract v22 or Box Contract v27 are permitted without issuing a new release candidate (`v1.0.0-rc.2`) and updating the conformance suite first.
 
 ---
 
@@ -24,14 +24,14 @@ Between `v1.0.0-rc.1` and `v1.0.0`, only bug fixes, security fixes, documentatio
 Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
 
 ### 2.1 `tts` Language Subset & Semantics
-- Any TypeScript program accepted by `tts check` and `tts run` in `v1.0.0` (Engine Contract v20) continues to compile and produce identical replies, state transitions, error codes, and `invariant(state)` rollbacks in all `1.x` releases.
+- Any TypeScript program accepted by `tts check` and `tts run` in `v1.0.0` (Engine Contract v22) continues to compile and produce identical replies, state transitions, error codes, and `invariant(state)` rollbacks in all `1.x` releases.
 - New language constructs, built-ins, or `Caps` operations may be **added** in `1.MINOR.0` releases only when they preserve strict `"refused unless listed"` determinism and do not alter the semantics of existing valid programs.
 - **Security bug fixes** (e.g., closing a sound-checking hole or rejecting a previously mis-accepted unsafe construct) may tighten acceptance in a `1.x.y` patch release with an explicit note in `CHANGELOG.md` and `SECURITY.md`.
 
 ### 2.2 CLI Surface & Exit Codes
 - **Subcommands**:
   - `tts`: `run`, `check`, `test`, `sim`, `prove`, `--help` / `-h`, `--version`.
-  - `tts-box`: `init`, `dev`, `doctor`, `add`, `audit`, `install`, `run`, `host`, `serve`, `mcp`, `replay`, `status`, `wal status`, `wal compact`, `wal backup`, `wal verify`, `--help` / `-h`, `--version`.
+  - `tts-box`: `init`, `dev`, `doctor`, `add`, `audit`, `install`, `run`, `host`, `serve`, `mcp`, `replay`, `sync`, `shadow`, `bisect`, `repro`, `studio`, `status`, `wal status`, `wal compact`, `wal backup`, `wal verify`, `--help` / `-h`, `--version`.
 - **Exit Codes**:
   - `0`: success / clean pass / verified.
   - `1`: domain/verification failure (test failure, `tts prove` `FALSIFIED` / `UNKNOWN` / `TAINT_REFUSED`, `tts-box audit` OSV advisories found, `tts-box doctor` failing check, `tts-box wal verify` mismatch).
@@ -44,16 +44,16 @@ Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
   - `tts check --json`: `{ "ok": boolean, "diagnostics": [...] }`.
   - `tts test --json`: `{ "passed": number, "failed": number, "tests": [...] }`.
   - `tts prove --json`: `{ "ok": boolean, "cached": number, "actors": [...] }`.
-  - `tts prove --sarif=<file>`: **SARIF 2.1.0** with stable rule IDs `TTS001`–`TTS005`.
+  - `tts prove --sarif=<file>`: **SARIF 2.1.0** with stable rule IDs `TTS001`–`TTS006`.
   - `tts-box doctor --json`, `tts-box wal status`, `tts-box wal backup`, `tts-box wal compact`, `tts-box wal verify --json`, `tts-box audit`: stable JSON keys; new keys are strictly additive.
 - **Proof Cache Format (`--cache` / `TTS_PROVE_CACHE`)**: Cache keys include an explicit format version tag (`tts-prove-cache-v11`), exact `TTS_COMMIT`, and exact `z3 --version`. Upgrading `tts` safely misses stale cache entries without corrupting or reusing incompatible entries; **only `VERIFIED`** verdicts are ever cached.
 
 ### 2.4 `manifest.json` Schema
-- All valid Box Contract v24 manifests (`processes`, `pools`, `boxes`, `listen`, `http`, `kv`, `crypto`, `schedule`, `limits`) continue to validate and run with identical defaults throughout `1.x`.
+- All valid Box Contract v27 manifests (`processes`, `pools`, `boxes`, `listen`, `http`, `kv`, `crypto`, `schedule`, `limits`) continue to validate and run with identical defaults throughout `1.x`.
 - Strict unknown-field rejection (`exit 2`) remains enforced for typo safety; new manifest keys introduced in `1.MINOR.0` are always optional with backwards-compatible defaults.
 
 ### 2.5 SQLite WAL Schema & Upgrades (`--db`)
-- Databases written by any `1.x` release (`wal_turns`, `wal_snapshots`, `wal_meta`, `wal_kv`) remain readable and replayable by all later `1.x` releases (`tts-box serve --db`, `tts-box host --db`, `tts-box mcp --db`, `tts-box replay`, `tts-box wal status`, `tts-box wal backup`, `tts-box wal compact`, `tts-box wal verify`).
+- Databases written by any `1.x` release (`wal_turns`, `wal_snapshots`, `wal_meta`, `wal_kv`) remain readable and replayable by all later `1.x` releases (`tts-box serve --db`, `tts-box host --db`, `tts-box mcp --db`, `tts-box replay`, `tts-box shadow`, `tts-box bisect`, `tts-box repro`, `tts-box studio`, `tts-box wal status`, `tts-box wal backup`, `tts-box wal compact`, `tts-box wal verify`).
 - Any future `1.MINOR.0` SQLite table additions must be additive (`CREATE TABLE IF NOT EXISTS ...`) so existing databases upgrade seamlessly without destructive migration.
 - Operators should still capture an online atomic snapshot (`tts-box wal backup <db> <dest>`) before upgrading production deployments.
 
@@ -63,13 +63,13 @@ Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
 
 ### 2.7 Box `.stamp` Integrity & Adapter Protocol
 - Canonical SHA-256 `.stamp` digests over `package-lock.json`, optional `adapter.mjs`, and sorted `app/**` files remain stable throughout `1.x`.
-- `entry.mjs` NDJSON request/reply and `stream`/`chunk`/`end` framing remain backwards-compatible for existing `adapter.mjs` modules.
+- `entry.mjs` NDJSON request/reply and `streamStart`/`chunk`/`done` SSE streaming framing (for async iterables and `text/event-stream` `Response` returns) remain backwards-compatible for existing `adapter.mjs` modules.
 
 ---
 
 ## 3. What Is Explicitly Outside the `1.x` Stability Guarantee
 
-- **Internal Rust crate APIs (`tts-kernel`, `tts-engine`, `tts-prove`, `tts` library re-exports)**: `publish = false` workspace crates are internal implementation boundaries (`tts` and `tts-box` binaries are the public interface).
+- **Internal Rust crate APIs (`tts-kernel`, `tts-wal`, `tts-engine`, `tts-prove`, `tts-dx`, `tts-studio`, `tts` library re-exports)**: `publish = false` workspace crates are internal implementation boundaries (`tts` and `tts-box` binaries are the public interface).
 - **Human-readable stderr prose**: Exact diagnostic wording in plain text (outside documented machine-readable error codes and `--json`/`--sarif` fields) may be improved for clarity.
 - **Performance tuning & internal bytecode layout**: VM bytecode representation is in-memory only (not a serialized format); the `<= 45` VM opcode verification ceiling (currently `41`) is maintained as an engineering invariant.
 - **Supported host OS / kernel minimums**: Linux sandbox features require Landlock ABI v6+, 64-bit `x86_64`/`aarch64` `seccomp-BPF`, and cgroup v2 (`systemd-run --user`) for memory-group bounds; macOS supports `tts` and strict-actor-only `tts-box` (`boxes: []`).

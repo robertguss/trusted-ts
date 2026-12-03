@@ -1,6 +1,6 @@
 # Security Policy
 
-This document describes supported release lines, how to privately report security vulnerabilities in `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`, and `tts-kernel`), platform requirements for security enforcement, and the trust boundaries of the `trusted-ts` security model.
+This document describes supported release lines, how to privately report security vulnerabilities in `trusted-ts` (`tts`, `tts-box`, `tts-wal`, `tts-prove`, `tts-engine`, `tts-kernel`, `tts-dx`, and `tts-studio`), platform requirements for security enforcement, and the trust boundaries of the `trusted-ts` security model.
 
 For the full defense-in-depth architecture, `unsafe` audit inventory, and formal proof mapping, see [docs/security-model.md](docs/security-model.md).
 
@@ -8,7 +8,7 @@ For the full defense-in-depth architecture, `unsafe` audit inventory, and formal
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.26.x` | Yes | Current pre-1.0 release line (Slice 25: Engine Contract v20 / Box Contract v24 — `tts-box init --template=hono\|express`, `tts-box dev`, HTTP SSE streaming, and 28-family `/metrics`). Receives all security fixes. |
+| `0.26.x` | Yes | Current pre-1.0 release line (Engine Contract v22 / Box Contract v27 — 2-binary consolidation with in-process `tts-engine`, `tts-wal`, `sync`/`shadow`/`bisect`/`repro`/`studio`, HTTP/SSE wire hardening, and 28-family `/metrics`). Receives all security fixes. |
 | `< 0.26.0` (`0.1.0`–`0.25.0`) | No | Superseded pre-1.0 development checkpoints. Upgrade to `0.26.x`. |
 
 ## Reporting a Vulnerability
@@ -21,7 +21,7 @@ Please report security issues privately through **GitHub Security Advisories** o
 
 Include in your report:
 
-1. Affected binary/crate (`tts`, `tts-box`, `tts-prove`, `tts-engine`, or `tts-kernel`) and exact build commit (`tts --version` / `tts-box --version`).
+1. Affected binary/crate (`tts`, `tts-box`, `tts-wal`, `tts-prove`, `tts-engine`, `tts-kernel`, `tts-dx`, or `tts-studio`) and exact build commit (`tts --version` / `tts-box --version`).
 2. Operating system, CPU architecture, Linux kernel version, `tts-box doctor --json` / `tts-box status` output (if applicable), and Node.js version.
 3. Minimal reproduction (`actor.ts`, `manifest.json`, CLI invocation, or wire payload) demonstrating the invariant, sandbox, crossing, or parser bypass.
 4. Impact assessment (which guarantee below is violated).
@@ -44,7 +44,7 @@ Include in your report:
 - **Zero ambient authority & deterministic execution**: Strict TypeScript processes compile to a fixed bytecode VM with no filesystem, socket, clock, environment, `eval`, dynamic `Function`, or prototype-chain access.
 - **Memory & stack isolation**: Each process executes inside its own capped region (`--cap`, `--alloc`, `--total`, `--depth`) carved from a reserved virtual range with Verus- and Kani-verified NaN-boxing (including `Tag::Set` `SET_BIT = 1 << 46` and `Tag::Map` `MAP_BIT = 1 << 47` tag disjointness), buddy allocation, and zeroed reuse (`MADV_DONTNEED`).
 - **Preemptive CPU fairness**: Instruction-fuel accounting preempts tight loops, allocations, deep copies, and cyclic structural message checks so hostile actors cannot starve honest neighbours on the shared OS thread.
-- **Crossing validation, transactional invariants, taint non-interference & `VERIFIED`-only proof caching**: Every inbound message and capability answer is structurally checked against `MessageType` before user code runs; `export function invariant(state)` rolls back violating turns transactionally; `tts prove` statically verifies `__label` crossing taint flows and discharges loop/state invariants in Z3. When `--cache=<dir>` (`TTS_PROVE_CACHE`) is enabled, `tts prove` caches **only `VERIFIED` actor results** (never `FALSIFIED`, `UNKNOWN`, or `TAINT_REFUSED`), content-addressed by `SHA-256` over the cache format tag, `TTS_COMMIT`, exact `z3 --version`, `--unwind`, `--timeout`, sorted canonical module source paths + `SHA-256` digests of all transitive `.ts` modules, and the actor's manifest capability/taint slice.
+- **Crossing validation, transactional invariants, explicit-flow taint & `VERIFIED`-only proof caching**: Every inbound message and capability answer is structurally checked against `MessageType` before user code runs; `export function invariant(state)` rolls back violating turns transactionally; `tts prove` runs explicit-flow static `__label` crossing-taint analysis (excluding implicit control-flow channels) and discharges loop/state/migration invariants in Z3. When `--cache=<dir>` (`TTS_PROVE_CACHE`) is enabled, `tts prove` caches **only `VERIFIED` actor results** (never `FALSIFIED`, `UNKNOWN`, or `TAINT_REFUSED`), content-addressed by `SHA-256` over the cache format tag, `TTS_COMMIT`, exact `z3 --version`, `--unwind`, `--timeout`, sorted canonical module source paths + `SHA-256` digests of all transitive `.ts` modules, and the actor's manifest capability/taint slice.
 
 ### What `tts-box` Guarantees
 

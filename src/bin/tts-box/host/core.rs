@@ -11,6 +11,7 @@ use std::process::id;
 use std::process::{Child, exit};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -30,8 +31,8 @@ use super::super::router::{ActorId, Frame, FrameId, Router};
 #[cfg(target_os = "linux")]
 use super::super::sandbox::group;
 use super::super::supervise::{self, Supervisor};
-use super::super::wal::{PendingKvOp, PendingWalTurn, WalStore};
 use super::timer::{ScheduleState, TimerWheel};
+use tts_wal::{PendingKvOp, PendingWalTurn, WalStore};
 
 pub(super) enum EngineOp {
     Send {
@@ -212,14 +213,14 @@ pub(super) struct Host {
     pub(super) wal: Option<WalStore>,
     pub(super) mem_kv: BTreeMap<String, BTreeMap<String, String>>,
     pub(super) kv_bytes: u64,
-    pub(super) engine: Child,
-    pub(super) input: Writer,
-    pub(super) output: Lines,
+    pub(super) engine: tts_engine::runtime::Runtime,
+    pub(super) engine_in: VecDeque<String>,
     pub(super) boxes: Vec<Held>,
     pub(super) http_rx: OwnedFd,
     pub(super) http_tx: Arc<OwnedFd>,
     pub(super) http_done: Arc<Mutex<VecDeque<(u64, HttpOutcome)>>>,
     pub(super) http_pool: Arc<HttpPool>,
+    pub(super) http_live_workers: Arc<AtomicUsize>,
     pub(super) http_open: BTreeMap<u64, PendingHttp>,
     pub(super) http_counts: Vec<usize>,
     pub(super) http_breakers: Vec<Option<CircuitBreaker>>,
@@ -298,12 +299,7 @@ impl Host {
         listen::log::emit(self.log_format, "info", "shutdown", || {
             format!(r#""status":{status}"#)
         });
-        for child in self
-            .boxes
-            .iter_mut()
-            .filter_map(|h| h.child.as_mut())
-            .chain([&mut self.engine])
-        {
+        for child in self.boxes.iter_mut().filter_map(|h| h.child.as_mut()) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -342,7 +338,7 @@ impl Host {
                 seq,
             },
         );
-        self.input.push(&line);
+        self.engine_in.push_back(line);
     }
 
     pub(super) fn has_pending_snapshots(&self) -> bool {
@@ -443,6 +439,19 @@ fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
         cmd.env_remove(&c.env_name);
         if let Some(p) = c.prev_env_name.as_deref() {
             cmd.env_remove(p);
+        }
+    }
+    for l in &m.listen {
+        if let Some(auth) = &l.auth {
+            cmd.env_remove(auth.env_name());
+            if let Some(p) = auth.prev_env_name() {
+                cmd.env_remove(p);
+            }
+        }
+    }
+    for h in &m.http {
+        for env_name in &h.secret_envs {
+            cmd.env_remove(env_name);
         }
     }
     cmd

@@ -794,25 +794,16 @@ fn nothing_outlives_the_host_or_the_engine() {
     assert!(gone_within_a_second(&pid));
     assert!(removed_within_a_second(&group));
 
-    let (mut session, pid, _) = start();
+    let (mut session, pid, group) = start();
     session.send(2, "asker", r#"{"box":"bad","fn":"hang","args":[]}"#);
     sleep(Duration::from_millis(100));
     let children = format!("/proc/{0}/task/{0}/children", session.child.id());
     let children = fs::read_to_string(children).unwrap();
-    let engine = children
-        .split_whitespace()
-        .find(|child| *child != pid)
-        .unwrap();
-    assert!(
-        Command::new("kill")
-            .args(["-9", engine])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert_eq!(session.reply(2), r#""error":"engine_gone""#);
+    let child_list: Vec<_> = children.split_whitespace().collect();
+    assert_eq!(child_list, vec![pid.as_str()]);
+    session.child.kill().unwrap();
     assert!(gone_within_a_second(&pid));
-    assert_eq!(session.end().0, Some(1));
+    assert!(removed_within_a_second(&group));
 }
 
 #[test]

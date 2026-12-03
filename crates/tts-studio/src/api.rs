@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use tts_dx::repro::generate_repro_source;
-use tts_dx::wal_read::{DxTurn, DxWal, HeadlessHost, format_json_val, json_eq, json_quote};
+use tts_dx::wal_read::{HeadlessHost, format_json_val, json_eq, json_quote};
 use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
+use tts_wal::{TurnRow, WalReader};
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const JSON: &str = "application/json";
@@ -75,7 +76,7 @@ fn raw_json(text: &str) -> String {
     }
 }
 
-fn turn_json(turn: &DxTurn) -> String {
+fn turn_json(turn: &TurnRow) -> String {
     format!(
         r#"{{"seq":{},"workflowId":{},"process":{},"kind":{},"effectKind":{},"envelope":{},"effect":{}}}"#,
         turn.seq,
@@ -90,7 +91,7 @@ fn turn_json(turn: &DxTurn) -> String {
 
 fn meta(manifest: &Path, db: &Path) -> Result<String, Failure> {
     let host = HeadlessHost::from_manifest(manifest).map_err(failed)?;
-    let turns = DxWal::open(db)
+    let turns = WalReader::open(db)
         .and_then(|wal| wal.load_turns(None, None))
         .map_err(failed)?;
     let mut processes: BTreeMap<&str, (&str, u64, u64, u64)> = BTreeMap::new();
@@ -141,7 +142,7 @@ fn turns(db: &Path, query: &str) -> Result<String, Failure> {
     let offset = number(query, "offset", Some(0))? as usize;
     let limit = (number(query, "limit", Some(100))? as usize).min(MAX_PAGE);
     let process = param(query, "process").filter(|name| !name.is_empty());
-    let all = DxWal::open(db)
+    let all = WalReader::open(db)
         .and_then(|wal| wal.load_turns(process.as_deref(), None))
         .map_err(failed)?;
     let page: Vec<String> = all.iter().skip(offset).take(limit).map(turn_json).collect();
@@ -206,7 +207,7 @@ fn run_turn(
     seq: u64,
     message: Option<&str>,
 ) -> Result<String, Failure> {
-    let wal = DxWal::open(db).map_err(failed)?;
+    let wal = WalReader::open(db).map_err(failed)?;
     let target = wal
         .turn_by_seq(seq)
         .map_err(failed)?

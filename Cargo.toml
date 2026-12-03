@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/tts-kernel", "crates/tts-engine", "crates/tts-prove", "crates/tts-dx", "crates/tts-studio"]
-default-members = [".", "crates/tts-dx", "crates/tts-studio"]
+members = [".", "crates/tts-kernel", "crates/tts-wal", "crates/tts-engine", "crates/tts-prove", "crates/tts-dx", "crates/tts-studio"]
+default-members = ["."]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -30,16 +30,18 @@ workspace = true
 
 [dependencies]
 tts-kernel = { path = "crates/tts-kernel" }
+tts-wal = { path = "crates/tts-wal" }
 tts-engine = { path = "crates/tts-engine" }
 tts-prove = { path = "crates/tts-prove" }
+tts-dx = { path = "crates/tts-dx" }
+tts-studio = { path = "crates/tts-studio" }
 libc = "=0.2.191"
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-native-certs = "=0.8.5"
 rustls-pki-types = "=1.16.0"
 
 [dev-dependencies]
-tts-studio = { path = "crates/tts-studio" }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.7"

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
 
-use crate::wal_read::{DxWal, HeadlessHost, format_json_val, json_quote};
+use crate::wal_read::{HeadlessHost, WalReader, format_json_val, json_quote};
 
 fn is_plain_ident(s: &str) -> bool {
     let mut chars = s.chars();
@@ -138,7 +138,7 @@ pub fn generate_repro_source(
     workflow: bool,
     out_file: Option<&Path>,
 ) -> Result<String, String> {
-    let wal = DxWal::open(db_path)?;
+    let wal = WalReader::open(db_path)?;
     let mut host = HeadlessHost::from_manifest(manifest_path)?;
     let Some(target) = wal.turn_by_seq(seq)? else {
         return Err(format!("turn seq {seq} not found in {}", db_path.display()));

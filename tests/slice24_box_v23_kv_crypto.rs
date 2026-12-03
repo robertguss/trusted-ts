@@ -1021,7 +1021,8 @@ fn edge_crypto_hmac_rotation_scrubbing_and_26_metrics() {
     let addrs = wait_listen_file(&listen);
     let api = addrs["api"];
 
-    // 1. Verify on Linux that the child `tts run` process has ZERO crypto secret env vars!
+    // 1. Verify on Linux that no child processes are spawned when boxes=[] (engine runs in-process,
+    // and host /proc/<pid>/environ cannot be leaked to any external engine child).
     #[cfg(target_os = "linux")]
     {
         let parent_pid = guard.pid();
@@ -1033,40 +1034,10 @@ fn edge_crypto_hmac_rotation_scrubbing_and_26_metrics() {
                 }
             }
         }
-        if child_pids.is_empty()
-            && let Ok(procs) = fs::read_dir("/proc")
-        {
-            let needle = format!("PPid:\t{parent_pid}");
-            for entry in procs.flatten() {
-                if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>()
-                    && let Ok(status) = fs::read_to_string(entry.path().join("status"))
-                    && status.lines().any(|l| l == needle)
-                {
-                    child_pids.push(pid);
-                }
-            }
-        }
         assert!(
-            !child_pids.is_empty(),
-            "expected live tts run child under tts-box pid {parent_pid}"
+            child_pids.is_empty(),
+            "expected zero child processes with in-process engine and boxes=[], found {child_pids:?}"
         );
-        for cpid in child_pids {
-            let env_bytes = fs::read(format!("/proc/{cpid}/environ")).unwrap();
-            let env_text = String::from_utf8_lossy(&env_bytes);
-            for forbidden in [
-                "S24_CRYPTO_NOW",
-                "S24_CRYPTO_PREV",
-                "S24_CRYPTO_OTHER",
-                sec_now,
-                sec_prev,
-                sec_other,
-            ] {
-                assert!(
-                    !env_text.contains(forbidden),
-                    "tts run child {cpid} leaked {forbidden} in /proc/{cpid}/environ!"
-                );
-            }
-        }
     }
 
     // 2. sha256 & ctEqual
@@ -1427,6 +1398,30 @@ export function handle(state: State, msg: In) {
     assert!(r1.body.contains(r#""fsBlocked":true"#), "{}", r1.body);
     assert!(r1.body.contains(r#""sawSecret":null"#), "{}", r1.body);
     assert!(r1.body.contains(&expected_sig), "{}", r1.body);
+    #[cfg(target_os = "linux")]
+    {
+        let parent_pid = g1.pid();
+        let mut child_pids: Vec<u32> = Vec::new();
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{parent_pid}/task")) {
+            for entry in tasks.flatten() {
+                if let Ok(s) = fs::read_to_string(entry.path().join("children")) {
+                    child_pids.extend(s.split_whitespace().filter_map(|p| p.parse::<u32>().ok()));
+                }
+            }
+        }
+        assert_eq!(
+            child_pids.len(),
+            1,
+            "expected only the single node box child under tts-box pid {parent_pid}, got {child_pids:?}"
+        );
+        let env_bytes = fs::read(format!("/proc/{}/environ", child_pids[0])).unwrap();
+        let env_text = String::from_utf8_lossy(&env_bytes);
+        assert!(
+            !env_text.contains("S24_BOX_GATE_SECRET") && !env_text.contains(secret),
+            "box child {} leaked secret env in /proc/environ",
+            child_pids[0]
+        );
+    }
     g1.kill_sigkill();
 
     // Restart after SIGKILL and confirm the boxed app's session persisted in wal_kv

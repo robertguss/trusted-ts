@@ -41,37 +41,8 @@ impl Drop for TempDir {
     }
 }
 
-fn tts_dx_bin() -> PathBuf {
-    let path = Path::new(env!("CARGO_BIN_EXE_tts")).with_file_name("tts-dx");
-    static BUILT: std::sync::Once = std::sync::Once::new();
-    BUILT.call_once(|| {
-        let target_dir = Path::new(env!("CARGO_BIN_EXE_tts"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("cargo target dir");
-        let status = Command::new("cargo")
-            .args(["build", "--locked", "--bin", "tts-dx", "--target-dir"])
-            .arg(target_dir)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
-            .expect("build tts-dx");
-        assert!(status.success(), "cargo build --bin tts-dx failed");
-    });
-    static NEXT_COPY: AtomicUsize = AtomicUsize::new(0);
-    let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "tts-dx-copy-{}-{}",
-        std::process::id(),
-        NEXT_COPY.fetch_add(1, Ordering::Relaxed)
-    ));
-    for _ in 0..20 {
-        let _ = fs::remove_file(&copy);
-        fs::copy(&path, &copy).expect("copy tts-dx");
-        if fs::metadata(&copy).map(|m| m.len()).ok() == fs::metadata(&path).map(|m| m.len()).ok() {
-            return copy;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    copy
+fn tts_box_bin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_tts-box"))
 }
 
 fn run(cmd: &Path, args: &[&str]) -> (i32, String, String) {
@@ -308,16 +279,22 @@ fn unused_async_helper_bodies_and_bogus_caps_are_refused() {
 }
 
 #[test]
-fn tts_dx_sync_is_deterministic_checkable_and_valid_typescript() {
+fn tts_box_sync_is_deterministic_checkable_and_valid_typescript() {
     let dir = TempDir::new();
     let manifest = Path::new("examples/payments-webhook/manifest.json");
-    let dx = tts_dx_bin();
+    let box_bin = tts_box_bin();
     let out_a = dir.write("a.ts", "");
     let out_b = dir.0.join("b.ts");
     let ma = manifest.to_str().unwrap();
-    let (code_a, _, err_a) = run(&dx, &["sync", &format!("--out={}", out_a.display()), ma]);
+    let (code_a, _, err_a) = run(
+        box_bin,
+        &["sync", &format!("--out={}", out_a.display()), ma],
+    );
     assert_eq!(code_a, 0, "{err_a}");
-    let (code_b, _, err_b) = run(&dx, &["sync", &format!("--out={}", out_b.display()), ma]);
+    let (code_b, _, err_b) = run(
+        box_bin,
+        &["sync", &format!("--out={}", out_b.display()), ma],
+    );
     assert_eq!(code_b, 0, "{err_b}");
     assert_eq!(fs::read(&out_a).unwrap(), fs::read(&out_b).unwrap());
     let text = fs::read_to_string(&out_a).unwrap();
@@ -326,12 +303,12 @@ fn tts_dx_sync_is_deterministic_checkable_and_valid_typescript() {
     assert!(!text.contains("interface ListenCaps"));
 
     let check_arg = format!("--out={}", out_a.display());
-    let (check_code, _, check_err) = run(&dx, &["sync", "--check", &check_arg, ma]);
+    let (check_code, _, check_err) = run(box_bin, &["sync", "--check", &check_arg, ma]);
     assert_eq!(check_code, 0, "{check_err}");
     fs::write(&out_a, b"drift\n").unwrap();
-    let (drift_code, _, _) = run(&dx, &["sync", "--check", &check_arg, ma]);
+    let (drift_code, _, _) = run(box_bin, &["sync", "--check", &check_arg, ma]);
     assert_eq!(drift_code, 1);
-    let (usage_code, _, _) = run(&dx, &["sync", "--bogus", ma]);
+    let (usage_code, _, _) = run(box_bin, &["sync", "--bogus", ma]);
     assert_eq!(usage_code, 2);
 }
 

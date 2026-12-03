@@ -1,18 +1,22 @@
+//! Atomic write-before-effect WAL turn and KV batch records (`contract/boxes.md` §6.8–§6.9).
+
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// Staged WAL turn waiting to commit inside an atomic batch.
 #[derive(Clone, Debug)]
-pub(crate) struct PendingWalTurn {
-    pub(crate) workflow_id: u64,
-    pub(crate) process: String,
-    pub(crate) kind: String,
-    pub(crate) cap: Option<u64>,
-    pub(crate) envelope_json: String,
-    pub(crate) effect_kind: String,
-    pub(crate) effect_json: String,
+pub struct PendingWalTurn {
+    pub workflow_id: u64,
+    pub process: String,
+    pub kind: String,
+    pub cap: Option<u64>,
+    pub envelope_json: String,
+    pub effect_kind: String,
+    pub effect_json: String,
 }
 
+/// Host-mediated KV operation staged alongside a WAL turn commit.
 #[derive(Clone, Debug)]
-pub(crate) enum PendingKvOp {
+pub enum PendingKvOp {
     Get {
         store: String,
         key: String,
@@ -35,15 +39,54 @@ pub(crate) enum PendingKvOp {
     },
 }
 
+/// Outcome of an atomic WAL-committed KV operation.
 #[derive(Clone, Debug)]
-pub(crate) enum PendingKvOutcome {
+pub enum PendingKvOutcome {
     Get(Option<String>),
     Put(Result<(bool, u64, u64), &'static str>),
     Delete(Option<u64>),
     List(Vec<String>),
 }
 
-pub(super) fn kv_get_in(
+impl PendingKvOp {
+    /// Returns the exclusive lexicographic upper bound for prefix range queries.
+    pub fn prefix_upper_bound(prefix: &str) -> Option<String> {
+        let mut chars: Vec<char> = prefix.chars().collect();
+        while let Some(c) = chars.pop() {
+            let code = u32::from(c);
+            let next = if code == 0xD7FF { 0xE000 } else { code + 1 };
+            if let Some(ch) = char::from_u32(next) {
+                chars.push(ch);
+                return Some(chars.into_iter().collect());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn apply_in_tx(&self, conn: &Connection) -> Result<PendingKvOutcome, String> {
+        match self {
+            Self::Get { store, key } => kv_get_in(conn, store, key).map(PendingKvOutcome::Get),
+            Self::Put {
+                store,
+                key,
+                value,
+                max_keys,
+                max_total_bytes,
+            } => kv_put_in(conn, store, key, value, *max_keys, *max_total_bytes)
+                .map(PendingKvOutcome::Put),
+            Self::Delete { store, key } => {
+                kv_delete_in(conn, store, key).map(PendingKvOutcome::Delete)
+            }
+            Self::List {
+                store,
+                prefix,
+                limit,
+            } => kv_list_in(conn, store, prefix, *limit).map(PendingKvOutcome::List),
+        }
+    }
+}
+
+pub(crate) fn kv_get_in(
     conn: &Connection,
     store: &str,
     key: &str,
@@ -54,7 +97,7 @@ pub(super) fn kv_get_in(
         .map_err(|e| format!("wal kv get failed: {e}"))
 }
 
-pub(super) fn kv_put_in(
+pub(crate) fn kv_put_in(
     conn: &Connection,
     store: &str,
     key: &str,
@@ -94,7 +137,7 @@ pub(super) fn kv_put_in(
     Ok(Ok((existed, old_entry, new_entry)))
 }
 
-pub(super) fn kv_delete_in(
+pub(crate) fn kv_delete_in(
     conn: &Connection,
     store: &str,
     key: &str,
@@ -114,7 +157,7 @@ pub(super) fn kv_delete_in(
     Ok(Some(key.len() as u64 + old_v.max(0) as u64))
 }
 
-pub(super) fn kv_list_in(
+pub(crate) fn kv_list_in(
     conn: &Connection,
     store: &str,
     prefix: &str,
@@ -130,7 +173,7 @@ pub(super) fn kv_list_in(
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)
-    } else if let Some(upper) = prefix_upper_bound(prefix) {
+    } else if let Some(upper) = PendingKvOp::prefix_upper_bound(prefix) {
         let mut st = conn
             .prepare_cached(
                 "SELECT k FROM wal_kv WHERE store = ?1 AND k >= ?2 AND k < ?3 ORDER BY k ASC LIMIT ?4",
@@ -153,39 +196,4 @@ pub(super) fn kv_list_in(
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)
     }
-}
-
-pub(super) fn kv_op_in(conn: &Connection, op: &PendingKvOp) -> Result<PendingKvOutcome, String> {
-    match op {
-        PendingKvOp::Get { store, key } => kv_get_in(conn, store, key).map(PendingKvOutcome::Get),
-        PendingKvOp::Put {
-            store,
-            key,
-            value,
-            max_keys,
-            max_total_bytes,
-        } => kv_put_in(conn, store, key, value, *max_keys, *max_total_bytes)
-            .map(PendingKvOutcome::Put),
-        PendingKvOp::Delete { store, key } => {
-            kv_delete_in(conn, store, key).map(PendingKvOutcome::Delete)
-        }
-        PendingKvOp::List {
-            store,
-            prefix,
-            limit,
-        } => kv_list_in(conn, store, prefix, *limit).map(PendingKvOutcome::List),
-    }
-}
-
-pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while let Some(c) = chars.pop() {
-        let code = u32::from(c);
-        let next = if code == 0xD7FF { 0xE000 } else { code + 1 };
-        if let Some(ch) = char::from_u32(next) {
-            chars.push(ch);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
 }

@@ -9,9 +9,9 @@ use tts_kernel::crypto::{
 
 use super::super::json::{Json, Kind, quoted};
 use super::super::router::{ActorId, FrameId};
-use super::super::wal::{PendingKvOp, PendingKvOutcome, prefix_upper_bound};
 use super::calls::valid_tag;
 use super::core::{Host, PreparedKv};
+use tts_wal::{PendingKvOp, PendingKvOutcome};
 
 const MAX_KV_KEY_BYTES: usize = 512;
 const MAX_KV_LIST_LIMIT: u64 = 1000;
@@ -254,7 +254,7 @@ impl Host {
                     Bound::Included(prefix.as_str())
                 };
                 let upper = (!prefix.is_empty())
-                    .then(|| prefix_upper_bound(prefix))
+                    .then(|| PendingKvOp::prefix_upper_bound(prefix))
                     .flatten();
                 let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
                 map.range::<str, _>((start, end))

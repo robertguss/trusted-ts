@@ -82,7 +82,6 @@ pub enum Bound {
 }
 
 pub struct Manifest {
-    pub tts: PathBuf,
     pub flags: Vec<String>,
     pub processes: Vec<Process>,
     pub pools: Vec<Pool>,
@@ -523,8 +522,10 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         }
     };
     let own = env::current_exe().map_err(|e| e.to_string())?;
-    let tts = real(&own.with_file_name("tts"))?;
-    let mut guarded = vec![file.clone(), tts.clone(), real(&own)?];
+    let mut guarded = vec![file.clone(), real(&own)?];
+    if let Ok(tts) = real(&own.with_file_name("tts")) {
+        guarded.push(tts);
+    }
     let http = parse_http_origins(json.get("http"), base, &mut guarded)?;
     let kv = parse_kv_entries(json.get("kv"))?;
     let crypto = parse_crypto_entries(json.get("crypto"))?;
@@ -714,7 +715,6 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         }
     }
     Ok(Manifest {
-        tts,
         line: config.line,
         depth: config.json_depth,
         flags,

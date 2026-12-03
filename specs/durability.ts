@@ -92,7 +92,7 @@ const Host = defineActor({
       with: [atMost(2)],
       label: "SIGKILL the host process",
       description: "Kills tts-box immediately, closing its open sockets/pipes and wiping volatile memory while leaving SQLite WAL and snapshots intact.",
-      sources: ["src/bin/tts-box/wal.rs#WalStore::open"],
+      sources: ["crates/tts-wal/src/store.rs#WalStore::open"],
       when: (s) => s.up && (s.wal.length > 0 || s.activeWf !== null),
       run(state): void {
         state.up = false;
@@ -108,7 +108,7 @@ const Host = defineActor({
       description: "Snapshots idle actors at latest seq and prunes superseded WAL turns outside active pending workflows.",
       sources: [
         "src/bin/tts-box/replay.rs#compact_wal",
-        "src/bin/tts-box/wal.rs#WalStore::save_snapshot_with_schema",
+        "crates/tts-wal/src/store.rs#WalStore::save_snapshot_with_schema",
       ],
       when: (s) => s.wal.length > 0,
       run(state): void {
@@ -140,7 +140,7 @@ const Host = defineActor({
       description: "Runs initial turn (+1), commits WAL before emitting outbound http call.",
       sources: [
         "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
-        "src/bin/tts-box/wal.rs#WalStore::commit_batch",
+        "crates/tts-wal/src/store.rs#WalStore::commit_batch",
       ],
       sends: [ExtCall],
       run(state, msg, ctx): void {
@@ -173,8 +173,8 @@ const Host = defineActor({
       description: "Commits side-effect outcome to WAL, snapshots when due, and emits next effect or final reply.",
       sources: [
         "src/bin/tts-box/host/mcp_rpc.rs#Host::replied",
-        "src/bin/tts-box/wal.rs#WalStore::commit_batch",
-        "src/bin/tts-box/wal.rs#WalStore::save_snapshot_with_schema",
+        "crates/tts-wal/src/store.rs#WalStore::commit_batch",
+        "crates/tts-wal/src/store.rs#WalStore::save_snapshot_with_schema",
       ],
       sends: [ExtCall, WfDone],
       run(state, msg, ctx): void {
@@ -238,7 +238,7 @@ const Host = defineActor({
     recover: {
       description: "Restores actor state from (latest_snapshot, wal_tail) without re-sending answered calls and re-drives any uncommitted tail effect.",
       sources: [
-        "src/bin/tts-box/wal.rs#WalStore::load_recovery_plan",
+        "crates/tts-wal/src/store.rs#WalStore::load_recovery_plan",
         "src/bin/tts-box/host/recovery.rs#engine_with_recovery",
       ],
       when: (s) => !s.up,

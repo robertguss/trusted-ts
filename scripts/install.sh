@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# POSIX installer for trusted-ts (tts + tts-box + tts-dx + tts-studio).
+# POSIX installer for trusted-ts (tts + tts-box).
 # Strictly verifies SHA-256 against SHA256SUMS before extracting or installing binaries.
 
 REPO="${TTS_REPO:-robertguss/trusted-ts}"
@@ -158,7 +158,7 @@ verify_file "${TMP_DIR}/${ARCHIVE_NAME}" "$EXPECTED" "$ARCHIVE_NAME"
 tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
 
-for bin in tts tts-box tts-dx tts-studio; do
+for bin in tts tts-box; do
   SRC_BIN="${TMP_DIR}/${PKG_NAME}/${bin}"
   if [ ! -f "$SRC_BIN" ]; then
     printf 'install.sh: archive missing binary %s\n' "$bin" >&2
@@ -173,8 +173,6 @@ done
 printf 'Installed to %s:\n' "$INSTALL_DIR"
 "${INSTALL_DIR}/tts" --version
 "${INSTALL_DIR}/tts-box" --version
-"${INSTALL_DIR}/tts-dx" --version
-"${INSTALL_DIR}/tts-studio" --version
 
 if [ "$WITH_TOOLCHAIN" -eq 1 ]; then
   mkdir -p "$TOOLCHAIN_DIR"
