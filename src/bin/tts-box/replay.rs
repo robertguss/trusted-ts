@@ -14,15 +14,28 @@ use tts_wal::{WalReader, WalStore};
 use super::config::{self, Manifest};
 use super::json::{Json, Kind as JsonKind, quoted};
 
-pub fn sync_call(engine: &mut Runtime, line: &str, depth: usize) -> Result<String, String> {
-    let mut lines = engine.run_line_until_idle(line.as_bytes());
-    let Some(text) = lines.drain(..).next() else {
+fn sync_replies(engine: &mut Runtime, line: &str, depth: usize) -> Result<Vec<String>, String> {
+    let lines = engine.run_line_until_idle(line.as_bytes());
+    if lines.is_empty() {
         return Err("the engine did not start".to_string());
-    };
-    if Json::parse(&text, depth).is_none() {
-        return Err("malformed JSON from engine".to_string());
     }
-    Ok(text)
+    for text in &lines {
+        if Json::parse(text, depth).is_none() {
+            return Err("malformed JSON from engine".to_string());
+        }
+    }
+    Ok(lines)
+}
+
+pub fn sync_call(engine: &mut Runtime, line: &str, depth: usize) -> Result<String, String> {
+    let mut lines = sync_replies(engine, line, depth)?;
+    if lines.len() != 1 {
+        return Err(format!(
+            "expected one engine reply, got {} replies",
+            lines.len()
+        ));
+    }
+    Ok(lines.pop().expect("length checked"))
 }
 
 pub(crate) fn engine_ok(resp: &str, depth: usize) -> bool {

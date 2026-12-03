@@ -1021,7 +1021,12 @@ impl Host {
             Arc::clone(&self.http_done),
             Arc::clone(&self.http_tx),
         );
-        let worker_limit = self.manifest.waiting.saturating_mul(4).max(64);
+        let worker_limit = self
+            .manifest
+            .waiting
+            .saturating_mul(self.manifest.http.len().max(1))
+            .saturating_mul(4)
+            .max(64);
         let spawned = LiveWorkerPermit::try_acquire(&self.http_live_workers, worker_limit)
             .and_then(|permit| {
                 thread::Builder::new()

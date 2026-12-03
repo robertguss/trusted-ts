@@ -25,9 +25,9 @@ use cors::{CorsSpec, append_cors_headers};
 use http_resp::{
     BoundRoute, HstsSpec, HttpDurationHistogram, ListenParse, ListenTarget, ListenerNetPolicy,
     RouteOverride, build_http_response, build_preflight_response, cors_headers, encode_http_body,
-    extract_request_id, extract_traceparent, format_listen_envelope, peek_effective_ip,
-    peek_raw_request_id, peek_request_line, plain_response_cors, rate_limited_response,
-    status_forces_close, try_write_bytes,
+    extract_request_id, extract_traceparent, flush_interim_bytes, format_listen_envelope,
+    peek_effective_ip, peek_raw_request_id, peek_request_line, plain_response_cors,
+    rate_limited_response, status_forces_close, try_write_bytes,
 };
 use http_wire::{
     ParsedRequest, ReadOutcome, ReadStage, advance_http_read, read_plain_socket,
@@ -175,6 +175,7 @@ struct Conn {
     ready_buffered: bool,
     requests_handled: usize,
     req: ReqMeta,
+    pending_interim: Vec<u8>,
     phase: ConnPhase,
 }
 
@@ -197,7 +198,15 @@ impl Conn {
             }
             (ConnPhase::WaitingActor { .. }, Some(t)) if t.wants_write() => libc::POLLOUT,
             (ConnPhase::Streaming(s), t) => s.poll_events(t.as_ref()),
-            (ConnPhase::Reading { .. } | ConnPhase::Draining, _) => libc::POLLIN,
+            (ConnPhase::Reading { .. }, None) => {
+                libc::POLLIN
+                    | if self.pending_interim.is_empty() {
+                        0
+                    } else {
+                        libc::POLLOUT
+                    }
+            }
+            (ConnPhase::Draining, _) => libc::POLLIN,
             (ConnPhase::Writing { .. }, None) => libc::POLLOUT,
             (ConnPhase::WaitingActor { .. }, _) => 0,
         };
@@ -967,6 +976,7 @@ impl ListenHub {
                 ready_buffered: false,
                 requests_handled: 0,
                 req: ReqMeta::default(),
+                pending_interim: Vec::new(),
                 phase: ConnPhase::Reading {
                     buf: Vec::new(),
                     stage: ReadStage::default(),
@@ -1040,7 +1050,31 @@ impl ListenHub {
         events
     }
 
+    fn flush_interim(&mut self, id: u64) -> bool {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return false;
+        };
+        flush_interim_bytes(&c.fd, &mut c.pending_interim).is_ok()
+    }
+
     fn advance_conn(&mut self, id: u64, now: Instant) -> Option<InboundEvent> {
+        if self
+            .conns
+            .get(&id)
+            .is_some_and(|c| !c.pending_interim.is_empty())
+        {
+            if !self.flush_interim(id) {
+                self.begin_drain(id);
+                return None;
+            }
+            if self
+                .conns
+                .get(&id)
+                .is_some_and(|c| !c.pending_interim.is_empty())
+            {
+                return None;
+            }
+        }
         let c = self.conns.get_mut(&id)?;
         c.ready_buffered = false;
         let idx = c.listener_idx;
@@ -1101,32 +1135,25 @@ impl ListenHub {
                 }
                 match outcome {
                     ReadOutcome::NeedMore { send_100_continue } => {
+                        let mut queued_interim = false;
                         if send_100_continue {
                             const CONTINUE_100: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-                            let wrote = match c.tls.as_mut() {
-                                Some(t) => tls::write_tls_interim(t, &c.fd, CONTINUE_100),
-                                None => {
-                                    let mut pos = 0usize;
-                                    loop {
-                                        match try_write_bytes(&c.fd, &CONTINUE_100[pos..]) {
-                                            Ok(n) => {
-                                                pos += n;
-                                                if pos >= CONTINUE_100.len() || n == 0 {
-                                                    break Ok(());
-                                                }
-                                            }
-                                            Err(()) => break Err(()),
-                                        }
-                                    }
+                            if let Some(t) = c.tls.as_mut() {
+                                if tls::write_tls_interim(t, &c.fd, CONTINUE_100).is_err() {
+                                    self.begin_drain(id);
+                                    return None;
                                 }
-                            };
-                            if wrote.is_err() {
-                                self.begin_drain(id);
-                                return None;
+                            } else {
+                                c.pending_interim.extend_from_slice(CONTINUE_100);
+                                queued_interim = true;
                             }
                         }
                         if saw_eof {
                             self.close_conn(id);
+                            return None;
+                        }
+                        if queued_interim && !self.flush_interim(id) {
+                            self.begin_drain(id);
                         }
                         return None;
                     }

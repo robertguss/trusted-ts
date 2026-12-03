@@ -458,6 +458,22 @@ pub(super) fn try_write_bytes(fd: &OwnedFd, buf: &[u8]) -> Result<usize, ()> {
     }
 }
 
+pub(super) fn flush_interim_bytes(fd: &OwnedFd, pending: &mut Vec<u8>) -> Result<(), ()> {
+    let mut pos = 0usize;
+    while pos < pending.len() {
+        match try_write_bytes(fd, &pending[pos..]) {
+            Ok(0) => break,
+            Ok(n) => pos += n,
+            Err(()) => {
+                pending.drain(..pos);
+                return Err(());
+            }
+        }
+    }
+    pending.drain(..pos);
+    Ok(())
+}
+
 pub(super) fn build_preflight_response(
     cors: &CorsSpec,
     headers: &[(String, String)],
@@ -532,10 +548,80 @@ pub(super) fn format_listen_envelope(
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
     use super::{
         HttpDurationHistogram, ListenParse, encode_http_body, extract_request_id,
-        extract_traceparent, is_valid_request_id, is_valid_traceparent,
+        extract_traceparent, flush_interim_bytes, is_valid_request_id, is_valid_traceparent,
     };
+
+    #[test]
+    fn interim_flush_retains_unwritten_bytes_until_the_socket_drains() {
+        let mut fds = [0i32; 2];
+        // SAFETY: `socketpair` writes two valid descriptors into `fds`.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        // SAFETY: both descriptors were just returned by `socketpair` and are owned here.
+        let (sender, receiver) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [fds[0], fds[1]] {
+            // SAFETY: `fd` is a live socket descriptor.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+        }
+        let sndbuf: libc::c_int = 4096;
+        // SAFETY: `sndbuf` is a valid `c_int` and `sender` is a live socket.
+        unsafe {
+            libc::setsockopt(
+                fds[0],
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const sndbuf).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let filler = [b'x'; 4096];
+        loop {
+            // SAFETY: `sender` is a live socket and `filler` is a valid buffer.
+            let n = unsafe { libc::write(fds[0], filler.as_ptr().cast(), filler.len()) };
+            if n > 0 {
+                continue;
+            }
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        let mut pending = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+        assert!(flush_interim_bytes(&sender, &mut pending).is_ok());
+        assert!(
+            !pending.is_empty(),
+            "a full send buffer must retain the unwritten interim bytes"
+        );
+        let mut scratch = [0u8; 8192];
+        for _ in 0..64 {
+            loop {
+                // SAFETY: `receiver` is a live socket and `scratch` is a valid buffer.
+                let n = unsafe { libc::read(fds[1], scratch.as_mut_ptr().cast(), scratch.len()) };
+                if n > 0 {
+                    continue;
+                }
+                if n < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            assert!(flush_interim_bytes(&sender, &mut pending).is_ok());
+            if pending.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            pending.is_empty(),
+            "draining the peer must let the retry flush every interim byte"
+        );
+        drop((sender, receiver));
+    }
 
     #[test]
     fn validates_and_extracts_single_request_id_and_w3c_traceparent() {

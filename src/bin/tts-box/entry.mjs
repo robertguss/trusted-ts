@@ -191,13 +191,16 @@ async function streamResponse(id, resp) {
   if (resp.body !== null) {
     const decoder = new TextDecoder();
     let buf = '';
+    let bufBytes = 0;
     let pendingCr = false;
     let overflowed = false;
     const drainBlocks = () => {
       let sep;
       while ((sep = buf.indexOf('\n\n')) !== -1) {
-        emitSseBlock(id, buf.slice(0, sep));
+        const block = buf.slice(0, sep);
+        emitSseBlock(id, block);
         buf = buf.slice(sep + 2);
+        bufBytes -= Buffer.byteLength(block, 'utf8') + 2;
       }
     };
     const pushText = (piece) => {
@@ -209,9 +212,11 @@ async function streamResponse(id, resp) {
       if (pendingCr) {
         text = text.slice(0, -1);
       }
-      buf += text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      buf += normalized;
+      bufBytes += Buffer.byteLength(normalized, 'utf8');
       drainBlocks();
-      if (buf.length > MAX_SSE_BUFFER_BYTES) {
+      if (bufBytes > MAX_SSE_BUFFER_BYTES) {
         overflowed = true;
         return false;
       }
@@ -233,9 +238,10 @@ async function streamResponse(id, resp) {
     }
     if (pendingCr) {
       buf += '\n';
+      bufBytes += 1;
       drainBlocks();
     }
-    if (buf.length > MAX_SSE_BUFFER_BYTES) {
+    if (bufBytes > MAX_SSE_BUFFER_BYTES) {
       return send(JSON.stringify({ id, error: 'bad_value' }));
     }
     if (buf.length > 0) {

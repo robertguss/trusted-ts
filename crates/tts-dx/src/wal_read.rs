@@ -82,13 +82,18 @@ impl HeadlessHost {
         let id = self.next_id;
         self.next_id += 1;
         let line = format!(r#"{{"id":{id},{body}}}"#);
-        let lines = self
+        let mut lines = self
             .rt
             .execute_line(line.as_bytes(), 1_000_000)
             .map_err(|e| format!("engine error: {e}"))?;
+        if lines.len() != 1 {
+            return Err(format!(
+                "expected one engine reply, got {} replies",
+                lines.len()
+            ));
+        }
         lines
-            .into_iter()
-            .next()
+            .pop()
             .ok_or_else(|| "engine produced no reply".to_string())
     }
 

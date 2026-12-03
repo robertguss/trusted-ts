@@ -104,6 +104,7 @@ pub struct Writer {
 }
 
 impl Writer {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn new(fd: OwnedFd) -> Writer {
         Writer {
             fd,
