@@ -51,7 +51,7 @@ Prefer building from source? Run `npm ci && cargo build --release --locked` (pin
 
 | Guarantee | Mechanism | Verified Evidence |
 | :--- | :--- | :--- |
-| **Memory & NaN-box safety** | Disjoint buddy-allocated actor regions, `MADV_DONTNEED` zeroing, `100%` documented `unsafe` (`deny` workspace lints) | **Verus `143` verified** (`0` errors) · **Lean 4 `0 sorryAx`** (`NanBox.lean`, `StackSafety.lean`) · **Kani `18 / 18`** |
+| **Memory & NaN-box safety** | Disjoint buddy-allocated actor regions, `MADV_DONTNEED` zeroing, `100%` documented `unsafe` (`deny` workspace lints) | **Verus `148` verified** (`0` errors) · **Lean 4 `0 sorryAx`** (`NanBox.lean`, `StackSafety.lean`) · **Kani `20 / 20`** |
 | **CPU fairness & ReDoS immunity** | Preemptive fuel metering across loops, copies & checks; linear-time Thompson NFA / PikeVM regexes (`<= 256` states) | `0.159 ms` p99 beside dual hostile neighbours · **`75,945×` faster** than Node V8 on `/^(a+)+$/` (`0.157 ms` vs `11,911 ms`) |
 | **Invariants & taint non-interference** | Transactional `invariant(state)` rollback + Z3 inductive/loop/migrate proofs + explicit-flow static `__label` crossing taint (excluding implicit control-flow channels) | **Lean 4 `Verify.lean` (`6` abstract-model meta-theorems)** · `tts prove` (`--sarif`, `--cert`, `VERIFIED`-only cache) |
 | **Host & WAL protocol correctness** | Write-before-effect SQLite WAL (`synchronous = FULL`), single-flight schedules, bounded box supervision | **`@tsmodel` `6 / 6`** model-checked specs (`0` stale anchors) · `SIGKILL` recovery & `schedule`/`wal_kv`/`migrate` tests |

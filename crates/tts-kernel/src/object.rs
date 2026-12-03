@@ -1,4 +1,5 @@
-use std::ptr;
+#[cfg(not(kani))]
+use std::ptr::copy_nonoverlapping;
 use std::slice;
 
 #[cfg(verus_keep_ghost)]
@@ -10,6 +11,8 @@ use super::region::Region;
 use super::value::lemma_u32_word_is_never_ref;
 use super::value::{Tag, Value};
 use super::{End, Meter};
+#[cfg(kani)]
+use crate::kani_proofs::copy_nonoverlapping;
 use crate::verus_kernel;
 
 pub enum Part<'a> {
@@ -297,6 +300,11 @@ pub struct Layout {
 }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+pub(crate) fn joined_len([left, right]: [usize; 2]) -> Option<usize> {
+    left.checked_add(right).filter(|&n| n <= u32::MAX as usize)
+}
+
 impl Region {
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn units(&self, text: Value) -> &[u16] {
@@ -315,7 +323,9 @@ impl Region {
             // SAFETY: Each `range` was constructed by `slice::as_ptr_range()` over a valid `[u16]`.
             unsafe { range.end.offset_from_unsigned(range.start) }
         });
-        let total = lens[0] + lens[1];
+        let Some(total) = joined_len(lens) else {
+            return Err(End::Memory);
+        };
         let words = str_words(total);
         let at = self.alloc(meter, words)?;
         self.set(at, header(STR, total));
@@ -326,8 +336,8 @@ impl Region {
         // SAFETY: `self.base` is pinned (bump never moves existing words), so `raw[0]` and `raw[1]`
         // remain valid and disjoint from the freshly bumped `[to, to + total)` destination.
         unsafe {
-            ptr::copy_nonoverlapping(raw[0].start, to, lens[0]);
-            ptr::copy_nonoverlapping(raw[1].start, to.add(lens[0]), lens[1]);
+            copy_nonoverlapping(raw[0].start, to, lens[0]);
+            copy_nonoverlapping(raw[1].start, to.add(lens[0]), lens[1]);
         }
         Ok(Value::reference(Tag::Str, at))
     }
@@ -356,7 +366,7 @@ impl Region {
         // is disjoint from the newly bumped `[dst, dst + count)` slice.
         unsafe {
             let src = self.pointer(text.index() + 1).cast::<u16>().add(from);
-            ptr::copy_nonoverlapping(src, dst, count);
+            copy_nonoverlapping(src, dst, count);
         }
         Ok(Value::reference(Tag::Str, at))
     }

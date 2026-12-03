@@ -135,11 +135,12 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 pub fn ct_eq(candidate: &[u8], secret: &[u8]) -> bool {
-    let mut diff = candidate.len() ^ secret.len();
-    for (i, &expected) in secret.iter().enumerate() {
-        diff |= usize::from(black_box(candidate.get(i).copied().unwrap_or(0) ^ expected));
-    }
-    black_box(diff) == 0
+    let len_diff = candidate.len() ^ secret.len();
+    let lhs = if len_diff == 0 { candidate } else { secret };
+    let byte_diff = lhs.iter().zip(secret).fold(0u8, |acc, (&a, &b)| {
+        black_box(acc | (black_box(a) ^ black_box(b)))
+    });
+    black_box(len_diff | usize::from(byte_diff)) == 0
 }
 
 pub fn decode_hex_32(s: &str) -> Option<[u8; 32]> {

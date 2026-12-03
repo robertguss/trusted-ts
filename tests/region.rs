@@ -183,8 +183,9 @@ fn blocks_pack_from_the_bottom_and_merge_back_into_the_whole() {
 
 #[test]
 fn a_region_hands_out_no_more_than_it_holds() {
-    let mut region = Region::map(4096, 0).unwrap();
-    assert_eq!(region.bump(500), Ok(0));
+    let page = tts_kernel::region::page_bytes();
+    let mut region = Region::map(page, 0).unwrap();
+    assert_eq!(region.bump(page / 8 - 12), Ok(0));
     assert_eq!(region.reserve_stack(13), Err(End::Memory));
     assert_eq!(region.reserve_stack(12), Ok(()));
     assert_eq!(region.bump(1), Err(End::Memory));
