@@ -345,6 +345,43 @@ pub open spec fn spec_order(bytes: usize) -> usize {
     spec_order_from(bytes, 0)
 }
 
+proof fn lemma_order_covers(bytes: usize, k: usize)
+    requires
+        k < MAX_ORDERS,
+        bytes <= (1usize << 63),
+    ensures
+        bytes <= (PAGE << spec_order_from(bytes, k)),
+    decreases MAX_ORDERS - k,
+{
+    if k + 1 == MAX_ORDERS {
+        assert((4096usize << k) == (1usize << 63)) by (bit_vector)
+            requires k == 51,
+        {}
+    } else if (PAGE << k) < bytes {
+        lemma_order_covers(bytes, (k + 1) as usize);
+    }
+}
+
+pub proof fn lemma_os_page_block_aligned(bytes: usize, shift: usize, at: usize, len: usize)
+    requires
+        12 <= shift <= 16,
+        (1usize << shift) <= bytes <= (1usize << 63),
+        valid_block(at, spec_order(bytes), len),
+    ensures
+        (at & sub(1usize << shift, 1usize)) == 0usize,
+        (PAGE << spec_order(bytes)) >= (1usize << shift),
+{
+    lemma_order_covers(bytes, 0);
+    let s = spec_order(bytes);
+    assert((at & sub(1usize << shift, 1usize)) == 0usize) by (bit_vector)
+        requires
+            shift <= 16,
+            s < 52,
+            (4096usize << s) >= (1usize << shift),
+            (at & sub(4096usize << s, 1usize)) == 0usize,
+    {}
+}
+
 fn order(bytes: usize) -> (k: usize)
     requires
         bytes <= (PAGE << (MAX_ORDERS - 1)),

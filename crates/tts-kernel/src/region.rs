@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::ptr;
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{LazyLock, Mutex, Once, OnceLock};
 
 #[cfg(verus_keep_ghost)]
 #[allow(unused_imports)]
@@ -19,10 +19,24 @@ broadcast use vstd::raw_ptr::group_raw_ptr_axioms;
 }
 
 verus_kernel! {
+pub const MAX_OS_PAGE: usize = 65_536;
 pub const MAX_BYTES: usize = 1 << 35;
 pub const SPARE: usize = 8 << 20;
 pub const RESERVE: usize = 1 << 40;
 pub const PIECE: usize = 256 * 1024;
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+pub fn page_bytes() -> usize {
+    static PAGE_BYTES: OnceLock<usize> = OnceLock::new();
+    *PAGE_BYTES.get_or_init(|| {
+        // SAFETY: _SC_PAGESIZE queries a process-wide constant and requires no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(page)
+            .unwrap_or(PAGE)
+            .clamp(PAGE, MAX_OS_PAGE)
+            .next_power_of_two()
+    })
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -35,7 +49,7 @@ struct Arena {
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 static ARENA: LazyLock<Mutex<Arena>> = LazyLock::new(|| {
-    let reserved = map(RESERVE).map(|base| Arena {
+    let reserved = map_aligned(RESERVE, MAX_OS_PAGE).map(|base| Arena {
         base,
         bytes: RESERVE,
         blocks: Buddy::new(RESERVE),
@@ -67,6 +81,23 @@ fn map(bytes: usize) -> Option<usize> {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
+fn map_aligned(bytes: usize, alignment: usize) -> Option<usize> {
+    let start = map(bytes + alignment)?;
+    let base = start.next_multiple_of(alignment);
+    unmap(start, base - start);
+    unmap(base + bytes, start + alignment - base);
+    Some(base)
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn unmap(address: usize, bytes: usize) {
+    if bytes > 0 {
+        // SAFETY: The caller owns this page-aligned mapping or trim slice and releases it once.
+        unsafe { libc::munmap(address as *mut libc::c_void, bytes) };
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn lock_arena() -> std::sync::MutexGuard<'static, Arena> {
     ARENA
         .lock()
@@ -79,11 +110,11 @@ pub fn reserved() -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn take(bytes: usize) -> Option<usize> {
+fn take(bytes: usize, page: usize) -> Option<usize> {
     let mut a = lock_arena();
     a.blocks.take(bytes).map(|at| a.base + at).or_else(|| {
         USED_UP.call_once(|| eprintln!("tts: the reserved address range is used up, so further regions are mapped one by one, which can stall every process"));
-        map(bytes)
+        map_aligned(bytes, page)
     })
 }
 
@@ -94,14 +125,21 @@ fn give(address: usize, bytes: usize) {
         let at = address - a.base;
         a.blocks.give(at, bytes);
     } else {
-        // SAFETY: `address` and `bytes` came from a standalone `map(bytes)` allocation outside
-        // `ARENA` and are unmapped exactly once when the owning `Region`/`Release` drops.
-        unsafe { libc::munmap(address as *mut libc::c_void, bytes) };
+        unmap(address, bytes);
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn clear(address: usize, bytes: usize) {
+fn clear(address: usize, bytes: usize, page: usize) {
+    if bytes == 0 {
+        return;
+    }
+    assert!(
+        page >= page_bytes()
+            && page.is_power_of_two()
+            && address.is_multiple_of(page)
+            && bytes.is_multiple_of(page)
+    );
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `address` and `bytes` designate a page-aligned subrange of an owned `Region`
@@ -112,12 +150,20 @@ fn clear(address: usize, bytes: usize) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // SAFETY: `address` and `bytes` designate a writable subrange of an owned `Region` being
-        // retired; macOS/BSD `MADV_DONTNEED` does not guarantee zero-fill, so zero explicitly.
-        unsafe {
-            ptr::write_bytes(address as *mut u8, 0, bytes);
-            let _ = libc::madvise(address as *mut libc::c_void, bytes, libc::MADV_DONTNEED);
-        }
+        // SAFETY: `address` and `bytes` designate a host-page-aligned subrange of an owned
+        // `Region` being retired; `MAP_FIXED` atomically replaces those pages in-place with
+        // fresh zero-fill anonymous RW pages without unmapping the surrounding reservation.
+        let mapped = unsafe {
+            libc::mmap(
+                address as *mut libc::c_void,
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(mapped, address as *mut libc::c_void);
     }
 }
 
@@ -128,6 +174,7 @@ pub struct Region {
     heap: usize,
     stack: usize,
     deepest: usize,
+    page: usize,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -138,6 +185,7 @@ pub struct Region {
     pub heap: usize,
     pub stack: usize,
     pub deepest: usize,
+    pub page: usize,
     pub heap_perms: Tracked<Map<usize, PointsTo<u64>>>,
     pub spare_perms: Tracked<Map<usize, PointsTo<u64>>>,
     pub stack_perms: Tracked<Map<usize, PointsTo<u64>>>,
@@ -153,22 +201,33 @@ pub open spec fn valid_word_perm(base: *mut u64, idx: usize, pt: PointsTo<u64>) 
 impl Region {
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn map(cap: usize, spare: usize) -> Option<Region> {
-        Region::sized(pages(cap.clamp(1, MAX_BYTES) + spare))
+        Self::map_with_page(cap, spare, page_bytes())
+    }
+
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    #[doc(hidden)]
+    pub fn map_with_page(cap: usize, spare: usize, page: usize) -> Option<Region> {
+        if !page.is_power_of_two() || !(page_bytes()..=MAX_OS_PAGE).contains(&page) {
+            return None;
+        }
+        let bytes = cap.clamp(1, MAX_BYTES).saturating_add(spare).min(MAX_BYTES);
+        Self::sized(bytes.next_multiple_of(page), page)
     }
 
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn twin(&self) -> Option<Region> {
-        Region::sized(self.words * 8)
+        Self::sized(self.words * 8, self.page)
     }
 
     #[cfg_attr(verus_keep_ghost, verifier::external)]
-    fn sized(bytes: usize) -> Option<Region> {
-        take(bytes).map(|base| Region {
+    fn sized(bytes: usize, page: usize) -> Option<Region> {
+        take(bytes, page).map(|base| Region {
             base: base as *mut u64,
             words: bytes / 8,
             heap: 0,
             stack: 0,
             deepest: 0,
+            page,
             #[cfg(verus_keep_ghost)]
             heap_perms: Tracked::assume_new(),
             #[cfg(verus_keep_ghost)]
@@ -181,7 +240,7 @@ impl Region {
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn wipe(&mut self) -> bool {
         let (base, bytes) = (self.base as usize, self.words * 8);
-        let (low, high) = (pages(self.heap * 8), pages(self.deepest * 8));
+        let (low, high) = (self.heap * 8, self.deepest * 8);
         if low + high > PIECE.min(bytes) {
             return false;
         }
@@ -197,12 +256,29 @@ impl Region {
 
     #[cfg_attr(verus_keep_ghost, verifier::external)]
     pub fn cool(&mut self) {
-        let bytes = self.words * 8;
-        let high = pages(self.deepest * 8).min(bytes - pages(self.heap * 8).min(bytes));
-        if self.stack == 0 && high > 0 {
-            clear(self.base as usize + bytes - high, high);
-            self.deepest = 0;
+        if self.stack != 0 || self.deepest == 0 {
+            return;
         }
+        let (base, bytes) = (self.base as usize, self.words * 8);
+        let [_, (discard, high)] = self.dirty_parts();
+        clear(discard, high, self.page);
+        let tail_start = (self.heap * 8).max(bytes - self.deepest * 8);
+        let tail_end = bytes - high;
+        if tail_start < tail_end {
+            // SAFETY: The tail lies between the heap and discarded stack pages in this owned mapping.
+            unsafe { ptr::write_bytes((base + tail_start) as *mut u8, 0, tail_end - tail_start) };
+        }
+        self.deepest = 0;
+    }
+
+    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    fn dirty_parts(&self) -> [(usize, usize); 2] {
+        let (base, bytes) = (self.base as usize, self.words * 8);
+        let low = (self.heap * 8).next_multiple_of(self.page).min(bytes);
+        let high = (self.deepest * 8)
+            .next_multiple_of(self.page)
+            .min(bytes - low);
+        [(base, low), (base + bytes - high, high)]
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -401,7 +477,7 @@ impl Region {
     }
 
     pub open spec fn wf(&self) -> bool {
-        &&& self.words_spec() <= RESERVE / 8
+        &&& self.words_spec() <= MAX_BYTES / 8
         &&& self.heap_spec() + self.stack_spec() <= self.words_spec()
         &&& self.stack_spec() <= self.deepest_spec()
         &&& self.deepest_spec() <= self.words_spec()
@@ -575,51 +651,32 @@ impl Region {
 impl Drop for Region {
     fn drop(&mut self) {
         let (base, bytes) = (self.base as usize, self.words * 8);
-        #[cfg(target_os = "linux")]
-        clear(base, bytes);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let low = pages(self.heap * 8).min(bytes);
-            let high = pages(self.deepest * 8).min(bytes - low);
-            if low > 0 {
-                clear(base, low);
-            }
-            if high > 0 {
-                clear(base + bytes - high, high);
-            }
+        for (address, len) in self.dirty_parts() {
+            clear(address, len, self.page);
         }
         give(base, bytes);
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn pages(bytes: usize) -> usize {
-    bytes.div_ceil(PAGE) * PAGE
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub struct Release {
     block: (usize, usize),
     parts: [(usize, usize); 2],
+    page: usize,
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Release {
     pub fn of(region: Region) -> Option<Release> {
-        let (low, high) = (pages(region.heap * 8), pages(region.deepest * 8));
-        if low + high <= PIECE {
+        let parts = region.dirty_parts();
+        if parts[0].1 + parts[1].1 <= PIECE {
             return None;
         }
         let region = ManuallyDrop::new(region);
-        let (base, total) = (region.base as usize, region.words * 8);
-        let parts = if low + high >= total {
-            [(base, total), (base, 0)]
-        } else {
-            [(base, low), (base + total - high, high)]
-        };
         Some(Release {
-            block: (base, total),
+            block: (region.base as usize, region.words * 8),
             parts,
+            page: region.page,
         })
     }
 
@@ -628,11 +685,16 @@ impl Release {
     }
 
     pub fn step(&mut self, budget: usize) -> usize {
+        let budget = if budget == 0 {
+            0
+        } else {
+            budget.max(self.page) & !(self.page - 1)
+        };
         let mut cleared = 0;
         for (at, bytes) in &mut self.parts {
             let now = (*bytes).min(budget - cleared);
             if now > 0 {
-                clear(*at, now);
+                clear(*at, now, self.page);
             }
             (*at, *bytes) = (*at + now, *bytes - now);
             cleared += now;
@@ -676,7 +738,7 @@ impl Releases {
     pub fn step(&mut self) {
         let mut budget = PIECE;
         while let Some(front) = self.queue.front_mut() {
-            budget -= front.step(budget);
+            budget = budget.saturating_sub(front.step(budget));
             if front.bytes() > 0 {
                 break;
             }
@@ -695,6 +757,7 @@ impl Region {
             heap: 0,
             stack: 0,
             deepest: 0,
+            page: PAGE,
         })
     }
 }
@@ -703,7 +766,7 @@ impl Region {
 mod proofs {
     use std::mem::ManuallyDrop;
 
-    use super::{MAX_BYTES, Region};
+    use super::{MAX_BYTES, PAGE, Region};
 
     #[kani::proof]
     fn heap_and_stack_never_alias() {
@@ -715,6 +778,7 @@ mod proofs {
             heap: 0,
             stack: 0,
             deepest: 0,
+            page: PAGE,
         });
         for _ in 0..2 {
             let _ = r.bump(kani::any());

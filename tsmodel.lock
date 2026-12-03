@@ -28,7 +28,7 @@
     "src/bin/tts-box/host/mcp_rpc.rs#say": "50b8a5629c6f",
     "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "e4d17ab4ce96",
     "src/bin/tts-box/replay.rs#compact_wal": "c4d3013145c1",
-    "src/bin/tts-box/replay.rs#sync_call": "9dd40273d8f4",
+    "src/bin/tts-box/replay.rs#sync_call": "2b4cbe149261",
     "src/bin/tts-box/router.rs#Router::open_caller_frame": "b043d56de66a",
     "src/bin/tts-box/router.rs#Router::open_peer_frame": "b903247a05dd",
     "src/bin/tts-box/router.rs#Router::reclaim_pool_actor": "a104672b8b06",

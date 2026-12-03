@@ -10,7 +10,7 @@
 
 **Verdict: PASS on current `v0.26.0` Phase 0 surface (0 Critical, 0 High, 0 Open P0 Findings).** This audit is updated continuously across pre-1.0 development and will be re-verified before any future `v1.0.0` cut.
 
-Every trust boundary in `trusted-ts` is backed by defense-in-depth enforcement, zero undocumented `unsafe` blocks (`59` production sites / `127` total including `1` `#[cfg(kani)]` and `67` test-harness sites enforced by `[workspace.lints]` `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`), mechanized proofs (**Verus `143` verified**, **Lean 4 `0 sorryAx`**, **Kani `18 / 18`**, **`@tsmodel` `6 / 6`**), `>= 90%` workspace line coverage gate (`cargo llvm-cov`), `deslop-please: ok`, `0` `cargo atlas` violations, and **`48 / 48`** external conformance against `trusted-ts-checks`.
+Every trust boundary in `trusted-ts` is backed by defense-in-depth enforcement, zero undocumented `unsafe` blocks (`67` sites in `crates/` and `src/` outside Kani / `137` total including `3` Kani sites and `67` sites in `tests/` enforced by `[workspace.lints]` `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`), mechanized proofs (**Verus `148` verified**, **Lean 4 `0 sorryAx`**, **Kani `20 / 20`**, **`@tsmodel` `6 / 6`**), `>= 90%` workspace line coverage gate (`cargo llvm-cov`), `deslop-please: ok`, `0` `cargo atlas` violations, and **`48 / 48`** external conformance against `trusted-ts-checks`.
 
 ---
 
@@ -35,19 +35,19 @@ Release distribution integrity:
 
 ## 2. Trust Boundary 1 — `tts-kernel` Memory, NaN-Boxing & `unsafe` Audit
 
-All **`59` production `unsafe` blocks** (`127` total including `1` `#[cfg(kani)]` and `67` test-harness sites) carry `// SAFETY:` proof comments enforced at compile time (`clippy::undocumented_unsafe_blocks = "deny"`):
+All **`137` `unsafe` sites** (`67` in `crates/` and `src/` outside Kani, `3` in Kani, and `67` in `tests/`) carry `// SAFETY:` proof comments enforced at compile time (`clippy::undocumented_unsafe_blocks = "deny"`):
 
 | Module | `unsafe` Sites | Audited Scope & Proof Coverage |
 | :--- | ---: | :--- |
-| `crates/tts-kernel/src/region.rs` | `11` | `mmap`, `munmap`, `madvise(MADV_DONTNEED)`, and in-bounds heap/stack word accesses. Proved by Verus (`143` verified) & Kani (`heap_and_stack_never_alias`, `bounded_buddy_never_overlaps_and_coalesces`, `page_bits_refines_ordered_set`). |
-| `crates/tts-kernel/src/object.rs` | `6` | Bounded `from_raw_parts` / `copy_nonoverlapping` within allocated `Region` words (Verus marks helper `external`/`external_body` trusted wrappers + Kani covers `kani_object_chunk_set_get_consistency`, `kani_array_push_bounds_and_len`, `kani_map_*`). |
+| `crates/tts-kernel/src/region.rs` | `13` | OS page discovery, aligned `mmap` reservation and `munmap` trimming, `madvise(MADV_DONTNEED)` / POSIX `mmap(MAP_FIXED)` zero-page reset, partial-page zeroing, and heap/stack word accesses. Verus covers region word bounds and buddy block alignment. Kani covers bounded heap/stack separation and buddy allocation. |
+| `crates/tts-kernel/src/object.rs` | `6` | Bounded `from_raw_parts` / `copy_nonoverlapping` within allocated `Region` words (Verus marks helper `external`/`external_body` trusted wrappers + Kani covers `kani_object_chunk_set_get_consistency`, `kani_object_utf16_str_join_and_slice`, `kani_array_push_bounds_and_len`, `kani_map_*`). |
 | `crates/tts-kernel/src/image.rs` | `1` | UTF-16 slice view over validated `Image` word buffer. |
 | `crates/tts-kernel/src/crypto.rs` | `1` | `String::from_utf8_unchecked` in `encode_base64` over ASCII `LUT`/`b'='` (`ct_eq` itself uses safe `core::hint::black_box`). Proved by Kani `kani_crypto_sha256_hmac_ct_eq_properties` + NIST/RFC 4231 vectors. |
-| `crates/tts-kernel/src/kani_proofs.rs` | `1` | Kani proof harness helper (`#[cfg(kani)]` only, excluded from production builds). |
+| `crates/tts-kernel/src/kani_proofs.rs` | `3` | ASCII conversion and an element-by-element UTF-16 copy model for CBMC (Kani-only). |
 | `crates/tts-engine/src/runtime/{io,mod,server}.rs` | `4` | `ManuallyDrop<File>` over `STDIN_FILENO`/`STDOUT_FILENO`, `poll`, and Linux `prctl(PR_SET_THP_DISABLE, 1)` in both `runtime::serve` and `Runtime::headless` (keeping in-process `tts-box` `VmHWM` under `32 MiB`). |
 | `crates/tts-prove/**`, `tts-wal/**`, `tts-dx/**`, `tts-studio/**` | **`0`** | `100%` safe Rust. |
 | `src/bin/tts-box/sandbox/{lock,filter,group}.rs`, `cli/doctor.rs` | `16` | Linux-only sandbox syscalls (`SYS_landlock_create_ruleset`, `SYS_seccomp`, `PR_GET_SECCOMP`, `SYS_capget`, `getuid`/`geteuid`, `isatty`, `SYS_close_range`, `setsid`, `prctl(PR_SET_PDEATHSIG|PR_SET_NO_NEW_PRIVS|PR_SET_THP_DISABLE)`, `setpriority`, `prlimit64`, `sysconf`). `PR_SET_THP_DISABLE` is reset to `0` before box `exec`. 64-bit seccomp BPF verified for both `x86_64` and `aarch64` by `3` Kani harnesses (`cbpf_matches_64bit_spec_in_every_mode_*`, `never_list_is_always_refused_with_enosys`). |
-| `src/bin/tts-box/{host,listen,peer,cli/dev}` | `20` | Non-blocking pipe/socket/TLS `read`/`write`/`poll`/`shutdown`, `pipe2`/`FD_CLOEXEC`, `getrandom`/`arc4random_buf` 128-bit session IDs, self-pipe `SIGINT`/`SIGTERM`/`SIGHUP` handlers, and `tts-box dev` child `SIGTERM`. **`0` `unsafe` blocks** in `listen/sse.rs`, `host/kv_crypto.rs`, `net/{http,http_pool,http_cb}.rs`, `listen/cidr.rs`, `listen/auth.rs`, `pkg/**`, and `compiler/**`. |
+| `src/bin/tts-box/{host,listen,peer,cli/dev}` | `26` | Non-blocking pipe/socket/TLS `read`/`write`/`poll`/`shutdown`, `pipe2`/`FD_CLOEXEC`, `getrandom`/`arc4random_buf` 128-bit session IDs, self-pipe `SIGINT`/`SIGTERM`/`SIGHUP` handlers, and `tts-box dev` child `SIGTERM`. **`0` `unsafe` blocks** in `listen/sse.rs`, `host/kv_crypto.rs`, `net/{http,http_pool,http_cb}.rs`, `listen/cidr.rs`, `listen/auth.rs`, `pkg/**`, and `compiler/**`. |
 
 **Finding**: No unverified pointer arithmetic, no ambient transmutations, and NaN-tag isolation across `Tag::Obj`, `Tag::Map` (`MAP_BIT = 1 << 47`), and `Tag::Set` (`SET_BIT = 1 << 46`) is mechanized in both Verus and Lean 4 (`NanBox.lean`).
 
@@ -126,9 +126,9 @@ Consistent with [SECURITY.md](../SECURITY.md):
 | `cargo llvm-cov --workspace --fail-under-lines 90` | **`>= 90%` lines** |
 | `cargo atlas policy` & `stages` (`5` core crates, acyclic `7`-crate DAG) | **PASS (`0` violations)** |
 | `deslop-please --allow .deslop-please.allow` | **`ok`** (`0` unallowlisted errors) |
-| `./scripts/verify-verus.sh` | **`143` verified (`0` errors)** |
+| `./scripts/verify-verus.sh` | **`148` verified (`0` errors)** |
 | `./scripts/verify-lean.sh` | **PASS (`0 sorryAx`)** |
-| `cargo kani -p tts-kernel` | **`18 / 18` harnesses verified** |
+| `cargo kani -p tts-kernel` | **`20 / 20` harnesses verified** |
 | `./specs/node_modules/.bin/tsmodel check` | **`6 / 6` protocol specs (`0` stale anchors)** |
 | `trusted-ts-checks` conformance | **`48 / 48` PASS** |
 | `scripts/package-release.sh` & `scripts/install.sh` (positive + tampered SHA-256 control) | **PASS** |

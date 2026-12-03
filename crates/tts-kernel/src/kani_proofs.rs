@@ -7,11 +7,18 @@ use super::crypto::{
     ct_eq, decode_base64_strict, encode_base64, hmac_sha256_with, sha256_pair_with,
 };
 use super::map::{MAP, hash_units};
-use super::object::{header, pair, str_words, write_str};
+use super::object::{Part, header, joined_len, low, pair, str_words, write_str};
 use super::regex_nfa::{self, Inst};
 use super::region::Region;
 use super::value::{NAN, Tag, Value};
 use super::{End, Meter};
+
+pub(crate) unsafe fn copy_nonoverlapping(src: *const u16, dst: *mut u16, count: usize) {
+    for i in 0..count {
+        // SAFETY: The caller guarantees disjoint ranges of count aligned units, with src initialized and dst writable.
+        unsafe { dst.add(i).write(src.add(i).read()) };
+    }
+}
 
 const PROTO_KEYS: [&[u16]; 3] = [
     &[95, 95, 112, 114, 111, 116, 111, 95, 95],
@@ -140,6 +147,120 @@ fn run_map_resize(cap_words: usize, grow: bool) {
 fn kani_map_resize_preserves_entries() {
     run_map_resize(34, true);
     run_map_resize(16, false);
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(10)]
+fn kani_map_collision_tombstone_and_compaction() {
+    let mut backing = [0u64; 47];
+    let (mut r, mut m, mut f) = mk_region(&mut backing, 376, 376);
+    let map = r.new_map(&mut m).unwrap();
+    let keys = [0, 8, 16, 24].map(|unit| alloc_str(&mut r, &mut m, &[unit]));
+    for (i, key) in keys.into_iter().enumerate() {
+        r.map_set(&mut m, map, key, Value::TRUE, &mut f).unwrap();
+        assert_eq!(low(r.map_bucket(map, (7 + i) & 7)), i + 1);
+    }
+    assert_eq!((r.map_room(map), r.map_cap(map)), (4, 8));
+    assert!(r.map_delete(map, keys[0], &mut f));
+    assert_eq!(low(r.map_bucket(map, 7)), u32::MAX as usize);
+    let heap = r.heap_words();
+    let updated = any_scalar();
+    r.map_set(&mut m, map, keys[3], updated, &mut f).unwrap();
+    assert_eq!(
+        (r.map_size(map), r.map_used(map), r.heap_words()),
+        (3, 4, heap)
+    );
+    assert_eq!(r.map_entry(map, 3), (keys[3], updated));
+    assert_eq!(low(r.map_bucket(map, 7)), u32::MAX as usize);
+    assert!(r.map_delete(map, keys[1], &mut f));
+    assert!(r.map_delete(map, keys[2], &mut f));
+    assert!(!r.map_delete(map, keys[0], &mut f));
+    r.map_set(&mut m, map, keys[0], Value::FALSE, &mut f)
+        .unwrap();
+    assert_eq!(
+        (
+            r.map_size(map),
+            r.map_used(map),
+            r.map_room(map),
+            r.map_cap(map)
+        ),
+        (2, 2, 4, 8)
+    );
+    assert_eq!(r.map_entry(map, 0), (keys[3], updated));
+    assert_eq!(r.map_entry(map, 1), (keys[0], Value::FALSE));
+    assert_eq!(r.map_get(map, keys[3], &mut f), updated);
+    assert_eq!(r.map_get(map, keys[0], &mut f), Value::FALSE);
+    assert!(!r.map_has(map, keys[1], &mut f) && !r.map_has(map, keys[2], &mut f));
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(13)]
+fn kani_object_utf16_str_join_and_slice() {
+    fn check(r: &Region, value: Value, len: usize, expected: impl FnOnce(usize) -> u16) {
+        let units = r.units(value);
+        assert_eq!(units.len(), len);
+        let i = usize::from(kani::any::<u8>());
+        if i < len {
+            let word = r.get(value.index() + 1 + i / 4);
+            assert_eq!((word >> (16 * (i % 4))) as u16, expected(i));
+        }
+        let remainder = len % 4;
+        if remainder != 0 {
+            let last = r.get(value.index() + str_words(len) - 1);
+            assert_eq!(last >> (16 * remainder), 0);
+        }
+    }
+
+    let mut backing = [u64::MAX; 10];
+    let (mut r, mut m, _) = mk_region(&mut backing, 80, 80);
+    let (a, b): ([u16; 5], [u16; 5]) = kani::any();
+    let alen = usize::from(kani::any::<u8>());
+    let blen = usize::from(kani::any::<u8>());
+    kani::assume(alen <= a.len() && blen <= b.len());
+    match kani::any::<u8>() % 4 {
+        0 => {
+            let text = r.new_string(&mut m, &a[..alen]).unwrap();
+            check(&r, text, alen, |i| a[i]);
+        }
+        1 => {
+            let left = alloc_str(&mut r, &mut m, &a[..alen]);
+            let text = r
+                .join(&mut m, [Part::Held(left), Part::Units(&b[..blen])])
+                .unwrap();
+            check(&r, text, alen + blen, |i| {
+                if i < alen { a[i] } else { b[i - alen] }
+            });
+        }
+        2 => {
+            let left = alloc_str(&mut r, &mut m, &a[..alen]);
+            let text = r
+                .join(&mut m, [Part::Held(left), Part::Held(left)])
+                .unwrap();
+            check(&r, text, 2 * alen, |i| {
+                if i < alen { a[i] } else { a[i - alen] }
+            });
+        }
+        _ => {
+            let source = alloc_str(&mut r, &mut m, &a[..alen]);
+            let from = usize::from(kani::any::<u8>());
+            let count = usize::from(kani::any::<u8>());
+            kani::assume(from <= alen && count <= alen - from);
+            let text = r.slice_string(&mut m, source, from, count).unwrap();
+            check(&r, text, count, |i| a[from + i]);
+        }
+    }
+
+    let (len_a, len_b): (u32, u32) = kani::any();
+    let lens = [len_a as usize, len_b as usize];
+    let sum = lens[0] + lens[1];
+    assert_eq!(
+        joined_len(lens).ok_or(End::Memory),
+        u32::try_from(sum)
+            .map(|n| n as usize)
+            .map_err(|_| End::Memory)
+    );
 }
 
 #[kani::proof]
@@ -294,23 +415,73 @@ fn kani_verifier_slice20_builtins_and_set_view() {
 
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(3)]
+#[kani::unwind(14)]
 fn kani_regex_nfa_compile_bounded_and_valid() {
-    const ALPH: &[u8] = b"a.^$|()[]-*?\\d";
-    let mut pat = [0u16; 2];
-    for slot in &mut pat {
-        let idx: usize = kani::any();
-        kani::assume(idx < ALPH.len());
-        *slot = u16::from(ALPH[idx]);
+    macro_rules! check_singletons {
+        ($flags:expr, $($byte:literal),+ $(,)?) => {{
+            let alphabet = [$($byte),+];
+            let idx = usize::from(kani::any::<u8>());
+            kani::assume(idx < alphabet.len());
+            match alphabet[idx] {
+                $($byte => check_regex([$byte], $flags),)+
+                _ => unreachable!(),
+            }
+        }};
     }
+
+    let plen = kani::any::<u8>();
+    let kind = kani::any::<u8>() % 4;
     let flags = kani::any::<u8>() & 0x0f;
+    kani::assume((1..=5).contains(&plen));
+    match plen {
+        1 => check_singletons!(
+            flags, b'a', b'b', b'.', b'^', b'$', b'|', b'(', b')', b'[', b']', b'-', b'?', b'*',
+            b'+', b'\\', b'd', b':', b'0', b'1', b'2', b'{', b',', b'}',
+        ),
+        2 => match kind {
+            0 => check_regex(*b"ab", flags),
+            1 => check_regex(*b"\\d", flags),
+            2 => check_regex(*b"a?", flags),
+            _ => check_regex(*b".*", flags),
+        },
+        3 => match kind {
+            0 => check_regex(*b"(a)", flags),
+            1 => check_regex(*b"[b]", flags),
+            2 => check_regex(*b"a|b", flags),
+            _ => check_regex(*b"^.$", flags),
+        },
+        4 => match kind {
+            0 => check_regex(*b"(a)+", flags),
+            1 => check_regex(*b"a{0}", flags),
+            2 => check_regex(*b"b{1}", flags),
+            _ => check_regex(*b"a{2}", flags),
+        },
+        _ => match kind {
+            0 => check_regex(*b"(b)*?", flags),
+            1 => check_regex(*b"[a-b]", flags),
+            2 => check_regex(*b"b{2,}", flags),
+            _ => check_regex(*b"(?:a)", flags),
+        },
+    }
+}
+
+fn check_regex<const N: usize>(pattern: [u8; N], flags: u8) {
+    let mut pat = [0u16; 5];
+    for (unit, byte) in pat.iter_mut().zip(pattern) {
+        *unit = u16::from(byte);
+    }
+    let pat = &pat[..N];
     if let Ok((insts, len, classes, caps, _)) =
-        regex_nfa::compile_units_raw::<8, 2>(&pat, flags, None)
+        regex_nfa::compile_units_raw::<12, 5>(pat, flags, None)
     {
-        assert!(len < 8 && caps <= regex_nfa::MAX_CAPTURES);
-        let idx: usize = kani::any();
+        assert!((1..=12).contains(&len) && classes <= pat.len() && caps <= regex_nfa::MAX_CAPTURES);
+        assert!(matches!(insts[len - 1], Inst::Match));
+        let idx = usize::from(kani::any::<u8>());
         if idx < len {
             match insts[idx] {
+                Inst::Match => {
+                    assert_eq!(idx + 1, len);
+                }
                 Inst::Jump(t) => {
                     assert!((t as usize) < len);
                 }
@@ -319,6 +490,12 @@ fn kani_regex_nfa_compile_bounded_and_valid() {
                 }
                 Inst::Class(c) => {
                     assert!((c as usize) < classes);
+                }
+                Inst::Save(slot) => {
+                    assert!(slot >= 2 && slot / 2 <= caps);
+                }
+                Inst::ClearCaps(lo, hi) => {
+                    assert!(lo >= 1 && lo <= hi && hi <= caps);
                 }
                 _ => {}
             }
