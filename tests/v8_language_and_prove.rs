@@ -709,6 +709,7 @@ interface State {
   note?: string;
 }
 
+/** @sanitizer */
 function scrub(x: Secret): string {
   const t1 = x.trimStart().trimEnd().toUpperCase();
   const has = t1.includes("A") || t1.includes("A", 1);

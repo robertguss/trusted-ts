@@ -14,7 +14,7 @@ pub(crate) use self::ext::{step_length, step_prop_or_metric, step_size};
 use self::helpers::{
     arg_or_undef, check_arr_no_composite, check_optional_num_arg, check_str_arg, combine_arrays,
     for_each_num_arg, for_each_str_arg, fork_empty_sym_arr, fork_err_cond, fresh_bounded_int,
-    fresh_str, sym_obj_has_own_smt,
+    fresh_str,
 };
 use self::s12::{
     step_arr_flat, step_arr_is_array, step_at_builtin, step_obj_from_entries, step_obj_has_own,
@@ -45,12 +45,12 @@ pub(crate) fn step_new_map(
                 let mid = st.heap.alloc_map(SymMap::empty(None));
                 q.push_val(st, f_idx, SymVal::Map(mid));
             }
-            SymVal::Arr(aid) => match st.heap.arrays[aid].clone() {
+            SymVal::Arr(aid) => match st.heap.array(aid).clone() {
                 SymArr::Exact(items) => {
                     let entries: Option<Vec<_>> = items
                         .into_iter()
                         .map(|item| match item {
-                            SymVal::Arr(pid) => match &st.heap.arrays[pid] {
+                            SymVal::Arr(pid) => match st.heap.array(pid) {
                                 SymArr::Exact(p) if p.len() == 2 => match &p[0] {
                                     SymVal::Str(ks) => Some((ks.clone(), p[1].clone())),
                                     _ => None,
@@ -97,7 +97,7 @@ pub(crate) fn step_builtin(
 
     match builtin {
         Builtin::ObjFromEntries => {
-            return step_obj_from_entries(state, f_idx, &arg_or_undef(&args, 0), q);
+            return step_obj_from_entries(ctx, state, f_idx, &arg_or_undef(&args, 0), q);
         }
         Builtin::ArrIsArray => {
             return step_arr_is_array(state, f_idx, &arg_or_undef(&args, 0), q);
@@ -117,7 +117,7 @@ pub(crate) fn step_builtin(
     for (mut st, recv) in branch_choices(&state, &recv_raw) {
         match builtin {
             Builtin::Pop => match recv {
-                SymVal::Arr(aid) => match &mut st.heap.arrays[aid] {
+                SymVal::Arr(aid) => match st.heap.array_mut(aid) {
                     SymArr::Exact(items) => {
                         let out = items.pop().unwrap_or(SymVal::Undefined);
                         q.push_val(st, f_idx, out);
@@ -184,7 +184,7 @@ pub(crate) fn step_builtin(
                             q.unsupported(st0);
                             continue;
                         };
-                        let c = combine_arrays(ctx, &st0.heap.arrays[aid1], &st0.heap.arrays[aid2]);
+                        let c = combine_arrays(ctx, st0.heap.array(aid1), st0.heap.array(aid2));
                         let out = st0.heap.alloc_arr(c);
                         q.push_val(st0, f_idx, SymVal::Arr(out));
                     }
@@ -202,14 +202,15 @@ pub(crate) fn step_builtin(
                             q.catchable_error(st0);
                             continue;
                         }
-                        SymVal::Arr(src_aid) => st0.heap.arrays[src_aid].clone(),
+                        SymVal::Arr(src_aid) => st0.heap.array(src_aid).clone(),
                         SymVal::Set(mid) => materialize_set_elements(ctx, &mut st0.heap, mid),
                         _ => {
                             q.unsupported(st0);
                             continue;
                         }
                     };
-                    st0.heap.arrays[dst_aid] = combine_arrays(ctx, &st0.heap.arrays[dst_aid], &rhs);
+                    *st0.heap.array_mut(dst_aid) =
+                        combine_arrays(ctx, st0.heap.array(dst_aid), &rhs);
                     q.push_val(st0, f_idx, SymVal::Arr(dst_aid));
                 }
             }
@@ -228,7 +229,7 @@ pub(crate) fn step_builtin(
                                 q.unsupported(sto);
                                 continue;
                             };
-                            let has = sym_obj_has_own_smt(q.env.names, &sto.heap.objs[oid], ks);
+                            let has = crate::obj_sym::has(q.env.names, sto.heap.object(oid), ks);
                             q.push_val(sto, f_idx, SymVal::Bool(has));
                         }
                         SymVal::Choice { .. } => unreachable!(),
@@ -252,10 +253,19 @@ pub(crate) fn step_builtin(
                     match src_v {
                         SymVal::Null | SymVal::Undefined => {}
                         SymVal::Obj(src_oid) => {
-                            let src_fields = st0.heap.objs[src_oid].clone();
-                            let dst = &mut st0.heap.objs[dst_oid];
-                            for (k, sf) in src_fields {
-                                let merged = match dst.get(&k) {
+                            let src = st0.heap.object(src_oid).clone();
+                            let dst = st0.heap.object_mut(dst_oid);
+                            if src.open_kind.is_some() || dst.open_kind.is_some() {
+                                q.push_unwind(st0.conds);
+                                continue;
+                            }
+                            if !src.dyn_entries.is_empty() || !dst.dyn_entries.is_empty() {
+                                dst.dyn_entries.extend(src.entries(q.env.names));
+                                q.push_val(st0, f_idx, SymVal::Obj(dst_oid));
+                                continue;
+                            }
+                            for (k, sf) in src.fields {
+                                let merged = match dst.fields.get(&k) {
                                     Some(prev) if sf.present != "true" => SymField {
                                         present: smt_or_all(&[
                                             prev.present.clone(),
@@ -265,7 +275,7 @@ pub(crate) fn step_builtin(
                                     },
                                     _ => sf,
                                 };
-                                dst.insert(k, merged);
+                                dst.fields.insert(k, merged);
                             }
                         }
                         _ => {
@@ -282,7 +292,7 @@ pub(crate) fn step_builtin(
             Builtin::MapEntries => match recv {
                 SymVal::Arr(aid) => q.push_val(st, f_idx, SymVal::Arr(aid)),
                 SymVal::Map(mid) => {
-                    let m = st.heap.maps[mid].clone();
+                    let m = st.heap.map(mid).clone();
                     if m.val_schema.is_some() {
                         q.push_unwind(st.conds);
                     } else {
@@ -343,11 +353,13 @@ fn step_str_builtin(
                 };
                 for st_ok2 in nexts {
                     let sv = ctx.fresh_decl("substr_s", "String");
-                    let b = if builtin == Builtin::StrCharAt {
-                        format!("(and (<= (str.len {sv}) 1) (<= (str.len {sv}) (str.len {s})))")
-                    } else {
-                        format!("(<= (str.len {sv}) (str.len {s}))")
-                    };
+                    if builtin == Builtin::StrCharAt {
+                        ctx.mark_bmp(&sv);
+                        ctx.assert_global(&format!("(<= (str.len {sv}) 1)"));
+                    }
+                    let input_len = ctx.utf16_len_smt(&s, &st_ok2.conds);
+                    let output_len = ctx.utf16_len_smt(&sv, &st_ok2.conds);
+                    let b = format!("(<= {output_len} {input_len})");
                     ctx.assert_global(&b);
                     q.push_val(st_ok2, f_idx, SymVal::Str(sv));
                 }
@@ -419,8 +431,8 @@ fn step_search_builtin(
 ) {
     match recv {
         SymVal::Str(hay) => for_each_str_arg(&st, args, 0, q, |st0, needle, q| {
-            let mut push = |st1, has_pos, q: &mut StepQueues<'_, '_, '_>| {
-                let res = str_search_res(ctx, builtin, &hay, &needle, has_pos);
+            let mut push = |st1: PathState, has_pos, q: &mut StepQueues<'_, '_, '_>| {
+                let res = str_search_res(ctx, builtin, &hay, &needle, has_pos, &st1.conds);
                 q.push_val(st1, f_idx, res);
             };
             match args.get(1) {
@@ -460,6 +472,7 @@ fn str_search_res(
     hay: &str,
     needle: &str,
     has_pos_arg: bool,
+    conds: &[String],
 ) -> SymVal {
     if has_pos_arg {
         return match builtin {
@@ -471,9 +484,42 @@ fn str_search_res(
         Builtin::StartsWith => SymVal::Bool(format!("(str.prefixof {needle} {hay})")),
         Builtin::EndsWith => SymVal::Bool(format!("(str.suffixof {needle} {hay})")),
         Builtin::Includes => SymVal::Bool(format!("(str.contains {hay} {needle})")),
-        Builtin::IndexOf => SymVal::Num(format!(
-            "(num-finite (to_real (str.indexof {hay} {needle} 0)))"
-        )),
+        Builtin::IndexOf => {
+            let resolve = helpers::resolve_concrete_smt_str;
+            if let (Some(hay), Some(needle)) = (resolve(hay, conds), resolve(needle, conds)) {
+                let index = if needle.is_empty() {
+                    0
+                } else {
+                    hay.windows(needle.len())
+                        .position(|part| part == needle)
+                        .map_or(-1, |index| index as i64)
+                };
+                return SymVal::Num(crate::smt::smt_real_literal(index as f64));
+            }
+            let scalar = format!("(str.indexof {hay} {needle} 0)");
+            let idx = if ctx.str_is_bmp(hay, conds) {
+                scalar
+            } else {
+                let utf16 = ctx.fresh_decl("index_u16", "Int");
+                if ctx.str_guards(needle, false).0
+                    || resolve(needle, conds)
+                        .is_some_and(|u| char::decode_utf16(u).all(|c| c.is_ok()))
+                {
+                    ctx.assert_global(&format!(
+                        "(ite (<= {scalar} 0) (= {utf16} {scalar})
+                          (and (>= {utf16} {scalar}) (<= {utf16} (* 2 {scalar}))))"
+                    ));
+                } else {
+                    let len = ctx.utf16_len_smt(hay, conds);
+                    ctx.assert_global(&format!(
+                        "(and (>= {utf16} (- 1)) (<= {utf16} {len})
+                              (=> (>= {scalar} 0) (and (>= {utf16} 0) (<= {utf16} (* 2 {scalar})))))"
+                    ));
+                }
+                utf16
+            };
+            SymVal::Num(format!("(num-finite (to_real {idx}))"))
+        }
         Builtin::LastIndexOf => fresh_bounded_int(ctx, "slidx", -1),
         _ => unreachable!(),
     }

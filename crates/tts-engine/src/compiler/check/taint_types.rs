@@ -113,6 +113,7 @@ pub struct SanitizerCallSite {
 #[derive(Clone, Debug)]
 pub enum CrossingEffect {
     StandaloneReply(TaintVal),
+    Unclassified(TaintVal),
     HostReply {
         is_stop: bool,
         taint: TaintVal,
@@ -141,36 +142,62 @@ pub enum CrossingEffect {
 }
 
 impl CrossingEffect {
-    pub fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
-        let s = |t: &TaintVal| t.strip_labels(stripped);
+    pub(crate) fn with_payload(&self, taint: TaintVal) -> Self {
         match self {
-            Self::StandaloneReply(tv) => Self::StandaloneReply(s(tv)),
-            Self::HostReply { is_stop, taint } => Self::HostReply {
+            Self::StandaloneReply(_) => Self::StandaloneReply(taint),
+            Self::Unclassified(_) => Self::Unclassified(taint),
+            Self::HostReply { is_stop, .. } => Self::HostReply {
                 is_stop: *is_stop,
-                taint: s(taint),
+                taint,
             },
-            Self::HostAsk { box_name, taint } => Self::HostAsk {
+            Self::HostAsk { box_name, .. } => Self::HostAsk {
                 box_name: box_name.clone(),
-                taint: s(taint),
+                taint,
             },
-            Self::HostHttp { origin_name, taint } => Self::HostHttp {
+            Self::HostHttp { origin_name, .. } => Self::HostHttp {
                 origin_name: origin_name.clone(),
-                taint: s(taint),
+                taint,
             },
-            Self::HostPeer { to_name, taint } => Self::HostPeer {
+            Self::HostPeer { to_name, .. } => Self::HostPeer {
                 to_name: to_name.clone(),
-                taint: s(taint),
+                taint,
             },
-            Self::HostKv { store_name, taint } => Self::HostKv {
+            Self::HostKv { store_name, .. } => Self::HostKv {
                 store_name: store_name.clone(),
-                taint: s(taint),
+                taint,
             },
-            Self::HostCrypto { key_name, taint } => Self::HostCrypto {
+            Self::HostCrypto { key_name, .. } => Self::HostCrypto {
                 key_name: key_name.clone(),
-                taint: s(taint),
+                taint,
             },
             Self::HostTimer => Self::HostTimer,
         }
+    }
+
+    pub(crate) fn clear_target(&mut self) {
+        match self {
+            Self::HostAsk { box_name, .. } => *box_name = None,
+            Self::HostHttp { origin_name, .. } => *origin_name = None,
+            Self::HostPeer { to_name, .. } => *to_name = None,
+            Self::HostKv { store_name, .. } => *store_name = None,
+            Self::HostCrypto { key_name, .. } => *key_name = None,
+            _ => {}
+        }
+    }
+
+    pub fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
+        let taint = match self {
+            Self::StandaloneReply(taint)
+            | Self::Unclassified(taint)
+            | Self::HostReply { taint, .. }
+            | Self::HostAsk { taint, .. }
+            | Self::HostHttp { taint, .. }
+            | Self::HostPeer { taint, .. }
+            | Self::HostKv { taint, .. }
+            | Self::HostCrypto { taint, .. } => taint,
+            Self::HostTimer => return Self::HostTimer,
+        };
+        self.with_payload(taint.strip_labels(stripped))
     }
 }
 
@@ -181,18 +208,6 @@ pub struct HandleReturnSite {
     pub col: u32,
     pub next_state_taint: TaintVal,
     pub effect: CrossingEffect,
-}
-
-impl HandleReturnSite {
-    pub(crate) fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
-        Self {
-            file: self.file.clone(),
-            line: self.line,
-            col: self.col,
-            next_state_taint: self.next_state_taint.strip_labels(stripped),
-            effect: self.effect.strip_labels(stripped),
-        }
-    }
 }
 
 pub(crate) struct FnAst<'a> {

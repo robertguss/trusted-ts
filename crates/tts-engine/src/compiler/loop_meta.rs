@@ -1,9 +1,11 @@
 //! Loop `@invariant` JSDoc metadata types and pure invariant extraction/purity checks (`contract/contract.md` §10.2).
 
-use oxc_ast::Comment;
+use oxc_ast::{Comment, ast::Function};
+use oxc_span::GetSpan;
 use tts_kernel::bytecode::{self, Builtin, Op};
 
-use super::diag::{Allowed, Refused};
+use super::bundle::Module;
+use super::diag::{Allowed, Refused, top_function};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopKindMeta {
@@ -216,4 +218,58 @@ pub(crate) fn check_pure_code(code: &[Op], live_slots: u32, at: u32) -> Allowed<
         });
     }
     Ok(())
+}
+
+pub(crate) fn sanitizer_annotations<'a>(
+    module: &'a Module<'a>,
+) -> Allowed<Vec<(&'a Function<'a>, u32)>> {
+    let source = module.source;
+    let mut annotated = Vec::new();
+    for comment in &module.program.comments {
+        let raw = &source[comment.span.start as usize..comment.span.end as usize];
+        let Some(body) = raw.strip_prefix("/**").and_then(|s| s.strip_suffix("*/")) else {
+            continue;
+        };
+        let fail = |what: &str| Refused {
+            at: comment.span.start,
+            what: what.to_string(),
+        };
+        let mut tags = body
+            .lines()
+            .map(|line| line.trim().trim_start_matches('*').trim())
+            .filter_map(|line| line.strip_prefix("@sanitizer"))
+            .filter(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+        let Some(suffix) = tags.next() else {
+            continue;
+        };
+        if !suffix.is_empty() || tags.next().is_some() {
+            return Err(fail(
+                "@sanitizer takes no arguments and may appear only once",
+            ));
+        }
+        let stmt = module
+            .program
+            .body
+            .iter()
+            .find(|stmt| stmt.span().start >= comment.span.end)
+            .filter(|stmt| {
+                source[comment.span.end as usize..stmt.span().start as usize]
+                    .trim()
+                    .is_empty()
+            });
+        let Some((function, _)) = stmt.and_then(top_function) else {
+            return Err(fail(
+                "@sanitizer must immediately precede a top-level helper function",
+            ));
+        };
+        if function.id.as_ref().is_some_and(|id| {
+            let name = id.name.as_str();
+            matches!(name, "handle" | "invariant" | "migrate" | "prevInvariant")
+                || name.starts_with("test_")
+        }) {
+            return Err(fail("@sanitizer is refused on entry and test functions"));
+        }
+        annotated.push((function, comment.span.start));
+    }
+    Ok(annotated)
 }

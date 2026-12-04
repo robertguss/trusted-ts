@@ -123,9 +123,12 @@ fn prove_symbolic_s15_ext_and_core_builtins_concrete_symbolic_and_fault_paths() 
     assert_eq!(smt_real_literal(f64::NAN), "num-nan");
     assert_eq!(smt_real_literal(f64::INFINITY), "num-pinf");
     assert_eq!(smt_real_literal(f64::NEG_INFINITY), "num-ninf");
-    assert_eq!(smt_real_literal(-0.0), "(num-finite (- 0.0))");
-    assert!(smt_real_literal(1e25).contains("0.0"));
-    assert!(smt_real_literal(-0.125).contains("(/ "));
+    assert_eq!(smt_real_literal(-0.0), "num-nzero");
+    assert_eq!(
+        smt_real_literal(1e25),
+        "(num-finite 10000000000000000905969664.0)"
+    );
+    assert_eq!(smt_real_literal(-0.125), "(num-finite (- 0.125))");
     let surr_smt = smt_string_literal(&[0xD83D, b'A' as u16, b'"' as u16, 0x00E9]);
     assert!(surr_smt.contains("\\u{d83d}") && surr_smt.contains("\"\""));
 
@@ -494,6 +497,7 @@ interface InMsg {
   readonly from: "caller";
   readonly msg: { readonly raw: Secret; readonly steps: number };
 }
+/** @sanitizer */
 function scrub(x: Secret): string {
   return `len:${x.length}`;
 }

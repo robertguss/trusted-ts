@@ -70,12 +70,12 @@ All **`137` `unsafe` sites** (`67` in `crates/` and `src/` outside Kani, `3` in 
 - **Mechanized Soundness (`lean/TtsProofs/Verify.lean`, `0 sorryAx`, standalone abstract transition/VC models)**:
   1. `rollback_preserves_invariant` — transactional rollback preserves `invariant(state)` across arbitrary traces.
   2. `inductive_vc_sound` — `init_invariant` + `handle_no_panic` + `inductive_invariant` imply zero faults and zero rollbacks.
-  3. `taint_crossing_noninterference` — explicit-flow static `__label` crossing taint with redacting sanitizers enforces non-interference at every sink (`reply`, `stop`, `ask`, `http`, `peer`, `kv`, `crypto`, `timer`, excluding implicit control-flow channels).
+  3. `taint_crossing_noninterference` — the abstract explicit-flow model proves crossing non-interference assuming sanitizers actually redact the protected data. `/** @sanitizer */` authorizes declassification; the prover does not verify redaction. The model excludes implicit control-flow channels.
   4. `hoare_loop_sound` — Floyd-Hoare `/** @invariant ... */` Initiation/Consecution/Body No-Panic obligations imply fault-free loops for arbitrary iteration counts.
   5. `cps_frame_isolation_sound` — `async` CPS frames isolate per-turn `workingState` and restore identically on `invariant_violated`.
   6. `migrate_preserves_invariant_sound` — `migrate_no_panic` + `migrate_preserves_invariant` guarantee guarded schema migration succeeds and preserves `inv`.
   7. `serial_workflow_no_lost_update` — a matching resume commits the active workflow before the next trigger starts on its state.
-- **`VERIFIED`-Only Proof Cache (`crates/tts-prove/src/cache.rs`, `tts-prove-cache-v11`)**:
+- **`VERIFIED`-Only Proof Cache (`crates/tts-prove/src/cache.rs`, `tts-prove-cache-v12`)**:
   - Content-addressed by `SHA-256` over format tag, `TTS_COMMIT`, exact `z3 --version`, `--unwind`, `--timeout`, sorted canonical transitive `.ts` paths + source digests, and actor capability/taint manifest slices.
   - Never caches `FALSIFIED`, `UNKNOWN`, or `TAINT_REFUSED` results (verified by `tests/slice12_prove_and_stdlib.rs` and conformance check `3c`).
 

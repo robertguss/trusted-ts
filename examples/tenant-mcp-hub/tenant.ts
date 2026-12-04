@@ -78,6 +78,7 @@ export function invariant(state: TenantState): boolean {
   );
 }
 
+/** @sanitizer */
 export function sanitizeTenantSecret(secret: TenantRawSecret, tenantId: string): string {
   return `redacted:${tenantId}:${secret.length}c`;
 }

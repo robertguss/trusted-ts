@@ -6,7 +6,7 @@ use tts_engine::compiler::meta::ProgramMeta;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 
-use super::smt::{SmtVal, smt_real_literal};
+use super::smt::{SmtVal, smt_real_literal, smt_string_literal};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProveEnv<'p> {
@@ -67,7 +67,23 @@ pub(crate) enum SymVal {
 }
 
 impl SymVal {
+    pub(crate) fn can_reference_heap(&self) -> bool {
+        match self {
+            Self::Obj(_) | Self::Arr(_) | Self::Map(_) | Self::Set(_) => true,
+            Self::Choice {
+                then_val, else_val, ..
+            } => then_val.can_reference_heap() || else_val.can_reference_heap(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn choice(cond: String, then_val: Self, else_val: Self) -> Self {
+        if cond == "true" || then_val == else_val {
+            return then_val;
+        }
+        if cond == "false" {
+            return else_val;
+        }
         SymVal::Choice {
             cond,
             then_val: Box::new(then_val),
@@ -83,11 +99,31 @@ pub(crate) enum IntConstraint<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum InstSource<'a> {
+pub(crate) enum InstSource {
     State(u32),
     PrevState(u32),
     Msg(u32),
-    CapAns(&'a str),
+    CapAns(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShapeSource {
+    State,
+    PrevState,
+    Cap(&'static str),
+}
+
+impl ShapeSource {
+    pub(crate) fn schema(
+        self,
+        meta: &ProgramMeta,
+    ) -> Option<&tts_engine::compiler::meta::ShapeSchema> {
+        match self {
+            Self::State => Some(&meta.state_schema),
+            Self::PrevState => meta.prev_state_schema.as_ref(),
+            Self::Cap(op) => meta.caps_ans_schemas.get(op),
+        }
+    }
 }
 
 pub(crate) enum LoopRecord<'a> {
@@ -101,10 +137,16 @@ pub(crate) enum LoopRecord<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ElemOrigin {
-    StateSchema(u32),
-    MsgType(u32),
+    Shape(ShapeSource, u32, usize),
+    MsgType(u32, usize),
     FreshString,
+    FreshBool,
     FreshNumber,
+    OpaqueTuple,
+    JsonVal(usize),
+    Values(Vec<SymVal>),
+    Union(Vec<ElemOrigin>),
+    Entry(Box<ElemOrigin>),
     Filled(Box<SymVal>),
 }
 
@@ -135,6 +177,7 @@ impl SymField {
 pub(crate) enum SymArr {
     Exact(Vec<SymVal>),
     Symbolic {
+        epoch: u32,
         len_var: String,
         origin: ElemOrigin,
         writes: Vec<(String, SymVal)>,
@@ -145,6 +188,7 @@ pub(crate) enum SymArr {
 impl SymArr {
     pub(crate) fn symbolic(len_var: String, origin: ElemOrigin) -> Self {
         SymArr::Symbolic {
+            epoch: 0,
             len_var,
             origin,
             writes: Vec::new(),
@@ -182,11 +226,22 @@ impl SymArr {
 
     pub(crate) fn inferred_origin(&self) -> ElemOrigin {
         match self {
-            SymArr::Symbolic { origin, .. } => origin.clone(),
-            SymArr::Exact(items) if matches!(items.first(), Some(SymVal::Str(_))) => {
-                ElemOrigin::FreshString
+            SymArr::Exact(items) => ElemOrigin::Values(items.clone()),
+            SymArr::Symbolic {
+                origin,
+                writes,
+                pushed,
+                ..
+            } if !writes.is_empty() || !pushed.is_empty() => {
+                let added = writes
+                    .iter()
+                    .map(|(_, v)| v)
+                    .chain(pushed)
+                    .cloned()
+                    .collect();
+                ElemOrigin::Union(vec![origin.clone(), ElemOrigin::Values(added)])
             }
-            SymArr::Exact(_) => ElemOrigin::FreshNumber,
+            SymArr::Symbolic { origin, .. } => origin.clone(),
         }
     }
 }
@@ -196,6 +251,7 @@ pub(crate) struct SymMap {
     pub entries: Vec<(String, SymVal)>,
     pub deleted: Vec<String>,
     pub val_schema: Option<u32>,
+    pub val_origin: Option<ElemOrigin>,
 }
 
 impl SymMap {
@@ -204,20 +260,186 @@ impl SymMap {
             entries: Vec::new(),
             deleted: Vec::new(),
             val_schema,
+            val_origin: None,
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenObjKind {
+    Json(usize),
+    FromEntries(ElemOrigin, String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SymObj {
+    pub fields: BTreeMap<u32, SymField>,
+    pub dyn_entries: Vec<(String, SymField)>,
+    pub open_kind: Option<OpenObjKind>,
+    pub omitted: Vec<String>,
+    pub open_presence: Option<String>,
+    pub open_reads: BTreeMap<String, SymField>,
+}
+
+impl SymObj {
+    pub(crate) fn is_closed_shape(&self) -> bool {
+        self.open_kind.is_none() && self.dyn_entries.is_empty()
+    }
+
+    pub(crate) fn entries(&self, names: &Names) -> Vec<(String, SymField)> {
+        let mut named: Vec<_> = self.fields.iter().collect();
+        named.sort_by_key(|&(k, _)| names.index(*k).map_or((1u8, 0), |i| (0, i)));
+        named
+            .into_iter()
+            .map(|(&k, field)| (smt_string_literal(names.units(k)), field.clone()))
+            .chain(self.dyn_entries.iter().cloned())
+            .collect()
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SymHeap {
-    pub objs: Vec<BTreeMap<u32, SymField>>,
-    pub arrays: Vec<SymArr>,
-    pub maps: Vec<SymMap>,
+    objs: Vec<SymObj>,
+    arrays: Vec<SymArr>,
+    maps: Vec<SymMap>,
+    sampled_elems: BTreeMap<usize, BTreeMap<(String, String), ElemSample>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ElemSample {
+    value: SymVal,
+    base: SymVal,
 }
 
 impl SymHeap {
+    pub(crate) fn array(&self, id: usize) -> &SymArr {
+        &self.arrays[id]
+    }
+
+    pub(crate) fn array_mut(&mut self, id: usize) -> &mut SymArr {
+        &mut self.arrays[id]
+    }
+
+    pub(crate) fn indexed_arrays(&self) -> impl Iterator<Item = (usize, &SymArr)> {
+        self.arrays.iter().enumerate()
+    }
+
+    pub(crate) fn object(&self, id: usize) -> &SymObj {
+        &self.objs[id]
+    }
+
+    pub(crate) fn object_mut(&mut self, id: usize) -> &mut SymObj {
+        &mut self.objs[id]
+    }
+
+    pub(crate) fn indexed_objs(&self) -> impl Iterator<Item = (usize, &SymObj)> {
+        self.objs.iter().enumerate()
+    }
+
+    pub(crate) fn map(&self, id: usize) -> &SymMap {
+        &self.maps[id]
+    }
+
+    pub(crate) fn map_mut(&mut self, id: usize) -> &mut SymMap {
+        &mut self.maps[id]
+    }
+
+    pub(crate) fn indexed_maps(&self) -> impl Iterator<Item = (usize, &SymMap)> {
+        self.maps.iter().enumerate()
+    }
+
+    pub(crate) fn sampled_elem(&self, array: usize, length: &str, index: &str) -> Option<&SymVal> {
+        self.sampled_elems
+            .get(&array)?
+            .get(&(length.to_string(), index.to_string()))
+            .map(|sample| &sample.value)
+    }
+
+    pub(crate) fn save_elem(
+        &mut self,
+        array: usize,
+        length: &str,
+        index: &str,
+        value: SymVal,
+        base: SymVal,
+    ) {
+        self.sampled_elems.entry(array).or_default().insert(
+            (length.to_string(), index.to_string()),
+            ElemSample { value, base },
+        );
+    }
+
+    pub(crate) fn composite_samples(&self, array: usize) -> impl Iterator<Item = &SymVal> {
+        self.sampled_elems
+            .get(&array)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .map(|sample| &sample.base)
+    }
+
+    pub(crate) fn import_elem(&mut self, val: &SymVal, source: &Self) -> SymVal {
+        if source.objs.is_empty() && source.arrays.is_empty() && source.maps.is_empty() {
+            return val.clone();
+        }
+        let (bo, ba, bm) = (self.objs.len(), self.arrays.len(), self.maps.len());
+        let rb = |v: &SymVal| rebase_elem_val(v, bo, ba, bm);
+        self.objs.extend(source.objs.iter().map(|obj| {
+            let field = |f: &SymField| SymField {
+                present: f.present.clone(),
+                val: rb(&f.val),
+            };
+            SymObj {
+                fields: obj.fields.iter().map(|(&k, f)| (k, field(f))).collect(),
+                dyn_entries: obj
+                    .dyn_entries
+                    .iter()
+                    .map(|(k, f)| (k.clone(), field(f)))
+                    .collect(),
+                open_kind: obj.open_kind.clone(),
+                omitted: obj.omitted.clone(),
+                open_presence: obj.open_presence.clone(),
+                open_reads: obj
+                    .open_reads
+                    .iter()
+                    .map(|(key, value)| (key.clone(), field(value)))
+                    .collect(),
+            }
+        }));
+        self.arrays
+            .extend(source.arrays.iter().map(|arr| match arr {
+                SymArr::Exact(items) => SymArr::Exact(items.iter().map(rb).collect()),
+                SymArr::Symbolic {
+                    epoch,
+                    len_var,
+                    origin,
+                    writes,
+                    pushed,
+                } => SymArr::Symbolic {
+                    epoch: *epoch,
+                    len_var: len_var.clone(),
+                    origin: origin.clone(),
+                    writes: writes.iter().map(|(k, v)| (k.clone(), rb(v))).collect(),
+                    pushed: pushed.iter().map(rb).collect(),
+                },
+            }));
+        self.maps.extend(source.maps.iter().map(|m| SymMap {
+            entries: m.entries.iter().map(|(k, v)| (k.clone(), rb(v))).collect(),
+            deleted: m.deleted.clone(),
+            val_schema: m.val_schema,
+            val_origin: m.val_origin.clone(),
+        }));
+        rb(val)
+    }
+
     pub fn alloc_obj(&mut self, fields: BTreeMap<u32, SymField>) -> usize {
-        self.objs.push(fields);
+        self.alloc_sym_obj(SymObj {
+            fields,
+            ..SymObj::default()
+        })
+    }
+
+    pub(crate) fn alloc_sym_obj(&mut self, obj: SymObj) -> usize {
+        self.objs.push(obj);
         self.objs.len() - 1
     }
 
@@ -238,6 +460,7 @@ pub(crate) enum JsonTpl {
     Num {
         kind_var: String,
         val_var: String,
+        neg_zero_var: String,
     },
     Str(String),
     Bool(String),
@@ -253,4 +476,23 @@ pub(crate) enum JsonTpl {
         else_tpl: Box<JsonTpl>,
     },
     Unserializable,
+}
+
+fn rebase_elem_val(val: &SymVal, bo: usize, ba: usize, bm: usize) -> SymVal {
+    match val {
+        SymVal::Obj(o) => SymVal::Obj(o + bo),
+        SymVal::Arr(a) => SymVal::Arr(a + ba),
+        SymVal::Map(m) => SymVal::Map(m + bm),
+        SymVal::Set(s) => SymVal::Set(s + bm),
+        SymVal::Choice {
+            cond,
+            then_val,
+            else_val,
+        } => SymVal::choice(
+            cond.clone(),
+            rebase_elem_val(then_val, bo, ba, bm),
+            rebase_elem_val(else_val, bo, ba, bm),
+        ),
+        other => other.clone(),
+    }
 }

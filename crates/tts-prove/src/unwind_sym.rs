@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tts_kernel::End;
 use tts_kernel::bytecode::{Function as BcFunction, Program};
-use tts_kernel::names::{MESSAGE, NAME};
+use tts_kernel::names::{MESSAGE, NAME, Names};
 
 use super::domain::SymCtx;
-use super::smt::{parse_const_finite, push_conds, smt_and_all, smt_not, smt_or_all};
+use super::smt::{index_eq, parse_const_finite, push_conds, smt_and_all, smt_not, smt_or_all};
 use super::types::{ElemOrigin, ProveEnv, SymArr, SymField, SymHeap, SymVal};
 
 pub(crate) fn format_loc(program: &Program, fn_id: u32, pc: u32) -> String {
@@ -59,7 +59,6 @@ pub(crate) enum RunMode<'f> {
         fn_id: u32,
         head_pc: u32,
         exit_pc: u32,
-        dry_limit: Option<usize>,
     },
 }
 
@@ -272,13 +271,9 @@ pub(crate) fn alloc_bounded_arr(
 pub(crate) fn fold_val_choices(
     ctx: &mut SymCtx<'_>,
     prefix: &str,
-    mut variants: Vec<SymVal>,
+    variants: Vec<SymVal>,
 ) -> SymVal {
-    let mut cur = variants.pop().unwrap_or(SymVal::Undefined);
-    while let Some(v) = variants.pop() {
-        cur = SymVal::choice(ctx.fresh_decl(prefix, "Bool"), v, cur);
-    }
-    cur
+    ctx.fold_choices(prefix, variants)
 }
 
 pub(crate) struct StepQueues<'a, 'p, 'f> {
@@ -415,55 +410,147 @@ fn alloc_runtime_error_sym(heap: &mut SymHeap) -> SymVal {
     SymVal::Obj(heap.alloc_obj(fields))
 }
 
-pub(crate) fn fresh_json_val(ctx: &mut SymCtx<'_>, heap: &mut SymHeap) -> SymVal {
-    let aid = alloc_bounded_arr(
-        ctx,
-        heap,
-        "jp_alen",
-        Some("4294967295"),
-        ElemOrigin::FreshString,
-    );
-    let oid = heap.alloc_obj(BTreeMap::new());
-    let variants = vec![
-        SymVal::Null,
-        SymVal::Bool(ctx.fresh_decl("jp_b_b", "Bool")),
-        ctx.fresh_num("jp_n", false),
-        SymVal::Str(ctx.fresh_decl("jp_s_s", "String")),
-        SymVal::Arr(aid),
-        SymVal::Obj(oid),
-    ];
-    fold_val_choices(ctx, "jp_k", variants)
-}
-
-pub(crate) fn sym_val_has_cycle(
+pub(crate) fn sym_val_cycle_cond(
+    ctx: &mut SymCtx<'_>,
+    names: &Names,
     heap: &SymHeap,
     val: &SymVal,
-    active_objs: &mut HashSet<usize>,
-    active_arrs: &mut HashSet<usize>,
-) -> bool {
-    match val {
-        SymVal::Obj(oid) => {
-            if !active_objs.insert(*oid) {
-                return true;
-            }
-            let cyc = heap.objs[*oid].values().any(|f| {
-                f.present == "true" && sym_val_has_cycle(heap, &f.val, active_objs, active_arrs)
-            });
-            active_objs.remove(oid);
-            cyc
+) -> String {
+    fn origin_cond(
+        ctx: &mut SymCtx<'_>,
+        names: &Names,
+        heap: &SymHeap,
+        origin: &ElemOrigin,
+        active: &mut HashSet<(bool, usize)>,
+    ) -> String {
+        match origin {
+            ElemOrigin::Filled(v) => visit(ctx, names, heap, v, active),
+            ElemOrigin::Values(values) => smt_or_all(
+                &values
+                    .iter()
+                    .map(|v| visit(ctx, names, heap, v, active))
+                    .collect::<Vec<_>>(),
+            ),
+            ElemOrigin::Union(origins) => smt_or_all(
+                &origins
+                    .iter()
+                    .map(|o| origin_cond(ctx, names, heap, o, active))
+                    .collect::<Vec<_>>(),
+            ),
+            ElemOrigin::Entry(o) => origin_cond(ctx, names, heap, o, active),
+            _ => "false".to_string(),
         }
-        SymVal::Arr(aid) => {
-            if !active_arrs.insert(*aid) {
-                return true;
-            }
-            let (SymArr::Exact(items) | SymArr::Symbolic { pushed: items, .. }) =
-                &heap.arrays[*aid];
-            let cyc = items
-                .iter()
-                .any(|it| sym_val_has_cycle(heap, it, active_objs, active_arrs));
-            active_arrs.remove(aid);
-            cyc
-        }
-        _ => false,
     }
+    fn visit(
+        ctx: &mut SymCtx<'_>,
+        names: &Names,
+        heap: &SymHeap,
+        val: &SymVal,
+        active: &mut HashSet<(bool, usize)>,
+    ) -> String {
+        let key = match val {
+            SymVal::Obj(id) => (false, *id),
+            SymVal::Arr(id) => (true, *id),
+            SymVal::Choice {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                return smt_or_all(&[
+                    smt_and_all(&[cond.clone(), visit(ctx, names, heap, then_val, active)]),
+                    smt_and_all(&[smt_not(cond), visit(ctx, names, heap, else_val, active)]),
+                ]);
+            }
+            _ => return "false".to_string(),
+        };
+        if !active.insert(key) {
+            return "true".to_string();
+        }
+        let mut conditions = Vec::new();
+        if key.0 {
+            match heap.array(key.1) {
+                SymArr::Exact(items) => {
+                    conditions.extend(items.iter().map(|v| visit(ctx, names, heap, v, active)))
+                }
+                SymArr::Symbolic {
+                    len_var,
+                    writes,
+                    pushed,
+                    origin,
+                    ..
+                } => {
+                    conditions.extend(pushed.iter().map(|v| visit(ctx, names, heap, v, active)));
+                    for (i, (idx, value)) in writes.iter().enumerate() {
+                        let cycle = visit(ctx, names, heap, value, active);
+                        if cycle == "false" {
+                            continue;
+                        }
+                        let mut live =
+                            vec![cycle, format!("(and (>= {idx} 0) (< {idx} {len_var}))")];
+                        live.extend(
+                            writes[i + 1..]
+                                .iter()
+                                .map(|(later, _)| smt_not(&index_eq(idx, later))),
+                        );
+                        conditions.push(smt_and_all(&live));
+                    }
+                    let mut base = vec![origin_cond(ctx, names, heap, origin, active)];
+                    base.extend(
+                        heap.composite_samples(key.1)
+                            .map(|v| visit(ctx, names, heap, v, active)),
+                    );
+                    let maybe_base_cycle = smt_or_all(&base);
+                    if maybe_base_cycle != "false" {
+                        // Samples and origins do not identify an effective, unoverwritten slot.
+                        let has_live_cycle = ctx.fresh_decl("arr_base_cycle", "Bool");
+                        conditions.push(smt_and_all(&[
+                            format!("(> {len_var} 0)"),
+                            maybe_base_cycle,
+                            has_live_cycle,
+                        ]));
+                    }
+                }
+            }
+        } else {
+            let obj = heap.object(key.1);
+            let rows = obj.entries(names);
+            for (key, field, later) in obj
+                .open_reads
+                .iter()
+                .map(|(k, f)| (k, f, rows.as_slice()))
+                .chain(
+                    rows.iter()
+                        .enumerate()
+                        .map(|(i, (k, f))| (k, f, &rows[i + 1..])),
+                )
+            {
+                let cycle = visit(ctx, names, heap, &field.val, active);
+                if cycle == "false" || field.present == "false" {
+                    continue;
+                }
+                let mut live = vec![field.present.clone(), cycle];
+                live.extend(later.iter().map(|(later_key, f)| {
+                    smt_not(&smt_and_all(&[
+                        super::smt::matches_key(key, later_key),
+                        f.present.clone(),
+                    ]))
+                }));
+                conditions.push(smt_and_all(&live));
+            }
+            if let Some(crate::types::OpenObjKind::FromEntries(origin, len)) = &obj.open_kind {
+                let possible = origin_cond(ctx, names, heap, origin, active);
+                if possible != "false" {
+                    let has_live_cycle = ctx.fresh_decl("obj_base_cycle", "Bool");
+                    conditions.push(smt_and_all(&[
+                        format!("(> {len} 0)"),
+                        possible,
+                        has_live_cycle,
+                    ]));
+                }
+            }
+        }
+        active.remove(&key);
+        smt_or_all(&conditions)
+    }
+    visit(ctx, names, heap, val, &mut HashSet::new())
 }

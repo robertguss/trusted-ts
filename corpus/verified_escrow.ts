@@ -24,6 +24,7 @@ type Reply = {
   audit: string;
 };
 
+/** @sanitizer */
 function redactMemo(memo: Secret): string {
   if (memo.length === 0) {
     return "empty";
@@ -41,9 +42,18 @@ export const start: State = {
 
 export function invariant(state: State): boolean {
   return (
+    Number.isInteger(state.available) &&
+    Number.isInteger(state.locked) &&
+    Number.isInteger(state.settled) &&
+    Number.isInteger(state.totalDeposited) &&
+    Number.isInteger(state.txCount) &&
     state.available >= 0 &&
+    state.available <= 1000000000 &&
     state.locked >= 0 &&
+    state.locked <= 1000000000 &&
     state.settled >= 0 &&
+    state.settled <= 1000000000 &&
+    state.totalDeposited >= 0 &&
     state.txCount >= 0 &&
     state.totalDeposited <= 1000000000 &&
     state.txCount <= 1000000000 &&
@@ -58,6 +68,7 @@ export function handle(state: State, msg: Msg): [State, Reply] {
   if (msg.op === "deposit") {
     const tag = msg.memo !== undefined ? redactMemo(msg.memo) : "none";
     if (
+      Number.isInteger(msg.amount) &&
       msg.amount > 0 &&
       msg.amount <= 1000000 &&
       state.totalDeposited + msg.amount <= 1000000000
@@ -87,7 +98,7 @@ export function handle(state: State, msg: Msg): [State, Reply] {
     ];
   }
   if (msg.op === "lock") {
-    if (msg.amount > 0 && msg.amount <= state.available) {
+    if (Number.isInteger(msg.amount) && msg.amount > 0 && msg.amount <= state.available) {
       state.available -= msg.amount;
       state.locked += msg.amount;
       return [
@@ -113,7 +124,7 @@ export function handle(state: State, msg: Msg): [State, Reply] {
     ];
   }
   if (msg.op === "release") {
-    if (msg.amount > 0 && msg.amount <= state.locked) {
+    if (Number.isInteger(msg.amount) && msg.amount > 0 && msg.amount <= state.locked) {
       state.locked -= msg.amount;
       state.settled += msg.amount;
       return [
@@ -139,7 +150,7 @@ export function handle(state: State, msg: Msg): [State, Reply] {
     ];
   }
   if (msg.op === "refund") {
-    if (msg.amount > 0 && msg.amount <= state.locked) {
+    if (Number.isInteger(msg.amount) && msg.amount > 0 && msg.amount <= state.locked) {
       state.locked -= msg.amount;
       state.available += msg.amount;
       return [

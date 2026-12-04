@@ -29,6 +29,7 @@ export type CallerCmd =
   | { readonly op: "status" }
   | { readonly op: "history"; readonly limit?: number };
 
+/** @sanitizer */
 export function sanitizePayload(payload: InternalPayload): string {
   if (payload.length === 0) {
     return "redacted:empty";

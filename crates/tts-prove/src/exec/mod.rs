@@ -1,6 +1,7 @@
 //! Path-forking symbolic interpreter over all 41 `tts-kernel` bytecode opcodes (`contract.md` §10.2).
 
 mod loop_inv;
+mod mod_set;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -10,7 +11,8 @@ use self::loop_inv::{InductOutcome, maybe_resume_await, try_induct_loop};
 use crate::builtins::{step_builtin, step_length, step_new_map, step_prop_or_metric, step_size};
 use crate::domain::SymCtx;
 use crate::smt::{
-    parse_const_finite, smt_and_all, smt_not, smt_or_all, smt_real_literal, smt_string_literal,
+    parse_const_finite, resolve_concrete_smt_str, smt_and_all, smt_not, smt_or_all,
+    smt_real_literal, smt_string_literal,
 };
 use crate::types::{ProveEnv, SymArr, SymField, SymHeap, SymVal};
 use crate::unwind_sym::{
@@ -90,17 +92,9 @@ fn run_states<'p>(
     unwind: usize,
 ) -> ExecSummary {
     let mut out = ExecSummary::default();
-    let (is_dry, path_cap) = match mode {
-        RunMode::LoopBody {
-            dry_limit: Some(cap),
-            ..
-        } => (true, cap),
-        _ => (false, 4096),
-    };
-
     while let Some(mut state) = pop_merged_state(&mut worklist) {
         let total_done = out.paths_checked + out.back_edges.len() + out.exits.len();
-        if total_done > path_cap {
+        if total_done > 4096 {
             let top = state.frames.last().unwrap();
             out.unwinds.push(UnwindPath {
                 conds: state.conds,
@@ -139,9 +133,7 @@ fn run_states<'p>(
             }
         }
 
-        if !is_dry
-            && !matches!(mode, RunMode::CustomFn(_))
-            && !state.inducted_pcs.contains(&(cur_fn, cur_pc))
+        if !matches!(mode, RunMode::CustomFn(_)) && !state.inducted_pcs.contains(&(cur_fn, cur_pc))
         {
             let mut runner = run_states
                 as fn(
@@ -232,9 +224,9 @@ fn run_states<'p>(
             }
             Op::NewMap(argc) => step_new_map(state, f_idx, argc, &mut q),
             Op::Get(key) => {
-                step_prop_or_metric(state, f_idx, key, &mut q, |_, _| SymVal::Undefined)
+                step_prop_or_metric(ctx, state, f_idx, key, &mut q, |_, _, _| SymVal::Undefined)
             }
-            Op::Length => step_length(state, f_idx, &mut q),
+            Op::Length => step_length(ctx, state, f_idx, &mut q),
             Op::Size => step_size(ctx, state, f_idx, &mut q),
             Op::Set(key) => {
                 let val = state.frames[f_idx].stack.pop().unwrap();
@@ -242,7 +234,12 @@ fn run_states<'p>(
                 for (mut st, leaf) in branch_choices(&state, &target) {
                     match leaf {
                         SymVal::Obj(oid) => {
-                            st.heap.objs[oid].insert(key, SymField::definite(val.clone()));
+                            crate::obj_sym::set(
+                                env.names,
+                                st.heap.object_mut(oid),
+                                key,
+                                val.clone(),
+                            );
                             q.worklist.push(st);
                         }
                         SymVal::Arr(_) | SymVal::Map(_) | SymVal::Set(_) => q.unsupported(st),
@@ -259,7 +256,7 @@ fn run_states<'p>(
                 let val = state.frames[f_idx].stack.pop().unwrap();
                 let idx_val = state.frames[f_idx].stack.pop().unwrap();
                 let arr_val = state.frames[f_idx].stack.pop().unwrap();
-                step_set_index(state, &arr_val, &idx_val, val, &mut q);
+                step_set_index(ctx, state, &arr_val, &idx_val, val, &mut q);
             }
             Op::Receiver => {
                 let top = state.frames[f_idx].stack.last().unwrap().clone();
@@ -277,11 +274,11 @@ fn run_states<'p>(
                 let arr_val = state.frames[f_idx].stack.pop().unwrap();
                 for (mut st, leaf) in branch_choices(&state, &arr_val) {
                     if let SymVal::Arr(aid) = leaf {
-                        match &mut st.heap.arrays[aid] {
+                        match st.heap.array_mut(aid) {
                             SymArr::Exact(items) => items.push(item.clone()),
                             SymArr::Symbolic { pushed, .. } => pushed.push(item.clone()),
                         }
-                        let new_len = st.heap.arrays[aid].sym_len_num_smt();
+                        let new_len = st.heap.array(aid).sym_len_num_smt();
                         q.push_val(st, f_idx, SymVal::Num(new_len));
                     } else {
                         q.catchable_error(st);
@@ -304,9 +301,7 @@ fn run_states<'p>(
             Op::Return => {
                 let mut popped = state.frames.pop().unwrap();
                 let ret = popped.stack.pop().unwrap();
-                maybe_resume_await(
-                    env, ctx, &state, &popped, cur_fn, cur_pc, is_dry, q.worklist,
-                );
+                maybe_resume_await(env, ctx, &state, &popped, cur_fn, cur_pc, q.worklist);
                 let caller_exit = matches!(
                     mode,
                     RunMode::LoopBody { target_depth, .. } if state.frames.len() < target_depth
@@ -355,6 +350,9 @@ fn run_states<'p>(
             | Op::Ge
             | Op::Eq
             | Op::Ne => step_binary(ctx, state, f_idx, op, &mut q),
+        }
+        for conds in ctx.take_inst_unwinds() {
+            q.push_unwind(conds);
         }
     }
 
@@ -474,6 +472,18 @@ fn step_binary(
                             {
                                 matches!(op, Op::Gt | Op::Ge).to_string()
                             }
+                            // A large integral real can still lie between binary64 values.
+                            (None, Some(fy), _)
+                                if fy.abs() >= 4503599627370496.0
+                                    && matches!(op, Op::Lt | Op::Gt) =>
+                            {
+                                let (cmp, adjacent) = if op == Op::Lt {
+                                    ("num-le", fy.next_down())
+                                } else {
+                                    ("num-ge", fy.next_up())
+                                };
+                                format!("({cmp} {x} {})", smt_real_literal(adjacent))
+                            }
                             _ => format!(
                                 "({} {x} {y})",
                                 match op {
@@ -484,16 +494,40 @@ fn step_binary(
                                 }
                             ),
                         };
+                        let expr = if op == Op::Lt
+                            && parse_const_index(x).is_some()
+                            && y.starts_with("(num-finite (to_real ")
+                            && st.conds.first().is_some_and(|pre| {
+                                pre.contains(y) && ctx.excludes_guard(pre, &expr)
+                            }) {
+                            "false".to_string()
+                        } else {
+                            expr
+                        };
                         q.push_val(st, f_idx, SymVal::Bool(expr));
                     }
                     (SymVal::Str(x), SymVal::Str(y)) => {
-                        let (op_s, l, r) = match op {
-                            Op::Lt => ("str.<", x, y),
-                            Op::Le => ("str.<=", x, y),
-                            Op::Gt => ("str.<", y, x),
-                            _ => ("str.<=", y, x),
+                        let (l, r) = if matches!(op, Op::Gt | Op::Ge) {
+                            (y, x)
+                        } else {
+                            (x, y)
                         };
-                        q.push_val(st, f_idx, SymVal::Bool(format!("({op_s} {l} {r})")));
+                        let inclusive = matches!(op, Op::Le | Op::Ge);
+                        let expr = if l == r {
+                            inclusive.to_string()
+                        } else if let (Some(l), Some(r)) = (
+                            resolve_concrete_smt_str(l, &st.conds),
+                            resolve_concrete_smt_str(r, &st.conds),
+                        ) {
+                            (l < r || (inclusive && l == r)).to_string()
+                        } else if ctx.str_is_bmp(l, &st.conds) && ctx.str_is_bmp(r, &st.conds) {
+                            let cmp = if inclusive { "str.<=" } else { "str.<" };
+                            format!("({cmp} {l} {r})")
+                        } else {
+                            // SMT strings may store a surrogate pair as one alphabet element.
+                            ctx.fresh_decl("utf16_cmp", "Bool")
+                        };
+                        q.push_val(st, f_idx, SymVal::Bool(expr));
                     }
                     _ => q.unsupported(st),
                 },
@@ -504,6 +538,7 @@ fn step_binary(
 }
 
 fn validate_array_index(
+    ctx: &SymCtx<'_>,
     mut st: PathState,
     idx: SymVal,
     q: &mut StepQueues<'_, '_, '_>,
@@ -514,7 +549,9 @@ fn validate_array_index(
     };
     let const_idx = parse_const_index(&n_expr);
     if const_idx.is_none() {
-        let valid_idx = format!("(is-valid-index {n_expr})");
+        let integer = ctx.is_int_smt(&n_expr, false);
+        let valid_idx =
+            format!("(and {integer} (>= (nval {n_expr}) 0.0) (<= (nval {n_expr}) 4294967294.0))");
         if let Some(bad_st) = st.forked_with(smt_not(&valid_idx)) {
             q.unsupported(bad_st);
         }
@@ -540,11 +577,11 @@ fn step_index(
             SymVal::Arr(aid) => {
                 for (st_i, idx) in branch_choices(&st_a, idx_val) {
                     let Some((mut st, n_expr, const_idx, idx_int)) =
-                        validate_array_index(st_i, idx, q)
+                        validate_array_index(ctx, st_i, idx, q)
                     else {
                         continue;
                     };
-                    let res = match st.heap.arrays[aid].clone() {
+                    let res = match st.heap.array(aid).clone() {
                         SymArr::Exact(items) => match const_idx {
                             Some(k) => items.get(k).cloned().unwrap_or(SymVal::Undefined),
                             None => items.into_iter().enumerate().rev().fold(
@@ -558,28 +595,23 @@ fn step_index(
                                 },
                             ),
                         },
-                        SymArr::Symbolic {
-                            len_var,
-                            origin,
-                            writes,
-                            pushed,
-                        } => {
-                            let base0 =
-                                ctx.symbolic_array_elem(aid, &origin, Some(&idx_int), &mut st.heap);
-                            let in_base = writes.into_iter().fold(base0, |acc, (wi, wv)| {
-                                SymVal::choice(format!("(= {idx_int} {wi})"), wv, acc)
-                            });
-                            let tail = pushed.into_iter().enumerate().rev().fold(
-                                SymVal::Undefined,
-                                |acc, (pi, pv)| {
-                                    SymVal::choice(
-                                        format!("(= {idx_int} (+ {len_var} {pi}))"),
-                                        pv,
-                                        acc,
-                                    )
-                                },
-                            );
-                            SymVal::choice(format!("(< {idx_int} {len_var})"), in_base, tail)
+                        arr @ SymArr::Symbolic { .. } => {
+                            let len = arr.sym_len_smt();
+                            let bound = format!("(< {idx_int} {len})");
+                            let base = if let Some(mut in_bounds) = st.forked_with(bound.clone()) {
+                                let val = ctx.read_symbolic_elem(
+                                    aid,
+                                    &arr,
+                                    &idx_int,
+                                    &mut in_bounds.heap,
+                                    &in_bounds.conds,
+                                );
+                                st.heap = in_bounds.heap;
+                                val
+                            } else {
+                                SymVal::Undefined
+                            };
+                            SymVal::choice(bound, base, SymVal::Undefined)
                         }
                     };
                     q.push_val(st, f_idx, res);
@@ -591,6 +623,7 @@ fn step_index(
 }
 
 fn step_set_index(
+    ctx: &mut SymCtx<'_>,
     state: PathState,
     arr_val: &SymVal,
     idx_val: &SymVal,
@@ -607,11 +640,11 @@ fn step_set_index(
             SymVal::Arr(aid) => {
                 for (st_i, idx) in branch_choices(&st_a, idx_val) {
                     let Some((mut st, n_expr, const_idx, idx_int)) =
-                        validate_array_index(st_i, idx, q)
+                        validate_array_index(ctx, st_i, idx, q)
                     else {
                         continue;
                     };
-                    match st.heap.arrays[aid].clone() {
+                    match st.heap.array(aid).clone() {
                         SymArr::Exact(mut items) => {
                             if let Some(k) = const_idx {
                                 if k <= items.len() {
@@ -620,7 +653,7 @@ fn step_set_index(
                                     } else {
                                         items.push(val.clone());
                                     }
-                                    st.heap.arrays[aid] = SymArr::Exact(items);
+                                    *st.heap.array_mut(aid) = SymArr::Exact(items);
                                     q.worklist.push(st);
                                 } else {
                                     q.unsupported(st);
@@ -638,7 +671,7 @@ fn step_set_index(
                             {
                                 let mut grown = items.clone();
                                 grown.push(val.clone());
-                                eq_st.heap.arrays[aid] = SymArr::Exact(grown);
+                                *eq_st.heap.array_mut(aid) = SymArr::Exact(grown);
                                 q.worklist.push(eq_st);
                             }
                             if st.push_cond(format!("(< (nval {n_expr}) {len}.0)")) {
@@ -649,32 +682,32 @@ fn step_set_index(
                                         item.clone(),
                                     );
                                 }
-                                st.heap.arrays[aid] = SymArr::Exact(items);
+                                *st.heap.array_mut(aid) = SymArr::Exact(items);
                                 q.worklist.push(st);
                             }
                         }
-                        SymArr::Symbolic {
-                            ref len_var,
-                            ref pushed,
-                            ..
-                        } => {
-                            let total = format!("(+ {len_var} {})", pushed.len());
+                        mut arr @ SymArr::Symbolic { .. } => {
+                            ctx.consolidate_pushed(&mut arr);
+                            let total = arr.sym_len_smt();
                             if let Some(oob) = st.forked_with(format!("(> {idx_int} {total})")) {
                                 q.unsupported(oob);
                             }
                             if let Some(mut eq_st) =
                                 st.forked_with(format!("(= {idx_int} {total})"))
                             {
-                                if let SymArr::Symbolic { pushed, .. } = &mut eq_st.heap.arrays[aid]
-                                {
+                                let mut appended = arr.clone();
+                                if let SymArr::Symbolic { pushed, .. } = &mut appended {
                                     pushed.push(val.clone());
                                 }
+                                *eq_st.heap.array_mut(aid) = appended;
                                 q.worklist.push(eq_st);
                             }
-                            if st.push_cond(format!("(< {idx_int} {len_var})")) {
-                                if let SymArr::Symbolic { writes, .. } = &mut st.heap.arrays[aid] {
+                            if st.push_cond(format!("(< {idx_int} {total})")) {
+                                if let SymArr::Symbolic { writes, epoch, .. } = &mut arr {
                                     writes.push((idx_int, val.clone()));
+                                    *epoch = epoch.wrapping_add(1);
                                 }
+                                *st.heap.array_mut(aid) = arr;
                                 q.worklist.push(st);
                             }
                         }

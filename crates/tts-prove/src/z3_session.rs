@@ -214,22 +214,28 @@ impl Z3Session {
     ) -> Result<Vec<String>, ()> {
         self.ensure_proc(is_retry)?;
         let per_q_ms = timeout_ms.clamp(1, 2000);
-        let mut cmd = String::with_capacity(declarations.len() + exprs.len() * 96 + 64);
+        let mut cmd = String::with_capacity(declarations.len() + 64);
         cmd.push_str("(push 1)\n");
         cmd.push_str(declarations);
         let _ = writeln!(cmd, "\n(set-option :timeout {per_q_ms})");
-        for e in exprs {
-            let _ = writeln!(
-                cmd,
-                "(push 1)\n(assert {e})\n(check-sat-using default)\n(pop 1)"
-            );
+        self.send_and_read_until_sentinel(&cmd)?;
+        let mut lines = Vec::with_capacity(exprs.len());
+        for chunk in exprs.chunks(32) {
+            cmd.clear();
+            for e in chunk {
+                let _ = writeln!(
+                    cmd,
+                    "(push 1)\n(assert {e})\n(check-sat-using default)\n(pop 1)"
+                );
+            }
+            let statuses = self.send_and_read_until_sentinel(&cmd)?;
+            if statuses.len() != chunk.len() {
+                self.reset_proc();
+                return Err(());
+            }
+            lines.extend(statuses);
         }
-        cmd.push_str("(pop 1)");
-        let lines = self.send_and_read_until_sentinel(&cmd)?;
-        if lines.len() != exprs.len() {
-            self.reset_proc();
-            return Err(());
-        }
+        self.send_and_read_until_sentinel("(pop 1)")?;
         self.queries += exprs.len();
         Ok(lines)
     }

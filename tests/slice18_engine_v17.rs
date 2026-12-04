@@ -762,7 +762,7 @@ export function handle(state: number, msg: Msg): [number, string] {
         .path();
     let cache_raw = fs::read_to_string(cache_entry).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v11""#),
+        cache_raw.contains(r#""format":"tts-prove-cache-v12""#),
         "{cache_raw}"
     );
 

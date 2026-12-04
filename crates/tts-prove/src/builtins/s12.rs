@@ -1,19 +1,17 @@
 //! Symbolic execution models for Slice 12 & Slice 14 stdlib builtins (`At`, `ArrFlat`, `ObjFromEntries`, `ArrIsArray`, `ObjHasOwn`, `StrFromCharCode`).
 
-use std::collections::BTreeMap;
-
 use tts_engine::compiler::meta::ShapeKind;
 use tts_kernel::message::Type;
 
 use super::helpers::{
     OriginCheck, arg_or_undef, for_each_num_arg, for_each_str_arg, is_all_str,
-    resolve_concrete_smt_str, step_sym_arr_checked, sym_obj_has_own_smt,
+    resolve_concrete_smt_str, step_sym_arr_checked,
 };
 use crate::domain::SymCtx;
 use crate::smt::{
     const_f64, parse_const_finite, push_conds, smt_and_all, smt_or_all, smt_string_literal,
 };
-use crate::types::{ElemOrigin, ProveEnv, SymArr, SymField, SymHeap, SymVal};
+use crate::types::{ElemOrigin, OpenObjKind, ProveEnv, SymArr, SymField, SymHeap, SymObj, SymVal};
 use crate::unwind_sym::{
     PathState, StepQueues, alloc_bounded_arr, branch_choices, flatten_choices, fold_val_choices,
 };
@@ -54,29 +52,48 @@ pub(super) fn step_at_builtin(
         };
         let out = match &recv {
             SymVal::Str(s) => {
-                let (cond, then_s) = match idx_kind {
-                    Some(k) if k >= 0 => (
-                        format!("(> (str.len {s}) {k})"),
-                        format!("(str.substr {s} {k} 1)"),
-                    ),
+                if let Some(units) = resolve_concrete_smt_str(s, &st0.conds)
+                    && let Some(idx) = idx_kind
+                {
+                    let index = if idx < 0 {
+                        units.len() as i64 + idx
+                    } else {
+                        idx
+                    };
+                    let out = usize::try_from(index)
+                        .ok()
+                        .and_then(|i| units.get(i))
+                        .map_or(SymVal::Undefined, |&unit| {
+                            SymVal::Str(smt_string_literal(&[unit]))
+                        });
+                    q.push_val(st0, f_idx, out);
+                    continue;
+                }
+                let len = ctx.utf16_len_smt(s, &st0.conds);
+                let bmp = ctx.str_is_bmp(s, &st0.conds);
+                let (cond, pos) = match idx_kind {
+                    Some(k) if k >= 0 => (format!("(> {len} {k})"), Some(k.to_string())),
                     Some(k) => (
-                        format!("(>= (str.len {s}) {})", -k),
-                        format!("(str.substr {s} (- (str.len {s}) {}) 1)", -k),
+                        format!("(>= {len} {})", -k),
+                        Some(format!("(- {len} {})", -k)),
                     ),
                     None => {
-                        let (cv, ib) = (
-                            ctx.fresh_decl("sat_s", "String"),
-                            ctx.fresh_decl("sat_ib", "Bool"),
-                        );
-                        ctx.assert_global(&format!(
-                            "(and (= (str.len {cv}) 1) (=> {ib} (> (str.len {s}) 0)))"
-                        ));
-                        (ib, cv)
+                        let ib = ctx.fresh_decl("sat_ib", "Bool");
+                        ctx.assert_global(&format!("(=> {ib} (> {len} 0))"));
+                        (ib, None)
                     }
+                };
+                let then_s = if let Some(pos) = pos.filter(|_| bmp) {
+                    format!("(str.substr {s} {pos} 1)")
+                } else {
+                    let cv = ctx.fresh_decl("sat_s", "String");
+                    ctx.mark_bmp(&cv);
+                    ctx.assert_global(&format!("(= (str.len {cv}) 1)"));
+                    cv
                 };
                 SymVal::choice(cond, SymVal::Str(then_s), SymVal::Undefined)
             }
-            SymVal::Arr(aid) => match st0.heap.arrays[*aid].clone() {
+            SymVal::Arr(aid) => match st0.heap.array(*aid).clone() {
                 SymArr::Exact(items) => match idx_kind {
                     Some(k) => {
                         let r = if k < 0 { items.len() as i64 + k } else { k };
@@ -91,7 +108,8 @@ pub(super) fn step_at_builtin(
                         fold_val_choices(ctx, "aat_c", variants)
                     }
                 },
-                ref sym @ SymArr::Symbolic { ref origin, .. } => {
+                mut sym @ SymArr::Symbolic { .. } => {
+                    ctx.consolidate_pushed(&mut sym);
                     let len = sym.sym_len_smt();
                     let (cond, idx_s) = match idx_kind {
                         Some(k) if k >= 0 => (format!("(> {len} {k})"), k.to_string()),
@@ -101,12 +119,25 @@ pub(super) fn step_at_builtin(
                                 ctx.fresh_decl("aat_ib", "Bool"),
                                 ctx.fresh_decl("aat_i", "Int"),
                             );
-                            ctx.assert_global(&format!("(and (>= {iv} 0) (=> {ib} (> {len} 0)))"));
+                            ctx.assert_global(&format!(
+                                "(=> {ib} (and (>= {iv} 0) (< {iv} {len})))"
+                            ));
                             (ib, iv)
                         }
                     };
-                    let elem = ctx.symbolic_array_elem(*aid, origin, Some(&idx_s), &mut st0.heap);
-                    SymVal::choice(cond, elem, SymVal::Undefined)
+                    if let Some(mut in_bounds) = st0.forked_with(cond.clone()) {
+                        let elem = ctx.read_symbolic_elem(
+                            *aid,
+                            &sym,
+                            &idx_s,
+                            &mut in_bounds.heap,
+                            &in_bounds.conds,
+                        );
+                        st0.heap = in_bounds.heap;
+                        SymVal::choice(cond, elem, SymVal::Undefined)
+                    } else {
+                        SymVal::Undefined
+                    }
                 }
             },
             _ => SymVal::Undefined,
@@ -122,7 +153,7 @@ fn try_flatten_exact(heap: &SymHeap, items: &[SymVal], depth: usize) -> Option<V
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            SymVal::Arr(cid) => match &heap.arrays[*cid] {
+            SymVal::Arr(cid) => match heap.array(*cid) {
                 SymArr::Exact(child) => out.extend(try_flatten_exact(heap, child, depth - 1)?),
                 SymArr::Symbolic { .. } => return None,
             },
@@ -133,25 +164,84 @@ fn try_flatten_exact(heap: &SymHeap, items: &[SymVal], depth: usize) -> Option<V
     Some(out)
 }
 
-fn unwrap_array_origin(env: ProveEnv<'_>, origin: &ElemOrigin, depth: usize) -> ElemOrigin {
-    let mut cur = origin.clone();
-    for _ in 0..depth {
-        match cur {
-            ElemOrigin::MsgType(ty)
-                if let Type::Array(inner) = &env.program.message.types[ty as usize] =>
-            {
-                cur = ElemOrigin::MsgType(*inner);
-            }
-            ElemOrigin::StateSchema(ty)
-                if let Some(n) = env.meta.state_schema.nodes.get(ty as usize)
-                    && let ShapeKind::Array(inner) = &n.kind =>
-            {
-                cur = ElemOrigin::StateSchema(*inner);
-            }
-            _ => return cur,
-        }
+fn flat_origin(env: ProveEnv<'_>, heap: &SymHeap, src: &ElemOrigin, depth: usize) -> ElemOrigin {
+    if depth == 0 || matches!(src, ElemOrigin::Shape(_, _, d) | ElemOrigin::MsgType(_, d) if *d > 6)
+    {
+        return src.clone();
     }
-    cur
+    let project = |origin: &ElemOrigin| flat_origin(env, heap, origin, depth - 1);
+    match src {
+        ElemOrigin::MsgType(id, level) => match &env.program.message.types[*id as usize] {
+            Type::Array(inner) => project(&ElemOrigin::MsgType(*inner, level + 1)),
+            Type::Tuple(items) => ElemOrigin::Union(
+                items
+                    .iter()
+                    .map(|id| project(&ElemOrigin::MsgType(*id, level + 1)))
+                    .collect(),
+            ),
+            Type::Union(items) => ElemOrigin::Union(
+                items
+                    .iter()
+                    .map(|item| {
+                        flat_origin(env, heap, &ElemOrigin::MsgType(item.ty, level + 1), depth)
+                    })
+                    .collect(),
+            ),
+            _ => src.clone(),
+        },
+        ElemOrigin::Shape(source, id, level) => match source
+            .schema(env.meta)
+            .and_then(|s| s.nodes.get(*id as usize))
+            .map(|n| &n.kind)
+        {
+            Some(ShapeKind::Array(inner)) => {
+                project(&ElemOrigin::Shape(*source, *inner, level + 1))
+            }
+            Some(ShapeKind::Tuple(items)) => ElemOrigin::Union(
+                items
+                    .iter()
+                    .map(|id| project(&ElemOrigin::Shape(*source, *id, level + 1)))
+                    .collect(),
+            ),
+            Some(ShapeKind::Union(items)) => ElemOrigin::Union(
+                items
+                    .iter()
+                    .map(|id| {
+                        flat_origin(
+                            env,
+                            heap,
+                            &ElemOrigin::Shape(*source, *id, level + 1),
+                            depth,
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => src.clone(),
+        },
+        ElemOrigin::Values(items) => ElemOrigin::Union(
+            items
+                .iter()
+                .flat_map(flatten_choices)
+                .map(|(_, val)| match val {
+                    SymVal::Arr(id) => project(&heap.array(id).inferred_origin()),
+                    _ => ElemOrigin::Filled(Box::new(val)),
+                })
+                .collect(),
+        ),
+        ElemOrigin::Filled(v) => {
+            flat_origin(env, heap, &ElemOrigin::Values(vec![(**v).clone()]), depth)
+        }
+        ElemOrigin::Union(items) => ElemOrigin::Union(
+            items
+                .iter()
+                .map(|item| flat_origin(env, heap, item, depth))
+                .collect(),
+        ),
+        ElemOrigin::Entry(value) => {
+            ElemOrigin::Union(vec![ElemOrigin::FreshString, project(value)])
+        }
+        _ => src.clone(),
+    }
 }
 
 pub(super) fn step_arr_flat(
@@ -183,26 +273,24 @@ pub(super) fn step_arr_flat(
                 continue;
             }
         };
-        let out_id = match st0.heap.arrays[aid].clone() {
-            SymArr::Exact(items) => {
-                if let Some(flat) =
-                    depth_known.and_then(|d| try_flatten_exact(&st0.heap, &items, d))
-                {
-                    st0.heap.alloc_arr(SymArr::Exact(flat))
-                } else {
-                    alloc_bounded_arr(
-                        ctx,
-                        &mut st0.heap,
-                        "flat_len",
-                        None,
-                        ElemOrigin::FreshNumber,
+        let arr = st0.heap.array(aid).clone();
+        let out_id = if let SymArr::Exact(items) = &arr
+            && let Some(flat) = depth_known.and_then(|d| try_flatten_exact(&st0.heap, items, d))
+        {
+            st0.heap.alloc_arr(SymArr::Exact(flat))
+        } else {
+            let src = arr.inferred_origin();
+            let origin = depth_known.map_or_else(
+                || {
+                    ElemOrigin::Union(
+                        (0..=64)
+                            .map(|d| flat_origin(q.env, &st0.heap, &src, d))
+                            .collect(),
                     )
-                }
-            }
-            SymArr::Symbolic { origin, .. } => {
-                let unwrapped = unwrap_array_origin(q.env, &origin, depth_known.unwrap_or(1));
-                alloc_bounded_arr(ctx, &mut st0.heap, "flat_len", None, unwrapped)
-            }
+                },
+                |depth| flat_origin(q.env, &st0.heap, &src, depth),
+            );
+            alloc_bounded_arr(ctx, &mut st0.heap, "flat_len", None, origin)
         };
         q.push_val(st0, f_idx, SymVal::Arr(out_id));
     }
@@ -212,12 +300,66 @@ fn is_valid_sym_pair(heap: &SymHeap, item: &SymVal) -> bool {
     flatten_choices(item)
         .into_iter()
         .all(|(_, leaf)| match leaf {
-            SymVal::Arr(pid) => matches!(&heap.arrays[pid], SymArr::Exact(pair) if pair.first().is_some_and(is_all_str)),
+            SymVal::Arr(pid) => matches!(heap.array(pid), SymArr::Exact(pair) if pair.first().is_some_and(is_all_str)),
             _ => false,
         })
 }
 
+fn entry_value_origin(
+    env: ProveEnv<'_>,
+    heap: &SymHeap,
+    origin: &ElemOrigin,
+) -> Option<ElemOrigin> {
+    let item = |value: &SymVal| -> Option<Vec<SymVal>> {
+        flatten_choices(value)
+            .into_iter()
+            .map(|(_, leaf)| {
+                let SymVal::Arr(id) = leaf else { return None };
+                let SymArr::Exact(pair) = heap.array(id) else {
+                    return None;
+                };
+                Some(arg_or_undef(pair, 1))
+            })
+            .collect()
+    };
+    Some(match origin {
+        ElemOrigin::Shape(source, ty, depth) => {
+            let ShapeKind::Tuple(items) = &source.schema(env.meta)?.nodes.get(*ty as usize)?.kind
+            else {
+                return None;
+            };
+            items.get(1).map_or_else(
+                || ElemOrigin::Values(vec![SymVal::Undefined]),
+                |k| ElemOrigin::Shape(*source, *k, depth + 1),
+            )
+        }
+        ElemOrigin::MsgType(ty, depth) => {
+            let Type::Tuple(items) = env.program.message.types.get(*ty as usize)? else {
+                return None;
+            };
+            items.get(1).map_or_else(
+                || ElemOrigin::Values(vec![SymVal::Undefined]),
+                |k| ElemOrigin::MsgType(*k, depth + 1),
+            )
+        }
+        ElemOrigin::Entry(o) => (**o).clone(),
+        ElemOrigin::Filled(v) => ElemOrigin::Values(item(v)?),
+        ElemOrigin::Values(values) => {
+            let values = values.iter().map(item).collect::<Option<Vec<_>>>()?;
+            ElemOrigin::Values(values.into_iter().flatten().collect())
+        }
+        ElemOrigin::Union(origins) => ElemOrigin::Union(
+            origins
+                .iter()
+                .map(|o| entry_value_origin(env, heap, o))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        _ => return None,
+    })
+}
+
 pub(super) fn step_obj_from_entries(
+    ctx: &mut SymCtx<'_>,
     state: PathState,
     f_idx: usize,
     arg0: &SymVal,
@@ -226,41 +368,77 @@ pub(super) fn step_obj_from_entries(
     for (mut st0, v0) in branch_choices(&state, arg0) {
         match v0 {
             SymVal::Null | SymVal::Undefined => q.catchable_error(st0),
-            SymVal::Arr(aid) => match st0.heap.arrays[aid].clone() {
+            SymVal::Arr(aid) => match st0.heap.array(aid).clone() {
                 SymArr::Exact(items) if items.iter().all(|it| is_valid_sym_pair(&st0.heap, it)) => {
-                    let mut fields = BTreeMap::new();
-                    for it in &items {
-                        if let SymVal::Arr(pid) = it
-                            && let SymArr::Exact(pair) = &st0.heap.arrays[*pid]
-                            && let Some(SymVal::Str(ks)) = pair.first()
-                            && let Some(units) = resolve_concrete_smt_str(ks, &st0.conds)
-                            && let Some(kid) = q.env.names.find(&units)
-                        {
-                            fields.insert(kid, SymField::definite(arg_or_undef(pair, 1)));
+                    let mut obj = SymObj::default();
+                    for item in items {
+                        for (item_conds, leaf) in flatten_choices(&item) {
+                            let SymVal::Arr(pid) = leaf else { continue };
+                            let SymArr::Exact(pair) = st0.heap.array(pid) else {
+                                continue;
+                            };
+                            for (key_conds, key) in flatten_choices(&pair[0]) {
+                                let SymVal::Str(key) = key else { continue };
+                                let presence = smt_and_all(&[
+                                    smt_and_all(&item_conds),
+                                    smt_and_all(&key_conds),
+                                ]);
+                                obj.dyn_entries.push((
+                                    key,
+                                    SymField {
+                                        val: arg_or_undef(pair, 1),
+                                        present: presence,
+                                    },
+                                ));
+                            }
                         }
                     }
-                    let oid = st0.heap.alloc_obj(fields);
+                    let oid = st0.heap.alloc_sym_obj(obj);
                     q.push_val(st0, f_idx, SymVal::Obj(oid));
                 }
                 SymArr::Exact(_) => q.unsupported(st0),
-                SymArr::Symbolic {
-                    len_var,
-                    origin,
-                    writes,
-                    pushed,
-                } => step_sym_arr_checked(
-                    st0,
-                    f_idx,
-                    &len_var,
-                    &origin,
-                    &writes,
-                    &pushed,
-                    OriginCheck::IsValidEntry,
-                    is_valid_sym_pair,
-                    |h| SymVal::Obj(h.alloc_obj(BTreeMap::new())),
-                    |h| SymVal::Obj(h.alloc_obj(BTreeMap::new())),
-                    q,
-                ),
+                arr @ SymArr::Symbolic { .. } => {
+                    let SymArr::Symbolic {
+                        len_var,
+                        origin,
+                        writes,
+                        pushed,
+                        ..
+                    } = &arr
+                    else {
+                        unreachable!()
+                    };
+                    let values = entry_value_origin(q.env, &st0.heap, &arr.inferred_origin());
+                    if values.is_none()
+                        && super::helpers::origin_matches(q.env, origin, OriginCheck::IsValidEntry)
+                            == Some(true)
+                    {
+                        q.push_unwind(st0.conds);
+                        continue;
+                    }
+                    let open_presence = values.as_ref().map(|_| ctx.fresh_key_predicate());
+                    step_sym_arr_checked(
+                        st0,
+                        f_idx,
+                        len_var,
+                        origin,
+                        writes,
+                        pushed,
+                        OriginCheck::IsValidEntry,
+                        is_valid_sym_pair,
+                        |h| {
+                            SymVal::Obj(h.alloc_sym_obj(SymObj {
+                                open_kind: values.map(|origin| {
+                                    OpenObjKind::FromEntries(origin, arr.sym_len_smt())
+                                }),
+                                open_presence,
+                                ..SymObj::default()
+                            }))
+                        },
+                        |h| SymVal::Obj(h.alloc_sym_obj(SymObj::default())),
+                        q,
+                    );
+                }
             },
             _ => q.unsupported(st0),
         }
@@ -298,7 +476,7 @@ pub(super) fn step_obj_has_own(
         match obj_v {
             SymVal::Null | SymVal::Undefined => q.catchable_error(sto),
             SymVal::Obj(oid) => for_each_str_arg(&sto, args, 1, q, |stk, ks, q| {
-                let has = sym_obj_has_own_smt(q.env.names, &stk.heap.objs[oid], &ks);
+                let has = crate::obj_sym::has(q.env.names, stk.heap.object(oid), &ks);
                 q.push_val(stk, f_idx, SymVal::Bool(has));
             }),
             _ => q.unsupported(sto),

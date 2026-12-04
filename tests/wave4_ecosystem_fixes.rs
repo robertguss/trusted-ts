@@ -11,6 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod common;
+
 fn tts_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tts"))
 }
@@ -47,8 +49,10 @@ type Msg =
 
 export const start: State = { balance: 100 };
 
+const MAX_BALANCE = 1000000000;
+
 export function invariant(s: State): boolean {
-  return Number.isInteger(s.balance) && s.balance >= 0;
+  return Number.isInteger(s.balance) && s.balance >= 0 && s.balance <= MAX_BALANCE;
 }
 
 export function handle(s: State, msg: Msg): [State, { readonly ok: boolean; readonly balance: number }] {
@@ -56,6 +60,9 @@ export function handle(s: State, msg: Msg): [State, { readonly ok: boolean; read
     return [s, { ok: false, balance: s.balance }];
   }
   if (msg.kind === "deposit") {
+    if (msg.amount > MAX_BALANCE - s.balance) {
+      return [s, { ok: false, balance: s.balance }];
+    }
     const nb = s.balance + msg.amount;
     return [{ balance: nb }, { ok: true, balance: nb }];
   }
@@ -83,6 +90,28 @@ export function handle(s: State, msg: Msg): [State, { readonly ok: boolean; read
     assert!(
         stdout.contains("VERIFIED"),
         "expected VERIFIED in stdout, got:\n{stdout}"
+    );
+
+    let mut vm = common::Session::start(&[], &[ledger.as_path()]);
+    assert_eq!(
+        vm.ask(r#"{"id":1,"op":"spawn","kind":"ledger","name":"p"}"#),
+        r#"{"id":1,"ok":true}"#
+    );
+    for id in 2..=3 {
+        assert_eq!(
+            vm.ask(&format!(
+                r#"{{"id":{id},"op":"send","to":"p","msg":{{"kind":"deposit","amount":1.7976931348623157e308}}}}"#
+            )),
+            format!(r#"{{"id":{id},"reply":{{"ok":false,"balance":100}}}}"#)
+        );
+    }
+    assert_eq!(
+        vm.ask(r#"{"id":4,"op":"send","to":"p","msg":{"kind":"deposit","amount":999999900}}"#),
+        r#"{"id":4,"reply":{"ok":true,"balance":1000000000}}"#
+    );
+    assert_eq!(
+        vm.ask(r#"{"id":5,"op":"send","to":"p","msg":{"kind":"deposit","amount":1}}"#),
+        r#"{"id":5,"reply":{"ok":false,"balance":1000000000}}"#
     );
 
     // Safe-integer variant also proves cleanly without loops.

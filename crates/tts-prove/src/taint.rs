@@ -131,6 +131,7 @@ pub fn check_standalone_taint(actor_name: &str, meta: &ProgramMeta) -> ActorTain
         sr.check_state(&meta.state_schema, &site.next_state_taint, &mut violations);
         let carried = match &site.effect {
             CrossingEffect::StandaloneReply(t)
+            | CrossingEffect::Unclassified(t)
             | CrossingEffect::HostReply { taint: t, .. }
             | CrossingEffect::HostAsk { taint: t, .. }
             | CrossingEffect::HostHttp { taint: t, .. }
@@ -191,6 +192,9 @@ pub fn check_manifest_actor_taint(
         sr.check_state(&meta.state_schema, &site.next_state_taint, &mut violations);
         let (sink, taint, allowed) = match &site.effect {
             CrossingEffect::StandaloneReply(t) => ("reply".to_string(), t, reply_allowed.clone()),
+            CrossingEffect::Unclassified(t) => {
+                ("unclassified crossing".to_string(), t, BTreeSet::new())
+            }
             CrossingEffect::HostReply { is_stop, taint } => (
                 if *is_stop { "stop" } else { "reply" }.to_string(),
                 taint,

@@ -15,8 +15,9 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-core_token_lines = 52935
-crate = { "tts-kernel" = 6272, "tts-wal" = 1200, "tts-engine" = 20296, "tts-prove" = 9234, tts = 15933 }
+# Live crossing summaries, conservative loop and JSON models, and scoped SMT checks.
+core_token_lines = 56496
+crate = { "tts-kernel" = 6609, "tts-wal" = 2273, "tts-engine" = 21079, "tts-prove" = 11229, tts = 15306 }
 
 [surface]
 "tts-kernel" = 210
