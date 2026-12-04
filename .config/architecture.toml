@@ -16,8 +16,8 @@ core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
 # Engine Contract v24 buys strict TypeScript syntax, open wire validation, and ordered collection snapshots.
-core_token_lines = 58402
-crate = { "tts-kernel" = 6636, "tts-wal" = 2273, "tts-engine" = 22695, "tts-prove" = 11494, tts = 15304 }
+core_token_lines = 58389
+crate = { "tts-kernel" = 6636, "tts-wal" = 2273, "tts-engine" = 22695, "tts-prove" = 11481, tts = 15304 }
 
 [surface]
 "tts-kernel" = 210

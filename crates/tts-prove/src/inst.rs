@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 use tts_kernel::message::{MessageType, Type};
 
-use super::SymCtx;
+use crate::domain::SymCtx;
 use crate::smt::{SmtVal, smt_string_literal};
 use crate::types::{
     ElemOrigin, InstSource, IntConstraint, JsonTpl, OpenObjKind, ShapeSource, SymArr, SymField,

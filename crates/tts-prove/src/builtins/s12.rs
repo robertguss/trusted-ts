@@ -481,7 +481,7 @@ pub(super) fn step_obj_has_own(
         match obj_v {
             SymVal::Null | SymVal::Undefined => q.catchable_error(sto),
             SymVal::Obj(oid) => for_each_str_arg(&sto, args, 1, q, |stk, ks, q| {
-                let has = crate::obj_sym::has(q.env.names, stk.heap.object(oid), &ks);
+                let has = super::obj_sym::has(q.env.names, stk.heap.object(oid), &ks);
                 q.push_val(stk, f_idx, SymVal::Bool(has));
             }),
             _ => q.unsupported(sto),

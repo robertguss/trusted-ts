@@ -381,7 +381,7 @@ pub(crate) fn step_prop_or_metric(
                 .map_or(SymVal::Undefined, SymField::get_val),
             SymVal::Obj(oid) => {
                 let key = smt_string_literal(q.env.names.units(obj_key));
-                crate::obj_sym::get(ctx, q.env.names, &mut st, *oid, &key)
+                super::obj_sym::get(ctx, q.env.names, &mut st, *oid, &key)
             }
             _ => non_obj(ctx, &st, &leaf),
         };

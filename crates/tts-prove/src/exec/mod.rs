@@ -234,7 +234,7 @@ fn run_states<'p>(
                 for (mut st, leaf) in branch_choices(&state, &target) {
                     match leaf {
                         SymVal::Obj(oid) => {
-                            crate::obj_sym::set(
+                            crate::builtins::obj_sym::set(
                                 env.names,
                                 st.heap.object_mut(oid),
                                 key,
