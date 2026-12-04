@@ -10,12 +10,12 @@ use tts_kernel::region::{Region, Releases};
 use tts_kernel::value::{Tag, Value};
 use tts_kernel::{End, Meter};
 
-use super::check::{Check, Outcome};
 use super::encode;
 use super::io::Output;
 use super::mailbox::Message;
 use super::protocol::{self, Field, Request, done, ended, failure, is, valid_id};
 use super::sched::Process;
+use super::wire_check::{Check, Outcome};
 use super::{Config, Kind, OVERHEAD, Runtime, Slot};
 
 fn is_capability_answer(program: &Program, names: &Names, image: &Image) -> bool {

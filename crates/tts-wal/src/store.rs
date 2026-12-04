@@ -11,7 +11,9 @@ use crate::chain::{
     load_next_seq, write_compaction_anchor,
 };
 use crate::group::{
-    PendingKvOp, PendingKvOutcome, PendingWalTurn, kv_delete_in, kv_get_in, kv_list_in, kv_put_in,
+    KvCodec, KvRequest, PendingKvOp, PendingKvOutcome, PendingWalTurn, PlainKv, clear_kv_tail,
+    ensure_v29_kv_columns, kv_delete_in, kv_get_in, kv_list_in, kv_now_ms, kv_purge, kv_put_in,
+    save_kv_tail,
 };
 use crate::json_scan::{disk_bytes, extract_tag_raw, parse_schedule_envelope};
 
@@ -45,6 +47,7 @@ pub struct TurnRow {
 /// In-flight effect frame inside an incomplete durable workflow.
 #[derive(Clone, Debug)]
 pub struct OpenStep {
+    pub seq: u64,
     pub process: String,
     pub effect_kind: String,
     pub effect_json: String,
@@ -91,6 +94,7 @@ impl PendingWorkflow {
                     }
                     "ask" | "http" | "timer" | "peer" | "kv" | "crypto" => {
                         if let Some(top) = stack.last_mut().filter(|t| t.process == turn.process) {
+                            top.seq = turn.seq;
                             top.effect_kind = turn.effect_kind.clone();
                             top.effect_json = turn.effect_json.clone();
                         } else {
@@ -100,6 +104,7 @@ impl PendingWorkflow {
                                     .flatten()
                             });
                             stack.push(OpenStep {
+                                seq: turn.seq,
                                 process: turn.process.clone(),
                                 effect_kind: turn.effect_kind.clone(),
                                 effect_json: turn.effect_json.clone(),
@@ -198,6 +203,7 @@ impl WalStore {
         conn.busy_timeout(Duration::from_secs(5)).map_err(&err)?;
         conn.execute_batch(SCHEMA).map_err(&err)?;
         ensure_v26_columns(&conn).map_err(&err)?;
+        ensure_v29_kv_columns(&conn).map_err(&err)?;
 
         let max_wf: Option<i64> = conn
             .query_row("SELECT MAX(workflow_id) FROM wal_turns", [], |r| r.get(0))
@@ -280,6 +286,14 @@ impl WalStore {
         &mut self,
         items: &[(PendingWalTurn, Option<PendingKvOp>)],
     ) -> Result<Vec<(u64, Option<PendingKvOutcome>)>, String> {
+        self.commit_batch_with(items, &PlainKv)
+    }
+
+    pub fn commit_batch_with(
+        &mut self,
+        items: &[(PendingWalTurn, Option<PendingKvOp>)],
+        codec: &impl KvCodec,
+    ) -> Result<Vec<(u64, Option<PendingKvOutcome>)>, String> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -289,6 +303,7 @@ impl WalStore {
         let mut staged_heads: HashMap<&str, String> = HashMap::new();
         let mut out = Vec::with_capacity(items.len());
         let mut seq = self.next_seq;
+        let now_ms = kv_now_ms();
         {
             let mut ins = tx
                 .prepare_cached(
@@ -342,7 +357,14 @@ impl WalStore {
                     .map_err(err)?;
                     staged_ticks.insert(sched_name, next_max);
                 }
-                let kv_out = kv_op.as_ref().map(|op| op.apply_in_tx(&tx)).transpose()?;
+                clear_kv_tail(&tx, turn.workflow_id)?;
+                let kv_out = kv_op
+                    .as_ref()
+                    .map(|op| op.apply_in_tx(&tx, now_ms, codec))
+                    .transpose()?;
+                if let Some(PendingKvOutcome::Answer(answer)) = &kv_out {
+                    save_kv_tail(&tx, turn.workflow_id, seq, answer)?;
+                }
                 out.push((seq, kv_out));
                 staged_heads.insert(&turn.process, row_hash);
                 seq += 1;
@@ -666,12 +688,27 @@ impl WalStore {
         })
     }
 
+    pub fn kv_tail(&self, workflow: u64, seq: u64) -> Result<Option<String>, String> {
+        crate::group::kv_tail(&self.conn, workflow, seq)
+    }
+
+    pub fn execute_kv_tail(
+        &mut self,
+        workflow: u64,
+        seq: u64,
+        request: &KvRequest,
+        codec: &impl KvCodec,
+    ) -> Result<String, String> {
+        crate::group::execute_kv_tail(&mut self.conn, workflow, seq, request, codec)
+    }
+
     /// Returns total UTF-8 key+value bytes across all KV stores persisted in `wal_kv`.
     pub fn kv_total_bytes(&self) -> Result<u64, String> {
+        kv_purge(&self.conn, kv_now_ms())?;
         let bytes: i64 = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + LENGTH(CAST(v AS BLOB))), 0) FROM wal_kv",
+                "SELECT COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + COALESCE(value_bytes, LENGTH(CAST(v AS BLOB)))), 0) FROM wal_kv",
                 [],
                 |r| r.get(0),
             )
@@ -681,6 +718,7 @@ impl WalStore {
 
     /// Reads one persisted KV value directly (outside a turn commit).
     pub fn kv_get(&self, store: &str, key: &str) -> Result<Option<String>, String> {
+        kv_purge(&self.conn, kv_now_ms())?;
         kv_get_in(&self.conn, store, key)
     }
 
@@ -695,10 +733,9 @@ impl WalStore {
     ) -> Result<Result<(bool, u64, u64), &'static str>, String> {
         let err = |e: rusqlite::Error| format!("wal kv put failed: {e}");
         let tx = self.conn.transaction().map_err(err)?;
+        kv_purge(&tx, kv_now_ms())?;
         let out = kv_put_in(&tx, store, key, value, max_keys, max_total_bytes)?;
-        if out.is_ok() {
-            tx.commit().map_err(err)?;
-        }
+        tx.commit().map_err(err)?;
         Ok(out)
     }
 
@@ -706,15 +743,15 @@ impl WalStore {
     pub fn kv_delete(&mut self, store: &str, key: &str) -> Result<Option<u64>, String> {
         let err = |e: rusqlite::Error| format!("wal kv delete failed: {e}");
         let tx = self.conn.transaction().map_err(err)?;
+        kv_purge(&tx, kv_now_ms())?;
         let out = kv_delete_in(&tx, store, key)?;
-        if out.is_some() {
-            tx.commit().map_err(err)?;
-        }
+        tx.commit().map_err(err)?;
         Ok(out)
     }
 
     /// Lists KV keys matching `prefix` in UTF-8 lexicographic order.
     pub fn kv_list(&self, store: &str, prefix: &str, limit: usize) -> Result<Vec<String>, String> {
+        kv_purge(&self.conn, kv_now_ms())?;
         kv_list_in(&self.conn, store, prefix, limit)
     }
 }

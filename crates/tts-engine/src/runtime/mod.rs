@@ -1,6 +1,5 @@
 //! Line-protocol actor runtime, configuration, and turn scheduler (`contract/contract.md` §3).
 
-mod check;
 mod commit;
 mod encode;
 mod io;
@@ -9,6 +8,7 @@ mod mailbox;
 mod protocol;
 mod sched;
 mod server;
+mod wire_check;
 
 use std::collections::{HashMap, VecDeque};
 use std::mem;

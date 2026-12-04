@@ -10,15 +10,93 @@ global layout usize is size == 8;
 }
 
 #[cfg(not(verus_keep_ghost))]
-mod verus_macro;
+macro_rules! verus_kernel {
+    () => {};
+    ($(#[$m:meta])* $(pub)? open spec $($rest:tt)*) => { verus_kernel!(@skip_item $($rest)*); };
+    ($(#[$m:meta])* $(pub)? closed spec $($rest:tt)*) => { verus_kernel!(@skip_item $($rest)*); };
+    ($(#[$m:meta])* $(pub)? uninterp spec $($rest:tt)*) => { verus_kernel!(@skip_item $($rest)*); };
+    ($(#[$m:meta])* $(pub)? spec $($rest:tt)*) => { verus_kernel!(@skip_item $($rest)*); };
+    ($(#[$m:meta])* $(pub)? proof $($rest:tt)*) => { verus_kernel!(@skip_item $($rest)*); };
+    ($(#[$m:meta])* broadcast $($rest:tt)*) => { verus_kernel!(@skip_item $($rest)*); };
+    (@skip_item { $($body:tt)* } $($rest:tt)*) => { verus_kernel!($($rest)*); };
+    (@skip_item ; $($rest:tt)*) => { verus_kernel!($($rest)*); };
+    (@skip_item $t:tt $($rest:tt)*) => { verus_kernel!(@skip_item $($rest)*); };
 
-#[cfg(not(verus_keep_ghost))]
-pub(crate) use verus_macro::verus_kernel;
+    ($(#[$m:meta])* pub struct $name:ident $($rest:tt)*) => { verus_kernel!(@type_item [$(#[$m])* pub struct $name] $($rest)*); };
+    ($(#[$m:meta])* struct $name:ident $($rest:tt)*) => { verus_kernel!(@type_item [$(#[$m])* struct $name] $($rest)*); };
+    ($(#[$m:meta])* pub enum $name:ident $($rest:tt)*) => { verus_kernel!(@type_item [$(#[$m])* pub enum $name] $($rest)*); };
+    (@type_item [$($h:tt)*] { $($fields:tt)* } $($rest:tt)*) => { $($h)* { $($fields)* } verus_kernel!($($rest)*); };
+    (@type_item [$($h:tt)*] ; $($rest:tt)*) => { $($h)* ; verus_kernel!($($rest)*); };
+    (@type_item [$($h:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@type_item [$($h)* $t] $($rest)*); };
+
+    ($(#[$m:meta])* pub trait $($rest:tt)*) => { verus_kernel!(@trait_head [$(#[$m])* pub trait] $($rest)*); };
+    (@trait_head [$($h:tt)*] { $($items:tt)* } $($rest:tt)*) => { $($h)* { verus_kernel!(@trait_items $($items)*); } verus_kernel!($($rest)*); };
+    (@trait_head [$($h:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@trait_head [$($h)* $t] $($rest)*); };
+    (@trait_items) => {};
+    (@trait_items spec $($rest:tt)*) => { verus_kernel!(@trait_skip $($rest)*); };
+    (@trait_items fn $name:ident $($rest:tt)*) => { verus_kernel!(@trait_fn [fn $name] $($rest)*); };
+    (@trait_skip ; $($rest:tt)*) => { verus_kernel!(@trait_items $($rest)*); };
+    (@trait_skip { $($b:tt)* } $($rest:tt)*) => { verus_kernel!(@trait_items $($rest)*); };
+    (@trait_skip $t:tt $($rest:tt)*) => { verus_kernel!(@trait_skip $($rest)*); };
+    (@trait_fn [$($h:tt)*] -> ( $pat:ident : $($ret:tt)+ ) $($rest:tt)*) => { verus_kernel!(@trait_fn [$($h)* -> $($ret)+] $($rest)*); };
+    (@trait_fn [$($h:tt)*] requires $($rest:tt)*) => { verus_kernel!(@trait_fn_drop [$($h)*] $($rest)*); };
+    (@trait_fn [$($h:tt)*] ensures $($rest:tt)*) => { verus_kernel!(@trait_fn_drop [$($h)*] $($rest)*); };
+    (@trait_fn [$($h:tt)*] ; $($rest:tt)*) => { $($h)* ; verus_kernel!(@trait_items $($rest)*); };
+    (@trait_fn [$($h:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@trait_fn [$($h)* $t] $($rest)*); };
+    (@trait_fn_drop [$($h:tt)*] ; $($rest:tt)*) => { $($h)* ; verus_kernel!(@trait_items $($rest)*); };
+    (@trait_fn_drop [$($h:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@trait_fn_drop [$($h)*] $($rest)*); };
+
+    ($(#[$m:meta])* impl $($rest:tt)*) => { verus_kernel!(@impl_head [$(#[$m])* impl] $($rest)*); };
+    (@impl_head [$($h:tt)*] { $($items:tt)* } $($rest:tt)*) => { $($h)* { verus_kernel!($($items)*); } verus_kernel!($($rest)*); };
+    (@impl_head [$($h:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@impl_head [$($h)* $t] $($rest)*); };
+
+    ($(#[$m:meta])* pub const $name:ident : $ty:ty = $val:expr ; $($rest:tt)*) => { $(#[$m])* pub const $name : $ty = $val ; verus_kernel!($($rest)*); };
+    ($(#[$m:meta])* const $name:ident : $ty:ty = $val:expr ; $($rest:tt)*) => { $(#[$m])* const $name : $ty = $val ; verus_kernel!($($rest)*); };
+
+    ($(#[$m:meta])* pub fn $name:ident $($rest:tt)*) => { verus_kernel!(@fn_sig [$(#[$m])* pub fn $name] $($rest)*); };
+    ($(#[$m:meta])* fn $name:ident $($rest:tt)*) => { verus_kernel!(@fn_sig [$(#[$m])* fn $name] $($rest)*); };
+    (@fn_sig [$($h:tt)*] -> ( $pat:ident : $($ret:tt)+ ) $($rest:tt)*) => { verus_kernel!(@fn_sig [$($h)* -> $($ret)+] $($rest)*); };
+    (@fn_sig [$($h:tt)*] requires $($rest:tt)*) => { verus_kernel!(@fn_drop [$($h)*] $($rest)*); };
+    (@fn_sig [$($h:tt)*] ensures $($rest:tt)*) => { verus_kernel!(@fn_drop [$($h)*] $($rest)*); };
+    (@fn_sig [$($h:tt)*] recommends $($rest:tt)*) => { verus_kernel!(@fn_drop [$($h)*] $($rest)*); };
+    (@fn_sig [$($h:tt)*] decreases $($rest:tt)*) => { verus_kernel!(@fn_drop [$($h)*] $($rest)*); };
+    (@fn_sig [$($h:tt)*] { $($body:tt)* } $($rest:tt)*) => { $($h)* { verus_kernel!(@block [] $($body)*) } verus_kernel!($($rest)*); };
+    (@fn_sig [$($h:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@fn_sig [$($h)* $t] $($rest)*); };
+    (@fn_drop [$($h:tt)*] { $($b1:tt)* } else { $($b2:tt)* } $($rest:tt)*) => { verus_kernel!(@fn_drop [$($h)*] $($rest)*); };
+    (@fn_drop [$($h:tt)*] { $($b:tt)* } , $($rest:tt)*) => { verus_kernel!(@fn_drop [$($h)*] $($rest)*); };
+    (@fn_drop [$($h:tt)*] { $($body:tt)* } $($rest:tt)*) => { $($h)* { verus_kernel!(@block [] $($body)*) } verus_kernel!($($rest)*); };
+    (@fn_drop [$($h:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@fn_drop [$($h)*] $($rest)*); };
+
+    (@block [$($out:tt)*]) => { { $($out)* } };
+    (@block [$($out:tt)*] proof { $($p:tt)* } $($rest:tt)*) => { verus_kernel!(@block [$($out)*] $($rest)*) };
+    (@block [$($out:tt)*] let ghost $g:ident = $ge:expr ; $($rest:tt)*) => { verus_kernel!(@block [$($out)*] $($rest)*) };
+    (@block [$($out:tt)*] match $($rest:tt)*) => { verus_kernel!(@bmatch [$($out)*] [match] $($rest)*) };
+    (@block [$($out:tt)*] while $($rest:tt)*) => { verus_kernel!(@bwhile_head [$($out)*] [while] $($rest)*) };
+    (@block [$($out:tt)*] loop $($rest:tt)*) => { verus_kernel!(@bwhile_drop [$($out)*] [loop] $($rest)*) };
+    (@block [$($out:tt)*] else { $($ebody:tt)* } $($rest:tt)*) => { verus_kernel!(@block [$($out)* else { verus_kernel!(@block [] $($ebody)*) }] $($rest)*) };
+    (@block [$($out:tt)*] $id:ident { $f:ident : $($inner:tt)* } $($rest:tt)*) => { verus_kernel!(@block [$($out)* $id { $f : $($inner)* }] $($rest)*) };
+    (@block [$($out:tt)*] { $($inner:tt)* } $($rest:tt)*) => { verus_kernel!(@block [$($out)* { verus_kernel!(@block [] $($inner)*) }] $($rest)*) };
+    (@block [$($out:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@block [$($out)* $t] $($rest)*) };
+    (@bmatch [$($out:tt)*] [$($mh:tt)*] { $($arms:tt)* } $($rest:tt)*) => { verus_kernel!(@block [$($out)* $($mh)* { $($arms)* }] $($rest)*) };
+    (@bmatch [$($out:tt)*] [$($mh:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@bmatch [$($out)*] [$($mh)* $t] $($rest)*) };
+    (@bwhile_head [$($out:tt)*] [$($wh:tt)*] invariant $($rest:tt)*) => { verus_kernel!(@bwhile_drop [$($out)*] [$($wh)*] $($rest)*) };
+    (@bwhile_head [$($out:tt)*] [$($wh:tt)*] decreases $($rest:tt)*) => { verus_kernel!(@bwhile_drop [$($out)*] [$($wh)*] $($rest)*) };
+    (@bwhile_head [$($out:tt)*] [$($wh:tt)*] { $($lbody:tt)* } $($rest:tt)*) => { verus_kernel!(@block [$($out)* $($wh)* { verus_kernel!(@block [] $($lbody)*) }] $($rest)*) };
+    (@bwhile_head [$($out:tt)*] [$($wh:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@bwhile_head [$($out)*] [$($wh)* $t] $($rest)*) };
+    (@bwhile_drop [$($out:tt)*] [$($wh:tt)*] { $($b:tt)* } , $($rest:tt)*) => { verus_kernel!(@bwhile_drop [$($out)*] [$($wh)*] $($rest)*) };
+    (@bwhile_drop [$($out:tt)*] [$($wh:tt)*] { $($lbody:tt)* } $($rest:tt)*) => { verus_kernel!(@block [$($out)* $($wh)* { verus_kernel!(@block [] $($lbody)*) }] $($rest)*) };
+    (@bwhile_drop [$($out:tt)*] [$($wh:tt)*] $t:tt $($rest:tt)*) => { verus_kernel!(@bwhile_drop [$($out)*] [$($wh)*] $($rest)*) };
+}
 
 #[cfg(verus_keep_ghost)]
-pub(crate) use vstd::prelude::verus as verus_kernel;
+macro_rules! verus_kernel {
+    ($($tokens:tt)*) => {
+        vstd::prelude::verus! { $($tokens)* }
+    };
+}
 
 pub mod arena;
+mod arena_geometry;
 pub mod bytecode;
 #[cfg(not(verus_keep_ghost))]
 pub mod crypto;

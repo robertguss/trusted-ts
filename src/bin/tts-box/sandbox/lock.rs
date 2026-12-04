@@ -14,9 +14,9 @@ use landlock::{
 };
 use tts_kernel::seccomp::SocketMode;
 
+use super::cgroup;
 use super::filter;
 use super::grant::Grant;
-use super::group;
 
 const REQUIRED: ABI = ABI::V6;
 const SYSTEM: [&str; 7] = [
@@ -205,7 +205,7 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         .collect();
     let group = grant
         .memory
-        .map(|m| group::held(m, grant.tasks, grant.cpu_weight))
+        .map(|m| cgroup::held(m, grant.tasks, grant.cpu_weight))
         .transpose()?;
     detach(grant)?;
     confine(grant, &program, &group)?;

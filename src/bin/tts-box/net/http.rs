@@ -73,6 +73,7 @@ pub struct HttpOrigin {
     pub host_header: String,
     pub allow_private: bool,
     pub timeout: Option<Duration>,
+    pub max_response_bytes: Option<usize>,
     pub(crate) keep_alive: Option<KeepAliveSpec>,
     pub(crate) retry: Option<RetrySpec>,
     pub(crate) circuit_breaker: Option<CircuitBreakerSpec>,
@@ -99,6 +100,7 @@ pub struct HttpSpec {
     pub default_json_ct: bool,
     pub deadline: Instant,
     pub max_body: usize,
+    pub require_utf8: bool,
 }
 
 pub type HeaderPairs = Vec<(String, String)>;
@@ -107,7 +109,7 @@ pub(crate) enum HttpResult {
     Ok {
         status: u16,
         headers: HeaderPairs,
-        body: String,
+        body: Vec<u8>,
     },
     Err(&'static str),
 }
@@ -473,15 +475,17 @@ fn exchange(
         reader.read_to_eof_capped(spec.max_body)
     }
     .map_err(|c| (false, c))?;
+    if spec.require_utf8 && std::str::from_utf8(&body_bytes).is_err() {
+        return Err((false, "too_large"));
+    }
     let can_pool = (bodyless || chunked || cl.is_some())
         && reader.buf.is_empty()
         && connection_allows_keep_alive(ver, &headers, true);
-    let body = String::from_utf8(body_bytes).map_err(|_| (false, "too_large"))?;
     Ok((
         HttpResult::Ok {
             status,
             headers,
-            body,
+            body: body_bytes,
         },
         can_pool,
     ))
@@ -768,6 +772,7 @@ mod tests {
             default_json_ct: false,
             deadline: Instant::now() + Duration::from_secs(3),
             max_body: 4096,
+            require_utf8: true,
         };
 
         let out = execute(spec, None, &pool);

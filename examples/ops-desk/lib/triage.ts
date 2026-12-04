@@ -18,9 +18,9 @@ export type CreateTaskBody = {
 };
 
 export type BoardCmd =
-  | { op: "create"; title: string; severity: number; note?: InternalNote }
-  | { op: "advance"; id: number; to: TicketStatus }
-  | { op: "list" };
+  | { project: string; op: "create"; title: string; severity: number; note?: InternalNote }
+  | { project: string; op: "advance"; id: number; to: TicketStatus }
+  | { project: string; op: "list" };
 
 export type BoardReply =
   | { ok: true; ticket: Ticket; open: number; inProgress: number; done: number }

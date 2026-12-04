@@ -1,11 +1,18 @@
 {
-  "flags": ["--cap=1048576"],
+  "flags": [
+    "--cap=1048576"
+  ],
   "processes": [
     {
       "name": "hub",
       "program": "router.ts",
       "description": "Multi-tenant AI tool-calling router dispatching to isolated tenant:* pool actors.",
-      "peers": ["tenant:*"]
+      "peers": [
+        "tenant:*"
+      ],
+      "kv": [
+        "hub_tenants"
+      ]
     }
   ],
   "pools": [
@@ -13,7 +20,12 @@
       "name": "tenant",
       "program": "tenant.ts",
       "cap": 524288,
-      "allowLabels": ["tenant_raw"]
+      "allowLabels": [
+        "tenant_raw"
+      ],
+      "kv": [
+        "tenant_docs"
+      ]
     }
   ],
   "listen": [
@@ -22,7 +34,10 @@
       "bind": "127.0.0.1:8810",
       "mode": "mcp",
       "path": "/mcp",
-      "allowCidrs": ["127.0.0.0/8", "::1/128"],
+      "allowCidrs": [
+        "127.0.0.0/8",
+        "::1/128"
+      ],
       "maxBodyBytes": 65536,
       "rateLimit": {
         "requestsPerSecond": 50,
@@ -41,7 +56,10 @@
       "name": "admin",
       "bind": "127.0.0.1:8811",
       "mode": "admin",
-      "allowCidrs": ["127.0.0.0/8", "::1/128"]
+      "allowCidrs": [
+        "127.0.0.0/8",
+        "::1/128"
+      ]
     }
   ],
   "boxes": [],
@@ -50,5 +68,13 @@
     "waiting": 64,
     "snapshotEvery": 10,
     "compactEvery": 20
-  }
+  },
+  "kv": [
+    {
+      "name": "hub_tenants"
+    },
+    {
+      "name": "tenant_docs"
+    }
+  ]
 }

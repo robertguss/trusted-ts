@@ -2,7 +2,9 @@
 
 mod calls;
 mod core;
+mod http_call;
 mod kv_crypto;
+mod kv_seal;
 mod mcp_rpc;
 mod recovery;
 mod timer;

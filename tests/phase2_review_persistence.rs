@@ -105,7 +105,7 @@ export function handle(s: State, msg: { from: "caller"; msg: number }) {
 }
 
 #[test]
-fn mcp_setup_refuses_open_inputs_before_binding_or_serving() {
+fn mcp_setup_accepts_open_and_recursive_inputs() {
     for ty in [
         "Record<string, number>",
         "{ children: Node[]; pair?: [string, Record<string, number>] }",
@@ -129,11 +129,7 @@ export function handle(s: number, msg: {{ from: "caller"; msg: Node }}) {{ retur
             fs::write(&mf, format!(r#"{{"processes":[{{"name":"actor","program":"actor.ts"}}],"boxes":[]{listen}}}"#)).unwrap();
             let out = Command::new(BOX).arg(mode).arg(&mf).output().unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(2), "{stderr}");
-            assert!(
-                stderr.contains("MCP caller input requires closed object types"),
-                "{stderr}"
-            );
+            assert!(out.status.success(), "{stderr}");
         }
     }
 }

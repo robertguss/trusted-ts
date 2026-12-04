@@ -1,11 +1,11 @@
 use std::mem;
 use std::sync::OnceLock;
 
-use super::check::{Check, Outcome};
 use super::commit::Commit;
 use super::encode::{self, Limits};
 use super::mailbox::{Mailbox, Message};
 use super::protocol::{bad_message, ended, failure};
+use super::wire_check::{Check, Outcome};
 use super::{Runtime, Slot};
 use crate::engine::copy::PreservingCopier;
 use crate::engine::interp::{Machine, Step};

@@ -38,10 +38,22 @@ pub(crate) struct ScheduleEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KvStoreSpec {
+    pub(crate) key_env: Option<String>,
+    pub(crate) key: Option<SecretKvKey>,
+    pub(crate) max_read_bytes: u64,
     pub(crate) name: String,
     pub(crate) max_keys: u64,
     pub(crate) max_value_bytes: usize,
     pub(crate) max_total_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretKvKey(pub(crate) [u8; 32]);
+
+impl std::fmt::Debug for SecretKvKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretKvKey([redacted])")
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -360,10 +372,11 @@ pub(crate) fn parse_http_origins(
     let Some(json) = json else {
         return Ok(Vec::new());
     };
-    const OPT: [&str; 8] = [
+    const OPT: [&str; 9] = [
         "headers",
         "allowPrivate",
         "timeoutMs",
+        "maxResponseBytes",
         "keepAlive",
         "retry",
         "circuitBreaker",
@@ -442,6 +455,8 @@ pub(crate) fn parse_http_origins(
             host_header,
             allow_private,
             timeout,
+            max_response_bytes: wr(item, "maxResponseBytes", &s, "", 1..=1_073_741_824)?
+                .map(|n| n as usize),
             keep_alive,
             retry,
             circuit_breaker,
@@ -856,7 +871,15 @@ pub(crate) fn parse_kv_entries(val: Option<&Json>) -> Result<Vec<KvStoreSpec>, S
             item,
             "a kv entry",
             &["name"],
-            &["maxKeys", "maxValueBytes", "maxTotalBytes", "allowLabels"],
+            &[
+                "maxKeys",
+                "maxValueBytes",
+                "maxTotalBytes",
+                "maxReadBytesPerTurn",
+                "allowLabels",
+                "encrypted",
+                "keyEnv",
+            ],
         )?;
         let name = req_text(item, "name", "a kv entry's name")?;
         valid_entry_name(&name, "kv")?;
@@ -865,8 +888,34 @@ pub(crate) fn parse_kv_entries(val: Option<&Json>) -> Result<Vec<KvStoreSpec>, S
         let max_value_bytes = wr_d(item, "maxValueBytes", &s, "", 1..=1_048_576, 65_536)? as usize;
         let max_total_bytes = wr_d(item, "maxTotalBytes", &s, "", 1..=1_073_741_824, 16_777_216)?;
         label_tags(item.get("allowLabels"), &format!("{s} allowLabels"))?;
+        let encrypted = bool_opt(item.get("encrypted"), "encrypted", false)?;
+        let key_env = item.get("keyEnv").map(|v| text(v, "keyEnv")).transpose()?;
+        if encrypted != key_env.is_some() {
+            return Err(format!("{s}: encrypted stores require keyEnv"));
+        }
+        let key = key_env
+            .as_ref()
+            .map(|env_name| {
+                env::var(env_name)
+                    .ok()
+                    .and_then(|val| tts_kernel::crypto::decode_base64_32(&val))
+                    .map(SecretKvKey)
+                    .ok_or_else(|| format!("{s}: keyEnv must contain 32 bytes in strict base64"))
+            })
+            .transpose()?;
+        let max_read_bytes = wr_d(
+            item,
+            "maxReadBytesPerTurn",
+            &s,
+            "",
+            1..=1_073_741_824,
+            max_total_bytes,
+        )?;
         entries.push(KvStoreSpec {
             name,
+            max_read_bytes,
+            key_env,
+            key,
             max_keys,
             max_value_bytes,
             max_total_bytes,

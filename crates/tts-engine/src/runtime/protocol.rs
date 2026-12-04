@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
-use super::check::Segment;
 use super::json::{Bad, Reader, Sink};
+use super::wire_check::Segment;
 use tts_kernel::image::Image;
 use tts_kernel::names::Names;
 use tts_kernel::{End, MAX_ID};

@@ -27,6 +27,7 @@ pub struct ActorSpec {
 
 #[derive(Clone, Debug)]
 pub struct KvGrantSpec {
+    pub encrypted: bool,
     pub name: String,
     pub max_keys: u64,
     pub max_value_bytes: u64,
@@ -442,12 +443,13 @@ fn validate_kv_spec(val: &JsonVal) -> Result<BTreeMap<String, KvGrantSpec>, Stri
     let mut out = BTreeMap::new();
     for item in arr {
         item.check_spec(
-            "name maxKeys maxValueBytes maxTotalBytes allowLabels",
+            "name maxKeys maxValueBytes maxTotalBytes maxReadBytesPerTurn allowLabels encrypted keyEnv",
             "kv entry",
             &[
                 ("maxKeys", false, 1..=1_000_000),
                 ("maxValueBytes", false, 1..=1_048_576),
                 ("maxTotalBytes", false, 1..=1_073_741_824),
+                ("maxReadBytesPerTurn", false, 1..=1_073_741_824),
             ],
             &[],
             || "invalid kv entry".to_string(),
@@ -457,7 +459,18 @@ fn validate_kv_spec(val: &JsonVal) -> Result<BTreeMap<String, KvGrantSpec>, Stri
             return Err(format!("kv {name:?}: invalid kv store name"));
         }
         let u64_or = |k, def| item.get(k).and_then(JsonVal::as_u64).unwrap_or(def);
+        let encrypted = item
+            .get("encrypted")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        if !item.opt_bool_ok("encrypted")
+            || !item.opt_str_ok("keyEnv", |name| !name.is_empty())
+            || encrypted != item.get("keyEnv").is_some()
+        {
+            return Err(format!("kv {name}: encrypted stores require keyEnv"));
+        }
         let spec = KvGrantSpec {
+            encrypted,
             max_keys: u64_or("maxKeys", 10_000),
             max_value_bytes: u64_or("maxValueBytes", 65_536),
             max_total_bytes: u64_or("maxTotalBytes", 16_777_216),
@@ -583,6 +596,9 @@ fn parse_actor_entry(
 fn parse_http_grant(h: &JsonVal, base: &Path) -> Result<HttpGrantSpec, String> {
     let name = h.req_str("name", "an http entry is missing name")?;
     let origin = h.req_str("origin", "an http entry is missing origin")?;
+    if !h.u64_ok("maxResponseBytes", false, 1..=1_073_741_824) {
+        return Err(format!("http {name}: invalid maxResponseBytes"));
+    }
     if !h.u64_ok("timeoutMs", false, 100..=300_000) {
         return Err(format!(
             "http {name}: timeoutMs must be a whole number from 100 to 300000"

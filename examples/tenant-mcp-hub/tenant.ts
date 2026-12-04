@@ -49,8 +49,6 @@ export interface TenantReply {
 }
 
 export interface TenantState {
-  latestDoc: StoredDoc | null;
-  previousDoc: StoredDoc | null;
   totalIndexed: number;
   nextDocId: number;
 }
@@ -62,8 +60,6 @@ export type PeerIn = {
 };
 
 export const start: TenantState = {
-  latestDoc: null,
-  previousDoc: null,
   totalIndexed: 0,
   nextDocId: 1,
 };
@@ -113,123 +109,108 @@ export function extractDocTags(rawTags: string[]): {
   };
 }
 
-export function rankWindowDocs(docs: StoredDoc[], queryTag: string): RankedDoc[] {
+type DocRequest =
+  | { store: "tenant_docs"; op: "put"; key: string; value: string }
+  | { store: "tenant_docs"; op: "list"; prefix: string; limit: number; includeValues: boolean };
+
+interface Caps {
+  kv(req: DocRequest): Promise<
+    { ok: { existed: boolean } | { keys: string[]; entries?: [string, string][] } } | { error: string }
+  >;
+}
+
+function rankStoredDoc(raw: string, needle: string): string {
+  try {
+    const doc: StoredDoc | null = JSON.parse(raw);
+    if (doc === null || typeof doc !== "object" || Array.isArray(doc)) {
+      return "";
+    }
+    const score = (doc.primaryTag === needle ? 10 : 0) + (doc.secondaryTag === needle ? 5 : 0);
+    if (score === 0 || typeof doc.docId !== "number" || typeof doc.title !== "string"
+        || typeof doc.redactedSecret !== "string") {
+      return "";
+    }
+    return JSON.stringify({ docId: doc.docId, title: doc.title, score, redactedSecret: doc.redactedSecret });
+  } catch {
+    return "";
+  }
+}
+
+export function searchStoredDocs(entries: [string, string][], queryTag: string): RankedDoc[] {
   const needle = normalizeTagToken(queryTag);
   if (needle.length === 0) {
     return [];
   }
-  return docs
-    .map((doc: StoredDoc): RankedDoc => {
-      const score =
-        (doc.primaryTag === needle ? 10 : 0) + (doc.secondaryTag === needle ? 5 : 0);
-      return {
-        docId: doc.docId,
-        title: doc.title,
-        score,
-        redactedSecret: doc.redactedSecret,
-      };
-    })
-    .filter((item: RankedDoc): boolean => item.score > 0);
+  let json = "[";
+  const count = Math.min(entries.length, 1000);
+  /** @invariant Number.isInteger(i) && i >= 0 && i <= count */
+  for (let i = 0; i < count; i++) {
+    const ranked = rankStoredDoc(entries[i]?.[1] ?? "", needle);
+    if (ranked.length > 0) {
+      json += ranked + ",";
+    }
+  }
+  if (json.length === 1) {
+    return [];
+  }
+  try {
+    const docs: RankedDoc[] = JSON.parse(json.slice(0, -1) + "]");
+    return Array.isArray(docs) ? docs : [];
+  } catch {
+    return [];
+  }
 }
 
-/**
- * Isolated per-tenant document index & sanitizer pool actor (`tenant:<slug>`).
- */
-export function handle(
+function status(state: TenantState, tenantId: string, error?: string): TenantReply {
+  const reply: TenantReply = {
+    ok: error === undefined, tenantId, docCount: state.totalIndexed,
+    totalIndexed: state.totalIndexed, uniqueTags: state.totalIndexed,
+    retentionTier: computeRetentionTier(state.totalIndexed),
+  };
+  return error === undefined ? reply : { ...reply, error };
+}
+
+export async function handle(
   state: TenantState,
   envelope: PeerIn,
-): [TenantState, { readonly reply: TenantReply }] {
+  caps: Caps,
+): Promise<[TenantState, { readonly reply: TenantReply }]> {
   const cmd = envelope.msg;
-  const docCount = (state.latestDoc !== null ? 1 : 0) + (state.previousDoc !== null ? 1 : 0);
-
+  const prefix = `${cmd.tenantId}:`;
   if (cmd.op === "upsert_doc") {
     if (cmd.title.trim().length === 0 || state.totalIndexed >= MAX_INDEXED) {
-      return [
-        state,
-        {
-          reply: {
-            ok: false,
-            error: cmd.title.trim().length === 0 ? "empty_title" : "tenant_index_limit",
-            tenantId: cmd.tenantId,
-            docCount,
-            totalIndexed: state.totalIndexed,
-            uniqueTags: 0,
-            retentionTier: computeRetentionTier(state.totalIndexed),
-          },
-        },
-      ];
+      const error = cmd.title.trim().length === 0 ? "empty_title" : "tenant_index_limit";
+      return [state, { reply: status(state, cmd.tenantId, error) }];
     }
     const tagInfo = extractDocTags(cmd.tags);
-    const redactedSecret =
-      cmd.rawSecret !== undefined
-        ? sanitizeTenantSecret(cmd.rawSecret, cmd.tenantId)
-        : `redacted:${cmd.tenantId}:none`;
+    const redactedSecret = cmd.rawSecret !== undefined
+      ? sanitizeTenantSecret(cmd.rawSecret, cmd.tenantId)
+      : `redacted:${cmd.tenantId}:none`;
     const doc: StoredDoc = {
-      docId: state.nextDocId,
-      title: cmd.title,
-      primaryTag: tagInfo.primaryTag,
-      secondaryTag: tagInfo.secondaryTag,
-      redactedSecret,
+      docId: state.nextDocId, title: cmd.title,
+      primaryTag: tagInfo.primaryTag, secondaryTag: tagInfo.secondaryTag, redactedSecret,
     };
+    const key = prefix + `0000000000${doc.docId}`.slice(-10);
+    const saved = await caps.kv({ store: "tenant_docs", op: "put", key, value: JSON.stringify(doc) });
+    if ("error" in saved) {
+      return [state, { reply: status(state, cmd.tenantId, saved.error) }];
+    }
     const nextTotal = state.totalIndexed + 1;
-    const nextState: TenantState = {
-      latestDoc: doc,
-      previousDoc: state.latestDoc,
-      totalIndexed: nextTotal,
-      nextDocId: nextTotal + 1,
+    const next: TenantState = { totalIndexed: nextTotal, nextDocId: nextTotal + 1 };
+    const reply: TenantReply = {
+      ...status(next, cmd.tenantId), latestDoc: doc, uniqueTags: tagInfo.uniqueTags,
     };
-    const nextCount = nextState.previousDoc !== null ? 2 : 1;
-    return [
-      nextState,
-      {
-        reply: {
-          ok: true,
-          tenantId: cmd.tenantId,
-          docCount: nextCount,
-          totalIndexed: nextState.totalIndexed,
-          uniqueTags: tagInfo.uniqueTags,
-          retentionTier: computeRetentionTier(nextState.totalIndexed),
-          latestDoc: doc,
-        },
-      },
-    ];
+    return [next, { reply }];
   }
-
   if (cmd.op === "search_docs") {
-    const windowDocs: StoredDoc[] =
-      state.latestDoc !== null && state.previousDoc !== null
-        ? [state.latestDoc, state.previousDoc]
-        : state.latestDoc !== null
-          ? [state.latestDoc]
-          : [];
-    const matches = rankWindowDocs(windowDocs, cmd.queryTag);
-    return [
-      state,
-      {
-        reply: {
-          ok: true,
-          tenantId: cmd.tenantId,
-          docCount,
-          totalIndexed: state.totalIndexed,
-          uniqueTags: matches.length,
-          retentionTier: computeRetentionTier(state.totalIndexed),
-          matches,
-        },
-      },
-    ];
+    const listed = await caps.kv({ store: "tenant_docs", op: "list", prefix, limit: 1000, includeValues: true });
+    if ("error" in listed) {
+      return [state, { reply: status(state, cmd.tenantId, listed.error) }];
+    }
+    const entries = "entries" in listed.ok ? listed.ok.entries ?? [] : [];
+    const matches = searchStoredDocs(entries, cmd.queryTag);
+    const reply: TenantReply = { ...status(state, cmd.tenantId), uniqueTags: matches.length, matches };
+    return [state, { reply }];
   }
-
-  return [
-    state,
-    {
-      reply: {
-        ok: true,
-        tenantId: cmd.tenantId,
-        docCount,
-        totalIndexed: state.totalIndexed,
-        uniqueTags: docCount,
-        retentionTier: computeRetentionTier(state.totalIndexed),
-      },
-    },
-  ];
+  return [state, { reply: status(state, cmd.tenantId) }];
 }

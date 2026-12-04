@@ -7,7 +7,10 @@ mod reader;
 mod store;
 
 pub use chain::{ChainVerdict, GENESIS_HASH, SnapHashView, TurnHashView};
-pub use group::{PendingKvOp, PendingKvOutcome, PendingWalTurn};
+pub use group::{
+    KvCodec, KvCondition, KvOperation, KvRequest, KvWrite, MemKv, PendingKvOp, PendingKvOutcome,
+    PendingWalTurn, kv_now_ms,
+};
 pub use reader::{StrictIntegrity, StrictVerifyReader, WalReader};
 pub use store::{
     CompactPlan, CompactResult, OpenStep, PendingWorkflow, ProcessPlan, RecoveryPlan, SnapshotRow,

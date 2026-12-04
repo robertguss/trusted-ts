@@ -1,10 +1,14 @@
 {
-  "flags": ["--cap=1048576"],
+  "flags": [
+    "--cap=1048576"
+  ],
   "processes": [
     {
       "name": "desk",
       "program": "desk.ts",
-      "peers": ["board:*"],
+      "peers": [
+        "board:*"
+      ],
       "timer": true
     }
   ],
@@ -13,7 +17,12 @@
       "name": "board",
       "program": "board.ts",
       "cap": 262144,
-      "allowLabels": ["internal"]
+      "allowLabels": [
+        "internal"
+      ],
+      "kv": [
+        "tickets"
+      ]
     }
   ],
   "listen": [
@@ -29,5 +38,10 @@
     "deadline": 5000,
     "waiting": 64,
     "snapshotEvery": 50
-  }
+  },
+  "kv": [
+    {
+      "name": "tickets"
+    }
+  ]
 }

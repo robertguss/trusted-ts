@@ -128,13 +128,14 @@ function respondFor(channel: PendingKind, status: number, body: CallerReply): Ou
 }
 
 function buildCreateCmd(
+  project: string,
   title: string,
   severity: number,
   note: InternalNote | undefined,
 ): BoardCmd {
   return note !== undefined
-    ? { op: "create", title, severity, note }
-    : { op: "create", title, severity };
+    ? { op: "create", project, title, severity, note }
+    : { op: "create", project, title, severity };
 }
 
 function routeToBoard(
@@ -188,7 +189,7 @@ function handleListen(
     const project = slash === -1 ? rest : rest.slice(0, slash);
     const suffix = slash === -1 ? "" : rest.slice(slash);
     if (method === "GET" && (suffix === "" || suffix === "/tasks")) {
-      return routeToBoard(state, "listen", project, "list", { op: "list" });
+      return routeToBoard(state, "listen", project, "list", { op: "list", project });
     }
     if (method === "POST" && suffix === "/tasks") {
       if (body === null) {
@@ -200,7 +201,7 @@ function handleListen(
         "listen",
         project,
         "create",
-        buildCreateCmd(body.title, severity, body.note),
+        buildCreateCmd(project, body.title, severity, body.note),
       );
     }
   }
@@ -224,16 +225,17 @@ export function handle(state: State, msg: In): [State, Out] {
           "caller",
           cmd.project,
           "create",
-          buildCreateCmd(cmd.title, cmd.severity, cmd.note),
+          buildCreateCmd(cmd.project, cmd.title, cmd.severity, cmd.note),
         );
       case "advance":
         return routeToBoard(state, "caller", cmd.project, "advance", {
           op: "advance",
+          project: cmd.project,
           id: cmd.id,
           to: cmd.to,
         });
       case "list":
-        return routeToBoard(state, "caller", cmd.project, "list", { op: "list" });
+        return routeToBoard(state, "caller", cmd.project, "list", { op: "list", project: cmd.project });
       case "schedule_sla": {
         if (!isValidSlug(cmd.project)) {
           return [state, { reply: { ok: false, error: "invalid_project_slug" } }];

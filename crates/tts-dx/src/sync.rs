@@ -81,9 +81,11 @@ fn shared_types(hash: &str) -> String {
 export type ListenHeader = [string, string];\n\
 export interface ListenInText {{ readonly from: \"listen\"; readonly listener: string; readonly method: \"GET\" | \"POST\" | \"PUT\" | \"PATCH\" | \"DELETE\" | \"HEAD\"; readonly path: string; readonly headers: ListenHeader[]; readonly body: string; }}\n\
 export interface HttpTextOut {{ readonly status: number; readonly headers: ListenHeader[]; readonly body: string; }}\n\
-export type KvAns = {{ readonly ok: {{ readonly value?: string | null; readonly existed?: boolean; readonly keys?: string[] }} }} | {{ readonly error: string }};\n\
+export type KvOk = {{ readonly value: string | null }} | {{ readonly existed: boolean }} | {{ readonly inserted: boolean; readonly current: string }} | {{ readonly swapped: boolean; readonly current: string | null }} | {{ readonly keys: string[]; readonly entries?: [string, string][] }};\n\
+export type KvAns = {{ readonly ok: KvOk }} | {{ readonly error: string }};\n\
 export type CryptoAns = {{ readonly ok: {{ readonly hex?: string; readonly base64?: string; readonly valid?: boolean }} }} | {{ readonly error: string }};\n\
-export type HttpCapAns = {{ readonly ok: HttpTextOut }} | {{ readonly error: string }};\n\
+export type HttpJson = null | boolean | number | string | HttpJson[] | {{ [key: string]: HttpJson }};\n\
+export type HttpCapAns = {{ readonly ok: {{ readonly status: number; readonly headers: ListenHeader[]; readonly body: HttpJson }} }} | {{ readonly error: string }};\n\
 export type TimerAns = {{ readonly ok: true }} | {{ readonly error: string }};\n\
 export type BoxTextAns = {{ readonly ok: string }} | {{ readonly error: string; readonly code?: string; readonly text?: string }};\n\
 export type PeerTextAns = {{ readonly ok: string }} | {{ readonly error: string }};\n",
@@ -100,6 +102,7 @@ fn capability_lines(actor: &ActorSpec, name: &str, out: &mut String) {
     if !actor.kv.is_empty() {
         let ty = union_literals(&actor.kv, false);
         out.push_str(&format!("export type {name}KvStore = {ty};\n"));
+        out.push_str(&format!("export type {name}KvReq =\n  | {{ readonly store: {name}KvStore; readonly op: \"get\" | \"delete\"; readonly key: string }}\n  | {{ readonly store: {name}KvStore; readonly op: \"put\" | \"putIfAbsent\"; readonly key: string; readonly value: string; readonly ttlMs?: number }}\n  | {{ readonly store: {name}KvStore; readonly op: \"cas\"; readonly key: string; readonly expected: string | null; readonly value: string; readonly ttlMs?: number }}\n  | {{ readonly store: {name}KvStore; readonly op: \"list\"; readonly prefix?: string; readonly limit?: number; readonly includeValues?: boolean }};\n"));
     }
     if !actor.crypto.is_empty() {
         let ty = union_literals(&actor.crypto, false);
@@ -116,11 +119,11 @@ fn capability_lines(actor: &ActorSpec, name: &str, out: &mut String) {
     }
     let mut methods = String::new();
     if !actor.http.is_empty() {
-        methods.push_str(&format!("  http(req: {{ readonly origin: {name}HttpOrigin; readonly method: \"GET\" | \"POST\" | \"PUT\" | \"PATCH\" | \"DELETE\" | \"HEAD\"; readonly path: string; readonly headers?: ListenHeader[]; readonly body?: string; readonly parse?: \"text\" }}): Promise<HttpCapAns>;\n"));
+        methods.push_str(&format!("  http(req: {{ readonly origin: {name}HttpOrigin; readonly method: \"GET\" | \"POST\" | \"PUT\" | \"PATCH\" | \"DELETE\" | \"HEAD\"; readonly path: string; readonly headers?: ListenHeader[]; readonly body?: string; readonly bodyBase64?: string; readonly json?: HttpJson; readonly parse?: \"text\" | \"json\" | \"base64\" }}): Promise<HttpCapAns>;\n"));
         granted = true;
     }
     if !actor.kv.is_empty() {
-        methods.push_str(&format!("  kv(req: {{ readonly store: {name}KvStore; readonly op: \"get\" | \"put\" | \"delete\" | \"list\"; readonly key?: string; readonly value?: string; readonly prefix?: string; readonly limit?: number }}): Promise<KvAns>;\n"));
+        methods.push_str(&format!("  kv(req: {name}KvReq): Promise<KvAns>;\n"));
         granted = true;
     }
     if !actor.crypto.is_empty() {

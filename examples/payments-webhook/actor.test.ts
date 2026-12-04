@@ -1,6 +1,6 @@
 import {
   invariant,
-  isDuplicateEventId,
+  hasSettledEvent,
   parseMetaTag,
   sanitizePciHint,
   summarizeLineItemsForAudit,
@@ -32,15 +32,8 @@ export function test_interface_extends_and_rest_destructuring_summary(): boolean
   );
 }
 
-export function test_map_idempotent_deduplication_window(): boolean {
-  return (
-    !isDuplicateEventId("", "", "evt_1") &&
-    isDuplicateEventId("evt_1", "", "evt_1") &&
-    isDuplicateEventId("evt_2", "evt_1", "evt_1") &&
-    isDuplicateEventId("evt_2", "evt_1", "evt_2") &&
-    !isDuplicateEventId("evt_2", "evt_1", "evt_3") &&
-    !isDuplicateEventId("evt_2", "evt_1", "")
-  );
+export function test_settlement_marker(): boolean {
+  return !hasSettledEvent(null) && hasSettledEvent("rcpt_1");
 }
 
 export function test_metadata_json_parse_try_catch_and_pci_sanitizer(): boolean {
@@ -68,8 +61,6 @@ export function test_state_invariant_accepts_valid_and_rejects_negative(): boole
     duplicateCount: 0,
     failedCount: 0,
     auditTurns: 0,
-    lastEventId: "",
-    prevEventId: "",
   };
   const valid: State = {
     settledCents: 2500,
@@ -78,8 +69,6 @@ export function test_state_invariant_accepts_valid_and_rejects_negative(): boole
     duplicateCount: 1,
     failedCount: 0,
     auditTurns: 3,
-    lastEventId: "evt_2",
-    prevEventId: "evt_1",
   };
   const invalidNeg: State = {
     ...valid,

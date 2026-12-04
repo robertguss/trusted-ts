@@ -11,8 +11,6 @@ use vstd::raw_ptr::{PointsTo, ptr_mut_read, ptr_mut_write, ptr_ref};
 
 use super::End;
 use super::arena::{Buddy, PAGE};
-use crate::verus_kernel;
-
 #[cfg(verus_keep_ghost)]
 vstd::prelude::verus! {
 broadcast use vstd::raw_ptr::group_raw_ptr_axioms;

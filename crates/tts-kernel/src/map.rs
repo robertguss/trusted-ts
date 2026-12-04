@@ -9,8 +9,6 @@ use super::object::{high_spec, kind_spec, low_spec};
 use super::region::Region;
 use super::value::{Tag, Value};
 use super::{End, Meter};
-use crate::verus_kernel;
-
 const FIRST_ROOM: usize = 4;
 const TOMBSTONE_LOW: usize = u32::MAX as usize;
 #[cfg_attr(verus_keep_ghost, verifier::external)]

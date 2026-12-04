@@ -5,7 +5,7 @@
 ## Architecture
 
 - [`lib/triage.ts`](lib/triage.ts) — Shared types (`InternalNote = string & { readonly __label?: "internal" }`, `CreateTaskBody`, `BoardCmd`, `BoardReply`) and pure domain helpers (`redactInternalNote`, `clampSeverity`, `slaMsForSeverity`, `canTransition`, `isValidSlug`).
-- [`board.ts`](board.ts) — On-demand pool actor (`board:<slug>`). Maintains bounded tickets (`<= 12`) and an inductive accounting invariant (`open + inProgress + done === totalCreated === tickets.length`, `nextId === totalCreated + 1`), redacting `InternalNote` via `redactInternalNote` before any ticket leaves the actor.
+- [`board.ts`](board.ts) serves each project from the `tickets` KV store. Creation uses an atomic insert and transitions use compare-and-swap. Actor state keeps the accounting invariant `open + inProgress + done === totalCreated` and `nextId === totalCreated + 1`. Listing returns up to 1,000 tickets in ID order.
 - [`desk.ts`](desk.ts) — Front-door static actor serving both `caller`/MCP tool calls and JSON-parsed HTTP/1.1 `listen` (`127.0.0.1:8787`), routing ticket commands via `routeToBoard(...)` (`{ peer: { to: "board:<slug>", ... } }`) and SLA delays via `{ timer: { afterMs, tag } }`.
 - [`manifest.json`](manifest.json) — Least-privilege capability manifest granting `desk` only `peers: ["board:*"]` and `timer: true`, setting `"parse": "json"` on `listen[0]` (`http`), granting `board` `allowLabels: ["internal"]`, and zero filesystem/env/outbound network access.
 

@@ -29,10 +29,10 @@ use super::super::net::tls_load::load_client_config;
 use super::super::peer::{Lines, Writer, unblock};
 use super::super::router::{ActorId, Frame, FrameId, Router};
 #[cfg(target_os = "linux")]
-use super::super::sandbox::group;
+use super::super::sandbox::cgroup;
 use super::super::supervise::{self, Supervisor};
 use super::timer::{ScheduleState, TimerWheel};
-use tts_wal::{PendingKvOp, PendingWalTurn, WalStore};
+use tts_wal::{KvRequest, MemKv, PendingKvOp, PendingWalTurn, WalStore};
 
 pub(super) enum EngineOp {
     Send {
@@ -66,12 +66,19 @@ pub(super) struct LiveStream {
     pub(super) closed: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HttpParse {
+    Text,
+    Json,
+    Base64,
+}
+
 pub(super) struct PendingHttp {
     pub(super) frame: FrameId,
     pub(super) origin: usize,
     pub(super) tag: String,
     pub(super) deadline: Instant,
-    pub(super) parse_json: bool,
+    pub(super) parse: HttpParse,
 }
 
 pub(super) struct Held {
@@ -168,7 +175,7 @@ pub(super) enum PreparedKv {
     BadReturn,
     Denied { tag: String },
     Error { tag: String, code: &'static str },
-    Op { tag: String, op: PendingKvOp },
+    Op(KvRequest),
 }
 
 pub(super) struct PendingWalEffect {
@@ -182,7 +189,7 @@ pub(super) enum PostKvAction {
     BadReturn,
     Denied { tag: String },
     Error { tag: String, code: &'static str },
-    Apply { tag: String },
+    Apply,
 }
 
 pub(super) enum PostCommitAction {
@@ -215,13 +222,13 @@ pub(super) struct Host {
     pub(super) timers: TimerWheel,
     pub(super) schedules: Vec<ScheduleState>,
     pub(super) wal: Option<WalStore>,
-    pub(super) mem_kv: BTreeMap<String, BTreeMap<String, String>>,
+    pub(super) mem_kv: MemKv,
     pub(super) kv_bytes: u64,
     pub(super) engine: tts_engine::runtime::Runtime,
     pub(super) engine_in: VecDeque<String>,
     pub(super) boxes: Vec<Held>,
     pub(super) http_rx: OwnedFd,
-    pub(super) http_tx: Arc<OwnedFd>,
+    pub(super) http_tx: Arc<fs::File>,
     pub(super) http_done: Arc<Mutex<VecDeque<(u64, HttpOutcome)>>>,
     pub(super) http_pool: Arc<HttpPool>,
     pub(super) http_live_workers: Arc<AtomicUsize>,
@@ -475,7 +482,7 @@ fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
             tasks,
             cpu_weight,
         } => {
-            let mut c = group::scope(memory, tasks, cpu_weight, own);
+            let mut c = cgroup::scope(memory, tasks, cpu_weight, own);
             c.args(["run", &id().to_string()])
                 .arg(&m.boxes[index].folder);
             c.args([
@@ -508,6 +515,11 @@ fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
             }
         }
     }
+    for store in &m.kv {
+        if let Some(env_name) = &store.key_env {
+            cmd.env_remove(env_name);
+        }
+    }
     for h in &m.http {
         for env_name in &h.secret_envs {
             cmd.env_remove(env_name);
@@ -530,7 +542,7 @@ pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), 
     }
     Err(format!(
         "no box starts in a memory group: {}",
-        group::said(tried.status, &[&tried.stderr])
+        cgroup::said(tried.status, &[&tried.stderr])
     ))
 }
 
@@ -656,11 +668,11 @@ pub(crate) fn pipe_cloexec() -> Result<(OwnedFd, OwnedFd), String> {
     }
 }
 
-pub(super) fn wake_pipe() -> Result<(OwnedFd, Arc<OwnedFd>), String> {
+pub(super) fn wake_pipe() -> Result<(OwnedFd, Arc<fs::File>), String> {
     let (rx, tx) = pipe_cloexec()?;
     unblock(&rx);
     unblock(&tx);
-    Ok((rx, Arc::new(tx)))
+    Ok((rx, Arc::new(fs::File::from(tx))))
 }
 
 #[cfg(test)]

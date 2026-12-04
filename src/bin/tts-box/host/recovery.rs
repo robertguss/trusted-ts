@@ -105,7 +105,18 @@ impl Host {
                         self.fail_frame(top_frame, "bad_return");
                     }
                 }
-                "kv" => self.kv_call(top_frame, &effect_json),
+                "kv" => {
+                    let saved = self
+                        .wal
+                        .as_ref()
+                        .map_or(Ok(None), |wal| wal.kv_tail(wf.workflow_id, top_step.seq));
+                    if let Some(answer) = self.wal_or_exit(saved) {
+                        self.kv_ops_total += 1;
+                        self.deliver_kv_answer(top_frame, &answer);
+                    } else {
+                        self.kv_call(top_frame, &effect_json, Some(top_step.seq));
+                    }
+                }
                 "crypto" => self.crypto_call(top_frame, &effect_json),
                 _ => {}
             }
@@ -475,7 +486,7 @@ pub(super) fn build_host(
         timers: TimerWheel::default(),
         schedules,
         wal,
-        mem_kv: BTreeMap::new(),
+        mem_kv: tts_wal::MemKv::default(),
         kv_bytes,
         engine,
         engine_in: VecDeque::new(),

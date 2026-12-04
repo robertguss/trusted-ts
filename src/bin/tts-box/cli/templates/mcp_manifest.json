@@ -3,7 +3,10 @@
     {
       "name": "actor",
       "program": "actor.ts",
-      "description": "Bounded note-taking MCP tool"
+      "description": "Persistent note-taking MCP tool",
+      "kv": [
+        "notes"
+      ]
     }
   ],
   "listen": [
@@ -24,5 +27,10 @@
       "mode": "admin"
     }
   ],
-  "boxes": []
+  "boxes": [],
+  "kv": [
+    {
+      "name": "notes"
+    }
+  ]
 }

@@ -321,12 +321,15 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                 default_json_ct: true,
                 deadline: Instant::now() + Duration::from_secs(15),
                 max_body: 16 * 1024 * 1024,
+                require_utf8: true,
             };
             match http::execute(spec, tls.as_ref(), &HttpPool::new()).result {
                 HttpResult::Ok {
                     status: 200, body, ..
                 } => {
-                    let osv = Json::parse(&body, DEPTH)
+                    let osv = std::str::from_utf8(&body)
+                        .ok()
+                        .and_then(|body| Json::parse(body, DEPTH))
                         .ok_or_else(|| format!("{url}: malformed OSV JSON response"))?;
                     let adv = extract_advisories(&osv, &queries, false)
                         .map_err(|e| format!("{url}: {e}"))?;

@@ -170,6 +170,30 @@ fn allowed_labels_for<'a, T: 'a>(
     }
 }
 
+fn resolve_kv_labels(taint: &mut TaintVal, actor: &ActorSpec, manifest: &ManifestSpec) {
+    let mut labels = BTreeSet::new();
+    for label in &taint.direct {
+        if let Some(target) = label.strip_prefix("\0kv:") {
+            for store in &actor.kv {
+                if (target == "*" || store == target)
+                    && let Some(spec) = manifest.kv.get(store)
+                {
+                    labels.extend(spec.allow_labels.iter().cloned());
+                }
+            }
+        } else {
+            labels.insert(label.clone());
+        }
+    }
+    taint.direct = labels;
+    for field in taint.fields.values_mut() {
+        resolve_kv_labels(field, actor, manifest);
+    }
+    if let Some(elem) = &mut taint.elem {
+        resolve_kv_labels(elem, actor, manifest);
+    }
+}
+
 pub fn check_manifest_actor_taint(
     actor: &ActorSpec,
     manifest: &ManifestSpec,
@@ -188,7 +212,9 @@ pub fn check_manifest_actor_taint(
             line: site.line,
             col: site.col,
         };
-        sr.check_state(&meta.state_schema, &site.next_state_taint, &mut violations);
+        let mut state = site.next_state_taint.clone();
+        resolve_kv_labels(&mut state, actor, manifest);
+        sr.check_state(&meta.state_schema, &state, &mut violations);
         let (sink, taint, allowed) = match &site.effect {
             CrossingEffect::StandaloneReply(t) => ("reply".to_string(), t, reply_allowed.clone()),
             CrossingEffect::Unclassified(t) => {
@@ -254,6 +280,8 @@ pub fn check_manifest_actor_taint(
             ),
             CrossingEffect::HostTimer => continue,
         };
+        let mut taint = taint.clone();
+        resolve_kv_labels(&mut taint, actor, manifest);
         sr.check(&sink, taint.all_labels(), &allowed, &mut violations);
     }
 

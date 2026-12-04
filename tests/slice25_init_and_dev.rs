@@ -247,6 +247,78 @@ fn init_hono_and_express_templates_verify_out_of_the_box() {
 }
 
 #[test]
+fn mcp_template_typechecks_and_persists_more_than_32_notes() {
+    let temp = TempDir::new("mcp-template");
+    let dir = temp.0.join("notes");
+    let (code, out, err) = run_bin(TTS_BOX, &["init", dir.to_str().unwrap(), "--template=mcp"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    let manifest_path = dir.join("manifest.json");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        manifest
+            .replace("127.0.0.1:8080", "127.0.0.1:0")
+            .replace("127.0.0.1:9090", "127.0.0.1:0"),
+    )
+    .unwrap();
+    let actor = dir.join("actor.ts");
+    let tests = dir.join("actor.test.ts");
+    let (code, out, err) = run_bin(
+        TTS,
+        &["check", actor.to_str().unwrap(), tests.to_str().unwrap()],
+    );
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    let (code, out, err) = run_bin(TTS, &["test", "--compare-node", tests.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+
+    let mut host = Command::new(TTS_BOX)
+        .arg("host")
+        .arg(format!("--db={}", dir.join("notes.db").display()))
+        .arg(&manifest_path)
+        .env("MCP_TOKEN", "fixture-token")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = host.stdin.take().unwrap();
+    let mut output = BufReader::new(host.stdout.take().unwrap());
+    for id in 1..=34 {
+        writeln!(
+            input,
+            r#"{{"id":{id},"op":"send","to":"actor","msg":{{"op":"add","title":"Note {id}"}}}}"#
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert!(line.contains(&format!(r#""total":{id}"#)), "{line}");
+    }
+    writeln!(
+        input,
+        r#"{{"id":35,"op":"send","to":"actor","msg":{{"op":"list"}}}}"#
+    )
+    .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let result = tts_engine::sim::manifest_spec::parse_json(&line).unwrap();
+    let notes = result
+        .get("reply")
+        .unwrap()
+        .get("notes")
+        .unwrap()
+        .as_arr()
+        .unwrap();
+    assert_eq!(notes.len(), 34);
+    assert_eq!(
+        notes[33]
+            .get("title")
+            .and_then(tts_engine::sim::manifest_spec::JsonVal::as_str),
+        Some("Note 34")
+    );
+    drop(input);
+    assert!(host.wait().unwrap().success());
+}
+
+#[test]
 fn dev_cli_refusals_exit_2_cleanly() {
     let dir = TempDir::new("dev-refusals");
     let missing = dir.0.join("missing.json");

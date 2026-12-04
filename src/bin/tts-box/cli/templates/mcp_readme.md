@@ -6,6 +6,8 @@ Generated files:
 - `manifest.json`: capability and listener manifest
 - `README.md`: verification and runtime commands
 
+Notes persist in the `notes` KV store when the host runs with `--db`. The list tool returns up to 1,000 notes in ID order.
+
 ## Verify
 
 ```sh
