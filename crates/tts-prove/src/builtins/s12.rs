@@ -237,8 +237,13 @@ fn flat_origin(env: ProveEnv<'_>, heap: &SymHeap, src: &ElemOrigin, depth: usize
                 .map(|item| flat_origin(env, heap, item, depth))
                 .collect(),
         ),
-        ElemOrigin::Entry(value) => {
-            ElemOrigin::Union(vec![ElemOrigin::FreshString, project(value)])
+        ElemOrigin::Entry(value, numeric) => {
+            let key = if *numeric {
+                ElemOrigin::FreshNumber
+            } else {
+                ElemOrigin::FreshString
+            };
+            ElemOrigin::Union(vec![key, project(value)])
         }
         _ => src.clone(),
     }
@@ -342,7 +347,7 @@ fn entry_value_origin(
                 |k| ElemOrigin::MsgType(*k, depth + 1),
             )
         }
-        ElemOrigin::Entry(o) => (**o).clone(),
+        ElemOrigin::Entry(o, _) => (**o).clone(),
         ElemOrigin::Filled(v) => ElemOrigin::Values(item(v)?),
         ElemOrigin::Values(values) => {
             let values = values.iter().map(item).collect::<Option<Vec<_>>>()?;

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use tts_kernel::image::Image;
-use tts_kernel::message::{Literal, MessageType, Type};
+use tts_kernel::message::{Literal, MessageType, Type, refused_property};
+use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,12 @@ enum Work {
         field: usize,
         present: Option<HashMap<u32, Value>>,
     },
+    Rest {
+        index: usize,
+    },
+    Map {
+        index: usize,
+    },
     Array {
         index: usize,
     },
@@ -43,6 +50,7 @@ struct Frame {
     ty: u32,
     value: Value,
     step: Option<Segment>,
+    hidden: bool,
     work: Work,
 }
 
@@ -88,20 +96,31 @@ impl Check {
                 ty: message.root,
                 value: image.root(),
                 step: None,
+                hidden: false,
                 work: Work::Enter,
             }],
         }
     }
 
     fn place(&self, extra: Option<Segment>) -> Vec<Segment> {
-        self.stack
-            .iter()
-            .filter_map(|frame| frame.step)
-            .chain(extra)
-            .collect()
+        let mut segments = Vec::new();
+        for frame in &self.stack {
+            if frame.hidden {
+                return segments;
+            }
+            segments.extend(frame.step);
+        }
+        segments.extend(extra);
+        segments
     }
 
-    pub fn step(&mut self, message: &MessageType, image: &Image, fuel: &mut i64) -> Outcome {
+    pub fn step(
+        &mut self,
+        message: &MessageType,
+        image: &Image,
+        names: &Names,
+        fuel: &mut i64,
+    ) -> Outcome {
         while *fuel > 0 {
             let Some(frame) = self.stack.last_mut() else {
                 return Outcome::Fits;
@@ -147,7 +166,25 @@ impl Check {
                                 return Outcome::Misfit(self.place(None));
                             }
                         }
-                        Type::Undefined => return Outcome::Misfit(self.place(None)),
+                        Type::Undefined => {
+                            if value == Value::UNDEFINED {
+                                self.stack.pop();
+                            } else {
+                                return Outcome::Misfit(self.place(None));
+                            }
+                        }
+                        Type::Map(_) => {
+                            if value.tag() != Tag::Map {
+                                return Outcome::Misfit(self.place(None));
+                            }
+                            frame.work = Work::Map { index: 0 };
+                        }
+                        Type::Set => {
+                            if value.tag() != Tag::Set {
+                                return Outcome::Misfit(self.place(None));
+                            }
+                            self.stack.pop();
+                        }
                         Type::Literal(literal) => {
                             if fits_literal(image, value, literal, fuel) {
                                 self.stack.pop();
@@ -169,7 +206,8 @@ impl Check {
                         }
                         Type::Object(object) => {
                             if value.tag() != Tag::Obj
-                                || image.object_len(value) > object.fields.len()
+                                || (object.rest.is_none()
+                                    && image.object_len(value) > object.fields.len())
                             {
                                 return Outcome::Misfit(self.place(None));
                             }
@@ -221,7 +259,27 @@ impl Check {
                                 *member += 1;
                             }
                         }
-                        Type::Undefined => *member += 1,
+                        Type::Undefined | Type::Set => {
+                            let expected =
+                                if matches!(message.types[candidate.ty as usize], Type::Set) {
+                                    Tag::Set
+                                } else {
+                                    Tag::Undefined
+                                };
+                            if value.tag() == expected {
+                                self.stack.pop();
+                            } else {
+                                *member += 1;
+                            }
+                        }
+                        Type::Map(_) => {
+                            if value.tag() == Tag::Map {
+                                frame.ty = candidate.ty;
+                                frame.work = Work::Map { index: 0 };
+                            } else {
+                                *member += 1;
+                            }
+                        }
                         Type::Literal(literal) => {
                             if fits_literal(image, value, literal, fuel) {
                                 self.stack.pop();
@@ -251,30 +309,37 @@ impl Check {
                                 continue;
                             }
                             let len = image.object_len(value);
-                            if len < object.required || len > object.fields.len() {
+                            if len < object.required
+                                || (object.rest.is_none() && len > object.fields.len())
+                            {
                                 *member += 1;
                                 continue;
                             }
                             if *entry < len {
                                 let (key, val) = image.object_entry(value, *entry);
-                                let Some(field_idx) = object.find(key) else {
-                                    *member += 1;
-                                    *entry = 0;
-                                    *required = 0;
-                                    continue;
+                                let field = object.find(key);
+                                let key_fits = if object.rest.is_some() {
+                                    !refused_property(
+                                        super::json::entry_name(image, names, key).iter().copied(),
+                                    )
+                                } else {
+                                    field.is_some()
                                 };
-                                if !object.fields[field_idx].optional {
-                                    *required += 1;
-                                }
-                                if let Some(allowed) = candidate.tag(field_idx)
-                                    && !allowed
-                                        .iter()
-                                        .any(|lit| fits_literal(image, val, lit, fuel))
-                                {
+                                let tag_fits = field.is_none_or(|idx| {
+                                    candidate.tag(idx).is_none_or(|allowed| {
+                                        allowed
+                                            .iter()
+                                            .any(|lit| fits_literal(image, val, lit, fuel))
+                                    })
+                                });
+                                if !key_fits || !tag_fits {
                                     *member += 1;
                                     *entry = 0;
                                     *required = 0;
                                     continue;
+                                }
+                                if field.is_some_and(|idx| !object.fields[idx].optional) {
+                                    *required += 1;
                                 }
                                 *entry += 1;
                             }
@@ -301,10 +366,18 @@ impl Check {
                     if *entry < len {
                         *fuel -= 1;
                         let (key, val) = image.object_entry(value, *entry);
-                        let Some(field_idx) = object.find(key) else {
-                            return Outcome::Misfit(self.place(None));
+                        let field = object.find(key);
+                        let key_fits = if object.rest.is_some() {
+                            !refused_property(
+                                super::json::entry_name(image, names, key).iter().copied(),
+                            )
+                        } else {
+                            field.is_some()
                         };
-                        if let Some(map) = present {
+                        if !key_fits {
+                            return Outcome::Misfit(self.place(None));
+                        }
+                        if let (Some(map), Some(field_idx)) = (present, field) {
                             map.insert(field_idx as u32, val);
                         }
                         *entry += 1;
@@ -318,7 +391,11 @@ impl Check {
                         unreachable!()
                     };
                     if *field >= object.fields.len() {
-                        self.stack.pop();
+                        if object.rest.is_some() {
+                            frame.work = Work::Rest { index: 0 };
+                        } else {
+                            self.stack.pop();
+                        }
                         continue;
                     }
                     *fuel -= 1;
@@ -335,6 +412,7 @@ impl Check {
                                 ty: spec.ty,
                                 value: child,
                                 step: Some(Segment::Key(spec.key)),
+                                hidden: false,
                                 work: Work::Enter,
                             });
                         }
@@ -343,6 +421,48 @@ impl Check {
                         }
                         None => {}
                     }
+                }
+                Work::Rest { index } => {
+                    let Type::Object(object) = ty else {
+                        unreachable!()
+                    };
+                    if *index == image.object_len(value) {
+                        self.stack.pop();
+                        continue;
+                    }
+                    *fuel -= 1;
+                    let (key, child) = image.object_entry(value, *index);
+                    *index += 1;
+                    if object.find(key).is_none()
+                        && let Some(rest) = object.rest
+                    {
+                        self.stack.push(Frame {
+                            ty: rest,
+                            value: child,
+                            step: None,
+                            hidden: true,
+                            work: Work::Enter,
+                        });
+                    }
+                }
+                Work::Map { index } => {
+                    let Type::Map(element) = *ty else {
+                        unreachable!()
+                    };
+                    if *index == image.map_len(value) {
+                        self.stack.pop();
+                        continue;
+                    }
+                    *fuel -= 1;
+                    let (_, child) = image.map_entry(value, *index);
+                    *index += 1;
+                    self.stack.push(Frame {
+                        ty: element,
+                        value: child,
+                        step: None,
+                        hidden: true,
+                        work: Work::Enter,
+                    });
                 }
                 Work::Array { index } => {
                     let Type::Array(elem_ty) = *ty else {
@@ -361,6 +481,7 @@ impl Check {
                         ty: elem_ty,
                         value: child,
                         step: Some(Segment::Index(at)),
+                        hidden: false,
                         work: Work::Enter,
                     });
                 }
@@ -381,6 +502,7 @@ impl Check {
                         ty: elem_ty,
                         value: child,
                         step: Some(Segment::Index(at)),
+                        hidden: false,
                         work: Work::Enter,
                     });
                 }

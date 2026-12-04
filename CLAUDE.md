@@ -4,12 +4,12 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 
 ## What the engine is built to
 
-- `contract/contract.md` is the agreement between the engine and its checks (Engine Contract v23). `contract/node-driver.mjs` is the reference for what a program means.
+- `contract/contract.md` is the agreement between the engine and its checks (Engine Contract v24). `contract/node-driver.mjs` is the reference for what a program means.
 - `contract/boxes.md` is the box contract (Box Contract v28), the agreement between `tts-box` and its checks.
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
 - `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
-`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `a3664fef6cdc5f9a44eb3475eb84eb44f885b420`.
+`contract/` and `slices/1/pass-line.md` are copied from the checks repository `trusted-ts-checks` at commit `01e58fee0658b63f65559585bc0378ee2ccbc6fc`.
 
 ## Rules for any session working here
 

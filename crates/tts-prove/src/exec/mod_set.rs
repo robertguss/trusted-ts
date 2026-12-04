@@ -154,7 +154,7 @@ fn origin_tags(env: ProveEnv<'_>, origin: &ElemOrigin) -> Tags {
         ElemOrigin::Values(values) => values.iter().flat_map(tags).collect(),
         ElemOrigin::Filled(v) => tags(v),
         ElemOrigin::Union(origins) => origins.iter().flat_map(|o| origin_tags(env, o)).collect(),
-        ElemOrigin::JsonVal(_) | ElemOrigin::Entry(_) => Tags::from([ValTag::Unknown]),
+        ElemOrigin::JsonVal(_) | ElemOrigin::Entry(..) => Tags::from([ValTag::Unknown]),
     }
 }
 
@@ -242,7 +242,7 @@ impl Analysis {
         tag: ValTag,
     ) -> Option<()> {
         match &schema.nodes.get(id as usize)?.kind {
-            ShapeKind::Object(fields) => {
+            ShapeKind::Object { fields, .. } => {
                 for field in fields {
                     let tags = schema_tags(env, field.ty, Some(schema), &mut BTreeSet::new());
                     self.cell(tag, Some(field.key), &tags);
@@ -374,7 +374,7 @@ impl Analysis {
                 Tags::from([target])
             }
             MapEntries | ObjValues | ObjEntries | ObjFromEntries | JsonParse | ObjOmit | SetNew
-            | SetValues | RegexMatch => Tags::from([Unknown]),
+            | SetValues | ArrayFrom | RegexMatch => Tags::from([Unknown]),
         })
     }
 }

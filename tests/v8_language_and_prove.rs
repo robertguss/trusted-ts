@@ -95,8 +95,8 @@ export function handle(
             "the property name __proto__ is not allowed",
         ),
         (
-            r#"const b = ("toString") in msg;"#,
-            "the property name toString is not allowed",
+            r#"const b = ("prototype") in msg;"#,
+            "the property name prototype is not allowed",
         ),
         (
             r#"const x = JSON.parse("{}", 1);"#,
@@ -128,8 +128,8 @@ export function handle(
             "the type Base is not a declared alias",
         ),
         (
-            "interface Box<T> { x: T }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }",
-            "interface type parameters are not allowed",
+            "interface Box<T = number> { x: T }\nexport const start = 0;\nexport function handle(s: number, m: number) { return [s, m]; }",
+            "default type parameters are not allowed",
         ),
         (
             "interface Bad { x: number; readonly __label?: 's' }\nexport const start = 0;\nexport function handle(s: number, m: Bad) { return [s, 0]; }",

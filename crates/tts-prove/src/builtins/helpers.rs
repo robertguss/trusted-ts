@@ -182,7 +182,7 @@ fn schema_matches(sc: &ShapeSchema, id: u32, check: OriginCheck, seen: &mut Hash
             ShapeKind::Any
             | ShapeKind::Array(_)
             | ShapeKind::Tuple(_)
-            | ShapeKind::Object(_)
+            | ShapeKind::Object { .. }
             | ShapeKind::Map(_)
             | ShapeKind::Set(_),
         ) => true,
@@ -191,7 +191,7 @@ fn schema_matches(sc: &ShapeSchema, id: u32, check: OriginCheck, seen: &mut Hash
         (OriginCheck::CanHoldMap, ShapeKind::Tuple(xs) | ShapeKind::Union(xs)) => {
             xs.iter().any(|&m| schema_matches(sc, m, check, seen))
         }
-        (OriginCheck::CanHoldMap, ShapeKind::Object(fs)) => {
+        (OriginCheck::CanHoldMap, ShapeKind::Object { fields: fs, .. }) => {
             fs.iter().any(|f| schema_matches(sc, f.ty, check, seen))
         }
         (OriginCheck::CanBeComposite, ShapeKind::Union(ms)) => {
@@ -255,8 +255,9 @@ pub(super) fn origin_matches(
             OriginCheck::CanBeComposite | OriginCheck::CanHoldMap
         )),
         ElemOrigin::JsonVal(_) => Some(matches!(check, OriginCheck::CanBeComposite)),
-        ElemOrigin::Entry(value) => Some(match check {
-            OriginCheck::CanBeComposite | OriginCheck::IsValidEntry => true,
+        ElemOrigin::Entry(value, numeric) => Some(match check {
+            OriginCheck::CanBeComposite => true,
+            OriginCheck::IsValidEntry => !numeric,
             OriginCheck::CanHoldMap => origin_matches(env, value, check).unwrap_or(true),
             OriginCheck::IsStr => false,
         }),

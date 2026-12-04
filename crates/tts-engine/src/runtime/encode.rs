@@ -12,8 +12,18 @@ struct Frame {
     chunk: usize,
     next: usize,
     new: bool,
-    array: bool,
+    kind: FrameKind,
+    depth: usize,
+    close_entry: bool,
     any: bool,
+}
+
+#[derive(Clone, Copy)]
+enum FrameKind {
+    Array,
+    Object,
+    Map,
+    Set,
 }
 
 fn moved(regions: [&Region; 2], value: Value, new: bool) -> (Value, bool) {
@@ -42,6 +52,7 @@ pub struct Encoder {
     stack: Vec<Frame>,
     held: usize,
     started: bool,
+    allow_collections: bool,
 }
 
 impl Encoder {
@@ -51,6 +62,14 @@ impl Encoder {
             stack: Vec::new(),
             held: 0,
             started: false,
+            allow_collections: false,
+        }
+    }
+
+    fn for_snapshot(id: f64) -> Encoder {
+        Encoder {
+            allow_collections: true,
+            ..Encoder::new(id)
         }
     }
 
@@ -88,11 +107,26 @@ impl Encoder {
                 *fuel -= region.units(value).len() as i64 / 8;
                 quote(region.units(value), &mut self.line, limits.line);
             }
-            Tag::Map | Tag::Set => return false,
-            Tag::Arr | Tag::Obj => {
+            Tag::Map | Tag::Set if !self.allow_collections => return false,
+            Tag::Arr | Tag::Obj | Tag::Map | Tag::Set => {
+                let (kind, opening, extra_depth) = match value.tag() {
+                    Tag::Arr => (FrameKind::Array, "[", 0),
+                    Tag::Obj => (FrameKind::Object, "{", 0),
+                    Tag::Map => (FrameKind::Map, "{\"__tts_map\":[", 1),
+                    Tag::Set => (FrameKind::Set, "{\"__tts_set\":[", 1),
+                    _ => return false,
+                };
                 let head = value.index();
                 *fuel -= self.stack.len() as i64 / 8;
-                if self.stack.len() + 2 > limits.depth
+                let depth = self.stack.last().map_or(2, |parent| {
+                    parent.depth
+                        + if matches!(parent.kind, FrameKind::Map) {
+                            3
+                        } else {
+                            1
+                        }
+                });
+                if depth + extra_depth > limits.depth
                     || self
                         .stack
                         .iter()
@@ -100,14 +134,15 @@ impl Encoder {
                 {
                     return false;
                 }
-                let array = value.tag() == Tag::Arr;
-                self.line.push(if array { '[' } else { '{' });
+                self.line.push_str(opening);
                 self.stack.push(Frame {
                     head,
                     chunk: head,
                     next: 0,
                     new,
-                    array,
+                    kind,
+                    depth,
+                    close_entry: false,
                     any: false,
                 });
             }
@@ -158,50 +193,96 @@ impl Encoder {
             }
             *fuel -= 1;
             let region = regions[usize::from(frame.new)];
-            let container = Value::reference(Tag::Arr, frame.head);
-            let (value, new) = if frame.array {
-                if frame.next == region.array_len(container) {
-                    self.line.push(']');
-                    self.stack.pop();
-                    continue;
-                }
-                if frame.next > 0 {
-                    self.line.push(',');
-                }
-                frame.next += 1;
-                (region.item(container, frame.next - 1), frame.new)
-            } else {
-                let (used, following) = region.chunk(frame.chunk);
-                if frame.next == used {
-                    if following == 0 {
-                        self.line.push('}');
+            let (value, new) = match frame.kind {
+                FrameKind::Map | FrameKind::Set => {
+                    if frame.close_entry {
+                        self.line.push(']');
+                        frame.close_entry = false;
+                    }
+                    let is_map = matches!(frame.kind, FrameKind::Map);
+                    let container =
+                        Value::reference(if is_map { Tag::Map } else { Tag::Set }, frame.head);
+                    if frame.next == region.map_used(container) {
+                        self.line.push_str("]}");
                         self.stack.pop();
-                    } else {
-                        (frame.chunk, frame.next) = (following, 0);
+                        continue;
                     }
-                    continue;
-                }
-                frame.next += 1;
-                let (key, value) = region.entry(frame.chunk, frame.next - 1);
-                if value == Value::UNDEFINED {
-                    continue;
-                }
-                let (first, new) = (!frame.any, frame.new);
-                frame.any = true;
-                if !first {
+                    let (key, value) = region.map_entry(container, frame.next);
+                    frame.next += 1;
+                    if key == Value::UNDEFINED {
+                        continue;
+                    }
+                    if frame.any {
+                        self.line.push(',');
+                    }
+                    frame.any = true;
+                    if is_map {
+                        if frame.depth + 2 > limits.depth {
+                            return Ok(Progress::BadReply);
+                        }
+                        self.line.push('[');
+                    }
+                    let (key, key_new) = moved(regions, key, frame.new);
+                    let units = regions[usize::from(key_new)].units(key);
+                    *fuel -= units.len() as i64 / 8;
+                    quote(units, &mut self.line, limits.line);
+                    if !is_map {
+                        continue;
+                    }
+                    if value == Value::UNDEFINED {
+                        self.line.push(']');
+                        continue;
+                    }
                     self.line.push(',');
+                    frame.close_entry = true;
+                    (value, frame.new)
                 }
-                let units = match u32::try_from(key) {
-                    Ok(name) => limits.names.units(name),
-                    Err(_) => {
-                        let (text, new) = moved(regions, Value::from_bits(key), new);
-                        regions[usize::from(new)].units(text)
+                FrameKind::Array => {
+                    let container = Value::reference(Tag::Arr, frame.head);
+                    if frame.next == region.array_len(container) {
+                        self.line.push(']');
+                        self.stack.pop();
+                        continue;
                     }
-                };
-                *fuel -= units.len() as i64 / 8;
-                quote(units, &mut self.line, limits.line);
-                self.line.push(':');
-                (value, new)
+                    if frame.next > 0 {
+                        self.line.push(',');
+                    }
+                    frame.next += 1;
+                    (region.item(container, frame.next - 1), frame.new)
+                }
+                FrameKind::Object => {
+                    let (used, following) = region.chunk(frame.chunk);
+                    if frame.next == used {
+                        if following == 0 {
+                            self.line.push('}');
+                            self.stack.pop();
+                        } else {
+                            (frame.chunk, frame.next) = (following, 0);
+                        }
+                        continue;
+                    }
+                    frame.next += 1;
+                    let (key, value) = region.entry(frame.chunk, frame.next - 1);
+                    if value == Value::UNDEFINED {
+                        continue;
+                    }
+                    let (first, new) = (!frame.any, frame.new);
+                    frame.any = true;
+                    if !first {
+                        self.line.push(',');
+                    }
+                    let units = match u32::try_from(key) {
+                        Ok(name) => limits.names.units(name),
+                        Err(_) => {
+                            let (text, new) = moved(regions, Value::from_bits(key), new);
+                            regions[usize::from(new)].units(text)
+                        }
+                    };
+                    *fuel -= units.len() as i64 / 8;
+                    quote(units, &mut self.line, limits.line);
+                    self.line.push(':');
+                    (value, new)
+                }
             };
             if !self.value(regions, limits, value, new, fuel) {
                 return Ok(Progress::BadReply);
@@ -216,7 +297,7 @@ pub fn snapshot(
     limits: &Limits,
     state: Value,
 ) -> Result<Vec<u8>, &'static str> {
-    let mut encoder = Encoder::new(id);
+    let mut encoder = Encoder::for_snapshot(id);
     let mut meter = Meter::new(usize::MAX, usize::MAX);
     let mut fuel = i64::MAX / 2;
     loop {

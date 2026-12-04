@@ -305,6 +305,7 @@ impl ConstBuilder<'_, '_> {
                     }
                     entries.push((key, self.build(value, depth + 1)?));
                 }
+                entries.sort_by_key(|(key, _)| self.names.index(*key as u32).unwrap_or(u32::MAX));
                 self.image.object(entries.into_iter())
             }
             Expression::ArrayExpression(array) => {

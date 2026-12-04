@@ -143,6 +143,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let saved = (
             std::mem::replace(&mut self.outer_cb_labels, next_outer_labels),
             self.cps.take(),
+            std::mem::replace(&mut self.allow_await, false),
             std::mem::take(&mut self.flows),
             std::mem::take(&mut self.finalizers),
             self.fn_ret_slot.take(),
@@ -172,6 +173,7 @@ impl<'a> Emitter<'a, '_, '_> {
         (
             self.outer_cb_labels,
             self.cps,
+            self.allow_await,
             self.flows,
             self.finalizers,
             self.fn_ret_slot,

@@ -180,7 +180,7 @@ fn refusal_source(kind: &str) -> (&'static str, &'static str) {
     match kind {
         "property" => (
             "property.ts",
-            "export const start = 0;\nexport function handle(s: number, msg: { obj: { map: string } }): [number, string] { return [s, msg.obj.map]; }\n",
+            "export const start = 0;\nexport function handle(s: number, msg: { obj: { constructor: string } }): [number, string] { return [s, msg.obj.constructor]; }\n",
         ),
         "as" => (
             "as.ts",

@@ -87,8 +87,8 @@ fn refused_constructs_are_named_with_their_position() {
             "a catch parameter must be a plain identifier",
         ),
         (
-            "try { } catch (e: unknown) { }",
-            "a catch parameter may not have a type annotation",
+            "try { } catch (e: number) { }",
+            "a catch parameter annotation must be unknown",
         ),
         ("throw new Error('boom');", "NewExpression"),
         ("for (const k in state) {}", "ForInStatement"),
@@ -113,7 +113,6 @@ fn refused_constructs_are_named_with_their_position() {
             "const f = handle;",
             "the function handle is used as a value",
         ),
-        ("const p = [1].push;", "push may appear only as a call"),
         ("[1].push(1, 2);", "push takes exactly one argument"),
         ("const undefined = 1;", "may not be named undefined"),
         ("const handle = 1;", "may not be named handle"),
@@ -121,7 +120,7 @@ fn refused_constructs_are_named_with_their_position() {
             "const x = state.constructor;",
             "the property name constructor",
         ),
-        ("const x = msg.toString;", "the property name toString"),
+        ("const x = msg.prototype;", "the property name prototype"),
         ("const x = { __proto__: 1 };", "the property name __proto__"),
         ("const x = { a: 1, a: 2 };", "the key a is repeated"),
         ("const x = Math;", "Math is not declared"),
@@ -173,7 +172,7 @@ fn refused_constructs_are_named_with_their_position() {
             "z is used before its declaration",
         ),
         ("const x = start;", "a function may not refer to start"),
-        ("const x: Array<number> = [];", "type arguments"),
+        ("const x: Array<number, string> = [];", "type arguments"),
         (
             "const x: Missing = 1;",
             "the type Missing is not a declared alias",
@@ -203,12 +202,12 @@ fn top_level_rules_are_enforced() {
             "ImportDeclaration",
         ),
         (
-            format!("interface A<T> {{ x: T }}\nexport const start = 0;\n{handle}"),
-            "interface type parameters are not allowed",
+            format!("interface A<T = string> {{ x: T }}\nexport const start = 0;\n{handle}"),
+            "default type parameters are not allowed",
         ),
         (
-            format!("type A<T> = T;\nexport const start = 0;\n{handle}"),
-            "TSTypeAliasDeclaration",
+            format!("type A<T = string> = T;\nexport const start = 0;\n{handle}"),
+            "default type parameters are not allowed",
         ),
         (
             format!("export const start = 0;\nexport function start() {{}}\n{handle}"),

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::exit;
 
 use tts::compiler::check_diag::check_files_json;
-use tts::compiler::{compile_file, compile_test_file, print_refusal, typecheck_files};
+use tts::compiler::{compile_file, print_refusal, subset_refusals, typecheck_files};
 use tts::prove;
 use tts::runtime::{Config, Kind, serve};
 use tts::sim;
@@ -64,18 +64,9 @@ fn check(files: &[OsString]) -> bool {
     let typed = typecheck_files(files);
     let refused = files
         .iter()
-        .filter_map(|file| {
-            let p = Path::new(file);
-            let test = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".test.ts"));
-            if test {
-                compile_test_file(p, &mut Names::default()).err()
-            } else {
-                load(file, &mut Names::default()).err()
-            }
-        })
+        .flat_map(|file| subset_refusals(Path::new(file)))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .inspect(|m| print_refusal(m))
         .count();
     typed && refused == 0

@@ -114,27 +114,17 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(())
     }
 
-    fn emit_opt_expr(&mut self, argument: Option<&'a Expression<'a>>) -> Allowed<()> {
-        match argument {
-            Some(value) => self.expression(value),
-            None => {
-                self.emit(Op::Undefined);
-                Ok(())
-            }
-        }
-    }
-
     pub(super) fn emit_return(&mut self, argument: Option<&'a Expression<'a>>) -> Allowed<()> {
         if self.finalizers.is_empty() {
             if let Some(res_slot) = self.callback.as_ref().map(|cb| cb.res_slot) {
-                self.emit_opt_expr(argument)?;
+                self.emit_return_value(argument)?;
                 self.emit(Op::Store(res_slot));
                 let j = self.jump(Op::Jump);
                 if let Some(cb) = self.callback.as_mut() {
                     cb.return_jumps.push(j);
                 }
             } else if let Some(res_slot) = self.inline_ret.as_ref().map(|ret| ret.res_slot) {
-                self.emit_opt_expr(argument)?;
+                self.emit_return_value(argument)?;
                 self.emit(Op::Store(res_slot));
                 let j = self.jump(Op::Jump);
                 if let Some(ret) = self.inline_ret.as_mut() {
@@ -143,7 +133,7 @@ impl<'a> Emitter<'a, '_, '_> {
             } else if self.cps.is_some() {
                 self.emit_terminal_return(argument)?;
             } else {
-                self.emit_opt_expr(argument)?;
+                self.emit_return_value(argument)?;
                 self.emit(Op::Return);
             }
             return Ok(());
@@ -160,7 +150,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 .fn_ret_slot
                 .expect("invariant: outermost finally allocated fn_ret_slot"),
         };
-        self.emit_opt_expr(argument)?;
+        self.emit_return_value(argument)?;
         self.emit(Op::Store(dest_slot));
         self.route_return_after_store();
         Ok(())
@@ -334,11 +324,13 @@ impl<'a> Emitter<'a, '_, '_> {
         let catch_name: Option<&'a str> = match &catch_clause.param {
             None => None,
             Some(param) => {
-                if param.type_annotation.is_some() {
-                    return refuse(
-                        param.span,
-                        "a catch parameter may not have a type annotation",
-                    );
+                if let Some(annotation) = &param.type_annotation
+                    && !matches!(
+                        annotation.type_annotation,
+                        oxc_ast::ast::TSType::TSUnknownKeyword(_)
+                    )
+                {
+                    return refuse(param.span, "a catch parameter annotation must be unknown");
                 }
                 let BindingPattern::BindingIdentifier(id) = &param.pattern else {
                     return refuse(param.span, "a catch parameter must be a plain identifier");

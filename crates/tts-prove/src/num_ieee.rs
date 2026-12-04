@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write;
 use tts_engine::sim::synth::quote_utf16;
 use tts_kernel::bytecode::Op;
 use tts_kernel::message::Literal;
@@ -156,7 +157,7 @@ pub(crate) fn materialize_tpl(
     arr_elems: &HashMap<(usize, usize), JsonTpl>,
 ) -> Option<String> {
     match tpl {
-        JsonTpl::Unserializable => None,
+        JsonTpl::Unserializable | JsonTpl::Undefined => None,
         JsonTpl::Const(s) => Some(s.clone()),
         JsonTpl::Bool(v) => Some(model_bool(model, v).to_string()),
         JsonTpl::Str(v) => Some(quote_str(match model.get(v) {
@@ -220,6 +221,53 @@ pub(crate) fn materialize_tpl(
                 }
             }
             Some(format!("{{{}}}", kvs.join(",")))
+        }
+        JsonTpl::OpenObject { fields, extra } => {
+            let mut object = materialize_tpl(&JsonTpl::Object(fields.clone()), model, arr_elems)?;
+            if model_bool(model, &extra.0) {
+                object.pop();
+                if object.len() > 1 {
+                    object.push(',');
+                }
+                let key = materialize_tpl(&extra.1, model, arr_elems)?;
+                let value = materialize_tpl(&extra.2, model, arr_elems)?;
+                let _ = write!(object, "{key}:{value}}}");
+            }
+            Some(object)
+        }
+        JsonTpl::Collection { is_map, row } => {
+            let key = if *is_map { "__tts_map" } else { "__tts_set" };
+            let entry = if !model_bool(model, &row.0) {
+                String::new()
+            } else {
+                let entry_key = materialize_tpl(&row.1, model, arr_elems)?;
+                if *is_map {
+                    let mut value = &row.2;
+                    while let JsonTpl::Choice {
+                        cond_var,
+                        then_tpl,
+                        else_tpl,
+                    } = value
+                    {
+                        value = if model_bool(model, cond_var) {
+                            then_tpl
+                        } else {
+                            else_tpl
+                        };
+                    }
+                    if matches!(value, JsonTpl::Undefined) {
+                        format!("[{entry_key}]")
+                    } else {
+                        format!(
+                            "[{entry_key},{}]",
+                            materialize_tpl(value, model, arr_elems)?
+                        )
+                    }
+                } else {
+                    entry_key
+                }
+            };
+            Some(format!("{{\"{key}\":[{entry}]}}"))
         }
         JsonTpl::Choice {
             cond_var,

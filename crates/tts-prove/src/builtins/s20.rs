@@ -47,6 +47,37 @@ fn exact_map_rows(m: &SymMap, is_set: bool) -> Option<Vec<(String, SymVal)>> {
     })?
 }
 
+fn iter_array(heap: &mut SymHeap, array: usize, mode: u8) -> SymArr {
+    let source = heap.array(array).clone();
+    if mode == 1 {
+        return source;
+    }
+    match source {
+        SymArr::Exact(items) => SymArr::Exact(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    let index = SymVal::Num(smt_real_literal(i as f64));
+                    if mode == 0 {
+                        index
+                    } else {
+                        SymVal::Arr(heap.alloc_arr(SymArr::Exact(vec![index, value])))
+                    }
+                })
+                .collect(),
+        ),
+        symbolic => {
+            let origin = if mode == 0 {
+                ElemOrigin::FreshNumber
+            } else {
+                ElemOrigin::Entry(Box::new(symbolic.inferred_origin()), true)
+            };
+            SymArr::symbolic(symbolic.sym_len_smt(), origin)
+        }
+    }
+}
+
 pub(super) fn materialize_set_elements(
     ctx: &mut SymCtx<'_>,
     heap: &mut SymHeap,
@@ -97,15 +128,30 @@ pub(super) fn step_s20_builtin(
                 q.push_val(stk, f_idx, SymVal::Set(mid));
             });
         }
-        Builtin::SetValues => {
+        Builtin::SetValues | Builtin::ArrayFrom => {
             let is_set = matches!(recv, SymVal::Set(_));
+            let mode = if builtin == Builtin::ArrayFrom {
+                if matches!(recv, SymVal::Map(_)) { 2 } else { 1 }
+            } else {
+                args.first()
+                    .and_then(|arg| {
+                        if let SymVal::Num(n) = arg {
+                            parse_const_finite(n)
+                        } else {
+                            None
+                        }
+                    })
+                    .map_or(0, |value| value as u8)
+            };
+            if let SymVal::Arr(array) = recv {
+                let items = iter_array(&mut st.heap, array, mode);
+                let output = st.heap.alloc_arr(items);
+                q.push_val(st, f_idx, SymVal::Arr(output));
+                return None;
+            }
             let (SymVal::Set(mid) | SymVal::Map(mid)) = recv else {
                 q.catchable_error(st);
                 return None;
-            };
-            let mode = match args.first() {
-                Some(SymVal::Num(n)) => parse_const_finite(n).map_or(0, |f| f as u8),
-                _ => 0,
             };
             let m = st.heap.map(mid).clone();
             let aid = if let Some(rows) = exact_map_rows(&m, is_set) {
@@ -142,7 +188,7 @@ pub(super) fn step_s20_builtin(
                         } else {
                             values.unwrap_or(ElemOrigin::FreshNumber)
                         };
-                        ElemOrigin::Entry(Box::new(val))
+                        ElemOrigin::Entry(Box::new(val), false)
                     }
                 };
                 alloc_bounded_arr(ctx, &mut st.heap, "iter_len", Some("4294967295"), origin)

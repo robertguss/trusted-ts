@@ -101,6 +101,7 @@ impl<'a> CapMarker<'a, '_> {
         if let Some(AliasEntry::Defined {
             module: nm,
             target: nt,
+            ..
         }) = self.aliases[mod_id].get(name)
             && self.target_has_cap(*nm, *nt, 0)
             && self.seen.insert((*nm, name))
@@ -148,7 +149,7 @@ impl<'a> CapMarker<'a, '_> {
     fn name_has_cap(&self, mod_id: usize, name: &str, depth: usize) -> bool {
         matches!(
             self.aliases[mod_id].get(name),
-            Some(AliasEntry::Defined { module: nm, target: nt })
+            Some(AliasEntry::Defined { module: nm, target: nt, .. })
                 if self.target_has_cap(*nm, *nt, depth + 1)
         )
     }
@@ -257,8 +258,9 @@ pub(crate) fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
 }
 
 fn static_sig_name<'a>(key: &'a PropertyKey<'a>, computed: bool, span: Span) -> Allowed<&'a str> {
-    if !computed && let PropertyKey::StaticIdentifier(id) = key {
-        Ok(id.name.as_str())
+    if !computed && let Some((name, _)) = allow::static_key(key) {
+        allow::quoted_key(key)?;
+        Ok(name)
     } else {
         refuse(span, "Caps capability must have a plain identifier name")
     }
@@ -283,6 +285,12 @@ impl<'a> CapChecker<'a, '_> {
         err_span: Span,
         err_msg: &str,
     ) -> Allowed<(Span, Vec<FlatProp<'a>>)> {
+        if message::node_rest(item.0, item.1, self.aliases, 0)?.is_some() {
+            return refuse(
+                item.1.span(),
+                "a Caps request or answer envelope cannot have an index signature",
+            );
+        }
         match message::node_props(item.0, item.1, self.aliases, 0)? {
             Some(props) => Ok((item.1.span(), props)),
             None => refuse(err_span, err_msg.to_string()),
@@ -373,6 +381,11 @@ impl<'a> CapChecker<'a, '_> {
                     for (_, _, fty) in message::object_props(lit)? {
                         self.walk_flat(m, fty, crossing_only, visited, depth + 1)?;
                     }
+                    if let Some((source, rest)) =
+                        message::node_rest(m, item.1, self.aliases, depth + 1)?
+                    {
+                        self.walk_flat(source, rest, crossing_only, visited, depth + 1)?;
+                    }
                 }
                 (m, ResolvedNode::Interface(iface))
                     if visited.insert((m, iface as *const TSInterfaceDeclaration<'a> as usize)) =>
@@ -382,8 +395,19 @@ impl<'a> CapChecker<'a, '_> {
                     {
                         self.walk_flat(pm, fty, crossing_only, visited, depth + 1)?;
                     }
+                    if let Some((source, rest)) =
+                        message::node_rest(m, item.1, self.aliases, depth + 1)?
+                    {
+                        self.walk_flat(source, rest, crossing_only, visited, depth + 1)?;
+                    }
                 }
-                (m, ResolvedNode::Type(TSType::TSTypeReference(r))) => {
+                (m, ResolvedNode::Type(reference @ TSType::TSTypeReference(r))) => {
+                    if let Some(value) = message::record_value(reference)
+                        .or_else(|| message::referenced_array(reference))
+                    {
+                        self.walk_flat(m, value, crossing_only, visited, depth + 1)?;
+                        continue;
+                    }
                     if crossing_only {
                         return refuse(
                             r.span,
@@ -742,9 +766,11 @@ fn sig_has_cap_key(sig: &TSSignature<'_>) -> bool {
         TSSignature::TSPropertySignature(p) => Some((&p.key, p.computed)),
         _ => None,
     };
-    key.and_then(|(k, computed)| match (computed, k) {
-        (false, PropertyKey::StaticIdentifier(id)) => Some(id.name.as_str()),
-        _ => None,
+    key.and_then(|(key, computed)| {
+        (!computed)
+            .then(|| allow::static_key(key))
+            .flatten()
+            .map(|(name, _)| name)
     })
     .and_then(CapOp::parse)
     .is_some()

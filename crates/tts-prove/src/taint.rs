@@ -69,7 +69,7 @@ impl SiteRef<'_> {
             &mut allowed_in_state,
         );
         if let Some(root_node) = state_schema.nodes.get(state_schema.root as usize)
-            && let ShapeKind::Object(fields) = &root_node.kind
+            && let ShapeKind::Object { fields, .. } = &root_node.kind
         {
             for (fname, ftaint) in &state_taint.fields {
                 let mut field_allowed = root_node.labels.clone();

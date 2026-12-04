@@ -794,13 +794,31 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         }
     }
 
+    pub(super) fn emit_return_value(
+        &mut self,
+        argument: Option<&'a Expression<'a>>,
+    ) -> Allowed<()> {
+        match argument {
+            Some(Expression::AwaitExpression(awaited)) if self.allow_await => {
+                self.emit_await_suspend(awaited)?;
+                self.emit(Op::Load(SLOT_ANS));
+                Ok(())
+            }
+            Some(value) => self.expression(value),
+            None => {
+                self.emit(Op::Undefined);
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn emit_terminal_return(&mut self, arg: Option<&'a Expression<'a>>) -> Allowed<()> {
         let Some(value) = arg else {
             self.emit_runtime_error();
             return Ok(());
         };
         let saved = self.slots;
-        self.expression(value)?;
+        self.emit_return_value(Some(value))?;
         let ret_slot = self.emit_store_scratch();
         self.emit_terminal_return_slot(ret_slot);
         self.slots = saved;

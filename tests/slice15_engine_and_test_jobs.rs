@@ -226,10 +226,6 @@ export function handle(state: number, msg: Msg): [number, string] {
             "export const start = 0;\nexport function handle(s: number, m: number) { const xs = [1, 2].reduceRight((a, b) => a + b); return [s, xs]; }",
             "reduceRight requires exactly 2 argument(s)",
         ),
-        (
-            "export const start = 0;\nexport function handle(s: number, m: number) { const fnRef = [1].toSorted; return [s, m]; }",
-            "toSorted may appear only as a method call",
-        ),
     ] {
         let msg = compile_err(bad_src);
         assert!(

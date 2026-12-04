@@ -17,6 +17,58 @@ fn is_plain_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
+fn format_snapshot_literal(value: &JsonVal) -> String {
+    match value {
+        JsonVal::Obj(entries) => {
+            if let [(key, JsonVal::Arr(items))] = entries.as_slice() {
+                if key == "__tts_set" {
+                    return format!(
+                        "new Set({})",
+                        format_ts_literal(&JsonVal::Arr(items.clone()))
+                    );
+                }
+                if key == "__tts_map" {
+                    let pairs = items
+                        .iter()
+                        .map(|item| match item {
+                            JsonVal::Arr(parts) if parts.len() == 1 => {
+                                format!("[{}, undefined]", format_ts_literal(&parts[0]))
+                            }
+                            JsonVal::Arr(parts) if parts.len() == 2 => format!(
+                                "[{}, {}]",
+                                format_ts_literal(&parts[0]),
+                                format_snapshot_literal(&parts[1])
+                            ),
+                            other => format_ts_literal(other),
+                        })
+                        .collect::<Vec<_>>();
+                    return format!("new Map([{}])", pairs.join(", "));
+                }
+            }
+            let fields = entries
+                .iter()
+                .map(|(key, value)| {
+                    let name = if is_plain_ident(key) {
+                        key.clone()
+                    } else {
+                        json_quote(key)
+                    };
+                    format!("{name}: {}", format_snapshot_literal(value))
+                })
+                .collect::<Vec<_>>();
+            format!("{{ {} }}", fields.join(", "))
+        }
+        JsonVal::Arr(items) => {
+            let parts = items
+                .iter()
+                .map(format_snapshot_literal)
+                .collect::<Vec<_>>();
+            format!("[{}]", parts.join(", "))
+        }
+        other => format_ts_literal(other),
+    }
+}
+
 fn format_ts_literal(v: &JsonVal) -> String {
     match v {
         JsonVal::Null => "null".to_string(),
@@ -170,7 +222,7 @@ pub fn generate_repro_source(
         ));
     }
     let pre_ts = parse_json(&pre_state)
-        .map(|v| format_ts_literal(&v))
+        .map(|v| format_snapshot_literal(&v))
         .unwrap_or_else(|_| pre_state.clone());
     let msg_ts = parse_json(&target.envelope_json)
         .map(|v| format_ts_literal(&v))

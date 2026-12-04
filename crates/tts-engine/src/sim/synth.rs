@@ -216,6 +216,7 @@ fn gen_at(
             }
             Some(format!("[{}]", items.join(",")))
         }
+        Type::Map(_) | Type::Set => None,
         Type::Object(obj) => gen_object_with_tag(mt, names, obj, None, None, rng, depth),
         Type::Union(members) => {
             if members.is_empty() {
@@ -280,6 +281,27 @@ fn gen_object_with_tag(
             Some(val_json) => parts.push(format!("{key_json}:{val_json}")),
             None if field.optional || tag_override.is_some() => continue,
             None => return None,
+        }
+    }
+    if let Some(rest) = obj.rest {
+        let mut cursor = 0;
+        for _ in 0..rng.below(3) {
+            let key = loop {
+                let key = format!("extra{cursor}");
+                cursor += 1;
+                if !obj.fields.iter().any(|field| {
+                    names
+                        .units(field.key)
+                        .iter()
+                        .copied()
+                        .eq(key.encode_utf16())
+                }) {
+                    break key;
+                }
+            };
+            if let Some(value) = gen_at(mt, names, rest, rng, depth + 1, None) {
+                parts.push(format!("\"{key}\":{value}"));
+            }
         }
     }
     Some(format!("{{{}}}", parts.join(",")))

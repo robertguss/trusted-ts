@@ -7,7 +7,7 @@ import { runScript } from "../contract/session.mjs";
 import { drive } from "./drive.mjs";
 import { generate } from "./generate.mjs";
 
-const reference = "node " + join(dirname(fileURLToPath(import.meta.url)), "../contract/node-driver.mjs");
+const reference = "node " + join(dirname(fileURLToPath(import.meta.url)), "../contract/node-driver.mjs") + " --compare-own-properties";
 const LINE = 65536;
 const DEPTH = 64;
 const BASE = 16 << 20;

@@ -90,15 +90,18 @@ fn find_cycles(
         | Type::Boolean
         | Type::Null
         | Type::Undefined
+        | Type::Set
         | Type::Literal(_) => {}
-        Type::Array(elem) => find_cycles(mt, *elem, visiting, visited, heads),
+        Type::Array(elem) | Type::Map(elem) => find_cycles(mt, *elem, visiting, visited, heads),
         Type::Tuple(elems) => elems
             .iter()
             .for_each(|&e| find_cycles(mt, e, visiting, visited, heads)),
         Type::Object(obj) => obj
             .fields
             .iter()
-            .for_each(|f| find_cycles(mt, f.ty, visiting, visited, heads)),
+            .map(|f| f.ty)
+            .chain(obj.rest)
+            .for_each(|ty| find_cycles(mt, ty, visiting, visited, heads)),
         Type::Union(members) => members
             .iter()
             .for_each(|m| find_cycles(mt, m.ty, visiting, visited, heads)),
@@ -189,7 +192,7 @@ fn render_type(
         Type::String => format!(r#"{{"type":"string"{tail}}}"#),
         Type::Boolean => format!(r#"{{"type":"boolean"{tail}}}"#),
         Type::Null => format!(r#"{{"type":"null"{tail}}}"#),
-        Type::Undefined => format!(r#"{{"not":{{}}{tail}}}"#),
+        Type::Undefined | Type::Map(_) | Type::Set => format!(r#"{{"not":{{}}{tail}}}"#),
         Type::Literal(lit) => {
             let base = render_literal(lit);
             extra_tail.map_or(base.clone(), |t| {
@@ -226,8 +229,12 @@ fn render_type(
                     req.push(key);
                 }
             }
+            let rest = obj.rest.map_or_else(
+                || "false".to_string(),
+                |id| render_type(mt, names, defs, id, None, None, false),
+            );
             format!(
-                r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false{tail}}}"#,
+                r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":{rest}{tail}}}"#,
                 props.join(","),
                 req.join(",")
             )
@@ -523,6 +530,7 @@ export function handle(state: number, msg: In) {
                 fields: fields.into_boxed_slice(),
                 by_key: Box::new([]),
                 required,
+                rest: None,
             })
         };
         let caller_lit = Literal::Text(

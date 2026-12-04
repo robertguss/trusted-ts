@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
     BindingPattern, DoWhileStatement, Expression, ForOfStatement, ForStatement, ForStatementInit,
-    ForStatementLeft, Function, PropertyKey, Statement, SwitchStatement, TSTypeAnnotation,
-    VariableDeclaration, WhileStatement,
+    ForStatementLeft, Function, Statement, SwitchStatement, TSTypeAnnotation, VariableDeclaration,
+    WhileStatement,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -825,15 +825,13 @@ impl<'a> Emitter<'a, '_, '_> {
                     if prop.computed {
                         return refuse(prop.span, "computed keys in destructuring are not allowed");
                     }
-                    let PropertyKey::StaticIdentifier(key_id) = &prop.key else {
+                    let Some((key, span)) = allow::static_key(&prop.key) else {
                         return refuse(
                             prop.span,
-                            "an object destructuring key must be a plain identifier",
+                            "expected an identifier or quoted destructuring key",
                         );
                     };
-                    if !matches!(key_id.name.as_str(), "length" | "size") {
-                        allow::property(key_id.span, &key_id.name)?;
-                    }
+                    allow::property(span, key)?;
                     self.validate_pattern(&prop.value, seen, depth + 1)?;
                 }
                 if let Some(rest) = &obj.rest {
@@ -877,10 +875,12 @@ impl<'a> Emitter<'a, '_, '_> {
                 let tmp = self.emit_store_scratch();
                 let mut omitted: Vec<&'a str> = Vec::new();
                 for prop in &obj.properties {
-                    let PropertyKey::StaticIdentifier(key_id) = &prop.key else {
-                        unreachable!()
+                    let Some((kname, _)) = allow::static_key(&prop.key) else {
+                        return refuse(
+                            prop.span,
+                            "expected an identifier or quoted destructuring key",
+                        );
                     };
-                    let kname = key_id.name.as_str();
                     if obj.rest.is_some() && !omitted.contains(&kname) {
                         omitted.push(kname);
                     }

@@ -1,5 +1,6 @@
 //! Shared leaf compiler diagnostics, span utilities, brand/alias AST nodes, and top-level helpers.
 
+use std::collections::HashMap;
 use std::fmt::{self, Debug, Write};
 
 use oxc_ast::ast::{
@@ -239,8 +240,29 @@ pub enum AliasEntry<'a> {
     Defined {
         module: usize,
         target: AliasTarget<'a>,
+        generic_origin: Option<usize>,
     },
     Duplicate,
+}
+
+pub(crate) fn generic_origin(
+    aliases: &HashMap<&str, AliasEntry<'_>>,
+    ty: &TSType<'_>,
+) -> Option<(usize, usize)> {
+    let TSType::TSTypeReference(reference) = unwrap_parens(ty) else {
+        return None;
+    };
+    let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &reference.type_name else {
+        return None;
+    };
+    match aliases.get(id.name.as_str()) {
+        Some(AliasEntry::Defined {
+            module,
+            generic_origin: Some(origin),
+            ..
+        }) => Some((*module, *origin)),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -5,6 +5,13 @@ const WORD = /[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*/uy;
 const NUMBER = /(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
 const SPACE = /(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/y;
 const SIMPLE = new Set(["number", "string", "boolean", "null", "undefined"]);
+export const REFUSED_PROPERTIES = new Set([
+  "__proto__", "constructor", "prototype", "__defineGetter__", "__defineSetter__",
+  "__lookupGetter__", "__lookupSetter__", "__tts_map", "__tts_set", "__tts_state",
+  "__tts_seq", "__tts_frames",
+]);
+const BUILTIN_TYPES = new Set(["Array", "ReadonlyArray", "Map", "Set", "Record", "Promise", "RegExp"]);
+const stringValue = (token) => new Function(`"use strict"; return ${token.text};`)();
 const CAPS_OPS = new Set(["ask", "peer", "http", "timer", "kv", "crypto"]);
 const HTTP_REQ_KEYS = new Set(["origin", "method", "path", "headers", "body", "json", "parse"]);
 const KV_REQ_KEYS = new Set(["store", "op", "key", "value", "prefix", "limit"]);
@@ -115,12 +122,52 @@ function parseModule(list, requireHandle) {
     return params;
   }
 
+  function typeParameters(name) {
+    if (BUILTIN_TYPES.has(name)) throw new Error(`the built-in type ${name} may not be shadowed`);
+    const params = [];
+    if (eat("<")) {
+      do {
+        const param = word();
+        if (BUILTIN_TYPES.has(param)) throw new Error(`the built-in type ${param} may not be shadowed`);
+        params.push(param);
+      } while (eat(",") && peek() !== ">");
+      need(">");
+    }
+    return params;
+  }
+
+  function reference(name) {
+    const args = [];
+    if (eat("<")) {
+      do {
+        args.push(type());
+      } while (eat(",") && peek() !== ">");
+      need(">");
+    }
+    return { kind: "alias", name, args };
+  }
+
   function objectFields() {
     const keys = [];
+    let rest;
     let fault;
     while (!eat("}")) {
-      const isReadonly = peek() === "readonly" && list[at + 1]?.kind === "word" && (at += 1, true);
-      const name = word();
+      const next = list[at + 1];
+      const isReadonly = peek() === "readonly" && (next?.kind === "word" || next?.kind === "string" || next?.text === "[") && (at += 1, true);
+      if (eat("[")) {
+        word();
+        need(":");
+        need("string");
+        need("]");
+        need(":");
+        if (rest !== undefined) fault ??= "an object may have only one string index signature";
+        rest = type();
+        if (!eat(";")) eat(",");
+        continue;
+      }
+      const quoted = list[at]?.kind === "string";
+      const name = quoted ? stringValue(list[at++]) : word();
+      if (quoted && REFUSED_PROPERTIES.has(name)) fault ??= `refused property ${name}`;
       if (isReadonly && name === "__label") {
         throw new Error("a __label brand must hold one non-empty string literal");
       }
@@ -137,14 +184,14 @@ function parseModule(list, requireHandle) {
       }
       if (!eat(";")) eat(",");
     }
-    return { kind: "object", keys, fault };
+    return { kind: "object", keys, rest, fault };
   }
 
   function primary() {
     const token = list[at];
     if (token === undefined) throw new Error("a type does not end");
     at += 1;
-    if (token.kind === "string") return { kind: "literal", value: new Function(`"use strict"; return ${token.text};`)() };
+    if (token.kind === "string") return { kind: "literal", value: stringValue(token) };
     if (token.kind === "number") return { kind: "literal", value: Number(token.text) };
     if (token.text === "-" && list[at]?.kind === "number") return { kind: "literal", value: -Number(list[at++].text) };
     if (token.text === "true" || token.text === "false") return { kind: "literal", value: token.text === "true" };
@@ -169,7 +216,17 @@ function parseModule(list, requireHandle) {
       need(">");
       return { kind: "promise", inner };
     }
-    if (token.kind === "word") return { kind: "alias", name: token.text };
+    if (["Array", "ReadonlyArray"].includes(token.text) && peek() === "<") {
+      const { args } = reference(token.text);
+      if (args.length !== 1) throw new Error(`${token.text} requires one type argument`);
+      return { kind: "array", element: args[0] };
+    }
+    if (token.text === "Record" && peek() === "<") {
+      const { args } = reference(token.text);
+      if (args.length !== 2) throw new Error("Record requires two type arguments");
+      return { kind: "object", keys: [], indexKey: args[0], rest: args[1] };
+    }
+    if (token.kind === "word") return reference(token.text);
     if (token.text === "(") {
       if (peek() === ")" && list[at + 1]?.text === "=" && list[at + 2]?.text === ">") {
         at += 3;
@@ -271,31 +328,29 @@ function parseModule(list, requireHandle) {
           imports.push({ spec, bindings });
         }
       }
-    } else if (token.text === "type" && list[at]?.kind === "word" && list[at + 1]?.text === "=") {
+    } else if (token.text === "type" && list[at]?.kind === "word" && ["=", "<"].includes(list[at + 1]?.text)) {
       const isExported = list[at - 2]?.text === "export";
       const name = word();
+      const params = typeParameters(name);
       need("=");
       if (aliases.has(name)) twice.add(name);
-      aliases.set(name, type());
+      aliases.set(name, { ...type(), typeParams: params });
       if (isExported) exportedAliases.add(name);
     } else if (token.text === "interface" && list[at]?.kind === "word") {
       const isExported = list[at - 2]?.text === "export";
       const name = word();
+      const params = typeParameters(name);
       const parents = [];
       if (eat("extends")) {
         do {
-          const parentName = word();
-          if (peek() === "<" || peek() === ".") {
-            throw new Error("interface extends parent must be a plain interface name");
-          }
-          parents.push(parentName);
+          parents.push(reference(word()));
         } while (eat(","));
       }
-      if (peek() !== "{") throw new Error("interface type parameters are not allowed");
-      at += 1;
+      need("{");
       if (aliases.has(name)) twice.add(name);
       const obj = objectFields();
       obj.isInterface = true;
+      obj.typeParams = params;
       if (parents.length > 0) obj.extends = parents;
       aliases.set(name, obj);
       if (isExported) exportedAliases.add(name);
@@ -352,74 +407,78 @@ function loadModuleGraph(source, filePath, stack = []) {
   return parsed;
 }
 
-function cloneNode(node) {
-  if (node.kind === "array") return { kind: "array", element: cloneNode(node.element) };
-  if (node.kind === "tuple") return { kind: "tuple", elements: node.elements.map(cloneNode) };
-  if (node.kind === "union") return { kind: "union", members: node.members.map(cloneNode) };
-  if (node.kind === "intersection") return { kind: "intersection", left: cloneNode(node.left), right: cloneNode(node.right) };
-  if (node.kind === "promise") return { kind: "promise", inner: cloneNode(node.inner) };
+function mapNode(node, visitReference) {
+  const visit = (n) => mapNode(n, visitReference);
+  if (node.kind === "alias") return visitReference({ ...node, args: node.args.map(visit) });
+  if (node.kind === "array") return { ...node, element: visit(node.element) };
+  if (node.kind === "tuple") return { ...node, elements: node.elements.map(visit) };
+  if (node.kind === "union") return { ...node, members: node.members.map(visit) };
+  if (node.kind === "intersection") return { ...node, left: visit(node.left), right: visit(node.right) };
+  if (node.kind === "promise") return { ...node, inner: visit(node.inner) };
+  if (node.kind === "map") return { ...node, keyType: visit(node.keyType), valueType: visit(node.valueType) };
+  if (node.kind === "set") return { ...node, elemType: visit(node.elemType) };
   if (node.kind === "fn") {
     return {
-      kind: "fn",
-      params: node.params.map((p) => ({ name: p.name, optional: p.optional, type: p.type && cloneNode(p.type) })),
-      returnType: cloneNode(node.returnType),
+      ...node,
+      params: node.params.map((p) => ({ ...p, type: p.type && visit(p.type) })),
+      returnType: visit(node.returnType),
     };
   }
   if (node.kind === "object") {
     return {
-      kind: "object",
-      fault: node.fault,
-      isInterface: node.isInterface,
-      extends: node.extends ? [...node.extends] : undefined,
-      keys: node.keys.map((k) => ({ name: k.name, optional: k.optional, type: cloneNode(k.type) })),
+      ...node,
+      extends: node.extends?.map(visit),
+      rest: node.rest && visit(node.rest),
+      indexKey: node.indexKey && visit(node.indexKey),
+      keys: node.keys.map((k) => ({ ...k, type: visit(k.type) })),
     };
   }
   return { ...node };
 }
 
+function cloneNode(node) {
+  return mapNode(node, (reference) => reference);
+}
+
 function renameAliases(node, fromAliases, intoAliases, prefix) {
-  const renameRef = (name) => {
-    if (!fromAliases.has(name)) return name;
+  const copy = (decl) => mapNode(decl, (reference) => {
+    const { name } = reference;
+    if (decl.typeParams?.includes(name) || !fromAliases.has(name)) return reference;
     const mangled = `${prefix}::${name}`;
     if (!intoAliases.has(mangled)) {
       intoAliases.set(mangled, { kind: "null" });
       intoAliases.set(mangled, copy(fromAliases.get(name)));
     }
-    return mangled;
-  };
-  const copy = (n) => {
-    if (n.kind === "alias") {
-      return { kind: "alias", name: renameRef(n.name) };
-    }
-    if (n.kind === "array") return { kind: "array", element: copy(n.element) };
-    if (n.kind === "tuple") return { kind: "tuple", elements: n.elements.map(copy) };
-    if (n.kind === "union") return { kind: "union", members: n.members.map(copy) };
-    if (n.kind === "intersection") return { kind: "intersection", left: copy(n.left), right: copy(n.right) };
-    if (n.kind === "promise") return { kind: "promise", inner: copy(n.inner) };
-    if (n.kind === "fn") {
-      return {
-        kind: "fn",
-        params: n.params.map((p) => ({ name: p.name, optional: p.optional, type: p.type && copy(p.type) })),
-        returnType: copy(n.returnType),
-      };
-    }
-    if (n.kind === "object") {
-      return {
-        kind: "object",
-        fault: n.fault,
-        isInterface: n.isInterface,
-        extends: n.extends ? n.extends.map(renameRef) : undefined,
-        keys: n.keys.map((k) => ({ name: k.name, optional: k.optional, type: copy(k.type) })),
-      };
-    }
-    return n;
-  };
+    return { ...reference, name: mangled };
+  });
   return copy(node);
 }
 
 export function programSignature(source, filePath) {
   const { aliases, twice, message, caps, prevState, isAsync } = loadModuleGraph(source, filePath);
   const ready = new Map();
+  const prevReady = new Map();
+
+  function declaration(reference) {
+    const { name, args } = reference;
+    if (twice.has(name)) throw new Error(`the type ${name} is declared twice`);
+    const decl = aliases.get(name);
+    if (!decl) throw new Error(`the type ${name} is not a declared alias`);
+    if (decl.typeParams.length !== args.length) throw new Error(`wrong number of type arguments for ${name}`);
+    return decl;
+  }
+
+  function instantiate(reference, depth) {
+    const decl = declaration(reference);
+    if (reference.args.length === 0) return decl;
+    if (depth >= 16) throw new Error("generic type instantiation exceeds depth 16");
+    const bindings = new Map(decl.typeParams.map((name, index) => [name, reference.args[index]]));
+    const expanded = mapNode(decl, (ref) => {
+      if (bindings.has(ref.name)) return cloneNode(bindings.get(ref.name));
+      return ref.args.length > 0 ? instantiate(ref, depth + 1) : ref;
+    });
+    return { ...expanded, declName: reference.name };
+  }
 
   function checkBrand(node, path) {
     if (node.kind === "brand") return;
@@ -427,7 +486,7 @@ export function programSignature(source, filePath) {
       if (path.includes(node.name)) throw new Error(`the type ${node.name} stands for itself`);
       if (twice.has(node.name)) throw new Error(`the type ${node.name} is declared twice`);
       if (!aliases.has(node.name)) throw new Error(`the type ${node.name} is not a declared alias`);
-      checkBrand(aliases.get(node.name), [...path, node.name]);
+      checkBrand(instantiate(node, 0), [...path, node.name]);
       return;
     }
     throw new Error("only __label brand intersections are allowed");
@@ -438,16 +497,18 @@ export function programSignature(source, filePath) {
     const mergedKeys = [];
     const seenKeys = new Set();
     let fault = obj.fault;
-    for (const parentName of obj.extends) {
+    let rest = obj.rest;
+    for (const parent of obj.extends) {
+      const parentName = parent.name ?? parent.declName;
       if (path.includes(parentName)) throw new Error(`the interface ${parentName} extends itself`);
-      if (twice.has(parentName)) throw new Error(`the type ${parentName} is declared twice`);
-      if (!aliases.has(parentName)) throw new Error(`the type ${parentName} is not a declared alias`);
-      const rawParent = aliases.get(parentName);
+      const rawParent = parent.kind === "alias" ? instantiate(parent, 0) : parent;
       if (rawParent.kind !== "object" || !rawParent.isInterface) {
         throw new Error(`interface extends target ${parentName} must be an interface`);
       }
       const flatParent = flattenInterface(rawParent, [...path, parentName]);
       if (flatParent.fault !== undefined) fault ??= flatParent.fault;
+      if (rest !== undefined && flatParent.rest !== undefined) fault ??= "an object may have only one string index signature";
+      rest ??= flatParent.rest;
       for (const key of flatParent.keys) {
         if (seenKeys.has(key.name)) fault ??= `the key ${key.name} is declared twice`;
         seenKeys.add(key.name);
@@ -459,10 +520,7 @@ export function programSignature(source, filePath) {
       seenKeys.add(key.name);
       mergedKeys.push(key);
     }
-    obj.keys = mergedKeys;
-    obj.fault = fault;
-    obj.extends = undefined;
-    return obj;
+    return { ...obj, keys: mergedKeys, rest, fault, extends: undefined };
   }
 
   function members(node, seen, path) {
@@ -471,16 +529,14 @@ export function programSignature(source, filePath) {
       checkBrand(node.right, path);
       return members(node.left, seen, path);
     }
-    if (node.kind === "object" && node.extends?.length) {
-      return [flattenInterface(node, path)];
-    }
+    if (node.kind === "object" && node.extends?.length) return [flattenInterface(node, path)];
     if (node.kind !== "alias") return [node];
     if (path.includes(node.name)) throw new Error(`the type ${node.name} stands for itself`);
-    if (seen.has(node.name)) return [];
-    if (twice.has(node.name)) throw new Error(`the type ${node.name} is declared twice`);
-    if (!aliases.has(node.name)) throw new Error(`the type ${node.name} is not a declared alias`);
-    seen.add(node.name);
-    return members(aliases.get(node.name), seen, [...path, node.name]);
+    if (node.args.length === 0) {
+      if (seen.has(node.name)) return [];
+      seen.add(node.name);
+    }
+    return members(instantiate(node, 0), seen, [...path, node.name]);
   }
 
   function literals(node) {
@@ -502,29 +558,59 @@ export function programSignature(source, filePath) {
       .map((key) => ({ name: key.name, values: literals(key.type) }));
   }
 
-  function prepare(node) {
-    if (ready.has(node)) return ready.get(node);
+  function apart(left, right) {
+    const requiresMissing = (a, b) => a.keys.some((key) => !key.optional && b.rest === undefined && !b.keys.some((other) => other.name === key.name));
+    if (requiresMissing(left, right) || requiresMissing(right, left)) return true;
+    return tags(left, [right]).some((tag) => {
+      const other = right.keys.find((key) => key.name === tag.name);
+      return literals(other.type).every((value) => !tag.values.includes(value));
+    });
+  }
+
+  function prepare(node, allowCollections = false) {
+    const memo = allowCollections ? prevReady : ready;
+    if (memo.has(node)) return memo.get(node);
     const list = members(node, new Set(), []);
     if (list.length !== 1) {
+      for (const [index, member] of list.entries()) {
+        if (member.kind !== "object") continue;
+        for (const other of list.slice(index + 1)) {
+          if (other.kind === "object" && (member.rest !== undefined || other.rest !== undefined) && !apart(member, other)) {
+            throw new Error("open object union members are not apart");
+          }
+        }
+      }
       const union = { kind: "union", members: [], tags: list.map((member) => tags(member, list.filter((other) => other !== member))) };
-      ready.set(node, union);
-      union.members = list.map(prepare);
+      memo.set(node, union);
+      union.members = list.map((member) => prepare(member, allowCollections));
       return union;
     }
     const [only] = list;
-    if (only.kind === "map") throw new Error("Map is not allowed in a message type");
-    if (only.kind === "set") throw new Error("Set is not allowed in a message type");
+    if ((only.kind === "map" || only.kind === "set") && !allowCollections) {
+      throw new Error(`${only.kind === "map" ? "Map" : "Set"} is not allowed in a message type`);
+    }
     if (only.kind === "promise") throw new Error("Promise is not allowed in a message type");
     if (only.kind === "fn") throw new Error("function types are not allowed in a message type");
     if (only.kind === "brand") throw new Error("a __label brand must intersect a base type");
     if (only.fault !== undefined) throw new Error(only.fault);
-    if (ready.has(only)) return ready.get(only);
-    ready.set(node, only);
-    ready.set(only, only);
-    if (only.kind === "array") only.element = prepare(only.element);
-    if (only.kind === "tuple") only.elements = only.elements.map(prepare);
-    if (only.kind === "object") for (const key of only.keys) key.type = prepare(key.type);
-    return only;
+    if (only.indexKey !== undefined && only.indexKey.kind !== "string") throw new Error("Record requires string keys");
+    if (memo.has(only)) return memo.get(only);
+    const result = { ...only };
+    memo.set(node, result);
+    memo.set(only, result);
+    const next = (child) => prepare(child, allowCollections);
+    if (only.kind === "array") result.element = next(only.element);
+    if (only.kind === "tuple") result.elements = only.elements.map(next);
+    if (only.kind === "object") {
+      result.keys = only.keys.map((key) => ({ ...key, type: next(key.type) }));
+      if (only.rest !== undefined) result.rest = next(only.rest);
+    }
+    if (only.kind === "map") {
+      if (next(only.keyType).kind !== "string") throw new Error("snapshot Map keys must be strings");
+      result.valueType = next(only.valueType);
+    }
+    if (only.kind === "set" && next(only.elemType).kind !== "string") throw new Error("snapshot Set elements must be strings");
+    return result;
   }
 
   const isStringOrLit = (node) => {
@@ -550,6 +636,7 @@ export function programSignature(source, filePath) {
     }
     const capsObj = capsList[0];
     if (capsObj.fault !== undefined) throw new Error(capsObj.fault);
+    if (capsObj.rest !== undefined) throw new Error("Caps cannot have an index signature");
     if (capsObj.keys.length === 0) throw new Error("Caps must declare at least one capability");
 
     for (const entry of capsObj.keys) {
@@ -589,6 +676,7 @@ export function programSignature(source, filePath) {
         }
         for (const reqObj of reqList) {
           if (reqObj.fault !== undefined) throw new Error(reqObj.fault);
+          if (reqObj.rest !== undefined) throw new Error("a Caps request envelope cannot have an index signature");
           for (const reqName of ["origin", "method", "path"]) {
             const k = reqObj.keys.find((x) => x.name === reqName && !x.optional);
             if (!k || !isStringOrLit(k.type)) {
@@ -614,6 +702,7 @@ export function programSignature(source, filePath) {
         }
         for (const reqObj of reqList) {
           if (reqObj.fault !== undefined) throw new Error(reqObj.fault);
+          if (reqObj.rest !== undefined) throw new Error("a Caps request envelope cannot have an index signature");
           for (const reqName of ["store", "op"]) {
             const k = reqObj.keys.find((x) => x.name === reqName && !x.optional);
             if (!k || !isStringOrLit(k.type)) {
@@ -635,6 +724,7 @@ export function programSignature(source, filePath) {
         }
         for (const reqObj of reqList) {
           if (reqObj.fault !== undefined) throw new Error(reqObj.fault);
+          if (reqObj.rest !== undefined) throw new Error("a Caps request envelope cannot have an index signature");
           const opKey = reqObj.keys.find((x) => x.name === "op" && !x.optional);
           if (!opKey || !isStringOrLit(opKey.type)) {
             throw new Error("Caps.crypto req requires string field op");
@@ -660,6 +750,7 @@ export function programSignature(source, filePath) {
       for (const ans of ansMembers) {
         if (ans.kind !== "object") throw new Error(`Caps.${entry.name} answer member must be an object type`);
         if (ans.fault !== undefined) throw new Error(ans.fault);
+        if (ans.rest !== undefined) throw new Error("a Caps answer envelope cannot have an index signature");
         const fromField = { name: "from", optional: false, type: { kind: "literal", value: fromName } };
         const tagField = { name: "tag", optional: false, type: { kind: "string" } };
         if (ans.keys.length === 1 && ans.keys[0].name === "ok" && !ans.keys[0].optional) {
@@ -698,7 +789,7 @@ export function programSignature(source, filePath) {
   }
 
   const combined = envelopes.length > 0 ? { kind: "union", members: [message, ...envelopes] } : message;
-  const prevStateType = prevState !== undefined ? prepare(cloneNode(prevState)) : undefined;
+  const prevStateType = prevState !== undefined ? prepare(prevState, true) : undefined;
   return { type: prepare(combined), prevStateType, isAsync, capsOps };
 }
 
@@ -706,13 +797,18 @@ export function messageType(source, filePath) {
   return programSignature(source, filePath).type;
 }
 
-const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const undeclared = (type, value) => Object.keys(value).some((name) => !type.keys.some((key) => key.name === name));
+const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Map || value instanceof Set);
+const extraKeys = (type, value) => Object.keys(value).filter((name) => !type.keys.some((key) => key.name === name));
+const undeclared = (type, value) => type.rest === undefined
+  ? extraKeys(type, value).length > 0
+  : Object.keys(value).some((name) => REFUSED_PROPERTIES.has(name));
 
 function look(type, value, tags) {
   if (type.kind === "literal") return value === type.value;
   if (type.kind === "null") return value === null;
-  if (type.kind === "undefined") return false;
+  if (type.kind === "undefined") return value === undefined;
+  if (type.kind === "map") return value instanceof Map;
+  if (type.kind === "set") return value instanceof Set;
   if (type.kind === "array") return Array.isArray(value);
   if (type.kind === "tuple") return Array.isArray(value) && value.length === type.elements.length;
   if (type.kind !== "object") return typeof value === type.kind;
@@ -739,9 +835,13 @@ export function misfit(type, value) {
       const place = misfit(key.type, value[key.name]);
       if (place !== undefined) return [key.name, ...place];
     }
+    if (type.rest !== undefined && extraKeys(type, value).some((name) => misfit(type.rest, value[name]) !== undefined)) return [];
     return undefined;
   }
   if (!look(type, value, [])) return [];
+  if (type.kind === "map") {
+    return [...value.values()].some((item) => misfit(type.valueType, item) !== undefined) ? [] : undefined;
+  }
   if (type.kind !== "array" && type.kind !== "tuple") return undefined;
   for (const index of value.keys()) {
     const place = misfit(type.kind === "array" ? type.element : type.elements[index], value[index]);

@@ -1008,7 +1008,6 @@ export function handle(state: number, _msg: ListenMsg): [number, { readonly repl
     )
     .unwrap();
 
-    // Actor 2: `Map<string, number>` state (`snapshot` returns `bad_reply`, so all turns MUST be retained!)
     fs::write(
         tmp.0.join("kv.ts"),
         r#"
@@ -1020,14 +1019,16 @@ interface ListenMsg {
   readonly headers: [string, string][];
   readonly body: string;
 }
-export const start: Map<string, number> = new Map<string, number>();
-export function invariant(s: Map<string, number>): boolean { return s.size >= 0; }
-export function handle(state: Map<string, number>, msg: ListenMsg): [Map<string, number>, { readonly reply: { readonly status: number; readonly json: { readonly size: number; readonly v: number } } }] {
+type State = { kv: Map<string, number>; cycle?: State };
+export const start: State = { kv: new Map() };
+export function invariant(s: State): boolean { return s.kv.size >= 0; }
+export function handle(state: State, msg: ListenMsg): [State, { readonly reply: { readonly status: number; readonly json: { readonly size: number; readonly v: number } } }] {
   if (msg.method === "POST") {
-    state.set(msg.path, state.size + 1);
+    state.kv.set(msg.path, state.kv.size + 1);
+    state.cycle = state;
   }
-  const got = state.get(msg.path);
-  return [state, { reply: { status: 200, json: { size: state.size, v: got === undefined ? 0 : got } } }];
+  const got = state.kv.get(msg.path);
+  return [state, { reply: { status: 200, json: { size: state.kv.size, v: got === undefined ? 0 : got } } }];
 }
 "#,
     )
@@ -1094,7 +1095,6 @@ export function handle(state: number, msg: Msg): [number, unknown] {
     );
     let addrs = wait_for_listen_file(&listen_file);
 
-    // 4 Map mutations on `kv` (non-snapshottable) + 2 baseline turns on `slow` + 20 turns on `cnt` = 26 turns (> 2 compactions!)
     for i in 1..=4 {
         let r = plain_request(
             addrs["kv_api"],

@@ -130,16 +130,21 @@ impl Image {
         (self.words[at], Value::from_bits(self.words[at + 1]))
     }
 
+    pub fn map_len(&self, map: Value) -> usize {
+        high(self.words[map.index()])
+    }
+
+    pub fn map_entry(&self, map: Value, index: usize) -> (Value, Value) {
+        let base = low(self.words[map.index() + 1]) + 1 + 2 * index;
+        (
+            Value::from_bits(self.words[base]),
+            Value::from_bits(self.words[base + 1]),
+        )
+    }
+
     pub fn map_entries(&self, map: Value) -> Vec<(Value, Value)> {
-        let (at, size) = (map.index(), high(self.words[map.index()]));
-        let eb = low(self.words[at + 1]);
-        (0..size)
-            .map(|i| {
-                (
-                    Value::from_bits(self.words[eb + 1 + 2 * i]),
-                    Value::from_bits(self.words[eb + 2 + 2 * i]),
-                )
-            })
+        (0..self.map_len(map))
+            .map(|index| self.map_entry(map, index))
             .collect()
     }
 }

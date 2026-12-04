@@ -39,7 +39,7 @@ fn origin_can_hold_map(
         ElemOrigin::Union(origins) => origins
             .iter()
             .any(|o| origin_can_hold_map(env, heap, o, seen_objs, seen_arrs)),
-        ElemOrigin::Entry(o) => origin_can_hold_map(env, heap, o, seen_objs, seen_arrs),
+        ElemOrigin::Entry(o, _) => origin_can_hold_map(env, heap, o, seen_objs, seen_arrs),
         _ => origin_matches(env, origin, OriginCheck::CanHoldMap).unwrap_or(true),
     }
 }
@@ -513,7 +513,7 @@ fn emit_obj_iter(
         let origin = match builtin {
             Builtin::ObjKeys => ElemOrigin::FreshString,
             Builtin::ObjValues => value_origin,
-            _ => ElemOrigin::Entry(Box::new(value_origin)),
+            _ => ElemOrigin::Entry(Box::new(value_origin), false),
         };
         let aid = alloc_bounded_arr(ctx, &mut st0.heap, "obj_iter", Some(&max), origin);
         let len_sym = st0.heap.array(aid).sym_len_smt();
