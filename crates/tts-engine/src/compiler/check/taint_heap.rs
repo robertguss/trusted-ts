@@ -48,12 +48,13 @@ mod taint_heap {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub(super) struct TaintHeap {
         sites: BTreeMap<AllocSite, ObjId>,
         cells: Vec<TaintCell>,
         revision: usize,
         aliases: BTreeMap<ObjId, BTreeSet<ObjId>>,
+        writes: BTreeMap<ObjId, BTreeSet<Option<String>>>,
     }
 
     impl TaintHeap {
@@ -139,6 +140,9 @@ mod taint_heap {
                 let added = self.aliases.entry(a).or_default().insert(b);
                 self.aliases.entry(b).or_default().insert(a);
                 self.revision += usize::from(added);
+                if let Some(writes) = self.writes.get(&a).cloned() {
+                    self.writes.entry(b).or_default().extend(writes);
+                }
                 let (left, right) = (&self.cells[a], &self.cells[b]);
                 append(&mut pairs, &left.elem, &right.elem);
                 for (key, field) in &left.fields {
@@ -154,11 +158,45 @@ mod taint_heap {
             let mut work: Vec<_> = target.refs.iter().copied().collect();
             while let Some(id) = work.pop() {
                 if seen.insert(id) {
+                    let written = self.writes.entry(id).or_default();
+                    written.extend(extra.fields.keys().cloned().map(Some));
+                    if extra.fields.is_empty() || extra.elem != AbsTaintVal::default() {
+                        written.insert(None);
+                    }
                     self.join_cell(id, extra);
                     if let Some(aliases) = self.aliases.get(&id) {
                         work.extend(aliases.iter().copied());
                     }
                 }
+            }
+        }
+
+        pub(super) fn may_have_written(&self, target: &AbsTaintVal, field: &str) -> bool {
+            target.refs.iter().any(|id| {
+                self.writes
+                    .get(id)
+                    .is_some_and(|writes| writes.contains(&None) || writes.contains(&Some(field.into())))
+            })
+        }
+
+        // Keep allocation identities stable in both branches, but isolate their contents.
+        pub(super) fn restore(&mut self, prior: &Self) {
+            let n = self.cells.len();
+            self.cells.clone_from(&prior.cells);
+            self.cells.resize_with(n, TaintCell::default);
+            self.aliases.clone_from(&prior.aliases);
+            self.writes.clone_from(&prior.writes);
+        }
+
+        pub(super) fn join_branch(&mut self, branch: &Self) {
+            for (id, cell) in branch.cells.iter().enumerate() {
+                self.join_cell(id, cell);
+            }
+            for (&id, aliases) in &branch.aliases {
+                self.aliases.entry(id).or_default().extend(aliases);
+            }
+            for (&id, writes) in &branch.writes {
+                self.writes.entry(id).or_default().extend(writes.iter().cloned());
             }
         }
 
@@ -246,33 +284,53 @@ mod taint_heap {
 struct PendingEffect {
     kind: CrossingEffect,
     value: AbsTaintVal,
+    path: &'static [&'static str],
+    target: Option<&'static str>,
 }
 
 impl PendingEffect {
     fn new(kind: CrossingEffect, value: AbsTaintVal) -> Self {
-        Self { kind, value }
+        Self { kind, value, path: &[], target: None }
     }
 
     fn materialize(&self, heap: &TaintHeap) -> CrossingEffect {
-        self.kind.with_payload(heap.materialize(&self.value))
+        let mut value = self.value.clone();
+        let top_written = self.path.first().is_some_and(|key| heap.may_have_written(&value, key));
+        for key in self.path {
+            value = heap.field(&value, key);
+        }
+        let mut kind = self.kind.clone();
+        if let (Some(key), Some(target)) = (self.path.first(), self.target) {
+            let request = heap.field(&self.value, key);
+            if top_written || heap.may_have_written(&request, target) {
+                kind.clear_target();
+            }
+        }
+        kind.with_payload(heap.materialize(&value))
     }
 }
 
 #[derive(Clone, Debug)]
 struct PendingTurn {
     location: (String, u32, u32),
-    state: AbsTaintVal,
+    tuple: AbsTaintVal,
     effect: PendingEffect,
 }
 
 impl PendingTurn {
     fn materialize(&self, heap: &TaintHeap) -> HandleReturnSite {
+        let state = heap.field(&self.tuple, "0");
+        let effect = if heap.may_have_written(&self.tuple, "1") {
+            CrossingEffect::Unclassified(heap.materialize(&heap.field(&self.tuple, "1")))
+        } else {
+            self.effect.materialize(heap)
+        };
         HandleReturnSite {
             file: self.location.0.clone(),
             line: self.location.1,
             col: self.location.2,
-            next_state_taint: heap.materialize(&self.state),
-            effect: self.effect.materialize(heap),
+            next_state_taint: heap.materialize(&state),
+            effect,
         }
     }
 }
@@ -303,7 +361,6 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             return None;
         };
         let key = key_id.name.as_str();
-        let mut inner = self.heap.field(value, key);
         let clean = TaintVal::default();
         let kind = match key {
             "timer" => CrossingEffect::HostTimer,
@@ -320,7 +377,6 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 taint: clean,
             },
             "peer" => {
-                inner = self.heap.field(&inner, "msg");
                 CrossingEffect::HostPeer {
                     to_name: find_obj_prop(&prop.value, "to").and_then(extract_direct_peer_target),
                     taint: clean,
@@ -336,7 +392,17 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             },
             _ => return None,
         };
-        Some(PendingEffect::new(kind, inner))
+        let (path, target): (&'static [&'static str], _) = match key {
+            "ask" => (&["ask"], Some("box")),
+            "http" => (&["http"], Some("origin")),
+            "peer" => (&["peer", "msg"], Some("to")),
+            "kv" => (&["kv"], Some("store")),
+            "crypto" => (&["crypto"], Some("key")),
+            "reply" => (&["reply"], None),
+            "stop" => (&["stop"], None),
+            _ => (&["timer"], None),
+        };
+        Some(PendingEffect { kind, value: value.clone(), path, target })
     }
 
     fn eval_ns_call(
@@ -418,7 +484,8 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     let elem_sv = sv(self.heap.element(&recv_tv));
                     let _ = self.eval_arrow(arrow, &[elem_sv.clone(), elem_sv], env);
                 }
-                let at = call.span.start;
+                // Chained calls share a start offset, but have distinct closing delimiters.
+                let at = call.span.end - 1;
                 let before = self.heap.element(&recv_tv);
                 let mut inserted = TaintCell::default();
                 let insert_at = match method {
@@ -438,7 +505,11 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 if matches!(method, "reverse" | "sort" | "shift" | "unshift" | "splice") {
                     inserted.elem.join(&before);
                 }
-                self.heap.write(&recv_tv, &inserted);
+                if insert_at.is_some()
+                    || matches!(method, "reverse" | "sort" | "shift" | "pop" | "delete" | "clear")
+                {
+                    self.heap.write(&recv_tv, &inserted);
+                }
                 let out_tv = match method {
                     "has" | "delete" | "clear" | "startsWith" | "endsWith" | "indexOf"
                     | "lastIndexOf" | "includes" | "unshift" | "isWellFormed" | "test" => {
@@ -446,7 +517,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     }
                     "pop" | "shift" | "get" | "at" => before,
                     "splice" => self.array(at, BTreeSet::new(), before),
-                    "toSpliced" | "with" | "toReversed" | "toSorted" | "concat" | "flat" => {
+                    "slice" | "toSpliced" | "with" | "toReversed" | "toSorted" | "concat" | "flat" => {
                         let mut elem = before;
                         match method {
                             "toSpliced" | "with" => {
@@ -528,20 +599,14 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             return Some(acc_sv.taint);
         }
         let cb_out = self.eval_arrow(arrow, &[elem_sv.clone(), ValSummary::default()], env);
+        let at = call.span.end - 1;
         Some(match method {
-            "map" => self.array(
-                call.span.start,
-                self.heap.contents(recv_tv).direct,
-                cb_out.taint,
-            ),
+            "map" => self.array(at, self.heap.contents(recv_tv).direct, cb_out.taint),
+            "filter" => self.array(at, self.heap.contents(recv_tv).direct, elem_sv.taint),
             "flatMap" => {
                 let mut flat_elem = cb_out.taint.clone();
                 flat_elem.join(&self.heap.element(&cb_out.taint));
-                self.array(
-                    call.span.start,
-                    self.heap.contents(recv_tv).direct,
-                    flat_elem,
-                )
+                self.array(at, self.heap.contents(recv_tv).direct, flat_elem)
             }
             "find" | "findLast" => elem_sv.taint,
             "forEach" | "findIndex" | "findLastIndex" | "some" | "every" => AbsTaintVal::default(),
@@ -682,17 +747,14 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                         }
                     }
                 }
+                let taint = self.alloc(arr.span.start, tv);
                 let turn_sites = if !saw_spread && arr.elements.len() == 2 {
-                    self.tuple_turn_sites(
-                        arr.span.start,
-                        tv.fields.get("0").cloned().unwrap_or_default(),
-                        reply,
-                    )
+                    self.tuple_turn_sites(arr.span.start, &taint, reply)
                 } else {
                     Vec::new()
                 };
                 ValSummary {
-                    taint: self.alloc(arr.span.start, tv),
+                    taint,
                     effects: Vec::new(),
                     turn_sites,
                 }
@@ -705,8 +767,11 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     let el = self.heap.element(&value);
                     if is_set {
                         tv.direct.extend(self.heap.labels(&el));
+                        tv.elem.join(&el);
+                    } else {
+                        tv.direct.extend(self.heap.labels(&self.heap.field(&el, "0")));
+                        tv.elem.join(&self.heap.field(&el, "1"));
                     }
-                    tv.elem.join(&el);
                 }
                 sv(self.alloc(ne.span.start, tv))
             }

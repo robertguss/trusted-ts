@@ -70,7 +70,7 @@ All **`137` `unsafe` sites** (`67` in `crates/` and `src/` outside Kani, `3` in 
 - **Mechanized Soundness (`lean/TtsProofs/Verify.lean`, `0 sorryAx`, standalone abstract transition/VC models)**:
   1. `rollback_preserves_invariant` — transactional rollback preserves `invariant(state)` across arbitrary traces.
   2. `inductive_vc_sound` — `init_invariant` + `handle_no_panic` + `inductive_invariant` imply zero faults and zero rollbacks.
-  3. `taint_crossing_noninterference` — explicit-flow static `__label` crossing taint with explicit `/** @sanitizer */` declarations enforces non-interference at every sink (`reply`, `stop`, `ask`, `http`, `peer`, `kv`, `crypto`, `timer`, excluding implicit control-flow channels).
+  3. `taint_crossing_noninterference` — the abstract explicit-flow model proves crossing non-interference assuming sanitizers actually redact the protected data. `/** @sanitizer */` authorizes declassification; the prover does not verify redaction. The model excludes implicit control-flow channels.
   4. `hoare_loop_sound` — Floyd-Hoare `/** @invariant ... */` Initiation/Consecution/Body No-Panic obligations imply fault-free loops for arbitrary iteration counts.
   5. `cps_frame_isolation_sound` — `async` CPS frames isolate per-turn `workingState` and restore identically on `invariant_violated`.
   6. `migrate_preserves_invariant_sound` — `migrate_no_panic` + `migrate_preserves_invariant` guarantee guarded schema migration succeeds and preserves `inv`.

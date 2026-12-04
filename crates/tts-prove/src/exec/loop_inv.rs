@@ -199,13 +199,11 @@ fn havoc_tags(
                     };
                     fields.insert(key, SymField { val, present });
                 }
-                active.remove(&tag);
                 SymVal::Obj(heap.alloc_obj(fields))
             }
             ValTag::LocalArr(..) if active.insert(tag) => {
                 let origin =
                     havoc_origin(ctx, &modified.values(tag, None), heap, modified, active)?;
-                active.remove(&tag);
                 SymVal::Arr(heap.alloc_arr(havoc_arr(ctx, origin)))
             }
             _ => return None,
@@ -246,6 +244,10 @@ fn havoc_origin(
         origins.push(ElemOrigin::OpaqueTuple);
     }
     for tag in refs {
+        if matches!(tag, ValTag::LocalObj(..) | ValTag::LocalArr(..)) {
+            // A collection may hold distinct values from the same allocation site.
+            return None;
+        }
         let value = havoc_tags(ctx, &Tags::from([tag]), heap, modified, active)?;
         origins.push(ElemOrigin::Filled(Box::new(value)));
     }
@@ -274,6 +276,7 @@ fn build_havoc_base(
     let frame = h.frames.last_mut()?;
     frame.pc = lm.head_pc;
     h.inducted_pcs.insert((lm.fn_id, lm.head_pc));
+    // A repeated allocation site does not establish either aliasing or distinctness.
     let mut active = BTreeSet::new();
     for (&slot, kinds) in &modified.slots {
         frame.slots[slot as usize] = havoc_tags(ctx, kinds, &mut h.heap, modified, &mut active)?;
@@ -810,17 +813,6 @@ where
         return InductOutcome::Handled;
     }
 
-    let Some(mod_set) = discover_mod_set(env, &entry, lm) else {
-        return InductOutcome::NotInducted(Box::new(entry));
-    };
-    let auto_bound = if lm.inv_fn.is_some() {
-        None
-    } else if let Some(ab) = detect_auto_counter(&mut r, &entry, lm, &mod_set, unwind) {
-        Some(ab)
-    } else {
-        return InductOutcome::NotInducted(Box::new(entry));
-    };
-
     if let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src)
         && let Some(outcome) = verify_inv_on_states(
             &mut r,
@@ -835,14 +827,43 @@ where
         return outcome;
     }
 
-    let Some(mut havoc_base) = build_havoc_base(r.ctx, &entry, lm, &mod_set) else {
+    let cannot_induct = |ctx: &mut SymCtx<'_>, entry: PathState| {
+        if lm.inv_fn.is_some()
+            && !matches!(
+                query_z3(ctx, &smt_and_all(&entry.conds)),
+                CheckResult::Unsat
+            )
+        {
+            record_fail(
+                ctx,
+                ObligationStatus::Unproved,
+                &lm.location,
+                "could not establish loop `@invariant` consecution".to_string(),
+                None,
+            )
+        } else {
+            InductOutcome::NotInducted(Box::new(entry))
+        }
+    };
+    let Some(mod_set) = discover_mod_set(env, &entry, lm) else {
+        return cannot_induct(r.ctx, entry);
+    };
+    let auto_bound = if lm.inv_fn.is_some() {
+        None
+    } else if let Some(ab) = detect_auto_counter(&mut r, &entry, lm, &mod_set, unwind) {
+        Some(ab)
+    } else {
         return InductOutcome::NotInducted(Box::new(entry));
+    };
+
+    let Some(mut havoc_base) = build_havoc_base(r.ctx, &entry, lm, &mod_set) else {
+        return cannot_induct(r.ctx, entry);
     };
     havoc_base.back_edges.clear();
     if let Some(inv_fn) = &lm.inv_fn {
         let (h_inv, _, bounds) = r.eval_inv(inv_fn, &havoc_base, lm.live_slots, unwind);
         if !bounds.is_empty() {
-            return InductOutcome::NotInducted(Box::new(entry));
+            return cannot_induct(r.ctx, entry);
         }
         if !havoc_base.push_cond(h_inv) {
             return InductOutcome::Handled;

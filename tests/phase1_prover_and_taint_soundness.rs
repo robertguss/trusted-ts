@@ -32,6 +32,96 @@ fn rejected(name: &str, text: &str, verdicts: &[&str]) {
     );
 }
 
+fn verified(name: &str, text: &str) {
+    let (status, out) = prove(name, text);
+    assert_eq!(status, 0, "{name}\n{out}");
+    assert!(out.contains("\"status\":\"VERIFIED\""), "{name}\n{out}");
+}
+
+#[test]
+fn negative_zero_exponent_is_one() {
+    verified(
+        "negative_zero_exponent",
+        r#"
+export const start = 1;
+export function invariant(state: number): boolean { return state === 1; }
+export function handle(state: number, msg: number): [number, number] {
+  return [msg ** -0, state];
+}
+"#,
+    );
+}
+
+#[test]
+fn repeated_open_property_checks_agree() {
+    verified(
+        "open_presence",
+        r#"
+export const start = true;
+export function invariant(state: boolean): boolean { return state; }
+export function handle(state: boolean, msg: string): [boolean, boolean] {
+  let obj: { x?: number } = {};
+  try { obj = JSON.parse(msg); } catch { return [state, false]; }
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return [state, false];
+  return [Object.hasOwn(obj, "x") === Object.hasOwn(obj, "x"), state];
+}
+"#,
+    );
+}
+
+#[test]
+fn clean_returns_capture_only_their_own_path() {
+    verified(
+        "clean_exits",
+        r#"
+type Secret = string & { readonly __label?: "private" };
+type Msg = { readonly flag: boolean; readonly value: Secret };
+export const start = 0;
+export function handle(state: number, msg: Msg): [number, string] {
+  const local = { note: "public" };
+  if (msg.flag) {
+    local.note = msg.value;
+    return [state, "not returned"];
+  }
+  return [state, local.note];
+}
+"#,
+    );
+}
+
+#[test]
+fn sanitizer_can_return_redacted_next_state() {
+    verified(
+        "redacted_next_state",
+        r#"
+type Secret = string & { readonly __label?: "private" };
+type State = { note: string };
+/** @sanitizer */
+function redact(note: Secret): [State, string] {
+  return [{ note: note.substring(0, 0) }, "redacted"];
+}
+export const start: State = { note: "" };
+export function handle(state: State, msg: Secret): [State, string] {
+  return redact(msg);
+}
+"#,
+    );
+}
+
+#[test]
+fn literal_string_order_uses_utf16_units() {
+    verified(
+        "utf16_literal_order",
+        r#"
+export const start = true;
+export function invariant(state: boolean): boolean { return state; }
+export function handle(state: boolean, msg: boolean): [boolean, boolean] {
+  return ["\u{2ffff}" < "\u{30000}", msg];
+}
+"#,
+    );
+}
+
 #[test]
 fn deep_message_instantiation_is_unknown() {
     rejected(

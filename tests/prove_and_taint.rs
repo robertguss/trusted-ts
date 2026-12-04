@@ -643,7 +643,8 @@ fn prove_exercises_maps_symbolic_arrays_floats_unicode_and_dynamic_sinks() {
         .output()
         .unwrap();
     assert_eq!(ib_out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&ib_out.stderr).contains("FALSIFIED"));
+    let stderr = String::from_utf8_lossy(&ib_out.stderr);
+    assert!(stderr.contains("FALSIFIED"), "{stderr}");
 
     // 5. Dynamic box/http/peer targets exercising `intersect_labels` in `taint.rs`:
     let dyn_actor = dir.path().join("dyn_actor.ts");

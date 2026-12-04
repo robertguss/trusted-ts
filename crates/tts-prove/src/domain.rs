@@ -133,21 +133,32 @@ impl<'p> SymCtx<'p> {
         for expr in queries.chain(std::iter::once(self.t.decls.as_str())) {
             required.extend(rounding_refs(expr));
         }
+        self.declare_rounding(&self.rounding_dependencies(required))
+    }
+
+    fn rounding_dependencies<'a>(&'a self, mut required: HashSet<&'a str>) -> Vec<usize> {
         let mut relevant = Vec::new();
-        let mut decls = String::new();
-        for (name, constraint) in self.t.rounding_constraints.iter().rev() {
+        for (index, (name, constraint)) in self.t.rounding_constraints.iter().enumerate().rev() {
             if required.contains(name.as_str()) {
                 required.extend(rounding_refs(constraint));
-                let _ = writeln!(decls, "(declare-const {name} SymNum)");
-                if let Some(integer) = self.t.int_derived_guards.get(name) {
-                    let _ = writeln!(decls, "(declare-const {integer} Bool)");
-                }
-                relevant.push(constraint);
+                relevant.push(index);
+            }
+        }
+        relevant
+    }
+
+    fn declare_rounding(&self, relevant: &[usize]) -> String {
+        let mut decls = String::new();
+        for &index in relevant {
+            let (name, _) = &self.t.rounding_constraints[index];
+            let _ = writeln!(decls, "(declare-const {name} SymNum)");
+            if let Some(integer) = self.t.int_derived_guards.get(name) {
+                let _ = writeln!(decls, "(declare-const {integer} Bool)");
             }
         }
         decls.push_str(&self.t.decls);
-        for constraint in relevant.into_iter().rev() {
-            decls.push_str(constraint);
+        for &index in relevant.iter().rev() {
+            decls.push_str(&self.t.rounding_constraints[index].1);
         }
         decls
     }
@@ -172,9 +183,33 @@ impl<'p> SymCtx<'p> {
         max_ms: u64,
         exprs: &[String],
     ) -> Result<Vec<String>, String> {
-        let decls = self.declarations(exprs.iter().map(String::as_str));
-        self.session
-            .batch_statuses(self.timeout_ms.min(max_ms), &decls, exprs)
+        let timeout = self.timeout_ms.min(max_ms);
+        if self.t.rounding_constraints.is_empty() {
+            return self.session.batch_statuses(timeout, &self.t.decls, exprs);
+        }
+        let global = rounding_refs(&self.t.decls).collect::<HashSet<_>>();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (idx, expr) in exprs.iter().enumerate() {
+            let mut direct = global.clone();
+            direct.extend(rounding_refs(expr));
+            groups
+                .entry(self.rounding_dependencies(direct))
+                .or_default()
+                .push(idx);
+        }
+        let mut result = vec![String::new(); exprs.len()];
+        for (dependencies, indices) in groups {
+            let decls = self.declare_rounding(&dependencies);
+            let batch: Vec<_> = indices.iter().map(|&i| exprs[i].clone()).collect();
+            let statuses = self.session.batch_statuses(timeout, &decls, &batch)?;
+            if statuses.len() != indices.len() {
+                return Err("solver returned the wrong number of statuses".into());
+            }
+            for (index, status) in indices.into_iter().zip(statuses) {
+                result[index] = status;
+            }
+        }
+        Ok(result)
     }
 
     pub(crate) fn quick_unsat(&mut self, disjuncts: &[String]) -> Result<bool, String> {
@@ -251,6 +286,12 @@ impl<'p> SymCtx<'p> {
 
     pub(crate) fn fresh_decl(&mut self, prefix: &str, sort: &str) -> String {
         self.fresh_const(prefix, sort, false)
+    }
+
+    pub(crate) fn fresh_key_predicate(&mut self) -> String {
+        let name = self.fresh("open_has");
+        let _ = writeln!(self.t.decls, "(declare-fun {name} (String) Bool)");
+        name
     }
 
     pub(crate) fn assert_global(&mut self, expr: &str) {
@@ -1035,6 +1076,7 @@ impl<'p> SymCtx<'p> {
                     .0;
                 let object = SymVal::Obj(heap.alloc_sym_obj(SymObj {
                     open_kind: Some(OpenObjKind::Json(depth + 1)),
+                    open_presence: Some(self.fresh_key_predicate()),
                     ..SymObj::default()
                 }));
                 let variants = vec![

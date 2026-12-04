@@ -262,7 +262,7 @@ pub(super) fn step_global_or_ns_builtin(
                 } else if sym_val_can_hold_map(q.env, &st0.heap, &v0, &mut s_o, &mut s_a) {
                     q.unsupported(st0);
                 } else {
-                    let cycle = sym_val_cycle_cond(&st0.heap, &v0);
+                    let cycle = sym_val_cycle_cond(ctx, q.env.names, &st0.heap, &v0);
                     if let Some(ok) = fork_err_cond(st0, cycle, true, q) {
                         let out = fresh_str(ctx, "json_s");
                         q.push_val(ok, f_idx, out);
@@ -466,7 +466,7 @@ fn emit_obj_iter(
     q: &mut StepQueues<'_, '_, '_>,
 ) {
     let obj = st0.heap.object(oid).clone();
-    let rows = crate::obj_sym::entries(q.env.names, &obj);
+    let rows = obj.entries(q.env.names);
     let optional = rows.iter().filter(|(_, f)| f.present != "true").count();
     if !obj.is_closed_shape() || optional > 4 || (builtin == Builtin::ObjKeys && optional > 0) {
         let mut len_terms = Vec::new();
@@ -476,7 +476,7 @@ fn emit_obj_iter(
                     .iter()
                     .map(|(prior, f)| {
                         crate::smt::smt_and_all(&[
-                            crate::obj_sym::matches_key(key, prior),
+                            crate::smt::matches_key(key, prior),
                             f.present.clone(),
                         ])
                     })

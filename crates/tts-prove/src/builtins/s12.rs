@@ -359,6 +359,7 @@ fn entry_value_origin(
 }
 
 pub(super) fn step_obj_from_entries(
+    ctx: &mut SymCtx<'_>,
     state: PathState,
     f_idx: usize,
     arg0: &SymVal,
@@ -415,6 +416,7 @@ pub(super) fn step_obj_from_entries(
                         q.push_unwind(st0.conds);
                         continue;
                     }
+                    let open_presence = values.as_ref().map(|_| ctx.fresh_key_predicate());
                     step_sym_arr_checked(
                         st0,
                         f_idx,
@@ -429,6 +431,7 @@ pub(super) fn step_obj_from_entries(
                                 open_kind: values.map(|origin| {
                                     OpenObjKind::FromEntries(origin, arr.sym_len_smt())
                                 }),
+                                open_presence,
                                 ..SymObj::default()
                             }))
                         },
@@ -463,7 +466,6 @@ pub(super) fn step_arr_is_array(
 }
 
 pub(super) fn step_obj_has_own(
-    ctx: &mut SymCtx<'_>,
     state: PathState,
     f_idx: usize,
     args: &[SymVal],
@@ -474,7 +476,7 @@ pub(super) fn step_obj_has_own(
         match obj_v {
             SymVal::Null | SymVal::Undefined => q.catchable_error(sto),
             SymVal::Obj(oid) => for_each_str_arg(&sto, args, 1, q, |stk, ks, q| {
-                let has = crate::obj_sym::has(ctx, q.env.names, stk.heap.object(oid), &ks);
+                let has = crate::obj_sym::has(q.env.names, stk.heap.object(oid), &ks);
                 q.push_val(stk, f_idx, SymVal::Bool(has));
             }),
             _ => q.unsupported(sto),

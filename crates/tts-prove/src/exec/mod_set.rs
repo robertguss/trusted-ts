@@ -4,6 +4,7 @@ use tts_engine::compiler::loop_meta::LoopMeta;
 use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 use tts_kernel::bytecode::{Builtin, Op, stack_effect};
 use tts_kernel::message::{Literal, Type};
+use tts_kernel::names::{LENGTH, SIZE};
 
 use crate::types::{ElemOrigin, ProveEnv, SymVal};
 use crate::unwind_sym::{PathState, flatten_choices};
@@ -458,15 +459,29 @@ pub(super) fn discover_mod_set(
             .split_off(frame.stack.len().checked_sub(pops as usize)?);
         let mut result = Tags::new();
         let next = match op {
-            Op::Number(_)
-            | Op::Length
-            | Op::Size
-            | Op::Neg
-            | Op::Sub
-            | Op::Mul
-            | Op::Div
-            | Op::Rem => {
+            Op::Number(_) | Op::Neg | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
                 result.insert(Num);
+                pc + 1
+            }
+            Op::Length | Op::Size => {
+                let field = if matches!(op, Op::Length) {
+                    LENGTH
+                } else {
+                    SIZE
+                };
+                for &target in &args[0] {
+                    match (op, target) {
+                        (Op::Length, Arr(_) | LocalArr(..) | Str) | (Op::Size, Map(_) | Set(_)) => {
+                            result.insert(Num);
+                        }
+                        (_, Obj(_) | LocalObj(..) | CapAnswer(..) | Unknown | OpaqueTuple) => {
+                            result.extend(a.read(&Tags::from([target]), Some(field)));
+                        }
+                        _ => {
+                            result.insert(Undef);
+                        }
+                    }
+                }
                 pc + 1
             }
             Op::Text(_) => {

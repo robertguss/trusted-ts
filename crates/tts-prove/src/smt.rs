@@ -573,6 +573,16 @@ pub(crate) fn index_eq(a: &str, b: &str) -> String {
     }
 }
 
+pub(crate) fn matches_key(query: &str, key: &str) -> String {
+    if query == key {
+        "true".to_string()
+    } else if query.starts_with('"') && key.starts_with('"') {
+        "false".to_string()
+    } else {
+        format!("(= {query} {key})")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;

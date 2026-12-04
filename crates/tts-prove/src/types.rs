@@ -6,7 +6,7 @@ use tts_engine::compiler::meta::ProgramMeta;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 
-use super::smt::{SmtVal, smt_real_literal};
+use super::smt::{SmtVal, smt_real_literal, smt_string_literal};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProveEnv<'p> {
@@ -277,12 +277,23 @@ pub(crate) struct SymObj {
     pub dyn_entries: Vec<(String, SymField)>,
     pub open_kind: Option<OpenObjKind>,
     pub omitted: Vec<String>,
+    pub open_presence: Option<String>,
     pub open_reads: BTreeMap<String, SymField>,
 }
 
 impl SymObj {
     pub(crate) fn is_closed_shape(&self) -> bool {
         self.open_kind.is_none() && self.dyn_entries.is_empty()
+    }
+
+    pub(crate) fn entries(&self, names: &Names) -> Vec<(String, SymField)> {
+        let mut named: Vec<_> = self.fields.iter().collect();
+        named.sort_by_key(|&(k, _)| names.index(*k).map_or((1u8, 0), |i| (0, i)));
+        named
+            .into_iter()
+            .map(|(&k, field)| (smt_string_literal(names.units(k)), field.clone()))
+            .chain(self.dyn_entries.iter().cloned())
+            .collect()
     }
 }
 
@@ -386,6 +397,7 @@ impl SymHeap {
                     .collect(),
                 open_kind: obj.open_kind.clone(),
                 omitted: obj.omitted.clone(),
+                open_presence: obj.open_presence.clone(),
                 open_reads: obj
                     .open_reads
                     .iter()

@@ -97,12 +97,12 @@ pub(crate) fn step_builtin(
 
     match builtin {
         Builtin::ObjFromEntries => {
-            return step_obj_from_entries(state, f_idx, &arg_or_undef(&args, 0), q);
+            return step_obj_from_entries(ctx, state, f_idx, &arg_or_undef(&args, 0), q);
         }
         Builtin::ArrIsArray => {
             return step_arr_is_array(state, f_idx, &arg_or_undef(&args, 0), q);
         }
-        Builtin::ObjHasOwn => return step_obj_has_own(ctx, state, f_idx, &args, q),
+        Builtin::ObjHasOwn => return step_obj_has_own(state, f_idx, &args, q),
         Builtin::StrFromCharCode => {
             return step_str_from_char_code(ctx, state, f_idx, &arg_or_undef(&args, 0), q);
         }
@@ -229,8 +229,7 @@ pub(crate) fn step_builtin(
                                 q.unsupported(sto);
                                 continue;
                             };
-                            let has =
-                                crate::obj_sym::has(ctx, q.env.names, sto.heap.object(oid), ks);
+                            let has = crate::obj_sym::has(q.env.names, sto.heap.object(oid), ks);
                             q.push_val(sto, f_idx, SymVal::Bool(has));
                         }
                         SymVal::Choice { .. } => unreachable!(),
@@ -261,8 +260,7 @@ pub(crate) fn step_builtin(
                                 continue;
                             }
                             if !src.dyn_entries.is_empty() || !dst.dyn_entries.is_empty() {
-                                dst.dyn_entries
-                                    .extend(crate::obj_sym::entries(q.env.names, &src));
+                                dst.dyn_entries.extend(src.entries(q.env.names));
                                 q.push_val(st0, f_idx, SymVal::Obj(dst_oid));
                                 continue;
                             }

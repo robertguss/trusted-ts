@@ -113,6 +113,7 @@ pub struct SanitizerCallSite {
 #[derive(Clone, Debug)]
 pub enum CrossingEffect {
     StandaloneReply(TaintVal),
+    Unclassified(TaintVal),
     HostReply {
         is_stop: bool,
         taint: TaintVal,
@@ -144,6 +145,7 @@ impl CrossingEffect {
     pub(crate) fn with_payload(&self, taint: TaintVal) -> Self {
         match self {
             Self::StandaloneReply(_) => Self::StandaloneReply(taint),
+            Self::Unclassified(_) => Self::Unclassified(taint),
             Self::HostReply { is_stop, .. } => Self::HostReply {
                 is_stop: *is_stop,
                 taint,
@@ -172,9 +174,21 @@ impl CrossingEffect {
         }
     }
 
+    pub(crate) fn clear_target(&mut self) {
+        match self {
+            Self::HostAsk { box_name, .. } => *box_name = None,
+            Self::HostHttp { origin_name, .. } => *origin_name = None,
+            Self::HostPeer { to_name, .. } => *to_name = None,
+            Self::HostKv { store_name, .. } => *store_name = None,
+            Self::HostCrypto { key_name, .. } => *key_name = None,
+            _ => {}
+        }
+    }
+
     pub fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
         let taint = match self {
             Self::StandaloneReply(taint)
+            | Self::Unclassified(taint)
             | Self::HostReply { taint, .. }
             | Self::HostAsk { taint, .. }
             | Self::HostHttp { taint, .. }

@@ -46,7 +46,7 @@ Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
   - `tts prove --json`: `{ "ok": boolean, "cached": number, "actors": [...] }`.
   - `tts prove --sarif=<file>`: **SARIF 2.1.0** with stable rule IDs `TTS001`–`TTS006`.
   - `tts-box doctor --json`, `tts-box wal status`, `tts-box wal backup`, `tts-box wal compact`, `tts-box wal verify --json`, `tts-box audit`: stable JSON keys; new keys are strictly additive.
-- **Proof Cache Format (`--cache` / `TTS_PROVE_CACHE`)**: Cache keys include an explicit format version tag (`tts-prove-cache-v11`), exact `TTS_COMMIT`, and exact `z3 --version`. Upgrading `tts` safely misses stale cache entries without corrupting or reusing incompatible entries; **only `VERIFIED`** verdicts are ever cached.
+- **Proof Cache Format (`--cache` / `TTS_PROVE_CACHE`)**: Cache keys include an explicit format version tag (`tts-prove-cache-v12`), exact `TTS_COMMIT`, and exact `z3 --version`. Upgrading `tts` safely misses stale cache entries without corrupting or reusing incompatible entries; **only `VERIFIED`** verdicts are ever cached.
 
 ### 2.4 `manifest.json` Schema
 - All valid Box Contract v28 manifests (`processes`, `pools`, `boxes`, `listen`, `http`, `kv`, `crypto`, `schedule`, `limits`) continue to validate and run with identical defaults throughout `1.x`.

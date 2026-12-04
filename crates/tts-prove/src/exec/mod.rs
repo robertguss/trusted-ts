@@ -11,7 +11,8 @@ use self::loop_inv::{InductOutcome, maybe_resume_await, try_induct_loop};
 use crate::builtins::{step_builtin, step_length, step_new_map, step_prop_or_metric, step_size};
 use crate::domain::SymCtx;
 use crate::smt::{
-    parse_const_finite, smt_and_all, smt_not, smt_or_all, smt_real_literal, smt_string_literal,
+    parse_const_finite, resolve_concrete_smt_str, smt_and_all, smt_not, smt_or_all,
+    smt_real_literal, smt_string_literal,
 };
 use crate::types::{ProveEnv, SymArr, SymField, SymHeap, SymVal};
 use crate::unwind_sym::{
@@ -471,6 +472,18 @@ fn step_binary(
                             {
                                 matches!(op, Op::Gt | Op::Ge).to_string()
                             }
+                            // A large integral real can still lie between binary64 values.
+                            (None, Some(fy), _)
+                                if fy.abs() >= 4503599627370496.0
+                                    && matches!(op, Op::Lt | Op::Gt) =>
+                            {
+                                let (cmp, adjacent) = if op == Op::Lt {
+                                    ("num-le", fy.next_down())
+                                } else {
+                                    ("num-ge", fy.next_up())
+                                };
+                                format!("({cmp} {x} {})", smt_real_literal(adjacent))
+                            }
                             _ => format!(
                                 "({} {x} {y})",
                                 match op {
@@ -494,13 +507,27 @@ fn step_binary(
                         q.push_val(st, f_idx, SymVal::Bool(expr));
                     }
                     (SymVal::Str(x), SymVal::Str(y)) => {
-                        let (op_s, l, r) = match op {
-                            Op::Lt => ("str.<", x, y),
-                            Op::Le => ("str.<=", x, y),
-                            Op::Gt => ("str.<", y, x),
-                            _ => ("str.<=", y, x),
+                        let (l, r) = if matches!(op, Op::Gt | Op::Ge) {
+                            (y, x)
+                        } else {
+                            (x, y)
                         };
-                        q.push_val(st, f_idx, SymVal::Bool(format!("({op_s} {l} {r})")));
+                        let inclusive = matches!(op, Op::Le | Op::Ge);
+                        let expr = if l == r {
+                            inclusive.to_string()
+                        } else if let (Some(l), Some(r)) = (
+                            resolve_concrete_smt_str(l, &st.conds),
+                            resolve_concrete_smt_str(r, &st.conds),
+                        ) {
+                            (l < r || (inclusive && l == r)).to_string()
+                        } else if ctx.str_is_bmp(l, &st.conds) && ctx.str_is_bmp(r, &st.conds) {
+                            let cmp = if inclusive { "str.<=" } else { "str.<" };
+                            format!("({cmp} {l} {r})")
+                        } else {
+                            // SMT strings may store a surrogate pair as one alphabet element.
+                            ctx.fresh_decl("utf16_cmp", "Bool")
+                        };
+                        q.push_val(st, f_idx, SymVal::Bool(expr));
                     }
                     _ => q.unsupported(st),
                 },

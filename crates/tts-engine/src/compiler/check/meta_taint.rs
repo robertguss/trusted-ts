@@ -137,6 +137,7 @@ pub(crate) struct TaintAnalyzer<'a, 'm> {
     pub sanitizer_calls: Vec<SanitizerCallSite>,
     pub handle_returns: Vec<HandleReturnSite>,
     pending_returns: Vec<PendingTurn>,
+    return_depth: usize,
 }
 
 impl<'a, 'm> TaintAnalyzer<'a, 'm> {
@@ -176,6 +177,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             sanitizer_calls: Vec::new(),
             handle_returns: Vec::new(),
             pending_returns: Vec::new(),
+            return_depth: 0,
         };
         if let Some(entry) = this.fn_asts.get(handle_fn_id) {
             let st = entry.func.span.start;
@@ -197,11 +199,6 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             );
             this.handle_returns.push(site);
         }
-        this.handle_returns.extend(
-            this.pending_returns
-                .into_iter()
-                .map(|site| site.materialize(&this.heap)),
-        );
         (this.sanitizer_calls, this.handle_returns)
     }
 
@@ -262,6 +259,10 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 .enumerate()
             {
                 effect.value = self.declassify(at, 3 + i, &effect.value, &strip);
+            }
+            let base = 3 + raw.effects.len() + raw.turn_sites.len();
+            for (i, site) in raw.turn_sites.iter_mut().enumerate() {
+                site.tuple = self.declassify(at, base + i, &site.tuple, &strip);
             }
             for site in &mut self.handle_returns[start..] {
                 site.effect = site.effect.strip_labels(&strip);
@@ -475,7 +476,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
     fn tuple_turn_sites(
         &self,
         span: u32,
-        state: AbsTaintVal,
+        tuple: &AbsTaintVal,
         reply: ValSummary,
     ) -> Vec<PendingTurn> {
         let effects = if reply.effects.is_empty() {
@@ -492,10 +493,20 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             .into_iter()
             .map(|effect| PendingTurn {
                 location: (file.clone(), line, col),
-                state: state.clone(),
+                tuple: tuple.clone(),
                 effect,
             })
             .collect()
+    }
+
+    fn finish_returns(&mut self) {
+        if self.return_depth == 0 {
+            self.handle_returns.extend(
+                self.pending_returns
+                    .drain(..)
+                    .map(|site| site.materialize(&self.heap)),
+            );
+        }
     }
 
     fn record_try_escape(&mut self, env: &Env) {
@@ -625,12 +636,27 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             Statement::IfStatement(ifs) => {
                 let _ = self.eval_expr(&ifs.test, env);
                 let (mut then_env, mut else_env) = (env.clone(), env.clone());
+                let before =
+                    (is_handle && self.ctrl_stack.is_empty() && self.try_escapes.is_empty())
+                        .then(|| self.heap.clone());
                 let then_falls = self.eval_stmt(&ifs.consequent, &mut then_env, ret_acc, is_handle);
+                let then_heap = before.as_ref().and_then(|prior| {
+                    let after = then_falls.then(|| self.heap.clone());
+                    self.heap.restore(prior);
+                    after
+                });
                 let else_falls = if let Some(alt) = &ifs.alternate {
                     self.eval_stmt(alt, &mut else_env, ret_acc, is_handle)
                 } else {
                     true
                 };
+                if let Some(then_heap) = then_heap {
+                    if !else_falls {
+                        self.heap.restore(&then_heap);
+                    } else {
+                        self.heap.join_branch(&then_heap);
+                    }
+                }
                 match (then_falls, else_falls) {
                     (true, true) => {
                         for (k, v) in env.iter_mut() {
@@ -822,6 +848,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 false
             }
             Statement::TryStatement(ts) => {
+                let finalizes_return = is_handle && ts.finalizer.is_some();
+                let first_pending = self.pending_returns.len();
+                self.return_depth += usize::from(finalizes_return);
                 let outer_thrown = std::mem::take(&mut self.cur_thrown);
                 self.try_escapes.push(env.clone());
                 let mut try_env = env.clone();
@@ -871,8 +900,17 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
 
                 if let Some(fin_block) = &ts.finalizer {
                     let mut fin_env = fin_seed;
+                    let first_finally_return = self.pending_returns.len();
                     let fin_falls =
                         self.eval_stmts(&fin_block.body, &mut fin_env, ret_acc, is_handle);
+                    if finalizes_return {
+                        if !fin_falls {
+                            self.pending_returns
+                                .drain(first_pending..first_finally_return);
+                        }
+                        self.return_depth -= 1;
+                        self.finish_returns();
+                    }
                     escaping.join(&std::mem::take(&mut self.cur_thrown));
                     self.cur_thrown = outer_thrown.joined(&escaping);
                     if fin_falls && post_falls {
@@ -901,10 +939,11 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                         } else {
                             self.pending_returns.extend(self.tuple_turn_sites(
                                 ret.span.start,
-                                self.heap.field(&s.taint, "0"),
+                                &s.taint,
                                 sv(self.heap.field(&s.taint, "1")),
                             ));
                         }
+                        self.finish_returns();
                     }
                     ret_acc.join(&s);
                 }

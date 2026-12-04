@@ -66,7 +66,7 @@ pub(super) fn step_s15_builtin(
                     let presence = |key: &str, field: &mut crate::types::SymField| {
                         field.present = crate::smt::smt_and_all(&[
                             field.present.clone(),
-                            smt_not(&crate::obj_sym::matches_key(key, &s)),
+                            smt_not(&crate::smt::matches_key(key, &s)),
                         ]);
                     };
                     for (&k, f) in &mut obj.fields {
@@ -243,13 +243,11 @@ pub(super) fn step_s15_builtin(
                         };
                         SymVal::Num(smt_real_literal(v))
                     } else if builtin == Builtin::Pow {
-                        match b.as_str() {
-                            "(num-finite 0.0)" | "(num-finite (- 0.0))" => {
-                                SymVal::Num("(num-finite 1.0)".to_string())
-                            }
-                            "(num-finite 1.0)" => SymVal::Num(n.clone()),
-                            "(num-finite 2.0)" => SymVal::Num(ctx.sym_arith(Op::Mul, &n, &n)),
-                            "(num-finite 3.0)" => {
+                        match const_f64(&b) {
+                            Some(0.0) => SymVal::Num("(num-finite 1.0)".to_string()),
+                            Some(1.0) => SymVal::Num(n.clone()),
+                            Some(2.0) => SymVal::Num(ctx.sym_arith(Op::Mul, &n, &n)),
+                            Some(3.0) => {
                                 let sq = ctx.sym_arith(Op::Mul, &n, &n);
                                 SymVal::Num(ctx.sym_arith(Op::Mul, &sq, &n))
                             }
