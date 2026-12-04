@@ -407,9 +407,9 @@ function loadModuleGraph(source, filePath, stack = []) {
   return parsed;
 }
 
-function mapNode(node, visitReference) {
-  const visit = (n) => mapNode(n, visitReference);
-  if (node.kind === "alias") return visitReference({ ...node, args: node.args.map(visit) });
+function mapNode(node, visitReference, visitArgs = true) {
+  const visit = (n) => mapNode(n, visitReference, visitArgs);
+  if (node.kind === "alias") return visitReference(visitArgs ? { ...node, args: node.args.map(visit) } : node);
   if (node.kind === "array") return { ...node, element: visit(node.element) };
   if (node.kind === "tuple") return { ...node, elements: node.elements.map(visit) };
   if (node.kind === "union") return { ...node, members: node.members.map(visit) };
@@ -468,15 +468,19 @@ export function programSignature(source, filePath) {
     return decl;
   }
 
-  function instantiate(reference, depth) {
+  function expand(node, bindings, depth) {
+    return mapNode(node, (ref) => {
+      if (bindings.has(ref.name)) return cloneNode(bindings.get(ref.name));
+      return ref.args.length > 0 ? instantiate(ref, depth, bindings) : ref;
+    }, false);
+  }
+
+  function instantiate(reference, depth, outer = new Map()) {
     const decl = declaration(reference);
     if (reference.args.length === 0) return decl;
     if (depth >= 16) throw new Error("generic type instantiation exceeds depth 16");
-    const bindings = new Map(decl.typeParams.map((name, index) => [name, reference.args[index]]));
-    const expanded = mapNode(decl, (ref) => {
-      if (bindings.has(ref.name)) return cloneNode(bindings.get(ref.name));
-      return ref.args.length > 0 ? instantiate(ref, depth + 1) : ref;
-    });
+    const bindings = new Map(decl.typeParams.map((name, index) => [name, expand(reference.args[index], outer, depth + 1)]));
+    const expanded = expand(decl, bindings, depth + 1);
     return { ...expanded, declName: reference.name };
   }
 

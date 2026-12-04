@@ -47,13 +47,10 @@ fn exact_map_rows(m: &SymMap, is_set: bool) -> Option<Vec<(String, SymVal)>> {
     })?
 }
 
-fn iter_array(heap: &mut SymHeap, array: usize, mode: u8) -> SymArr {
-    let source = heap.array(array).clone();
-    if mode == 1 {
-        return source;
-    }
-    match source {
-        SymArr::Exact(items) => SymArr::Exact(
+fn iter_array(heap: &mut SymHeap, array: usize, mode: u8) -> Option<SymArr> {
+    match heap.array(array).clone() {
+        source @ SymArr::Exact(_) if mode == 1 => Some(source),
+        SymArr::Exact(items) => Some(SymArr::Exact(
             items
                 .into_iter()
                 .enumerate()
@@ -66,15 +63,14 @@ fn iter_array(heap: &mut SymHeap, array: usize, mode: u8) -> SymArr {
                     }
                 })
                 .collect(),
-        ),
-        symbolic => {
-            let origin = if mode == 0 {
-                ElemOrigin::FreshNumber
-            } else {
-                ElemOrigin::Entry(Box::new(symbolic.inferred_origin()), true)
-            };
-            SymArr::symbolic(symbolic.sym_len_smt(), origin)
-        }
+        )),
+        source if mode == 0 => Some(SymArr::symbolic(
+            source.sym_len_smt(),
+            ElemOrigin::FreshNumber,
+        )),
+        // Values (including entry values) share element identity with the
+        // source. A new symbolic array ID would sample them independently.
+        _ => None,
     }
 }
 
@@ -144,7 +140,10 @@ pub(super) fn step_s20_builtin(
                     .map_or(0, |value| value as u8)
             };
             if let SymVal::Arr(array) = recv {
-                let items = iter_array(&mut st.heap, array, mode);
+                let Some(items) = iter_array(&mut st.heap, array, mode) else {
+                    q.push_unwind(st.conds);
+                    return None;
+                };
                 let output = st.heap.alloc_arr(items);
                 q.push_val(st, f_idx, SymVal::Arr(output));
                 return None;

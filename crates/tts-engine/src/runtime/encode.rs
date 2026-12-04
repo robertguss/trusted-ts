@@ -278,6 +278,12 @@ impl Encoder {
                             regions[usize::from(new)].units(text)
                         }
                     };
+                    if self.allow_collections
+                        && (units.iter().copied().eq("__tts_map".encode_utf16())
+                            || units.iter().copied().eq("__tts_set".encode_utf16()))
+                    {
+                        return Ok(Progress::BadReply);
+                    }
                     *fuel -= units.len() as i64 / 8;
                     quote(units, &mut self.line, limits.line);
                     self.line.push(':');

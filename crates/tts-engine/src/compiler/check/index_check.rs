@@ -86,6 +86,40 @@ impl<'a> Scan<'a, '_> {
         }
     }
 
+    fn property(&self, env: &Env<'a>, object: Known<'a>, key: &str, depth: usize) -> Known<'a> {
+        match object {
+            Known::Typed(module, ty) => {
+                let (module, node) = message::unwrap_alias_node(module, ty, self.aliases, true);
+                message::node_props(module, node, self.aliases, 0)
+                    .ok()
+                    .flatten()
+                    .and_then(|props| props.into_iter().find(|(_, name, _, _)| *name == key))
+                    .map_or_else(
+                        || {
+                            message::node_rest(module, node, self.aliases, 0)
+                                .ok()
+                                .flatten()
+                                .map_or(Known::Unknown, |(m, ty)| Known::Typed(m, ty))
+                        },
+                        |(m, _, _, ty)| Known::Typed(m, ty),
+                    )
+            }
+            Known::LiteralObject(object) => {
+                for prop in object.properties.iter().rev() {
+                    // A spread or unknown key can overwrite every earlier property.
+                    let Ok((name, _, val)) = allow::key(prop) else {
+                        break;
+                    };
+                    if name == key {
+                        return self.infer(env, val, depth);
+                    }
+                }
+                Known::Unknown
+            }
+            _ => Known::Unknown,
+        }
+    }
+
     fn infer(&self, env: &Env<'a>, expression: &'a Expression<'a>, depth: usize) -> Known<'a> {
         if depth == 32 {
             return Known::Unknown;
@@ -104,36 +138,12 @@ impl<'a> Scan<'a, '_> {
             }
             Expression::StaticMemberExpression(member) => {
                 let key = member.property.name.as_str();
-                match self.infer(env, &member.object, depth + 1) {
-                    Known::Typed(module, ty) => {
-                        let (module, node) =
-                            message::unwrap_alias_node(module, ty, self.aliases, true);
-                        message::node_props(module, node, self.aliases, 0)
-                            .ok()
-                            .flatten()
-                            .and_then(|props| {
-                                props.into_iter().find(|(_, name, _, _)| *name == key)
-                            })
-                            .map_or_else(
-                                || {
-                                    message::node_rest(module, node, self.aliases, 0)
-                                        .ok()
-                                        .flatten()
-                                        .map_or(Known::Unknown, |(m, ty)| Known::Typed(m, ty))
-                                },
-                                |(m, _, _, ty)| Known::Typed(m, ty),
-                            )
-                    }
-                    Known::LiteralObject(object) => object
-                        .properties
-                        .iter()
-                        .rev()
-                        .find_map(|prop| allow::key(prop).ok().filter(|(name, _, _)| *name == key))
-                        .map_or(Known::Unknown, |(_, _, val)| {
-                            self.infer(env, val, depth + 1)
-                        }),
-                    _ => Known::Unknown,
-                }
+                self.property(
+                    env,
+                    self.infer(env, &member.object, depth + 1),
+                    key,
+                    depth + 1,
+                )
             }
             Expression::BinaryExpression(binary) if binary.operator.as_str() == "+" => {
                 let left = self.infer(env, &binary.left, depth + 1);
@@ -175,28 +185,30 @@ impl<'a> Scan<'a, '_> {
         self.expression(env, &member.expression);
     }
 
-    fn pattern(env: &mut Env<'a>, target: &'a BindingPattern<'a>, value: Known<'a>) {
+    fn pattern(&self, env: &mut Env<'a>, target: &'a BindingPattern<'a>, value: Known<'a>) {
         match target {
             BindingPattern::BindingIdentifier(id) => {
                 env.insert(id.name.as_str(), value);
             }
             BindingPattern::AssignmentPattern(assignment) => {
-                Self::pattern(env, &assignment.left, value)
+                self.pattern(env, &assignment.left, value)
             }
             BindingPattern::ObjectPattern(object) => {
                 for prop in &object.properties {
-                    Self::pattern(env, &prop.value, Known::Unknown);
+                    let field = allow::static_key(&prop.key)
+                        .map_or(Known::Unknown, |(key, _)| self.property(env, value, key, 0));
+                    self.pattern(env, &prop.value, field);
                 }
                 if let Some(rest) = &object.rest {
-                    Self::pattern(env, &rest.argument, Known::Object);
+                    self.pattern(env, &rest.argument, Known::Object);
                 }
             }
             BindingPattern::ArrayPattern(array) => {
                 for binding in array.elements.iter().flatten() {
-                    Self::pattern(env, binding, Known::Unknown);
+                    self.pattern(env, binding, Known::Unknown);
                 }
                 if let Some(rest) = &array.rest {
-                    Self::pattern(env, &rest.argument, Known::Unknown);
+                    self.pattern(env, &rest.argument, Known::Unknown);
                 }
             }
         }
@@ -288,7 +300,7 @@ impl<'a> Scan<'a, '_> {
                         .map_or(Known::Unknown, |ann| {
                             Known::Typed(self.module, &ann.type_annotation)
                         });
-                    Self::pattern(&mut inner, &param.pattern, ty);
+                    self.pattern(&mut inner, &param.pattern, ty);
                 }
                 if let Some(body) = arrow.body.as_function_body() {
                     self.block(&inner, &body.statements);
@@ -320,7 +332,7 @@ impl<'a> Scan<'a, '_> {
                     .as_ref()
                     .map_or(Known::Unknown, |init| self.infer(env, init, 0))
             };
-            Self::pattern(env, &var.id, ty);
+            self.pattern(env, &var.id, ty);
         }
     }
 
@@ -384,7 +396,7 @@ impl<'a> Scan<'a, '_> {
                 if let Some(handler) = &tried.handler {
                     let mut inner = env.clone();
                     if let Some(param) = &handler.param {
-                        Self::pattern(&mut inner, &param.pattern, Known::Unknown);
+                        self.pattern(&mut inner, &param.pattern, Known::Unknown);
                     }
                     self.block(&inner, &handler.body.body);
                 }
@@ -420,7 +432,7 @@ impl<'a> Scan<'a, '_> {
                 .map_or(Known::Unknown, |ann| {
                     Known::Typed(self.module, &ann.type_annotation)
                 });
-            Self::pattern(&mut env, &param.pattern, ty);
+            self.pattern(&mut env, &param.pattern, ty);
         }
         if let Some(body) = &function.body {
             self.block(&env, &body.statements);

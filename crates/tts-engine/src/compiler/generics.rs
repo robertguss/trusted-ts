@@ -161,9 +161,12 @@ impl<'a> Specializer<'a> {
             .definitions
             .get(&key)
             .is_some_and(|definition| definition.params().is_some());
+        if captures_scope && depth >= MAX_INSTANTIATIONS {
+            return refuse(id.span, "generic type instantiation exceeds depth 16");
+        }
         if let Some(args) = args {
             for arg in &mut args.params {
-                self.ty(module, arg, subst, depth.max(usize::from(captures_scope)))?;
+                self.ty(module, arg, subst, depth + usize::from(captures_scope))?;
             }
         }
         let Some(definition) = self.definitions.get(&key) else {
@@ -193,9 +196,6 @@ impl<'a> Specializer<'a> {
                 id.span,
                 format!("wrong number of type arguments for {name}"),
             );
-        }
-        if depth >= MAX_INSTANTIATIONS {
-            return refuse(id.span, "generic type instantiation exceeds depth 16");
         }
         let replacements = params
             .params

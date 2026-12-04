@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use oxc_ast::ast::{BindingPattern, Function, PropertyKey, TSSignature, TSType, TSTypeName};
+use oxc_ast::ast::{BindingPattern, Function, TSSignature, TSType, TSTypeName};
 use tts_kernel::message::Literal;
 use tts_kernel::names::Names;
 
@@ -850,16 +850,15 @@ fn extract_caps_taint<'a>(
             _ => return,
         };
     for (smod, sig) in sigs {
-        let (op_name, ret_ty) = match sig {
+        let (key, ret_ty) = match sig {
             TSSignature::TSMethodSignature(m) => {
-                let (PropertyKey::StaticIdentifier(id), Some(ra)) = (&m.key, &m.return_type) else {
+                let Some(ra) = &m.return_type else {
                     continue;
                 };
-                (id.name.as_str(), &ra.type_annotation)
+                (&m.key, &ra.type_annotation)
             }
             TSSignature::TSPropertySignature(p) => {
-                let (PropertyKey::StaticIdentifier(id), Some(pa)) = (&p.key, &p.type_annotation)
-                else {
+                let Some(pa) = &p.type_annotation else {
                     continue;
                 };
                 let (_, ResolvedNode::Type(TSType::TSFunctionType(f))) =
@@ -867,11 +866,13 @@ fn extract_caps_taint<'a>(
                 else {
                     continue;
                 };
-                (id.name.as_str(), &f.return_type.type_annotation)
+                (&p.key, &f.return_type.type_annotation)
             }
             _ => continue,
         };
-        if let Some(ans_ty) = promise_inner(ret_ty) {
+        if let Some((op_name, _)) = super::check::allow::static_key(key)
+            && let Some(ans_ty) = promise_inner(ret_ty)
+        {
             let schema = build_schema(smod, ans_ty, alias_maps, names, declared_labels);
             out.insert(
                 op_name.to_string(),

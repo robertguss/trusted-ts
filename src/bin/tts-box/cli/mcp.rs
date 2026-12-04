@@ -229,12 +229,8 @@ fn render_type(
                     req.push(key);
                 }
             }
-            let rest = obj.rest.map_or_else(
-                || "false".to_string(),
-                |id| render_type(mt, names, defs, id, None, None, false),
-            );
             format!(
-                r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":{rest}{tail}}}"#,
+                r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false{tail}}}"#,
                 props.join(","),
                 req.join(",")
             )
@@ -398,6 +394,14 @@ fn schema_for_program(
     let (mut visiting, mut visited) = (HashSet::new(), HashSet::new());
     for &ty_id in &caller_tys {
         find_cycles(mt, ty_id, &mut visiting, &mut visited, &mut heads);
+    }
+    if visited
+        .iter()
+        .any(|&id| matches!(&mt.types[id as usize], Type::Object(obj) if obj.rest.is_some()))
+    {
+        return Err(format!(
+            "{shown}: MCP caller input requires closed object types"
+        ));
     }
     let defs: BTreeMap<u32, String> = heads
         .iter()

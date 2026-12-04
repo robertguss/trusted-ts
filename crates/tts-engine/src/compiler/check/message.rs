@@ -595,7 +595,8 @@ impl<'a> Builder<'a, '_, '_> {
         ty: &'a TSType<'a>,
         depth: usize,
     ) -> Allowed<Option<Vec<Literal>>> {
-        let flat = flatten_union_nodes(mod_id, ty, self.aliases, false, depth + 1)?;
+        let flat =
+            flatten_union_nodes(mod_id, ty, self.aliases, self.allow_collections, depth + 1)?;
         let mut values = Vec::new();
         for (_, member) in flat {
             match member {

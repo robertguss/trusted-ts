@@ -441,7 +441,10 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             ("Object", "entries") => self.entries(at, a0),
             ("Object", "fromEntries") => {
                 let pairs = self.heap.element(a0);
-                self.array(at, self.heap.labels(a0), self.heap.field(&pairs, "1"))
+                let elem = self.heap.field(&pairs, "1");
+                // These names are ordinary data properties here, not collection metadata.
+                let fields = ["length", "size"].map(|key| (key.to_owned(), elem.clone())).into();
+                self.alloc(at, TaintCell { direct: self.heap.labels(a0), fields, elem })
             }
             ("Object", "assign") => {
                 if let Some(src) = arg_svs.get(1) {

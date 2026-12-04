@@ -1,6 +1,6 @@
 # The slice 1 contract
 
-Contract version: 24
+Contract version: 25
 
 This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line (through `slices/24/pass-line.md`). The checks are written from this file alone. Where this file and any other document differ about `tts`, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -477,7 +477,7 @@ Error codes, and the order in which a request is checked:
 | `busy` | `snapshot` names a live process whose state is not `idle` (a message is queued or a turn is in progress). |
 | `mailbox_full` | The process already has as many queued messages as the mailbox limit allows, or the message does not fit in what is left of the process's cap. The process is not affected. |
 | `bad_message` | The message does not fit the process's message type (section 3.7). The test is made when the process reaches the message, so until then the message waits in the mailbox and counts there like any other. The process is not affected. |
-| `bad_reply` | The reply value (or `snapshot` state value) holds a cycle or the reply line would be nested deeper than the JSON depth limit. A `send` reply also fails if it contains a `Map` or `Set`. |
+| `bad_reply` | The reply value (or `snapshot` state value) holds a cycle or the reply line would be nested deeper than the JSON depth limit. A `send` reply also fails if it contains a `Map` or `Set`. A `snapshot` fails if a plain object anywhere in state would serialize an own `__tts_map` or `__tts_set` key: `spawn` would interpret the object as a collection envelope instead of restoring it as plain data. |
 
 The JSON depth of a line counts the outer object as 1 and adds 1 for each object or array inside another.
 
@@ -567,8 +567,7 @@ Each limit is a flag of `tts run`. The defaults are part of this contract.
 
 - They stay inside every default limit of section 6, sized by the bounds of section 5.
 - They avoid every situation of section 3.6, do not pass a string from the refused list of section 2.6 as the left-hand side of `in`, and pass only strings (whose JSON nesting stays within `--json-depth`) to `JSON.parse`. An `unsupported` reply is a difference.
-- They only read `toString`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable` or `toLocaleString` on plain objects when the object has an own property of that name.
-- Wrap standalone iterator results in `Array.from(…)` for calculations that depend on eager evaluation. The reference serializes Array, Map and Set iterators as arrays when they occur in comparison replies. Comparison programs do not mutate the collection between fetching and consuming such an iterator.
+- The reference uses own-property membership for plain objects and materializes the eager arrays from section 3.3 at the collection method call, not when serializing a reply.
 - A script may send a message that does not fit the message type. Its `bad_message` reply is compared like any other.
 - The message type and the aliases it reaches are written without escape sequences in names, and each string literal type is a JavaScript string literal in strict mode.
 - A recursion either stays under 5,000 calls deep or never stops. (Node's own stack ends near 10,000 calls.)

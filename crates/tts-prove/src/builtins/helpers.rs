@@ -191,9 +191,11 @@ fn schema_matches(sc: &ShapeSchema, id: u32, check: OriginCheck, seen: &mut Hash
         (OriginCheck::CanHoldMap, ShapeKind::Tuple(xs) | ShapeKind::Union(xs)) => {
             xs.iter().any(|&m| schema_matches(sc, m, check, seen))
         }
-        (OriginCheck::CanHoldMap, ShapeKind::Object { fields: fs, .. }) => {
-            fs.iter().any(|f| schema_matches(sc, f.ty, check, seen))
-        }
+        (OriginCheck::CanHoldMap, ShapeKind::Object { fields, rest }) => fields
+            .iter()
+            .map(|f| f.ty)
+            .chain(rest.iter().copied())
+            .any(|ty| schema_matches(sc, ty, check, seen)),
         (OriginCheck::CanBeComposite, ShapeKind::Union(ms)) => {
             ms.iter().any(|&m| schema_matches(sc, m, check, seen))
         }

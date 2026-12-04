@@ -259,9 +259,14 @@ pub(super) fn step_global_or_ns_builtin(
                 let (mut s_o, mut s_a) = (HashSet::new(), HashSet::new());
                 if matches!(v0, SymVal::Undefined) {
                     q.push_val(st0, f_idx, SymVal::Undefined);
-                } else if sym_val_can_hold_map(q.env, &st0.heap, &v0, &mut s_o, &mut s_a) {
+                } else if matches!(v0, SymVal::Map(_) | SymVal::Set(_)) {
                     q.unsupported(st0);
                 } else {
+                    if sym_val_can_hold_map(q.env, &st0.heap, &v0, &mut s_o, &mut s_a) {
+                        // A rest field or array element might be absent.
+                        // Explore both the fault and the continuation.
+                        q.unsupported(st0.clone());
+                    }
                     let cycle = sym_val_cycle_cond(ctx, q.env.names, &st0.heap, &v0);
                     if let Some(ok) = fork_err_cond(st0, cycle, true, q) {
                         let out = fresh_str(ctx, "json_s");

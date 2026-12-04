@@ -10,28 +10,22 @@ const processes = new Map();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const maxId = 2 ** 53;
 const jsonDepth = Number(process.argv.slice(2).find((arg) => arg.startsWith("--json-depth="))?.slice("--json-depth=".length) ?? 64);
-const iteratorPrototypes = new Set([[], new Map(), new Set()].map((value) => Object.getPrototypeOf(value.entries())));
 const mailboxLimit = Number(process.argv.slice(2).find((arg) => arg.startsWith("--mailbox="))?.slice("--mailbox=".length) ?? Infinity);
 
-const comparison = process.argv.includes("--compare-own-properties") ? new AsyncLocalStorage() : null;
+const actorCall = new AsyncLocalStorage();
 
-if (comparison !== null) {
-  for (const key of ["toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]) {
-    const original = Object.prototype[key];
-    Object.defineProperty(Object.prototype, key, {
-      configurable: true,
-      get() {
-        return comparison.getStore() && Object.getPrototypeOf(this) === Object.prototype ? undefined : original;
-      },
-      set(value) {
-        define(this, key, value);
-      },
-    });
+for (const proto of [Array.prototype, Map.prototype, Set.prototype]) {
+  for (const name of ["keys", "values", "entries"]) {
+    const original = proto[name];
+    proto[name] = function () {
+      const iterator = original.call(this);
+      return actorCall.getStore() ? Array.from(iterator) : iterator;
+    };
   }
 }
 
 function invoke(fn, ...args) {
-  return comparison === null ? fn(...args) : comparison.run(true, fn, ...args);
+  return actorCall.run(true, fn, ...args);
 }
 
 function refuse(message) {
@@ -76,6 +70,12 @@ for (const file of files) {
   } catch (error) {
     refuse(`${file}: ${error.message}`);
   }
+}
+
+// The Node TS loader uses Object.prototype. Only change the comparison realm
+// after all actor modules have loaded, so `in` sees no inherited data keys.
+for (const key of ["toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]) {
+  delete Object.prototype[key];
 }
 
 function define(out, key, value) {
@@ -127,11 +127,16 @@ function jsonValue(value, collections, ancestors = new Set(), depth = 2) {
     const items = [...value];
     if (items.some((item) => typeof item !== "string")) throw new Error("invalid snapshot Set element");
     out = { __tts_set: items };
-  } else if (Array.isArray(value) || iteratorPrototypes.has(Object.getPrototypeOf(value))) {
+  } else if (Array.isArray(value)) {
     out = Array.from(value, (item) => jsonValue(item, collections, ancestors, depth + 1));
   } else {
     out = Object.create(null);
-    for (const key of Object.keys(value)) define(out, key, jsonValue(value[key], collections, ancestors, depth + 1));
+    for (const key of Object.keys(value)) {
+      if (collections && (key === "__tts_map" || key === "__tts_set") && value[key] !== undefined) {
+        throw new Error("ambiguous snapshot collection key");
+      }
+      define(out, key, jsonValue(value[key], collections, ancestors, depth + 1));
+    }
   }
   ancestors.delete(value);
   return out;
