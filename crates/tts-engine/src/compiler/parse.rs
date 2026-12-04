@@ -497,7 +497,7 @@ fn translate_modules_core<'a>(
                     AliasEntry::Defined {
                         module: m_idx,
                         target,
-                        generic_origin: None,
+                        specialized: false,
                     }
                 };
                 alias_maps[m_idx].insert(name, next_entry);

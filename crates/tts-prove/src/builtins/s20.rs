@@ -126,18 +126,11 @@ pub(super) fn step_s20_builtin(
         }
         Builtin::SetValues | Builtin::ArrayFrom => {
             let is_set = matches!(recv, SymVal::Set(_));
-            let mode = if builtin == Builtin::ArrayFrom {
-                if matches!(recv, SymVal::Map(_)) { 2 } else { 1 }
-            } else {
-                args.first()
-                    .and_then(|arg| {
-                        if let SymVal::Num(n) = arg {
-                            parse_const_finite(n)
-                        } else {
-                            None
-                        }
-                    })
-                    .map_or(0, |value| value as u8)
+            let mode = match (builtin, args.first()) {
+                (Builtin::ArrayFrom, _) if matches!(recv, SymVal::Map(_)) => 2,
+                (Builtin::ArrayFrom, _) => 1,
+                (_, Some(SymVal::Num(n))) => parse_const_finite(n).unwrap_or(0.0) as u8,
+                _ => 0,
             };
             if let SymVal::Arr(array) = recv {
                 let Some(items) = iter_array(&mut st.heap, array, mode) else {
@@ -174,21 +167,16 @@ pub(super) fn step_s20_builtin(
                         .filter(|&v| v != SYM_STR_SET_SENTINEL)
                         .map(|ty| ElemOrigin::Shape(ShapeSource::State, ty, 2))
                 });
+                let value = values.unwrap_or(if is_set {
+                    ElemOrigin::FreshString
+                } else {
+                    ElemOrigin::FreshNumber
+                });
                 let origin = match mode {
                     0 => ElemOrigin::FreshString,
-                    1 => values.unwrap_or(if is_set {
-                        ElemOrigin::FreshString
-                    } else {
-                        ElemOrigin::FreshNumber
-                    }),
-                    _ => {
-                        let val = if is_set {
-                            ElemOrigin::FreshString
-                        } else {
-                            values.unwrap_or(ElemOrigin::FreshNumber)
-                        };
-                        ElemOrigin::Entry(Box::new(val), false)
-                    }
+                    1 => value,
+                    _ if is_set => ElemOrigin::Entry(Box::new(ElemOrigin::FreshString), false),
+                    _ => ElemOrigin::Entry(Box::new(value), false),
                 };
                 alloc_bounded_arr(ctx, &mut st.heap, "iter_len", Some("4294967295"), origin)
             };

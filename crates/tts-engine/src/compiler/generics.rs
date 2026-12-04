@@ -203,25 +203,25 @@ impl<'a> Specializer<'a> {
             .zip(&arguments.params)
             .map(|(param, arg)| (param.name.name.as_str(), arg.clone_in(self.allocator)))
             .collect();
-        let (target, origin) = match *definition {
+        let target = match *definition {
             Definition::Alias(alias) => {
                 let body = self
                     .allocator
                     .alloc(alias.type_annotation.clone_in(self.allocator));
                 self.ty(key.0, body, &replacements, depth + 1)?;
-                (AliasTarget::Type(body), alias as *const _ as usize)
+                AliasTarget::Type(body)
             }
             Definition::Interface(iface) => {
                 let body = self.allocator.alloc(iface.clone_in(self.allocator));
                 body.type_parameters = None;
                 self.interface(key.0, body, &replacements, depth + 1)?;
-                (AliasTarget::Interface(body), iface as *const _ as usize)
+                AliasTarget::Interface(body)
             }
         };
         let specialized = self.register(Specialized::Instance(AliasEntry::Defined {
             module: key.0,
             target,
-            generic_origin: Some(origin),
+            specialized: true,
         }));
         id.name = specialized.into();
         Ok(())

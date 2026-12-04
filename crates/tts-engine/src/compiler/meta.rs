@@ -336,23 +336,13 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                         && let Some(AliasEntry::Defined {
                             module: target_mod,
                             target,
-                            ..
+                            specialized,
                         }) = self.aliases[mod_id].get(id_ref.name.as_str())
                     {
-                        let substitution = super::diag::generic_origin(&self.aliases[mod_id], ty);
-                        let mut alias_key = Some(substitution.unwrap_or(key));
-                        if substitution.is_some() {
-                            alias_key = None;
-                        }
-                        if let Some(key) = alias_key
-                            && let Some(&built) = self.memo.get(&key)
-                        {
-                            return built;
-                        }
-                        let slot = if let Some(key) = alias_key {
-                            self.alloc_memo(key)
-                        } else {
+                        let slot = if *specialized {
                             self.leaf(ShapeKind::Any)
+                        } else {
+                            self.alloc_memo(key)
                         };
                         let built = match *target {
                             AliasTarget::Type(target_ty) => {

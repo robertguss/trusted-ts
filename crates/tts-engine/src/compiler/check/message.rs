@@ -825,11 +825,8 @@ impl<'a> Builder<'a, '_, '_> {
             return too_deep(ty.span().start as usize);
         }
         let (unwrapped_mod, unwrapped_node) = unwrap_alias_node(mod_id, ty, self.aliases, true);
-        let substitution = super::super::diag::generic_origin(&self.aliases[mod_id], ty);
-        let mut key = Some(substitution.unwrap_or((unwrapped_mod, unwrapped_node.ptr_key())));
-        if substitution.is_some() {
-            key = None;
-        }
+        let key = (!super::super::diag::is_specialization(&self.aliases[mod_id], ty))
+            .then(|| (unwrapped_mod, unwrapped_node.ptr_key()));
         if let Some(key) = key
             && let Some(&id) = self.ready.get(&key)
         {

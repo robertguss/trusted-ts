@@ -178,15 +178,12 @@ fn render_type(
     extra_tail: Option<&str>,
     is_root: bool,
 ) -> String {
+    let tail = extra_tail.map_or(String::new(), |t| format!(",{t}"));
     if expanding != Some(ty_id)
         && let Some(def_name) = defs.get(&ty_id)
     {
-        return match extra_tail {
-            Some(tail) => format!(r##"{{"$ref":"#/$defs/{def_name}",{tail}}}"##),
-            None => format!(r##"{{"$ref":"#/$defs/{def_name}"}}"##),
-        };
+        return format!(r##"{{"$ref":"#/$defs/{def_name}"{tail}}}"##);
     }
-    let tail = extra_tail.map_or(String::new(), |t| format!(",{t}"));
     match &mt.types[ty_id as usize] {
         Type::Number => format!(r#"{{"type":"number"{tail}}}"#),
         Type::String => format!(r#"{{"type":"string"{tail}}}"#),

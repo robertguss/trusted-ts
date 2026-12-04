@@ -240,29 +240,25 @@ pub enum AliasEntry<'a> {
     Defined {
         module: usize,
         target: AliasTarget<'a>,
-        generic_origin: Option<usize>,
+        specialized: bool,
     },
     Duplicate,
 }
 
-pub(crate) fn generic_origin(
-    aliases: &HashMap<&str, AliasEntry<'_>>,
-    ty: &TSType<'_>,
-) -> Option<(usize, usize)> {
+pub(crate) fn is_specialization(aliases: &HashMap<&str, AliasEntry<'_>>, ty: &TSType<'_>) -> bool {
     let TSType::TSTypeReference(reference) = unwrap_parens(ty) else {
-        return None;
+        return false;
     };
     let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &reference.type_name else {
-        return None;
+        return false;
     };
-    match aliases.get(id.name.as_str()) {
+    matches!(
+        aliases.get(id.name.as_str()),
         Some(AliasEntry::Defined {
-            module,
-            generic_origin: Some(origin),
+            specialized: true,
             ..
-        }) => Some((*module, *origin)),
-        _ => None,
-    }
+        })
+    )
 }
 
 #[derive(Clone, Copy)]
