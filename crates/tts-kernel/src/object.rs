@@ -13,8 +13,6 @@ use super::value::{Tag, Value};
 use super::{End, Meter};
 #[cfg(kani)]
 use crate::kani_proofs::copy_nonoverlapping;
-use crate::verus_kernel;
-
 pub enum Part<'a> {
     Held(Value),
     Units(&'a [u16]),

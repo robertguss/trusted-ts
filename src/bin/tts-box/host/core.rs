@@ -29,7 +29,7 @@ use super::super::net::tls_load::load_client_config;
 use super::super::peer::{Lines, Writer, unblock};
 use super::super::router::{ActorId, Frame, FrameId, Router};
 #[cfg(target_os = "linux")]
-use super::super::sandbox::group;
+use super::super::sandbox::cgroup;
 use super::super::supervise::{self, Supervisor};
 use super::timer::{ScheduleState, TimerWheel};
 use tts_wal::{KvRequest, MemKv, PendingKvOp, PendingWalTurn, WalStore};
@@ -482,7 +482,7 @@ fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
             tasks,
             cpu_weight,
         } => {
-            let mut c = group::scope(memory, tasks, cpu_weight, own);
+            let mut c = cgroup::scope(memory, tasks, cpu_weight, own);
             c.args(["run", &id().to_string()])
                 .arg(&m.boxes[index].folder);
             c.args([
@@ -542,7 +542,7 @@ pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), 
     }
     Err(format!(
         "no box starts in a memory group: {}",
-        group::said(tried.status, &[&tried.stderr])
+        cgroup::said(tried.status, &[&tried.stderr])
     ))
 }
 

@@ -44,9 +44,24 @@ export function noteKey(id: number): string {
 }
 
 export function readNotes(entries: [string, string][]): NoteItem[] {
-  return entries.map((entry: [string, string]): NoteItem => ({
-    id: parseInt(entry[0], 10), title: entry[1],
-  }));
+  const count = Math.min(entries.length, 1000);
+  let json = "[";
+  /** @invariant Number.isInteger(i) && i >= 0 && i <= count */
+  for (let i = 0; i < count; i++) {
+    const entry = entries[i];
+    if (entry !== undefined) {
+      json += JSON.stringify({ id: parseInt(entry[0], 10), title: entry[1] }) + ",";
+    }
+  }
+  if (json.length === 1) {
+    return [];
+  }
+  try {
+    const notes: NoteItem[] = JSON.parse(json.slice(0, -1) + "]");
+    return Array.isArray(notes) ? notes : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function handle(

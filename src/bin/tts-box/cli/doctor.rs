@@ -12,7 +12,7 @@ use super::super::json::quoted;
 use super::super::listen::http_resp::{ListenTarget, Listener};
 use super::super::pkg::lockfile;
 #[cfg(target_os = "linux")]
-use super::super::sandbox::{group, lock};
+use super::super::sandbox::{cgroup, lock};
 use super::mcp;
 use tts::compiler::{compile_file, find_tsc};
 use tts::prove::smt::find_z3;
@@ -152,7 +152,7 @@ fn check_sandbox(has_boxes: bool, needs_cgroup: bool) -> DoctorCheck {
     let seccomp_ok = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } >= 0
         && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
     let systemd_ok =
-        Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() && group::guarded().is_ok();
+        Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() && cgroup::guarded().is_ok();
     let (ok, req, msg) = match (abi >= 6 && seccomp_ok, systemd_ok) {
         (true, true) => (
             true,

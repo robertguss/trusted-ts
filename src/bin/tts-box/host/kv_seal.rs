@@ -4,7 +4,7 @@ use rustls::{ContentType, ProtocolVersion};
 use tts_kernel::crypto::{decode_base64_strict, encode_base64, hmac_sha256};
 use tts_wal::KvCodec;
 
-use super::super::config::net::KvStoreSpec;
+use super::super::config::network_config::KvStoreSpec;
 
 const CHUNK: usize = 16_384;
 const OVERHEAD: usize = 17;

@@ -15,9 +15,9 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Box Contract v29 buys atomic KV writes, expiry, recovery of committed KV answers, and binary HTTP.
-core_token_lines = 59112
-crate = { "tts-kernel" = 6636, "tts-wal" = 2752, "tts-engine" = 22744, "tts-prove" = 11503, tts = 15477 }
+# Box Contract v29 buys atomic KV writes, expiry, recovery of committed KV answers, and binary HTTP. Existing module splits restore the file ceilings.
+core_token_lines = 59160
+crate = { "tts-kernel" = 6648, "tts-wal" = 2752, "tts-engine" = 22758, "tts-prove" = 11508, tts = 15494 }
 
 [surface]
 "tts-kernel" = 210
@@ -48,7 +48,7 @@ test_runner = { reads = ["compiler", "engine", "runtime"] }
 
 [[stage_order]]
 crate = "tts"
-stages = ["bin"]
+stages = ["prove", "bin"]
 
 [concentration]
 population = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]

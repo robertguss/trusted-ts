@@ -2,8 +2,6 @@
 #[allow(unused_imports)]
 use vstd::prelude::*;
 
-use crate::verus_kernel;
-
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Value(u64);
