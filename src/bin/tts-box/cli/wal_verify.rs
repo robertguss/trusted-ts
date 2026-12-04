@@ -9,7 +9,9 @@ use tts_wal::{SnapshotRow, StrictIntegrity, StrictVerifyReader, TurnRow};
 
 use super::super::config::{self, Manifest};
 use super::super::json::{Json, Kind, quoted};
-use super::super::replay::{engine_ok, format_spawn_body, start_in_process_engine, sync_call};
+use super::super::replay::{
+    engine_ok, format_spawn_body, replay_turn, start_in_process_engine, sync_call,
+};
 
 fn parse_verify_args(args: &[OsString]) -> Result<(bool, PathBuf, PathBuf), String> {
     let (mut json_mode, mut pos) = (false, Vec::new());
@@ -214,12 +216,7 @@ impl<'a> VerifyEngine<'a> {
             self.errors.push(format!("turn seq {}: {e}", t.seq));
             return true;
         }
-        let body = format!(
-            r#""op":"send","to":{},"msg":{}"#,
-            quoted(&t.process),
-            t.envelope_json
-        );
-        let resp = match self.call_op(&body) {
+        let resp = match replay_turn(&mut self.engine, t, self.manifest.depth) {
             Ok(r) => r,
             Err(e) => {
                 self.errors.push(format!("{ctx}: {e}"));
@@ -379,6 +376,15 @@ fn replay_and_verify(
             errors.push(format!("{lbl}: invalid JSON in envelope_json"));
         }
         match t.effect_kind.as_str() {
+            "abort" => {
+                if t.envelope_json != "null"
+                    || Json::parse(&t.effect_json, m.depth)
+                        .and_then(|v| v.text().map(str::is_empty))
+                        != Some(false)
+                {
+                    errors.push(format!("{lbl}: invalid workflow abort record"));
+                }
+            }
             "reply" | "stop" | "ask" | "peer" | "http" | "timer" | "kv" | "crypto" => {
                 if Json::parse(&t.effect_json, m.depth).is_none() {
                     errors.push(format!("{lbl}: invalid JSON in effect_json"));

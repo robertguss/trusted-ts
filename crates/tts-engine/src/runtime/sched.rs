@@ -3,11 +3,11 @@ use std::sync::OnceLock;
 
 use super::check::{Check, Outcome};
 use super::commit::Commit;
-use super::encode::Limits;
-use super::mailbox::Mailbox;
+use super::encode::{self, Limits};
+use super::mailbox::{Mailbox, Message};
 use super::protocol::{bad_message, ended, failure};
 use super::{Runtime, Slot};
-use crate::engine::copy::{PreservingCopier, clone_in_region};
+use crate::engine::copy::PreservingCopier;
 use crate::engine::interp::{Machine, Step};
 use tts_kernel::End;
 use tts_kernel::bytecode::Program;
@@ -44,47 +44,24 @@ const STATE_U16: [u16; 11] = [
     b'e' as u16,
 ];
 
-fn isolate_async_state(
-    program: &Program,
-    names: &Names,
-    machine: &mut Machine,
-    fuel: &mut i64,
-    state: Value,
-) -> Result<(), End> {
-    if !program.async_handle || state.tag() != Tag::Obj {
-        return Ok(());
-    }
-    let (Some(fk), Some(sk)) = (names.find(&FRAMES_U16), names.find(&STATE_U16)) else {
-        return Ok(());
-    };
-    if machine.region.field(state, fk, fuel).tag() == Tag::Arr {
-        let cur = machine.region.field(state, sk, fuel);
-        let isolated = clone_in_region(&mut machine.region, &mut machine.meter, fuel, cur)?;
-        machine
-            .region
-            .put(&mut machine.meter, state, sk, isolated, fuel)?;
-    }
-    Ok(())
-}
-
-pub(super) fn unwrap_async_snapshot(
+fn suspended_state(
     program: &Program,
     names: &Names,
     region: &Region,
     state: Value,
-) -> Value {
+) -> Option<Value> {
     if !program.async_handle || state.tag() != Tag::Obj {
-        return state;
+        return None;
     }
-    let (Some(fk), Some(sk)) = (names.find(&FRAMES_U16), names.find(&STATE_U16)) else {
-        return state;
-    };
-    let mut dummy = i64::MAX / 4;
-    if region.field(state, fk, &mut dummy).tag() == Tag::Arr {
-        region.field(state, sk, &mut dummy)
-    } else {
-        state
-    }
+    let (frames_key, state_key) = (names.find(&FRAMES_U16)?, names.find(&STATE_U16)?);
+    let mut fuel = i64::MAX;
+    let frames = region.field(state, frames_key, &mut fuel);
+    (frames.tag() == Tag::Arr && region.array_len(frames) > 0)
+        .then(|| region.field(state, state_key, &mut fuel))
+}
+
+fn unwrap_async_snapshot(program: &Program, names: &Names, region: &Region, state: Value) -> Value {
+    suspended_state(program, names, region, state).unwrap_or(state)
 }
 
 pub struct TurnClone {
@@ -94,6 +71,7 @@ pub struct TurnClone {
 }
 
 pub enum InvStage {
+    InPlace,
     Cloning {
         inv_region: Region,
         copier: PreservingCopier,
@@ -120,22 +98,74 @@ pub enum Phase {
 }
 
 pub struct Process {
-    pub machine: Machine,
+    machine: Machine,
     pub kind: usize,
-    pub state: Value,
-    pub backup: Option<(Region, Value)>,
-    pub retired: Vec<Region>,
-    pub spare: Option<Region>,
-    pub phase: Phase,
-    pub mailbox: Mailbox,
+    state: Value,
+    backup: Option<(Region, Value)>,
+    retired: Vec<Region>,
+    spare: Option<Region>,
+    phase: Phase,
+    mailbox: Mailbox,
     pub current: f64,
-    pub fuel: i64,
+    fuel: i64,
     pub handled: u64,
     pub cap: usize,
-    pub queued: bool,
+    queued: bool,
+    async_suspended: bool,
 }
 
 impl Process {
+    pub fn new(machine: Machine, kind: usize, state: Value, cap: usize) -> Self {
+        Self {
+            machine,
+            kind,
+            state,
+            backup: None,
+            retired: Vec::new(),
+            spare: None,
+            phase: Phase::Waiting,
+            mailbox: Mailbox::default(),
+            current: 0.0,
+            fuel: 0,
+            handled: 0,
+            cap,
+            queued: false,
+            async_suspended: false,
+        }
+    }
+
+    pub(super) fn enqueue(
+        &mut self,
+        message: Message,
+        limit: usize,
+        is_answer: impl FnOnce(&Image) -> bool,
+    ) -> bool {
+        if self.async_suspended && is_answer(&message.image) {
+            self.mailbox.push_resume(&mut self.machine.meter, message)
+        } else {
+            self.mailbox.put(&mut self.machine.meter, limit, message)
+        }
+    }
+
+    pub(super) fn abort_suspended_workflow(&mut self, program: &Program, names: &Names) -> bool {
+        if !self.async_suspended || !matches!(self.phase, Phase::Idle | Phase::Releasing(_)) {
+            return false;
+        }
+        self.state = unwrap_async_snapshot(program, names, &self.machine.region, self.state);
+        self.async_suspended = false;
+        true
+    }
+
+    pub(super) fn refresh_suspension(&mut self, program: &Program, names: &Names) {
+        self.async_suspended =
+            suspended_state(program, names, &self.machine.region, self.state).is_some();
+    }
+
+    pub(super) fn needs_turn(&self) -> bool {
+        !matches!(self.phase, Phase::Waiting | Phase::Idle)
+            || self.mailbox.front(self.async_suspended).is_some()
+    }
+
     pub fn has_inflight(&self) -> bool {
         matches!(
             self.phase,
@@ -144,11 +174,11 @@ impl Process {
     }
 
     pub fn release_all(mut self, releases: &mut Releases) {
-        if let Phase::Cloning(mut tc) = mem::replace(&mut self.phase, Phase::Idle) {
-            tc.copier.restore(&mut self.machine.region);
-            releases.push(tc.working);
-        }
         match self.phase {
+            Phase::Cloning(mut tc) => {
+                tc.copier.restore(&mut self.machine.region);
+                releases.push(tc.working);
+            }
             Phase::CheckingInvariant(inv) => match inv.stage {
                 InvStage::Cloning {
                     inv_region,
@@ -158,6 +188,7 @@ impl Process {
                     releases.push(inv_region);
                 }
                 InvStage::Running { working_region } => releases.push(working_region),
+                InvStage::InPlace => {}
             },
             Phase::Committing(commit) => releases.push(commit.fresh),
             Phase::Releasing(release) => releases.push_release(release),
@@ -172,8 +203,8 @@ impl Process {
         releases.push(self.machine.region);
     }
 
-    fn resting(&self) -> bool {
-        matches!(self.phase, Phase::Waiting | Phase::Idle) && self.mailbox.len() == 0
+    pub(super) fn queued_ids(&self) -> impl Iterator<Item = f64> {
+        self.mailbox.ids(matches!(self.phase, Phase::Checking(_)))
     }
 
     pub fn status(&self) -> &'static str {
@@ -188,6 +219,68 @@ impl Process {
         }
     }
 
+    pub(super) fn stats(&self) -> (&'static str, usize, usize, usize, u64, String) {
+        (
+            self.status(),
+            self.cap,
+            self.machine.meter.used(),
+            self.mailbox.len(),
+            self.handled,
+            String::new(),
+        )
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        id: f64,
+        program: &Program,
+        limits: &Limits,
+    ) -> Result<Vec<u8>, &'static str> {
+        if self.status() != "idle" {
+            return Err("busy");
+        }
+        let region = &self.machine.region;
+        let state = unwrap_async_snapshot(program, limits.names, region, self.state);
+        encode::snapshot(id, region, limits, state)
+    }
+
+    fn queue_for_turn(&mut self) -> bool {
+        !mem::replace(&mut self.queued, true)
+    }
+
+    fn turn(
+        &mut self,
+        program: &Program,
+        limits: &Limits,
+        room: bool,
+        fuel: i64,
+        releases: &mut Releases,
+    ) -> Result<Option<Vec<u8>>, End> {
+        self.queued = false;
+        self.fuel = self.fuel.min(0) + fuel;
+        let result = self.advance(program, limits, room);
+        for region in self.retired.drain(..) {
+            releases.push(region);
+        }
+        result
+    }
+
+    fn rest_if_idle(&mut self) -> bool {
+        if self.needs_turn() {
+            return false;
+        }
+        self.spare = None;
+        self.machine.region.cool();
+        true
+    }
+
+    fn fault_location<'a>(&self, program: &'a Program) -> Option<(&'a str, u32, u32)> {
+        if matches!(self.phase, Phase::Running | Phase::CheckingInvariant(_)) {
+            return self.machine.fault_location(program);
+        }
+        None
+    }
+
     fn advance(
         &mut self,
         program: &Program,
@@ -195,6 +288,7 @@ impl Process {
         room: bool,
     ) -> Result<Option<Vec<u8>>, End> {
         while self.fuel > 0 {
+            let suspended = self.async_suspended;
             match &mut self.phase {
                 Phase::Waiting => {
                     if !room {
@@ -203,21 +297,24 @@ impl Process {
                     self.phase = Phase::Idle;
                 }
                 Phase::Idle => {
-                    let Some(message) = self.mailbox.front() else {
+                    let Some(message) = self.mailbox.front(suspended) else {
                         break;
                     };
                     self.phase =
                         Phase::Checking(Box::new(Check::new(&program.message, &message.image)));
                 }
                 Phase::Checking(check) => {
-                    let Some(message) = self.mailbox.front() else {
+                    let Some(message) = self.mailbox.front(suspended) else {
                         self.phase = Phase::Idle;
                         continue;
                     };
                     match check.step(&program.message, &message.image, &mut self.fuel) {
                         Outcome::Pending => break,
                         Outcome::Misfit(place) => {
-                            let message = self.mailbox.take(&mut self.machine.meter).unwrap();
+                            let message = self
+                                .mailbox
+                                .take(suspended, &mut self.machine.meter)
+                                .expect("checked mailbox entry");
                             self.phase = Phase::Idle;
                             return Ok(Some(bad_message(
                                 message.id,
@@ -227,10 +324,17 @@ impl Process {
                             )));
                         }
                         Outcome::Fits => {
-                            let message = self.mailbox.take(&mut self.machine.meter).unwrap();
+                            let message = self
+                                .mailbox
+                                .take(suspended, &mut self.machine.meter)
+                                .expect("checked mailbox entry");
                             self.current = message.id;
                             if program.invariant.is_some() {
-                                let mut working = self.machine.region.twin().ok_or(End::Memory)?;
+                                self.phase = Phase::Running;
+                                let mut working = match self.spare.take() {
+                                    Some(region) => region,
+                                    None => self.machine.region.twin().ok_or(End::Memory)?,
+                                };
                                 let copier = PreservingCopier::begin(
                                     &mut self.machine.region,
                                     &mut working,
@@ -245,13 +349,7 @@ impl Process {
                                 }));
                             } else {
                                 self.phase = Phase::Running;
-                                isolate_async_state(
-                                    program,
-                                    limits.names,
-                                    &mut self.machine,
-                                    &mut self.fuel,
-                                    self.state,
-                                )?;
+
                                 let msg = self
                                     .machine
                                     .region
@@ -277,13 +375,7 @@ impl Process {
                     let working_state = tc.copier.root;
                     let committed = mem::replace(&mut self.machine.region, tc.working);
                     self.backup = Some((committed, self.state));
-                    isolate_async_state(
-                        program,
-                        limits.names,
-                        &mut self.machine,
-                        &mut self.fuel,
-                        working_state,
-                    )?;
+
                     let msg = self.machine.region.load(&mut self.machine.meter, &tc.msg)?;
                     self.fuel -= tc.msg.bytes() as i64 / 16;
                     self.machine.start(program, [working_state, msg])?;
@@ -296,7 +388,7 @@ impl Process {
                         Step::Paused => break,
                         Step::Ended(end) => return Err(end),
                         Step::Returned(result) => {
-                            if program.invariant.is_some() {
+                            if let Some(invariant) = program.invariant {
                                 if result.tag() != Tag::Arr {
                                     return Err(End::Error);
                                 }
@@ -305,19 +397,23 @@ impl Process {
                                 } else {
                                     Value::UNDEFINED
                                 };
-                                let mut inv_region =
-                                    self.machine.region.twin().ok_or(End::Memory)?;
-                                let copier = PreservingCopier::begin(
-                                    &mut self.machine.region,
-                                    &mut inv_region,
-                                    &mut self.machine.meter,
-                                    &mut self.fuel,
-                                    cand_state,
-                                )?;
-                                self.phase = Phase::CheckingInvariant(Box::new(InvCheck {
-                                    result,
-                                    stage: InvStage::Cloning { inv_region, copier },
-                                }));
+                                let stage = if program.invariant_mutates {
+                                    let mut inv_region =
+                                        self.machine.region.twin().ok_or(End::Memory)?;
+                                    let copier = PreservingCopier::begin(
+                                        &mut self.machine.region,
+                                        &mut inv_region,
+                                        &mut self.machine.meter,
+                                        &mut self.fuel,
+                                        cand_state,
+                                    )?;
+                                    InvStage::Cloning { inv_region, copier }
+                                } else {
+                                    self.machine.start_fn(program, invariant, &[cand_state])?;
+                                    InvStage::InPlace
+                                };
+                                self.phase =
+                                    Phase::CheckingInvariant(Box::new(InvCheck { result, stage }));
                             } else {
                                 let commit = Commit::begin(
                                     &mut self.machine,
@@ -355,11 +451,13 @@ impl Process {
                         self.phase = Phase::CheckingInvariant(boxed_inv);
                         self.machine.start_fn(
                             program,
-                            program.invariant.unwrap(),
+                            program
+                                .invariant
+                                .expect("invariant check has a compiled function"),
                             &[cand_clone],
                         )?;
                     }
-                    InvStage::Running { .. } => {
+                    InvStage::Running { .. } | InvStage::InPlace => {
                         match self
                             .machine
                             .run_with_names(program, limits.names, &mut self.fuel)
@@ -368,21 +466,27 @@ impl Process {
                             Step::Ended(end) => return Err(end),
                             Step::Returned(verdict) => {
                                 let Phase::CheckingInvariant(boxed_inv) =
-                                    mem::replace(&mut self.phase, Phase::Idle)
+                                    mem::replace(&mut self.phase, Phase::Running)
                                 else {
                                     unreachable!()
                                 };
-                                let InvStage::Running { working_region } = boxed_inv.stage else {
-                                    unreachable!()
-                                };
-                                let inv_region =
-                                    mem::replace(&mut self.machine.region, working_region);
-                                self.machine.meter.refund(inv_region.heap_bytes());
-                                self.retired.push(inv_region);
-                                let (backup_region, backup_state) = self.backup.take().unwrap();
+                                if let InvStage::Running { working_region } = boxed_inv.stage {
+                                    let inv_region =
+                                        mem::replace(&mut self.machine.region, working_region);
+                                    self.machine.meter.refund(inv_region.heap_bytes());
+                                    self.retired.push(inv_region);
+                                }
+                                let (mut backup_region, backup_state) = self
+                                    .backup
+                                    .take()
+                                    .expect("invariant check retains committed state");
                                 if verdict == Value::boolean(true) {
                                     self.machine.meter.refund(backup_region.heap_bytes());
-                                    self.retired.push(backup_region);
+                                    if self.spare.is_none() && backup_region.wipe() {
+                                        self.spare = Some(backup_region);
+                                    } else {
+                                        self.retired.push(backup_region);
+                                    }
                                     let commit = Commit::begin(
                                         &mut self.machine,
                                         self.spare.take(),
@@ -416,7 +520,8 @@ impl Process {
                     if let Phase::Committing(commit) = mem::replace(&mut self.phase, Phase::Idle) {
                         let (state, mut old) = commit.finish(&mut self.machine);
                         self.state = state;
-                        if self.mailbox.len() > 0 && old.wipe() {
+                        self.refresh_suspension(program, limits.names);
+                        if self.mailbox.front(self.async_suspended).is_some() && old.wipe() {
                             self.spare = Some(old);
                         } else {
                             self.phase = Release::of(old).map_or(Phase::Idle, Phase::Releasing);
@@ -444,7 +549,7 @@ impl Runtime {
             generation,
             process,
         } = &mut self.slots[id]
-            && !mem::replace(&mut process.queued, true)
+            && process.queue_for_turn()
         {
             self.ready.push_back((id, *generation));
         }
@@ -461,26 +566,23 @@ impl Runtime {
         if *generation != expected_generation {
             return;
         }
-        process.queued = false;
-        process.fuel = process.fuel.min(0) + self.config.fuel;
         let limits = Limits {
             line: self.config.line,
             depth: self.config.json_depth,
             names: &self.names,
         };
         let room = self.reserved.saturating_add(self.releases.bytes()) <= self.config.total;
-        let outcome = process.advance(&self.kinds[process.kind].program, &limits, room);
-        for reg in process.retired.drain(..) {
-            self.releases.push(reg);
-        }
-        match outcome {
+        match process.turn(
+            &self.kinds[process.kind].program,
+            &limits,
+            room,
+            self.config.fuel,
+            &mut self.releases,
+        ) {
             Err(end) => return self.end(id, end),
             Ok(line) => self.output.extend(line),
         }
-        if process.resting() {
-            process.spare = None;
-            process.machine.region.cool();
-        } else {
+        if !process.rest_if_idle() {
             self.wake(id);
         }
     }
@@ -508,14 +610,7 @@ impl Runtime {
                 .iter()
                 .find_map(|(k, &slot)| (slot == id).then(|| String::from_utf16_lossy(k)))
                 .unwrap_or_default();
-            let loc = matches!(process.phase, Phase::Running | Phase::CheckingInvariant(_))
-                .then(|| {
-                    process
-                        .machine
-                        .fault_location(&self.kinds[process.kind].program)
-                })
-                .flatten();
-            match loc {
+            match process.fault_location(&self.kinds[process.kind].program) {
                 Some((file, line, col)) => {
                     eprintln!(
                         "tts end {actor_name}: {} at {file}:{line}:{col}",
@@ -530,7 +625,7 @@ impl Runtime {
         let handled = process.handled;
         let cap = process.cap;
         let inflight = process.has_inflight().then_some(process.current);
-        let queued_ids: Vec<f64> = process.mailbox.ids().collect();
+        let queued_ids: Vec<f64> = process.queued_ids().collect();
         self.slots[id] = Slot::Ended {
             generation,
             reason,

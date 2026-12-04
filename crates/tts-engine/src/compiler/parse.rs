@@ -727,6 +727,7 @@ fn translate_modules_core<'a>(
                     context.program.functions.push(compiled);
                     context.program.handle = index;
                     context.program.async_handle = cinfo.caps_name.is_some();
+                    context.program.caps_from_mask = cinfo.caps_from_mask();
                     handle = Some(function);
                     handle_caps_info = Some(cinfo);
                     continue;
@@ -998,6 +999,7 @@ fn translate_modules_core<'a>(
                 context.names,
             )
             .map_err(|r| (entry_idx, r))?;
+            context.program.compute_invariant_mutates();
             debug_assert!(context.program.verify_stack_safety());
             debug_assert!(context.program.message.is_well_formed());
             let loops = context.loop_invs.take().unwrap_or_default();

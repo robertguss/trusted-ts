@@ -22,7 +22,9 @@ use super::super::net::http_pool::HttpPool;
 use super::super::peer::Lines;
 #[cfg(target_os = "linux")]
 use super::super::pkg::lockfile::node;
-use super::super::replay::{engine_ok, format_spawn_body, start_in_process_engine, sync_call};
+use super::super::replay::{
+    engine_ok, format_spawn_body, replay_turn, start_in_process_engine, sync_call,
+};
 use super::super::router::{FrameId, Router};
 #[cfg(target_os = "linux")]
 use super::core::trial;
@@ -77,6 +79,9 @@ impl Host {
                         )
                     }
                 };
+                if self.engine.serializes_workflows(&step.process) {
+                    self.router.activate_frame(actor_id, frame_id);
+                }
                 cur_frame = Some(frame_id);
             }
             let (Some(top_frame), Some(top_step)) = (cur_frame, wf.stack.last()) else {
@@ -91,6 +96,15 @@ impl Host {
                 "http" => self.http_call(top_frame, &effect_json),
                 "timer" => self.timer_call(top_frame, &effect_json),
                 "peer" => self.peer_call(top_frame, &effect_json),
+                "peer_abort" => {
+                    if let (Some(tag), Some(error)) =
+                        (effect_json.get("tag"), effect_json.get("error"))
+                    {
+                        self.peer_answer(top_frame, tag.raw, &format!(r#""error":{}"#, error.raw));
+                    } else {
+                        self.fail_frame(top_frame, "bad_return");
+                    }
+                }
                 "kv" => self.kv_call(top_frame, &effect_json),
                 "crypto" => self.crypto_call(top_frame, &effect_json),
                 _ => {}
@@ -296,13 +310,8 @@ fn engine_with_recovery(
                 }
             };
 
-            let send_line = format!(
-                r#"{{"id":0,"op":"send","to":{},"msg":{}}}"#,
-                quoted(&turn.process),
-                turn.envelope_json
-            );
-            let resp = sync_call(&mut engine, &send_line, manifest.depth)?;
-            let parsed_resp = Json::parse(&resp, manifest.depth).unwrap();
+            let resp = replay_turn(&mut engine, turn, manifest.depth)?;
+            let parsed_resp = Json::parse(&resp, manifest.depth).expect("validated replay reply");
             let ended = parsed_resp.get("error").and_then(Json::text) == Some("ended");
             if ended {
                 router.mark_ended(actor_id);

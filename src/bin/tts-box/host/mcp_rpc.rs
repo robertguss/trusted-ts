@@ -11,12 +11,11 @@ use super::super::listen::{
 };
 use super::super::net::http::HttpOutcome;
 use super::super::peer::{Lines, Writer, empty_poll_fd, poll_fd_opt, read};
-use super::super::router::{ActorId, FrameId, Origin};
+use super::super::router::Origin;
 use super::core::{
     EngineOp, Host, Mode, PendingWalEffect, PostCommitAction, PostKvAction, PreparedKv,
     write_stdout_line,
 };
-use tts_wal::PendingWalTurn;
 
 const CALLER: usize = 0;
 const HTTP_WAKE: usize = 1;
@@ -25,7 +24,6 @@ const ERROR: usize = 3;
 const EACH: usize = 3;
 const REAP: i32 = 5;
 const WAL_BATCH_MAX: usize = 64;
-const WAL_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn say(line: &str) {
     write_stdout_line(line);
@@ -127,47 +125,6 @@ impl Host {
         }
     }
 
-    fn make_wal_effect(
-        &self,
-        frame_id: FrameId,
-        actor_id: ActorId,
-        envelope: String,
-        effect_json: &str,
-        action: PostCommitAction,
-        kv_op: Option<tts_wal::PendingKvOp>,
-    ) -> Option<PendingWalEffect> {
-        let frame = self.router.frame(frame_id)?;
-        let process = self.router.actor_name(actor_id).to_string();
-        let (kind, cap) = self.router.actor_kind_and_cap(&self.manifest, actor_id);
-        let effect_kind = match action {
-            PostCommitAction::Ended { .. } => "ended",
-            PostCommitAction::Reply => "reply",
-            PostCommitAction::Stop => "stop",
-            PostCommitAction::Ask => "ask",
-            PostCommitAction::Peer => "peer",
-            PostCommitAction::Http => "http",
-            PostCommitAction::Timer => "timer",
-            PostCommitAction::Kv(_) => "kv",
-            PostCommitAction::Crypto => "crypto",
-        };
-        Some(PendingWalEffect {
-            actor_id,
-            frame_id,
-            item: (
-                PendingWalTurn {
-                    workflow_id: frame.workflow_id,
-                    process,
-                    kind,
-                    cap,
-                    envelope_json: envelope,
-                    effect_kind: effect_kind.to_string(),
-                    effect_json: effect_json.to_string(),
-                },
-                kv_op,
-            ),
-            action,
-        })
-    }
     fn replied(&mut self, line: Option<Vec<u8>>) {
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
@@ -226,6 +183,7 @@ impl Host {
                             && let Origin::Peer { parent, tag: ptag } = child.origin
                         {
                             self.peer_answer(parent, &ptag, r#""error":"bad_call""#);
+                            self.dispatch_next_actor_frame(actor_id);
                         }
                         return;
                     }
@@ -245,6 +203,7 @@ impl Host {
                 {
                     let _ = self.router.take_frame(frame_id);
                     self.listen.respond_status(conn_id, 400);
+                    self.dispatch_next_actor_frame(actor_id);
                     return;
                 }
             }
@@ -411,6 +370,9 @@ impl Host {
         if self.router.is_ended_or_stopped(actor_id) {
             return self.listen.respond_status(req.conn_id, 502);
         }
+        if !self.admit_actor_trigger(actor_id) {
+            return self.listen.respond_status(req.conn_id, 503);
+        }
         let wf_id = self.alloc_workflow();
         let frame = self
             .router
@@ -440,6 +402,12 @@ impl Host {
                 r#"{"error":"ended","reason":"stopped"}"#,
                 true,
             );
+            return self
+                .listen
+                .respond_mcp_json(call.conn_id, call.session_id.as_deref(), &body);
+        }
+        if !self.admit_actor_trigger(actor_id) {
+            let body = mcp_error_json(&call.rpc_id, -32000, "Too many waiting requests");
             return self
                 .listen
                 .respond_mcp_json(call.conn_id, call.session_id.as_deref(), &body);
@@ -569,6 +537,9 @@ impl Host {
         if self.router.is_stopped(actor_id) {
             return self.emit_error_detail(caller, r#""error":"ended","reason":"stopped""#);
         }
+        if !self.admit_actor_trigger(actor_id) {
+            return self.fail(caller, "mailbox_full");
+        }
         let wf_id = self.alloc_workflow();
         let frame = self.router.open_caller_frame(caller, actor_id, wf_id);
         let envelope = format!(r#"{{"from":"caller","msg":{msg_raw}}}"#);
@@ -638,6 +609,13 @@ impl Host {
                 let Some((name, args_raw)) = parse_mcp_tool_call(&json) else {
                     return mcp_error(rpc_id, -32602, "Invalid params");
                 };
+                if self
+                    .router
+                    .lookup_static(name)
+                    .is_some_and(|actor| !self.admit_actor_trigger(actor))
+                {
+                    return mcp_error(rpc_id, -32000, "Too many waiting requests");
+                }
                 let Mode::Mcp {
                     calls, next_caller, ..
                 } = &mut self.mode
@@ -882,10 +860,7 @@ impl Host {
 
 impl Host {
     pub(super) fn enqueue_wal_effect(&mut self, effect: PendingWalEffect, immediate: bool) {
-        self.wal_batch.push(effect);
-        if self.wal_batch_deadline.is_none() {
-            self.wal_batch_deadline = Some(Instant::now() + WAL_BATCH_WINDOW);
-        }
+        self.stage_wal_effect(effect);
         if immediate
             || self.wal_batch.len() >= WAL_BATCH_MAX
             || (!self.has_any_pending_send()
@@ -944,8 +919,9 @@ impl Host {
             if turn.effect_kind != "ended" {
                 self.log_durability_conform(&turn.envelope_json);
             }
-            if turn.effect_kind == "reply" && !has_later_for_actor {
-                let should_snap = !self.router.actor_has_other_frames(actor_id, frame_id)
+            if matches!(turn.effect_kind.as_str(), "reply" | "abort") && !has_later_for_actor {
+                let should_snap = (self.router.is_active_frame(actor_id, frame_id)
+                    || !self.router.actor_has_other_frames(actor_id, frame_id))
                     && !self.has_pending_send_for(actor_id)
                     && !self.has_pending_snapshot_for(&turn.process, seq)
                     && self.wal.as_ref().is_some_and(|w| {
@@ -956,6 +932,9 @@ impl Host {
                 }
             }
             match action {
+                PostCommitAction::Abort { detail, peer_err } => {
+                    self.fail_frame_detail(frame_id, &detail, peer_err);
+                }
                 PostCommitAction::Ended { detail, peer_err } => {
                     self.router.mark_ended(actor_id);
                     self.timers.cancel_actor(actor_id);

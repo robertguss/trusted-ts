@@ -212,10 +212,17 @@ fn run_turn(
         .turn_by_seq(seq)
         .map_err(failed)?
         .ok_or_else(|| (404, format!("turn seq {seq} not found")))?;
+    if target.effect_kind == "abort" && message.is_some() {
+        return Err(bad(format!("turn seq {seq} records a host workflow abort")));
+    }
     let mut host = HeadlessHost::from_manifest(manifest).map_err(failed)?;
     let (_, pre_state) = host.rewind(&wal, &target).map_err(failed)?;
     let envelope = message.unwrap_or(&target.envelope_json);
-    let reply = host.send(&target.process, envelope).map_err(failed)?;
+    let reply = match message {
+        Some(msg) => host.send(&target.process, msg),
+        None => host.replay_turn(&target),
+    }
+    .map_err(failed)?;
     let post_state = host.snapshot(&target.process).map_err(failed)?;
     let memory = host.stats(&target.process).map_or(0, |(used, _)| used);
     host.stop(&target.process);

@@ -1,7 +1,7 @@
 # Pre-1.0 Full-Surface Security Audit (Baseline at `v0.26.0`)
 
 **Audit Date**: 2026-11-30<br>
-**Target Baseline**: `trusted-ts` `v0.26.0` (Pre-1.0 — Engine Contract v22 / Box Contract v27)<br>
+**Target Baseline**: `trusted-ts` `v0.26.0` (Pre-1.0 — Engine Contract v23 / Box Contract v28)<br>
 **Scope**: Full 7-crate Rust workspace (`tts-kernel`, `tts-wal`, `tts-engine`, `tts-prove`, `tts`, plus non-core library crates `tts-dx` and `tts-studio`, shipping **2 binaries**: `tts` and in-process `tts-box`), `entry.mjs` box bridge, SQLite WAL durability, host HTTP/TLS/SSE/MCP/KV/Crypto edge, Linux Landlock/seccomp/cgroup sandbox, supply-chain tooling (`add`/`audit`/`install`), and release packaging (`scripts/package-release.sh`, `scripts/install.sh`).
 
 ---
@@ -74,6 +74,7 @@ All **`137` `unsafe` sites** (`67` in `crates/` and `src/` outside Kani, `3` in 
   4. `hoare_loop_sound` — Floyd-Hoare `/** @invariant ... */` Initiation/Consecution/Body No-Panic obligations imply fault-free loops for arbitrary iteration counts.
   5. `cps_frame_isolation_sound` — `async` CPS frames isolate per-turn `workingState` and restore identically on `invariant_violated`.
   6. `migrate_preserves_invariant_sound` — `migrate_no_panic` + `migrate_preserves_invariant` guarantee guarded schema migration succeeds and preserves `inv`.
+  7. `serial_workflow_no_lost_update` — a matching resume commits the active workflow before the next trigger starts on its state.
 - **`VERIFIED`-Only Proof Cache (`crates/tts-prove/src/cache.rs`, `tts-prove-cache-v11`)**:
   - Content-addressed by `SHA-256` over format tag, `TTS_COMMIT`, exact `z3 --version`, `--unwind`, `--timeout`, sorted canonical transitive `.ts` paths + source digests, and actor capability/taint manifest slices.
   - Never caches `FALSIFIED`, `UNKNOWN`, or `TAINT_REFUSED` results (verified by `tests/slice12_prove_and_stdlib.rs` and conformance check `3c`).

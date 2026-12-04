@@ -95,7 +95,7 @@ fn assert_refused(code: &str, label: &str) {
 }
 
 #[test]
-fn differential_parity_await_forms_control_flow_zero_await_and_interleaved_isolation() {
+fn differential_parity_await_forms_control_flow_and_serialized_map_state() {
     // 1. Zero-await async handle WITHOUT `caps` parameter.
     assert_node_parity(
         "zero_no_caps",
@@ -113,9 +113,8 @@ export async function handle(state: number, msg: { readonly add: number }): Prom
         ],
     );
 
-    // 2. All await syntactic forms + interleaved nested object & Map mutation + tag reset to __k1.
-    assert_node_parity(
-        "interleaved_map",
+    let mut session = Session::of(
+        &[],
         r#"
 type AskAns = { readonly ok: [string, number] } | { readonly error: string };
 type TimerOk = { readonly ok: true };
@@ -168,23 +167,54 @@ export async function handle(
   return [state, { count: state.box.count, seed: state.bag.get("seed") ?? 0, acc: acc + bonus }];
 }
 "#,
-        &[
-            r#"{"id":1,"op":"spawn","kind":"interleaved_map","name":"m"}"#,
-            // Frame A starts (box.count becomes 3, seed becomes 12 locally, yields __k1)
-            r#"{"id":2,"op":"send","to":"m","msg":{"op":"work","items":["x"],"bump":2}}"#,
-            // Frame B mutates in-place (box.count becomes 103, seed becomes 112 in actor state!)
-            r#"{"id":3,"op":"send","to":"m","msg":{"op":"clobber","bump":100}}"#,
-            // Resume Frame A: its lexical `state` MUST still have count=3, seed=12!
-            r#"{"id":4,"op":"send","to":"m","msg":{"from":"box","tag":"__k1","ok":["x",5]}}"#,
-            r#"{"id":5,"op":"send","to":"m","msg":{"from":"timer","tag":"__k2"}}"#,
-            r#"{"id":6,"op":"send","to":"m","msg":{"from":"timer","tag":"__k3"}}"#,
-            // Now frames are empty -> next workflow MUST reset back to __k1!
-            r#"{"id":7,"op":"send","to":"m","msg":{"op":"work","items":["y"],"bump":1}}"#,
-            r#"{"id":8,"op":"send","to":"m","msg":{"from":"box","tag":"__k1","error":"miss"}}"#,
-            r#"{"id":9,"op":"send","to":"m","msg":{"from":"timer","tag":"__k2"}}"#,
-            r#"{"id":10,"op":"send","to":"m","msg":{"from":"timer","tag":"__k3"}}"#,
-            r#"{"id":11,"op":"send","to":"m","msg":{"from":"timer","tag":"__k4"}}"#,
-        ],
+    );
+    assert!(
+        session
+            .send(r#"{"op":"work","items":["x"],"bump":2}"#)
+            .contains(r#""tag":"__k1""#)
+    );
+    session.write(r#"{"id":3,"op":"send","to":"p","msg":{"op":"clobber","bump":100}}"#);
+    assert!(
+        session
+            .send(r#"{"from":"box","tag":"__k1","ok":["x",5]}"#)
+            .contains(r#""tag":"__k2""#)
+    );
+    assert!(
+        session
+            .send(r#"{"from":"timer","tag":"__k2"}"#)
+            .contains(r#""tag":"__k3""#)
+    );
+    assert_eq!(
+        session.send(r#"{"from":"timer","tag":"__k3"}"#),
+        r#""reply":{"count":3,"seed":12,"acc":22}"#
+    );
+    assert_eq!(
+        session.read(),
+        r#"{"id":3,"reply":{"count":103,"seed":112,"acc":0}}"#
+    );
+    assert!(
+        session
+            .send(r#"{"op":"work","items":["y"],"bump":1}"#)
+            .contains(r#""tag":"__k1""#)
+    );
+    assert!(
+        session
+            .send(r#"{"from":"box","tag":"__k1","error":"miss"}"#)
+            .contains(r#""tag":"__k2""#)
+    );
+    assert!(
+        session
+            .send(r#"{"from":"timer","tag":"__k2"}"#)
+            .contains(r#""tag":"__k3""#)
+    );
+    assert!(
+        session
+            .send(r#"{"from":"timer","tag":"__k3"}"#)
+            .contains(r#""tag":"__k4""#)
+    );
+    assert_eq!(
+        session.send(r#"{"from":"timer","tag":"__k4"}"#),
+        r#""reply":{"count":104,"seed":113,"acc":118}"#
     );
 }
 #[test]
@@ -426,38 +456,38 @@ export async function handle(
   caps: Caps,
 ): Promise<[State, number]> {
   state.bal += msg.pre;
-  await caps.timer(1);
-  return [{ bal: state.bal + msg.post }, state.bal + msg.post];
+  const answer = await caps.timer(1);
+  const delta = "ok" in answer ? msg.post : 0;
+  return [{ bal: state.bal + delta }, state.bal + delta];
 }
 "#;
     let mut s = Session::of(&[], code);
-    // Valid workflow starts -> __k1 (bal becomes 15)
-    assert_eq!(
-        s.send(r#"{"pre":5,"post":2}"#),
-        r#""reply":{"timer":{"afterMs":1,"tag":"__k1"}}"#
-    );
-    // Intermediate invariant violation (`pre: -100` -> `bal = -85 < 0`) rolls back `state`, `frames`, `seq`!
     assert_eq!(
         s.send(r#"{"pre":-100,"post":0}"#),
+        r#""error":"invariant_violated""#
+    );
+    assert_eq!(
+        s.send(r#"{"pre":5,"post":-100}"#),
+        r#""reply":{"timer":{"afterMs":1,"tag":"__k1"}}"#
+    );
+    assert_eq!(
+        s.send(r#"{"from":"timer","tag":"__k1"}"#),
         r#""error":"invariant_violated""#
     );
     assert_eq!(
         s.ask(r#"{"id":20,"op":"snapshot","name":"p"}"#),
         r#"{"id":20,"state":{"bal":15}}"#
     );
-    // Next valid workflow STILL gets `__k2` (because failed turn rolled back `seq`!)
+    s.write(r#"{"id":21,"op":"send","to":"p","msg":{"pre":2,"post":1}}"#);
     assert_eq!(
-        s.send(r#"{"pre":1,"post":-500}"#),
-        r#""reply":{"timer":{"afterMs":1,"tag":"__k2"}}"#
+        s.send(r#"{"from":"timer","tag":"__k1","error":"retry"}"#),
+        r#""reply":15"#
     );
-    // Terminal invariant violation on `__k2` (`post: -500`) rolls back AND keeps `__k2` open!
     assert_eq!(
-        s.send(r#"{"from":"timer","tag":"__k2"}"#),
-        r#""error":"invariant_violated""#
+        s.read(),
+        r#"{"id":21,"reply":{"timer":{"afterMs":1,"tag":"__k1"}}}"#
     );
-    // `__k1` still resumes cleanly!
-    assert_eq!(s.send(r#"{"from":"timer","tag":"__k1"}"#), r#""reply":17"#);
-    // Unknown tag `__k999` ends process with `error`!
+    assert_eq!(s.send(r#"{"from":"timer","tag":"__k1"}"#), r#""reply":18"#);
     assert_eq!(
         s.send(r#"{"from":"timer","tag":"__k999"}"#),
         r#""error":"ended","reason":"error""#

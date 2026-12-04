@@ -183,7 +183,7 @@ impl HeadlessHost {
                 self.spawn_from_snap(&t.kind, &target.process, t.cap, None)?;
                 alive = true;
             }
-            let resp = self.send(&target.process, &t.envelope_json)?;
+            let resp = self.replay_turn(t)?;
             let parsed = parse_json(&resp).map_err(|e| format!("bad reply: {e}"))?;
             if parsed.get("error").and_then(JsonVal::as_str) == Some("ended")
                 || t.effect_kind == "stop"
@@ -199,6 +199,22 @@ impl HeadlessHost {
             .snapshot(&target.process)?
             .ok_or_else(|| format!("state before seq {seq} is not JSON-serializable"))?;
         Ok((turns, pre_state))
+    }
+
+    pub fn replay_turn(&mut self, turn: &TurnRow) -> Result<String, String> {
+        if turn.effect_kind == "abort" {
+            if !self.rt.abort_suspended_workflow(&turn.process) {
+                return Err(format!(
+                    "turn seq {} has no suspended workflow to abort",
+                    turn.seq
+                ));
+            }
+            return Ok(format!(
+                r#"{{"id":0,"reply":{{"abort":{}}}}}"#,
+                turn.effect_json
+            ));
+        }
+        self.send(&turn.process, &turn.envelope_json)
     }
 
     pub fn send(&mut self, name: &str, envelope_json: &str) -> Result<String, String> {

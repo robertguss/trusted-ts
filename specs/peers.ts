@@ -1,13 +1,15 @@
 import { atMost, defineActor, defineMessage, defineProperty, defineRule, defineScenario, defineSpec, defineZone, oneOf } from "@tsmodel/tsmodel";
 
 const MAX_DEPTH = 2;
+const modes = oneOf("wait_tenant", "loop", "stop_tenant", "async_cycle");
+const outcomes = oneOf("ok", "depth_exceeded", "peer_ended", "peer_busy");
 
-const SendCaller = defineMessage("SendCaller", { reqId: String, mode: oneOf("wait_tenant", "loop", "stop_tenant") }, { name: "caller sends a request", ordered: true });
-const CallerReply = defineMessage("CallerReply", { reqId: String, outcome: oneOf("ok", "depth_exceeded", "peer_ended") }, { name: "host replies to caller", tone: "reply", ordered: true });
-const RunTurn = defineMessage("RunTurn", { frameId: Number, depth: Number, mode: oneOf("wait_tenant", "loop", "stop_tenant") }, { name: "engine runs a turn", ordered: true });
+const SendCaller = defineMessage("SendCaller", { reqId: String, mode: modes }, { name: "caller sends a request", ordered: true });
+const CallerReply = defineMessage("CallerReply", { reqId: String, outcome: outcomes }, { name: "host replies to caller", tone: "reply", ordered: true });
+const RunTurn = defineMessage("RunTurn", { frameId: Number, depth: Number, mode: modes }, { name: "engine runs a turn", ordered: true });
 const KillTenant = defineMessage("KillTenant", {}, { name: "host sends op stop to reclaim tenant", ordered: true });
-const TurnPeer = defineMessage("TurnPeer", { frameId: Number, mode: oneOf("wait_tenant", "loop", "stop_tenant") }, { name: "process returns a peer ask", tone: "reply", ordered: true });
-const TurnReply = defineMessage("TurnReply", { frameId: Number, outcome: oneOf("ok", "depth_exceeded", "peer_ended") }, { name: "process returns reply", tone: "reply", ordered: true });
+const TurnPeer = defineMessage("TurnPeer", { frameId: Number, mode: modes }, { name: "process returns a peer ask", tone: "reply", ordered: true });
+const TurnReply = defineMessage("TurnReply", { frameId: Number, outcome: outcomes }, { name: "process returns reply", tone: "reply", ordered: true });
 const TurnStop = defineMessage("TurnStop", { frameId: Number }, { name: "tenant returns stop and reclaims its slot", tone: "reply", ordered: true });
 
 const machine = defineZone({ name: "One machine" });
@@ -19,12 +21,35 @@ const failsConcurrentFramesOnStop = defineRule("failsConcurrentFramesOnStop", {
   description: "When a tenant stops itself, any concurrent open peer frames on that tenant fail with peer_ended.",
 });
 
+const rejectsAsyncAncestor = defineRule("rejectsAsyncAncestor", {
+  description: "A peer call targeting an active async ancestor immediately receives peer_busy.",
+});
+
 type FrameRec = {
   parent: { kind: "caller"; reqId: string } | { kind: "peer"; parentFrame: number };
   onTenant: boolean;
   depth: number;
-  mode: "wait_tenant" | "loop" | "stop_tenant";
+  mode: "wait_tenant" | "loop" | "stop_tenant" | "async_cycle";
 };
+
+type AsyncQueues = {
+  active: [number, number];
+  waiting: [number[], number[]];
+  frames: Record<string, FrameRec>;
+};
+
+const actorOf = (frame: FrameRec): 0 | 1 => frame.onTenant ? 1 : 0;
+
+function hasSuspendedAncestor(state: AsyncQueues, id: number, actor: 0 | 1): boolean {
+  for (let hops = 0; hops <= MAX_DEPTH; ++hops) {
+    const frame = state.frames[String(id)];
+    if (frame === undefined) return false;
+    if (actorOf(frame) === actor && state.active[actor] === id) return true;
+    if (frame.parent.kind === "caller") return false;
+    id = frame.parent.parentFrame;
+  }
+  return false;
+}
 
 const Host = defineActor({
   name: "Host",
@@ -36,12 +61,16 @@ const Host = defineActor({
     maxSeenDepth: 0,
     tenantLive: false,
     frames: {} as Record<string, FrameRec>,
+    active: [0, 0] as [number, number],
+    waiting: [[], []] as [number[], number[]],
+    asyncWaits: 0,
+    asyncCyclesRejected: 0,
   }),
   transitions: {
     callerSend: {
       on: SendCaller,
       description: "Opens a root caller frame on the router process.",
-      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::asked", "src/bin/tts-box/router.rs#Router::open_caller_frame"],
+      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::asked", "src/bin/tts-box/host/calls.rs#Host::deliver", "src/bin/tts-box/router.rs#Router::queue_actor_frame"],
       sends: [RunTurn],
       run(state, msg, ctx): void {
         const id = state.nextFrame++;
@@ -51,13 +80,21 @@ const Host = defineActor({
           depth: 0,
           mode: msg.mode,
         };
+        if (msg.mode === "async_cycle") {
+          if (state.active[0] !== 0) {
+            state.waiting[0].push(id);
+            state.asyncWaits++;
+            return;
+          }
+          state.active[0] = id;
+        }
         ctx.send(ctx.the(Engine), RunTurn, { frameId: id, depth: 0, mode: msg.mode });
       },
     },
     turnPeer: {
       on: TurnPeer,
       description: "Handles `{ peer: { to, msg, tag } }`, enforcing MAX_PEER_DEPTH and spawning tenant pool instances on demand.",
-      sources: ["src/bin/tts-box/host/calls.rs#Host::peer_call", "src/bin/tts-box/router.rs#Router::open_peer_frame"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::peer_call", "src/bin/tts-box/router.rs#Router::open_peer_frame", "src/bin/tts-box/router.rs#Router::has_suspended_ancestor"],
       sends: [RunTurn, TurnReply],
       run(state, msg, ctx): void {
         const cur = state.frames[String(msg.frameId)];
@@ -67,27 +104,50 @@ const Host = defineActor({
           ctx.send(ctx.the(Host), TurnReply, { frameId: msg.frameId, outcome: "depth_exceeded" });
           return;
         }
-        state.tenantLive = true;
+        const async = msg.mode === "async_cycle";
+        const target = async && cur.onTenant ? 0 : 1;
+        if (async && rejectsAsyncAncestor.on && hasSuspendedAncestor(state, msg.frameId, target)) {
+          state.asyncCyclesRejected++;
+          ctx.send(ctx.the(Host), TurnReply, { frameId: msg.frameId, outcome: "peer_busy" });
+          return;
+        }
+        if (!async) state.tenantLive = true;
         if (nextDepth > state.maxSeenDepth) state.maxSeenDepth = nextDepth;
         const childId = state.nextFrame++;
         state.frames[String(childId)] = {
           parent: { kind: "peer", parentFrame: msg.frameId },
-          onTenant: true,
+          onTenant: target === 1,
           depth: nextDepth,
           mode: msg.mode,
         };
+        if (async) {
+          if (state.active[target] !== 0) {
+            state.waiting[target].push(childId);
+            return;
+          }
+          state.active[target] = childId;
+        }
         ctx.send(ctx.the(Engine), RunTurn, { frameId: childId, depth: nextDepth, mode: msg.mode });
       },
     },
     turnReply: {
       on: TurnReply,
       description: "Completes a frame and propagates its outcome up the call tree to the parent peer or root caller.",
-      sources: ["src/bin/tts-box/host/calls.rs#Host::complete_frame", "src/bin/tts-box/router.rs#Router::take_frame"],
-      sends: [CallerReply, TurnReply],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::complete_frame", "src/bin/tts-box/router.rs#Router::take_frame", "src/bin/tts-box/router.rs#Router::next_actor_frame"],
+      sends: [CallerReply, TurnReply, RunTurn],
       run(state, msg, ctx): void {
         const cur = state.frames[String(msg.frameId)];
         if (cur === undefined) return;
         delete state.frames[String(msg.frameId)];
+        if (cur.mode === "async_cycle") {
+          const actor = actorOf(cur);
+          const next = state.waiting[actor].shift() ?? 0;
+          state.active[actor] = next;
+          if (next !== 0) {
+            const frame = state.frames[String(next)]!;
+            ctx.send(ctx.the(Engine), RunTurn, { frameId: next, depth: frame.depth, mode: frame.mode });
+          }
+        }
         if (cur.parent.kind === "caller") {
           ctx.send(ctx.the(Caller), CallerReply, { reqId: cur.parent.reqId, outcome: msg.outcome });
         } else {
@@ -113,7 +173,7 @@ const Host = defineActor({
         }
         if (failsConcurrentFramesOnStop.on) {
           for (const [otherKey, other] of Object.entries(state.frames)) {
-            if (other.onTenant) {
+            if (other.onTenant && other.mode !== "async_cycle") {
               delete state.frames[otherKey];
               if (other.parent.kind === "caller") {
                 ctx.send(ctx.the(Caller), CallerReply, { reqId: other.parent.reqId, outcome: "peer_ended" });
@@ -140,7 +200,9 @@ const Engine = defineActor({
       description: "Returns a peer ask, pauses a tenant turn awaiting an external ask, or returns a tenant stop.",
       sends: [TurnPeer, TurnStop],
       run(state, msg, ctx): void {
-        if (msg.mode === "loop") {
+        if (msg.mode === "async_cycle") {
+          ctx.reply(TurnPeer, { frameId: msg.frameId, mode: "async_cycle" });
+        } else if (msg.mode === "loop") {
           ctx.reply(TurnPeer, { frameId: msg.frameId, mode: "loop" });
         } else if (msg.depth === 0) {
           ctx.reply(TurnPeer, { frameId: msg.frameId, mode: msg.mode });
@@ -176,36 +238,61 @@ const Caller = defineActor({
   description: "External caller sending requests to the router.",
   zone: machine,
   singleton: true,
-  initialState: () => ({ sent: [] as string[], replies: {} as Record<string, string[]> }),
+  initialState: () => ({
+    sent: [] as string[],
+    replies: {} as Record<string, string[]>,
+    family: "" as "" | "sync" | "async",
+  }),
   actions: {
     sendWaitTenant: {
+      when: (state) => state.family !== "async",
       with: [atMost(1)],
       label: "Send a multi-hop peer request that pauses on tenant",
       description: "Caller invokes router -> tenant (pauses across an ask) -> reply.",
       sends: [SendCaller],
       run(state, _inputs, ctx): void {
+        state.family = "sync";
         const reqId = ctx.fresh("req");
         state.sent.push(reqId);
         ctx.send(ctx.the(Host), SendCaller, { reqId, mode: "wait_tenant" });
       },
     },
     sendLoop: {
+      when: (state) => state.family !== "async",
       with: [atMost(1)],
       label: "Send a cyclic peer request",
       description: "Caller invokes a mutually recursive peer cycle.",
       sends: [SendCaller],
       run(state, _inputs, ctx): void {
+        state.family = "sync";
         const reqId = ctx.fresh("req");
         state.sent.push(reqId);
         ctx.send(ctx.the(Host), SendCaller, { reqId, mode: "loop" });
       },
     },
+    sendAsyncCycle: {
+      when: (state) => state.family === "",
+      with: [atMost(1)],
+      label: "Send a serial async peer cycle",
+      description: "Queues another root trigger if the first async peer cycle has an active frame.",
+      sends: [SendCaller],
+      run(state, _inputs, ctx): void {
+        state.family = "async";
+        for (let i = 0; i < 2; ++i) {
+          const reqId = ctx.fresh("req");
+          state.sent.push(reqId);
+          ctx.send(ctx.the(Host), SendCaller, { reqId, mode: "async_cycle" });
+        }
+      },
+    },
     sendStopTenant: {
+      when: (state) => state.family !== "async",
       with: [atMost(1)],
       label: "Send a request whose tenant self-stops",
       description: "Caller invokes router -> tenant `{ stop }`.",
       sends: [SendCaller],
       run(state, _inputs, ctx): void {
+        state.family = "sync";
         const reqId = ctx.fresh("req");
         state.sent.push(reqId);
         ctx.send(ctx.the(Host), SendCaller, { reqId, mode: "stop_tenant" });
@@ -240,7 +327,27 @@ const everyCallerRequestSettlesOnce = defineProperty("everyCallerRequestSettlesO
     whenever: (w) => repliesOf(w).some((r) => r.length === 0),
     then: (w) => repliesOf(w).every((r) => r.length === 1),
   },
-  needs: [failsConcurrentFramesOnStop],
+  needs: [failsConcurrentFramesOnStop, rejectsAsyncAncestor],
+});
+
+const asyncCycleSettles = defineProperty("asyncCycleSettles", {
+  description: "Queued async cycles each settle with peer_busy after rejecting the call back to the active ancestor.",
+  reachable: (w) => w.the(Host).state.asyncWaits > 0
+    && w.the(Host).state.asyncCyclesRejected === 2
+    && repliesOf(w).filter((r) => r.length === 1 && r[0] === "peer_busy").length === 2,
+});
+
+const singleActiveAsyncFrame = defineProperty("singleActiveAsyncFrame", {
+  description: "An async frame is either active or waiting once, with at most one active frame per actor.",
+  always: (w) => {
+    const state = w.the(Host).state;
+    return Object.entries(state.frames).every(([id, frame]) => {
+      if (frame.mode !== "async_cycle") return true;
+      const actor = actorOf(frame);
+      const locations = [state.active[actor], ...state.waiting[actor]];
+      return locations.filter((frameId) => frameId === Number(id)).length === 1;
+    });
+  },
 });
 
 const multiHopWorks = defineProperty("multiHopWorks", {
@@ -274,6 +381,8 @@ export default defineSpec({
   properties: [
     depthBounded,
     everyCallerRequestSettlesOnce,
+    asyncCycleSettles,
+    singleActiveAsyncFrame,
     multiHopWorks,
     loopStoppedByDepth,
     concurrentStopFailsSibling,

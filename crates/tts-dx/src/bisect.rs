@@ -218,7 +218,7 @@ fn state_at_turn_index(
         } else if t.seq == target_seq {
             pre_state = host.snapshot(proc_name)?;
         }
-        let resp = host.send(proc_name, &t.envelope_json)?;
+        let resp = host.replay_turn(t)?;
         let parsed = parse_json(&resp).map_err(|e| format!("bad reply: {e}"))?;
         if parsed.get("error").and_then(JsonVal::as_str) == Some("ended") || t.effect_kind == "stop"
         {
@@ -314,7 +314,7 @@ fn find_culprit_for_process(
         } else {
             None
         };
-        let resp = host.send(proc_name, &t.envelope_json)?;
+        let resp = host.replay_turn(t)?;
         let parsed = parse_json(&resp).map_err(|e| format!("bad reply: {e}"))?;
         let ended = parsed.get("error").and_then(JsonVal::as_str) == Some("ended");
         let inv_fail = parsed.get("error").and_then(JsonVal::as_str) == Some("invariant_violated");

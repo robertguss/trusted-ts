@@ -530,6 +530,17 @@ fn slice19_engine_differential_fuzz_vs_node24_and_z3_soundness() {
                 r#"{{"id":{req_id},"op":"send","to":"{name}","msg":{resume_msg}}}"#
             ));
             req_id += 1;
+            if mode == "bad_inv" {
+                assert_eq!(
+                    resp,
+                    format!(r#"{{"id":{},"error":"invariant_violated"}}"#, req_id - 1)
+                );
+                resp = ask_node(format!(
+                    r#"{{"id":{req_id},"op":"send","to":"{name}","msg":{{"from":"timer","tag":"{tag}"}}}}"#
+                ));
+                req_id += 1;
+                assert!(resp.contains(r#""reply":"ok_resume""#), "{resp}");
+            }
         }
         let _ = ask_node(format!(
             r#"{{"id":{req_id},"op":"snapshot","name":"{name}"}}"#
@@ -703,11 +714,15 @@ export async function handle(state: number, msg: { readonly n: number }, caps: C
         let mut reqs = vec![format!(
             r#"{{"id":1,"op":"spawn","kind":"{name}","name":"p"}}"#
         )];
-        for (i, m) in sample_msgs.iter().enumerate() {
-            reqs.push(format!(
-                r#"{{"id":{},"op":"send","to":"p","msg":{m}}}"#,
-                i + 2
-            ));
+        for m in sample_msgs {
+            let id = reqs.len() + 1;
+            reqs.push(format!(r#"{{"id":{id},"op":"send","to":"p","msg":{m}}}"#));
+            if name == "prove_valid_async" {
+                reqs.push(format!(
+                    r#"{{"id":{},"op":"send","to":"p","msg":{{"from":"timer","tag":"__k1"}}}}"#,
+                    id + 1
+                ));
+            }
         }
         let (rc, lines, _) = run_interactive_jsonl(Command::new(TTS).arg("run").arg(&path), &reqs);
         assert_eq!(rc, 0);

@@ -557,10 +557,12 @@ export function handle(state: State, msg: Msg) {
             r#"{
   "processes": [
     { "name": "edge", "program": "edge.ts", "timer": true, "peers": ["tot"] },
+    { "name": "burst", "program": "edge.ts", "timer": true, "peers": ["tot"] },
     { "name": "tot", "program": "tot.ts" }
   ],
   "listen": [
     { "name": "http", "bind": "127.0.0.1:0", "mode": "http", "to": "edge" },
+    { "name": "burst", "bind": "127.0.0.1:0", "mode": "http", "to": "burst" },
     { "name": "totapi", "bind": "127.0.0.1:0", "mode": "http", "to": "tot" },
     { "name": "admin", "bind": "127.0.0.1:0", "mode": "admin" }
   ],
@@ -586,6 +588,7 @@ export function handle(state: State, msg: Msg) {
         let listen_file = tmp.0.join("listen.json");
         let mut guard = ChildGuard(Some(spawn_serve(&listen_file)));
         let edge_addr: SocketAddr = wait_listen_addr(&listen_file, "http").parse().unwrap();
+        let burst_addr: SocketAddr = wait_listen_addr(&listen_file, "burst").parse().unwrap();
         let admin_addr: SocketAddr = wait_listen_addr(&listen_file, "admin").parse().unwrap();
         let tot_addr: SocketAddr = wait_listen_addr(&listen_file, "totapi").parse().unwrap();
 
@@ -643,7 +646,7 @@ export function handle(state: State, msg: Msg) {
             thread::sleep(Duration::from_millis(10));
         }
         for _ in 0..6 {
-            assert_eq!(plain_get(edge_addr, "/burst").0, 200);
+            assert_eq!(plain_get(burst_addr, "/burst").0, 200);
         }
         let (_, health_before_kill) = plain_get(admin_addr, "/healthz");
         assert!(

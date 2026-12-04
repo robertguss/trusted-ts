@@ -74,6 +74,16 @@ impl PendingWorkflow {
             let mut stack: Vec<OpenStep> = Vec::new();
             for turn in turns {
                 match turn.effect_kind.as_str() {
+                    "abort" if stack.last().is_some_and(|top| top.process == turn.process) => {
+                        if let Some(child) = stack.pop()
+                            && let Some(tag) = child.peer_tag_in_parent
+                            && let Some(parent) = stack.last_mut()
+                        {
+                            parent.effect_kind = "peer_abort".into();
+                            parent.effect_json =
+                                format!(r#"{{"tag":{tag},"error":{}}}"#, turn.effect_json);
+                        }
+                    }
                     "reply" | "stop" | "ended" => {
                         if stack.last().is_some_and(|top| top.process == turn.process) {
                             stack.pop();
@@ -1079,7 +1089,7 @@ pub(crate) fn pending_workflow_ids_from_meta(rows: &[TurnMeta]) -> HashSet<u64> 
     for (_, wf_id, proc_name, eff) in rows {
         let stack = stacks.entry(*wf_id).or_default();
         match eff.as_str() {
-            "reply" | "stop" | "ended" if stack.last() == Some(&proc_name.as_str()) => {
+            "reply" | "stop" | "ended" | "abort" if stack.last() == Some(&proc_name.as_str()) => {
                 stack.pop();
             }
             "ask" | "http" | "timer" | "peer" | "kv" | "crypto"

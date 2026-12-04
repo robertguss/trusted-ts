@@ -143,6 +143,9 @@ pub fn generate_repro_source(
     let Some(target) = wal.turn_by_seq(seq)? else {
         return Err(format!("turn seq {seq} not found in {}", db_path.display()));
     };
+    if target.effect_kind == "abort" {
+        return Err(format!("turn seq {seq} records a host workflow abort"));
+    }
     let (turns, pre_state) = host.rewind(&wal, &target)?;
     host.stop(&target.process);
 

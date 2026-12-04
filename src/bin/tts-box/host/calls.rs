@@ -19,7 +19,7 @@ use super::super::router::{
     ActorId, Frame, FrameId, MAX_PEER_DEPTH, Origin, PeerReadiness, TargetSpec,
 };
 use super::super::supervise;
-use super::core::{Ask, EngineOp, Host, LiveStream, PendingHttp, spawn_box};
+use super::core::{Ask, EngineOp, Host, LiveStream, PendingHttp, PostCommitAction, spawn_box};
 use super::timer::MAX_TIMER_MS;
 
 pub(super) fn valid_tag(tag: &Json) -> bool {
@@ -98,13 +98,51 @@ impl Host {
         &mut self,
         frame_id: FrameId,
         caller_detail: &str,
-        peer_code: &str,
+        peer_code: &'static str,
     ) {
-        let Some(frame) = self.router.take_frame(frame_id) else {
+        let Some(actor) = self.router.frame(frame_id).map(|f| f.actor) else {
             return;
         };
+        if self.router.is_active_frame(actor, frame_id)
+            && self
+                .engine
+                .abort_suspended_workflow(self.router.actor_name(actor))
+            && self.wal.is_some()
+            && let Some(effect) = self.make_wal_effect(
+                frame_id,
+                actor,
+                "null".into(),
+                &quoted(peer_code),
+                PostCommitAction::Abort {
+                    detail: caller_detail.into(),
+                    peer_err: peer_code,
+                },
+                None,
+            )
+        {
+            self.stage_wal_effect(effect);
+            return;
+        }
+        if !self.router.is_live(actor) {
+            for frame in self.router.take_frames_of_actor(actor) {
+                self.propagate_frame_failure(frame, caller_detail, peer_code);
+            }
+        } else if let Some(frame) = self.router.take_frame(frame_id) {
+            self.propagate_frame_failure(frame, caller_detail, peer_code);
+            self.dispatch_next_actor_frame(actor);
+        }
         self.advance_compact_quiesce(Instant::now());
-        self.propagate_frame_failure(frame, caller_detail, peer_code);
+    }
+
+    pub(super) fn dispatch_next_actor_frame(&mut self, actor: ActorId) {
+        while let Some((id, envelope)) = self.router.next_actor_frame(actor) {
+            if self.dispatch_trigger(id, &envelope).is_ok() {
+                return;
+            }
+            if let Some(frame) = self.router.take_frame(id) {
+                self.propagate_frame_failure(frame, r#""error":"too_large""#, "too_large");
+            }
+        }
     }
 
     fn propagate_frame_failure(&mut self, frame: Frame, caller_detail: &str, peer_code: &str) {
@@ -382,7 +420,8 @@ impl Host {
         let actors: Vec<ActorId> = self.compact_quiescing.iter().copied().collect();
         for actor_id in actors {
             if !self.router.is_live(actor_id)
-                || (!self.router.actor_has_frames(actor_id) && !self.has_pending_send_for(actor_id))
+                || (!self.router.actor_has_inflight_frames(actor_id)
+                    && !self.has_pending_send_for(actor_id))
             {
                 self.compact_quiescing.remove(&actor_id);
             }
@@ -425,6 +464,7 @@ impl Host {
             let _ = self.start_online_compact_if_due();
             return;
         };
+        let actor = frame.actor;
         self.advance_compact_quiesce(Instant::now());
         if matches!(frame.origin, Origin::Peer { .. }) || !self.start_online_compact_if_due() {
             self.finish_frame_reply(frame, value_raw);
@@ -432,6 +472,7 @@ impl Host {
         } else {
             self.deferred_frames.push((frame, value_raw.to_string()));
         }
+        self.dispatch_next_actor_frame(actor);
     }
 
     pub(super) fn stop_actor(&mut self, actor_id: ActorId) {
@@ -490,9 +531,26 @@ impl Host {
     }
 
     pub(super) fn deliver(&mut self, frame: FrameId, envelope: &str) {
-        if let Err(frame) = self.send(frame, envelope, None) {
+        let Some(actor) = self.router.frame(frame).map(|f| f.actor) else {
+            return;
+        };
+        if self
+            .engine
+            .serializes_workflows(self.router.actor_name(actor))
+            && !self.router.activate_frame(actor, frame)
+        {
+            self.router.queue_actor_frame(actor, frame, envelope);
+        } else if self.dispatch_trigger(frame, envelope).is_err() {
             self.fail_frame(frame, "too_large");
         }
+    }
+
+    fn dispatch_trigger(&mut self, frame: FrameId, envelope: &str) -> Result<(), FrameId> {
+        let crossing = match self.router.frame(frame).map(|f| &f.origin) {
+            Some(Origin::Peer { tag, .. }) => Some(("peer_call", tag.clone())),
+            _ => None,
+        };
+        self.send(frame, envelope, crossing)
     }
 
     pub(super) fn crossing_answer(
@@ -515,7 +573,12 @@ impl Host {
             if source == "http" && checked {
                 self.http_outbound_errors_total += 1;
             }
-            self.deliver(frame, &envelope(r#""error":"too_large""#));
+            if self
+                .send(frame, &envelope(r#""error":"too_large""#), None)
+                .is_err()
+            {
+                self.fail_frame(frame, "too_large");
+            }
         }
     }
 
@@ -667,7 +730,9 @@ impl Host {
         }
         for timer in self.timers.pop_expired(now) {
             let envelope = format!(r#"{{"from":"timer","tag":{}}}"#, timer.tag);
-            self.deliver(timer.frame, &envelope);
+            if self.send(timer.frame, &envelope, None).is_err() {
+                self.fail_frame(timer.frame, "too_large");
+            }
         }
         self.expire_box_streams(now);
         self.advance_compact_quiesce(now);
@@ -695,7 +760,10 @@ impl Host {
             }
             self.schedules[idx].next_due = now + self.manifest.schedule[idx].every;
             let actor_id = self.manifest.schedule[idx].to;
-            if self.schedules[idx].in_flight || !self.router.is_live(actor_id) {
+            if self.schedules[idx].in_flight
+                || !self.router.is_live(actor_id)
+                || !self.admit_actor_trigger(actor_id)
+            {
                 continue;
             }
             let tick = self.schedules[idx].next_tick;
@@ -883,6 +951,12 @@ impl Host {
             }
         };
 
+        if self
+            .router
+            .has_suspended_ancestor(parent_frame, &target_actor)
+        {
+            return self.peer_answer(parent_frame, tag_raw, r#""error":"peer_busy""#);
+        }
         let readiness = self
             .router
             .peer_readiness(target_actor, self.manifest.waiting);
@@ -908,11 +982,7 @@ impl Host {
                 .enqueue_spawning(target_actor, child_frame, envelope);
             return;
         }
-        let crossing = Some(("peer_call", tag_raw.to_string()));
-        if let Err(child_frame) = self.send(child_frame, &envelope, crossing) {
-            let _ = self.router.take_frame(child_frame);
-            self.peer_answer(parent_frame, tag_raw, r#""error":"too_large""#);
-        }
+        self.deliver(child_frame, &envelope);
     }
 
     pub(super) fn http_call(&mut self, frame: FrameId, call: &Json) {
@@ -1104,12 +1174,7 @@ impl Host {
         }
         if matches!(json.get("ok").map(|v| &v.kind), Some(Kind::Bool(true))) {
             for (child, env) in self.router.finish_spawning(actor) {
-                if let Some(Origin::Peer { tag, .. }) =
-                    self.router.frame(child).map(|f| &f.origin).cloned()
-                    && let Err(child) = self.send(child, &env, Some(("peer_call", tag)))
-                {
-                    self.fail_frame_detail(child, r#""error":"too_large""#, "too_large");
-                }
+                self.deliver(child, &env);
             }
         } else {
             let (detail, peer_err) = match json
