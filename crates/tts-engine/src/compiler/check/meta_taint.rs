@@ -8,21 +8,24 @@ use oxc_ast::ast::{
 };
 use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 
+use self::taint_heap::{AbsTaintVal, TaintCell, TaintHeap};
 use super::super::bundle::Module;
 use super::super::diag::line_col;
 use super::allow;
+
+include!("taint_heap.rs");
 use super::taint_types::{CrossingEffect, FnAst, HandleReturnSite, SanitizerCallSite, TaintVal};
 
 type Env = HashMap<String, ValSummary>;
 
 #[derive(Clone, Debug, Default)]
 struct ValSummary {
-    taint: TaintVal,
-    effects: Vec<CrossingEffect>,
-    turn_sites: Vec<HandleReturnSite>,
+    taint: AbsTaintVal,
+    effects: Vec<PendingEffect>,
+    turn_sites: Vec<PendingTurn>,
 }
 
-fn sv(taint: TaintVal) -> ValSummary {
+fn sv(taint: AbsTaintVal) -> ValSummary {
     ValSummary {
         taint,
         ..ValSummary::default()
@@ -39,22 +42,6 @@ impl ValSummary {
     fn joined(mut self, other: &ValSummary) -> Self {
         self.join(other);
         self
-    }
-
-    fn strip_labels(&self, stripped: &BTreeSet<String>) -> Self {
-        ValSummary {
-            taint: self.taint.strip_labels(stripped),
-            effects: self
-                .effects
-                .iter()
-                .map(|e| e.strip_labels(stripped))
-                .collect(),
-            turn_sites: self
-                .turn_sites
-                .iter()
-                .map(|i| i.strip_labels(stripped))
-                .collect(),
-        }
     }
 }
 
@@ -86,49 +73,6 @@ fn env_taint_eq(a: &Env, b: &Env) -> bool {
     a.len() == b.len()
         && a.iter()
             .all(|(k, v)| b.get(k).is_some_and(|bv| bv.taint == v.taint))
-}
-
-fn widen_env(env: &mut Env) {
-    for v in env.values_mut() {
-        v.taint = TaintVal::from_labels(v.taint.all_labels());
-    }
-}
-
-fn arr_taint(direct: BTreeSet<String>, elem: TaintVal) -> TaintVal {
-    TaintVal {
-        direct,
-        elem: Some(Box::new(elem)),
-        ..Default::default()
-    }
-}
-
-fn merge_obj_spread(dst: &mut TaintVal, src: TaintVal) {
-    dst.direct.extend(src.direct);
-    for (fk, fv) in src.fields {
-        dst.fields.entry(fk).or_default().join(&fv);
-    }
-    if let Some(el) = src.elem {
-        dst.direct.extend(el.all_labels());
-    }
-}
-
-fn join_elem(target: &mut Option<Box<TaintVal>>, extra: &TaintVal) {
-    match target {
-        Some(el) => el.join(extra),
-        None => *target = Some(Box::new(extra.clone())),
-    }
-}
-
-fn entry_list_taint(src: &TaintVal) -> TaintVal {
-    let (key_tv, val_tv) = (TaintVal::from_labels(src.direct.clone()), src.get_elem());
-    let mut pair_tv = arr_taint(BTreeSet::new(), key_tv.clone().joined(&val_tv));
-    pair_tv.fields.insert("0".to_string(), key_tv);
-    pair_tv.fields.insert("1".to_string(), val_tv);
-    arr_taint(BTreeSet::new(), pair_tv)
-}
-
-fn args_labels(args: &[ValSummary]) -> BTreeSet<String> {
-    args.iter().flat_map(|a| a.taint.all_labels()).collect()
 }
 
 fn str_lit(expr: &Expression<'_>) -> Option<String> {
@@ -179,16 +123,20 @@ pub(crate) struct TaintAnalyzer<'a, 'm> {
     module_consts: &'m [HashMap<String, TaintVal>],
     caps_name: Option<String>,
     caps_ans_taint: HashMap<String, TaintVal>,
-    state_param_name: Option<String>,
     mod_idx: usize,
+    heap: TaintHeap,
+    calls: Vec<(usize, u32)>,
+    state_root: AbsTaintVal,
+    known_labels: &'m BTreeSet<String>,
     call_stack: HashSet<usize>,
     seen_call_sites: HashSet<(usize, u32)>,
-    cur_thrown: TaintVal,
+    cur_thrown: AbsTaintVal,
     ctrl_stack: Vec<CtrlFrame>,
     try_escapes: Vec<Env>,
     pending_label: Option<String>,
     pub sanitizer_calls: Vec<SanitizerCallSite>,
     pub handle_returns: Vec<HandleReturnSite>,
+    pending_returns: Vec<PendingTurn>,
 }
 
 impl<'a, 'm> TaintAnalyzer<'a, 'm> {
@@ -198,10 +146,13 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         local_fns: &'m [HashMap<&'a str, (u32, u32)>],
         async_fns: &'m [HashMap<&'a str, usize>],
         module_consts: &'m [HashMap<String, TaintVal>],
-        caps: (Option<String>, HashMap<String, TaintVal>),
+        (caps_name, caps_ans_taint, known_labels): (
+            Option<String>,
+            HashMap<String, TaintVal>,
+            &'m BTreeSet<String>,
+        ),
         entries: ((usize, TaintVal, TaintVal), Option<(usize, TaintVal)>),
     ) -> (Vec<SanitizerCallSite>, Vec<HandleReturnSite>) {
-        let (caps_name, caps_ans_taint) = caps;
         let ((handle_fn_id, state_seed, msg_seed), migrate) = entries;
         let mut this = Self {
             modules,
@@ -211,39 +162,122 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             module_consts,
             caps_name,
             caps_ans_taint,
-            state_param_name: None,
             mod_idx: 0,
+            heap: TaintHeap::default(),
+            calls: Vec::new(),
+            state_root: AbsTaintVal::default(),
+            known_labels,
             call_stack: HashSet::new(),
             seen_call_sites: HashSet::new(),
-            cur_thrown: TaintVal::default(),
+            cur_thrown: AbsTaintVal::default(),
             ctrl_stack: Vec::new(),
             try_escapes: Vec::new(),
             pending_label: None,
             sanitizer_calls: Vec::new(),
             handle_returns: Vec::new(),
+            pending_returns: Vec::new(),
         };
         if let Some(entry) = this.fn_asts.get(handle_fn_id) {
-            if let Some(p0) = entry.func.params.items.first()
-                && let BindingPattern::BindingIdentifier(id) = &p0.pattern
-            {
-                this.state_param_name = Some(id.name.to_string());
-            }
-            let _ = this.eval_function(handle_fn_id, &[sv(state_seed), sv(msg_seed)], true);
+            let st = entry.func.span.start;
+            let state = this.seed(st, 0, state_seed);
+            let msg = this.seed(st, 1, msg_seed);
+            this.state_root = state.clone();
+            let _ = this.eval_function(handle_fn_id, &[sv(state), sv(msg)], true);
         }
         if let Some((migrate_fn_id, prev_seed)) = migrate
             && let Some(entry) = this.fn_asts.get(migrate_fn_id)
         {
-            this.state_param_name = None;
             this.mod_idx = entry.mod_idx;
-            let migrated = this.eval_function(migrate_fn_id, &[sv(prev_seed)], false);
+            let prev = this.seed(entry.func.span.start, 2, prev_seed);
+            let migrated = this.eval_function(migrate_fn_id, &[sv(prev)], false);
             let site = this.make_return_site(
                 entry.func.span.start,
-                migrated.taint,
+                this.heap.materialize(&migrated.taint),
                 CrossingEffect::HostTimer,
             );
             this.handle_returns.push(site);
         }
+        this.handle_returns.extend(
+            this.pending_returns
+                .into_iter()
+                .map(|site| site.materialize(&this.heap)),
+        );
         (this.sanitizer_calls, this.handle_returns)
+    }
+
+    fn alloc(&mut self, at: u32, cell: TaintCell) -> AbsTaintVal {
+        self.heap.alloc_at(&self.calls, self.mod_idx, at, 0, cell)
+    }
+
+    fn seed(&mut self, at: u32, part: usize, val: TaintVal) -> AbsTaintVal {
+        self.heap.seed_at(&self.calls, self.mod_idx, at, part, val)
+    }
+
+    fn array(&mut self, at: u32, direct: BTreeSet<String>, elem: AbsTaintVal) -> AbsTaintVal {
+        self.alloc(
+            at,
+            TaintCell {
+                direct,
+                elem,
+                ..TaintCell::default()
+            },
+        )
+    }
+
+    fn entries(&mut self, at: u32, recv: &AbsTaintVal) -> AbsTaintVal {
+        let key = AbsTaintVal::from_labels(self.heap.contents(recv).direct);
+        let value = self.heap.element(recv);
+        let pair = self.heap.alloc_at(
+            &self.calls,
+            self.mod_idx,
+            at,
+            1,
+            TaintCell {
+                fields: [("0".to_string(), key), ("1".to_string(), value)].into(),
+                ..TaintCell::default()
+            },
+        );
+        self.array(at, BTreeSet::new(), pair)
+    }
+
+    fn args_labels(&self, args: &[ValSummary]) -> BTreeSet<String> {
+        args.iter()
+            .flat_map(|a| self.heap.labels(&a.taint))
+            .collect()
+    }
+
+    fn call_function(&mut self, fn_id: usize, at: u32, args: &[ValSummary]) -> ValSummary {
+        let start = self.handle_returns.len();
+        self.calls.push((self.mod_idx, at));
+        let mut raw = self.eval_function(fn_id, args, false);
+        self.calls.pop();
+        if let Some(san) = &self.fn_asts[fn_id].sanitizer {
+            let strip: BTreeSet<_> = san.stripped_labels.iter().cloned().collect();
+            raw.taint.direct.extend(self.args_labels(args));
+            raw.taint = self.declassify(at, 2, &raw.taint, &strip);
+            for (i, effect) in raw
+                .effects
+                .iter_mut()
+                .chain(raw.turn_sites.iter_mut().map(|s| &mut s.effect))
+                .enumerate()
+            {
+                effect.value = self.declassify(at, 3 + i, &effect.value, &strip);
+            }
+            for site in &mut self.handle_returns[start..] {
+                site.effect = site.effect.strip_labels(&strip);
+            }
+            if self.seen_call_sites.insert((self.mod_idx, at)) {
+                let (line, col) = line_col(self.modules[self.mod_idx].source, at);
+                self.sanitizer_calls.push(SanitizerCallSite {
+                    function: san.function.clone(),
+                    file: self.modules[self.mod_idx].shown.clone(),
+                    line,
+                    col,
+                    stripped_labels: san.stripped_labels.clone(),
+                });
+            }
+        }
+        raw
     }
 
     fn make_return_site(
@@ -267,11 +301,19 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             return ValSummary::default();
         };
         if !self.call_stack.insert(fn_id) {
-            let fallback = args.iter().fold(TaintVal::default(), |mut f, a| {
+            let fallback = args.iter().fold(AbsTaintVal::default(), |mut f, a| {
                 f.join(&a.taint);
                 f
             });
             self.cur_thrown.join(&fallback);
+            let extra = TaintCell {
+                direct: self.heap.labels(&fallback),
+                ..TaintCell::default()
+            };
+            for arg in args {
+                self.heap.write(&arg.taint, &extra);
+            }
+            self.heap.write(&self.state_root, &extra);
             return sv(fallback);
         }
         let saved_mod = std::mem::replace(&mut self.mod_idx, entry.mod_idx);
@@ -279,9 +321,17 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         let saved_ctrl = std::mem::take(&mut self.ctrl_stack);
         let saved_try = std::mem::take(&mut self.try_escapes);
         let saved_label = self.pending_label.take();
-        let mut env: Env = self.module_consts[entry.mod_idx]
-            .iter()
-            .map(|(k, tv)| (k.clone(), sv(tv.clone())))
+        let mut constants: Vec<_> = self.module_consts[entry.mod_idx].iter().collect();
+        constants.sort_unstable_by_key(|(key, _)| *key);
+        let mut env: Env = constants
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (k, tv))| {
+                (
+                    k.clone(),
+                    sv(self.seed(entry.func.span.start, idx + 3, tv.clone())),
+                )
+            })
             .collect();
         for (idx, param) in entry.func.params.items.iter().enumerate() {
             if let Some((pname, _, def_expr)) = allow::param_binding_and_init(param) {
@@ -317,61 +367,39 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 env.insert(id.name.to_string(), val.clone());
             }
             BindingPattern::ObjectPattern(obj) => {
-                let mut omitted = HashSet::new();
+                let mut rest_cell = self.heap.contents(&val.taint);
                 for prop in &obj.properties {
                     if let PropertyKey::StaticIdentifier(k) = &prop.key {
-                        omitted.insert(k.name.as_str());
-                        self.bind_pattern(
-                            &prop.value,
-                            &sv(val.taint.get_field(k.name.as_str())),
-                            env,
-                        );
+                        rest_cell.fields.remove(k.name.as_str());
+                        let field = self.heap.field(&val.taint, k.name.as_str());
+                        self.bind_pattern(&prop.value, &sv(field), env);
                     }
                 }
                 if let Some(rest) = &obj.rest {
-                    let fields = val
-                        .taint
-                        .fields
-                        .iter()
-                        .filter(|(k, _)| !omitted.contains(k.as_str()))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    let rest_tv = TaintVal {
-                        direct: val.taint.direct.clone(),
-                        fields,
-                        elem: val.taint.elem.clone(),
-                    };
-                    self.bind_pattern(&rest.argument, &sv(rest_tv), env);
+                    let rest_val = self.alloc(obj.span.start, rest_cell);
+                    self.bind_pattern(&rest.argument, &sv(rest_val), env);
                 }
             }
             BindingPattern::ArrayPattern(arr) => {
+                let mut tail = self.heap.contents(&val.taint);
                 for (i, el) in arr.elements.iter().enumerate() {
                     if let Some(p) = el {
-                        let sub = val
-                            .taint
-                            .fields
-                            .get(&i.to_string())
-                            .cloned()
-                            .unwrap_or_else(|| val.taint.get_elem());
+                        let sub = self.heap.field(&val.taint, &i.to_string());
                         self.bind_pattern(p, &sv(sub), env);
                     }
                 }
                 if let Some(rest) = &arr.rest {
-                    let k = arr.elements.len();
-                    let mut tail = TaintVal::from_labels(val.taint.direct.clone());
-                    let mut elem_join = val.taint.elem.as_deref().cloned().unwrap_or_default();
-                    for (fk, fv) in &val.taint.fields {
-                        match fk.parse::<usize>() {
-                            Ok(idx) if idx >= k => {
-                                elem_join.join(fv);
-                                tail.fields.insert((idx - k).to_string(), fv.clone());
-                            }
-                            Ok(_) => {}
-                            Err(_) => elem_join.join(fv),
-                        }
-                    }
-                    tail.elem = Some(Box::new(elem_join));
-                    self.bind_pattern(&rest.argument, &sv(tail), env);
+                    let count = arr.elements.len();
+                    tail.fields = tail
+                        .fields
+                        .into_iter()
+                        .filter_map(|(key, item)| {
+                            let index = key.parse::<usize>().ok()?.checked_sub(count)?;
+                            Some((index.to_string(), item))
+                        })
+                        .collect();
+                    let rest_val = self.alloc(arr.span.start, tail);
+                    self.bind_pattern(&rest.argument, &sv(rest_val), env);
                 }
             }
             BindingPattern::AssignmentPattern(a) => {
@@ -381,13 +409,8 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         }
     }
 
-    fn eval_assignment(&mut self, assign: &AssignmentExpression<'a>, env: &mut Env) {
-        let mut eval_non_id = |obj: &Expression<'a>, env: &mut Env| {
-            if !matches!(obj, Expression::Identifier(_)) {
-                let _ = self.eval_expr(obj, env);
-            }
-        };
-        match &assign.left {
+    fn eval_assignment(&mut self, assign: &AssignmentExpression<'a>, env: &mut Env) -> ValSummary {
+        let (target, key) = match &assign.left {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 let rhs = self.eval_expr(&assign.right, env);
                 let entry = env.entry(id.name.to_string()).or_default();
@@ -396,40 +419,44 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 } else {
                     entry.join(&rhs);
                 }
+                return entry.clone();
             }
-            AssignmentTarget::StaticMemberExpression(mem) => {
-                eval_non_id(&mem.object, env);
-                let rhs = self.eval_expr(&assign.right, env);
-                if let Expression::Identifier(obj_id) = &mem.object {
-                    let fields = &mut env.entry(obj_id.name.to_string()).or_default().taint.fields;
-                    let prop = mem.property.name.to_string();
-                    if assign.operator.is_assign() {
-                        fields.insert(prop, rhs.taint);
-                    } else {
-                        fields.entry(prop).or_default().join(&rhs.taint);
-                    }
-                }
-            }
+            AssignmentTarget::StaticMemberExpression(mem) => (
+                self.eval_expr(&mem.object, env).taint,
+                Some(mem.property.name.to_string()),
+            ),
             AssignmentTarget::ComputedMemberExpression(comp) => {
-                eval_non_id(&comp.object, env);
+                let receiver = self.eval_expr(&comp.object, env).taint;
                 let _ = self.eval_expr(&comp.expression, env);
-                let rhs = self.eval_expr(&assign.right, env);
-                if let Expression::Identifier(arr_id) = &comp.object {
-                    join_elem(
-                        &mut env.entry(arr_id.name.to_string()).or_default().taint.elem,
-                        &rhs.taint,
-                    );
-                }
+                let key = match &comp.expression {
+                    Expression::NumericLiteral(n) => Some(n.value.to_string()),
+                    expr => str_lit(expr),
+                };
+                (receiver, key)
             }
-            _ => {
-                let _ = self.eval_expr(&assign.right, env);
-            }
+            _ => return self.eval_expr(&assign.right, env),
+        };
+        let mut rhs = self.eval_expr(&assign.right, env);
+        if !assign.operator.is_assign() {
+            let prior = key.as_deref().map_or_else(
+                || self.heap.element(&target),
+                |key| self.heap.field(&target, key),
+            );
+            rhs.taint.join(&prior);
         }
+        let mut extra = TaintCell::default();
+        if let Some(key) = key {
+            extra.fields.insert(key, rhs.taint.clone());
+        } else {
+            extra.elem = rhs.taint.clone();
+        }
+        self.heap.write(&target, &extra);
+        rhs
     }
 
     fn eval_expr_or_assign(&mut self, expr: &Expression<'a>, env: &mut Env) {
         if let Expression::AssignmentExpression(assign) = expr {
-            self.eval_assignment(assign, env);
+            let _ = self.eval_assignment(assign, env);
         } else {
             let _ = self.eval_expr(expr, env);
         }
@@ -445,35 +472,29 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         }
     }
 
-    fn collect_tuple_turn_sites(
-        &mut self,
-        span_start: u32,
-        arr: &oxc_ast::ast::ArrayExpression<'a>,
-        default_empty_reply: bool,
-        env: &mut Env,
-    ) -> Vec<HandleReturnSite> {
-        let s_tv = arr
-            .elements
-            .first()
-            .and_then(|e| e.as_expression())
-            .map_or_else(TaintVal::default, |e| self.eval_expr(e, env).taint);
-        let eff_list = match arr.elements.get(1).and_then(|e| e.as_expression()) {
-            Some(e) => {
-                let sv = self.eval_expr(e, env);
-                if sv.effects.is_empty() {
-                    vec![CrossingEffect::StandaloneReply(sv.taint)]
-                } else {
-                    sv.effects
-                }
-            }
-            None if default_empty_reply => {
-                vec![CrossingEffect::StandaloneReply(TaintVal::default())]
-            }
-            None => return Vec::new(),
+    fn tuple_turn_sites(
+        &self,
+        span: u32,
+        state: AbsTaintVal,
+        reply: ValSummary,
+    ) -> Vec<PendingTurn> {
+        let effects = if reply.effects.is_empty() {
+            vec![PendingEffect::new(
+                CrossingEffect::StandaloneReply(TaintVal::default()),
+                reply.taint,
+            )]
+        } else {
+            reply.effects
         };
-        eff_list
+        let (line, col) = line_col(self.modules[self.mod_idx].source, span);
+        let file = self.modules[self.mod_idx].shown.clone();
+        effects
             .into_iter()
-            .map(|effect| self.make_return_site(span_start, s_tv.clone(), effect))
+            .map(|effect| PendingTurn {
+                location: (file.clone(), line, col),
+                state: state.clone(),
+                effect,
+            })
             .collect()
     }
 
@@ -495,6 +516,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             ..CtrlFrame::default()
         });
         for iter in 0..=MAX_TAINT_LOOP_ITERS {
+            let heap_rev = self.heap.revision();
             let prev = env.clone();
             let mut iter_env = env.clone();
             let falls = step(self, &mut iter_env);
@@ -509,11 +531,28 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             if !cont.is_empty() {
                 join_env(env, &cont);
             }
-            if env_taint_eq(&prev, env) {
+            if env_taint_eq(&prev, env) && self.heap.revision() == heap_rev {
                 break;
             }
             if iter + 1 == MAX_TAINT_LOOP_ITERS {
-                widen_env(env);
+                let direct = self.known_labels.clone();
+                for value in env.values_mut() {
+                    value.taint.direct.extend(direct.iter().cloned());
+                    self.heap.write(
+                        &value.taint,
+                        &TaintCell {
+                            direct: direct.clone(),
+                            ..TaintCell::default()
+                        },
+                    );
+                }
+                self.heap.write(
+                    &self.state_root,
+                    &TaintCell {
+                        direct,
+                        ..TaintCell::default()
+                    },
+                );
             }
         }
         if let Some(frame) = self.ctrl_stack.pop()
@@ -686,7 +725,8 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 falls
             }
             Statement::ForOfStatement(fos) => {
-                let elem_sv = sv(self.eval_expr(&fos.right, env).taint.get_elem());
+                let source = self.eval_expr(&fos.right, env).taint;
+                let elem_sv = sv(self.heap.element(&source));
                 self.eval_loop(label, env, |s, iter_env| {
                     let mut body_env = iter_env.clone();
                     if let ForStatementLeft::VariableDeclaration(vd) = &fos.left {
@@ -782,7 +822,6 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 false
             }
             Statement::TryStatement(ts) => {
-                let ret_start = self.handle_returns.len();
                 let outer_thrown = std::mem::take(&mut self.cur_thrown);
                 self.try_escapes.push(env.clone());
                 let mut try_env = env.clone();
@@ -835,14 +874,6 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                     let fin_falls =
                         self.eval_stmts(&fin_block.body, &mut fin_env, ret_acc, is_handle);
                     escaping.join(&std::mem::take(&mut self.cur_thrown));
-                    if is_handle
-                        && let Some(st_name) = &self.state_param_name
-                        && let Some(fin_st) = fin_env.get(st_name)
-                    {
-                        for site in &mut self.handle_returns[ret_start..] {
-                            site.next_state_taint.join(&fin_st.taint);
-                        }
-                    }
                     self.cur_thrown = outer_thrown.joined(&escaping);
                     if fin_falls && post_falls {
                         join_env(env, &post_env);
@@ -863,27 +894,16 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             }
             Statement::ReturnStatement(ret) => {
                 if let Some(arg) = &ret.argument {
-                    let mut s = self.eval_expr(arg, env);
-                    if s.turn_sites.is_empty()
-                        && let Expression::ArrayExpression(arr) = arg
-                        && !arr
-                            .elements
-                            .iter()
-                            .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
-                    {
-                        s.turn_sites =
-                            self.collect_tuple_turn_sites(ret.span.start, arr, true, env);
-                    }
+                    let s = self.eval_expr(arg, env);
                     if is_handle {
                         if !s.turn_sites.is_empty() {
-                            self.handle_returns.extend(s.turn_sites.iter().cloned());
+                            self.pending_returns.extend(s.turn_sites.iter().cloned());
                         } else {
-                            let site = self.make_return_site(
+                            self.pending_returns.extend(self.tuple_turn_sites(
                                 ret.span.start,
-                                s.taint.get_field("0"),
-                                CrossingEffect::StandaloneReply(s.taint.get_field("1")),
-                            );
-                            self.handle_returns.push(site);
+                                self.heap.field(&s.taint, "0"),
+                                sv(self.heap.field(&s.taint, "1")),
+                            ));
                         }
                     }
                     ret_acc.join(&s);
@@ -893,575 +913,5 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             }
             _ => true,
         }
-    }
-
-    fn eval_object_effect(
-        &mut self,
-        obj: &oxc_ast::ast::ObjectExpression<'a>,
-        env: &mut Env,
-    ) -> Option<CrossingEffect> {
-        let [ObjectPropertyKind::ObjectProperty(prop)] = obj.properties.as_slice() else {
-            return None;
-        };
-        let PropertyKey::StaticIdentifier(key_id) = &prop.key else {
-            return None;
-        };
-        let key = key_id.name.as_str();
-        if key == "timer" {
-            return Some(CrossingEffect::HostTimer);
-        }
-        let inner = self.eval_expr(&prop.value, env).taint;
-        match key {
-            "reply" | "stop" => Some(CrossingEffect::HostReply {
-                is_stop: key == "stop",
-                taint: inner,
-            }),
-            "ask" => Some(CrossingEffect::HostAsk {
-                box_name: find_obj_prop(&prop.value, "box").and_then(str_lit),
-                taint: inner,
-            }),
-            "http" => Some(CrossingEffect::HostHttp {
-                origin_name: find_obj_prop(&prop.value, "origin").and_then(str_lit),
-                taint: inner,
-            }),
-            "peer" => Some(CrossingEffect::HostPeer {
-                to_name: find_obj_prop(&prop.value, "to").and_then(extract_direct_peer_target),
-                taint: inner.get_field("msg"),
-            }),
-            "kv" => Some(CrossingEffect::HostKv {
-                store_name: find_obj_prop(&prop.value, "store").and_then(str_lit),
-                taint: inner,
-            }),
-            "crypto" => Some(CrossingEffect::HostCrypto {
-                key_name: find_obj_prop(&prop.value, "key").and_then(str_lit),
-                taint: inner,
-            }),
-            _ => None,
-        }
-    }
-
-    fn eval_ns_call(
-        ns: &str,
-        method: &str,
-        call: &oxc_ast::ast::CallExpression<'a>,
-        arg_svs: &[ValSummary],
-        env: &mut Env,
-    ) -> Option<TaintVal> {
-        let a0 = arg_svs.first().map(|a| &a.taint);
-        Some(match (ns, method) {
-            ("Number", _) | ("Array", "isArray") | ("Object", "hasOwn" | "is") => {
-                TaintVal::default()
-            }
-            ("Math" | "JSON", _) | ("String", "fromCharCode" | "fromCodePoint") => {
-                TaintVal::from_labels(args_labels(arg_svs))
-            }
-            ("Object", "keys") => arr_taint(
-                BTreeSet::new(),
-                TaintVal::from_labels(a0.map_or_else(BTreeSet::new, |t| t.direct.clone())),
-            ),
-            ("Object", "values") => arr_taint(
-                BTreeSet::new(),
-                a0.map_or_else(TaintVal::default, TaintVal::get_elem),
-            ),
-            ("Object", "entries") => entry_list_taint(a0.unwrap_or(&TaintVal::default())),
-            ("Object", "fromEntries") => {
-                let tv = a0.cloned().unwrap_or_default();
-                arr_taint(tv.all_labels(), tv.get_elem().get_field("1"))
-            }
-            ("Object", "assign") => {
-                let mut dst = a0.cloned().unwrap_or_default();
-                if let Some(src) = arg_svs.get(1) {
-                    merge_obj_spread(&mut dst, src.taint.clone());
-                }
-                if let Some(Expression::Identifier(tid)) =
-                    call.arguments.first().and_then(|a| a.as_expression())
-                {
-                    env.entry(tid.name.to_string())
-                        .or_default()
-                        .taint
-                        .join(&dst);
-                }
-                dst
-            }
-            _ => return None,
-        })
-    }
-
-    fn eval_call(&mut self, call: &oxc_ast::ast::CallExpression<'a>, env: &mut Env) -> ValSummary {
-        let arg_svs: Vec<ValSummary> = call
-            .arguments
-            .iter()
-            .filter_map(|a| a.as_expression())
-            .map(|e| self.eval_expr(e, env))
-            .collect();
-        match &call.callee {
-            Expression::Identifier(id) => {
-                if let Some(&(callee_id, _)) = self.local_fns[self.mod_idx].get(id.name.as_str()) {
-                    let callee_idx = callee_id as usize;
-                    let mut raw = self.eval_function(callee_idx, &arg_svs, false);
-                    if let Some(san) = &self.fn_asts[callee_idx].sanitizer {
-                        let strip_set: BTreeSet<String> =
-                            san.stripped_labels.iter().cloned().collect();
-                        raw.taint
-                            .join(&TaintVal::from_labels(args_labels(&arg_svs)));
-                        raw = raw.strip_labels(&strip_set);
-                        if self.seen_call_sites.insert((self.mod_idx, call.span.start)) {
-                            let (line, col) =
-                                line_col(self.modules[self.mod_idx].source, call.span.start);
-                            self.sanitizer_calls.push(SanitizerCallSite {
-                                function: san.function.clone(),
-                                file: self.modules[self.mod_idx].shown.clone(),
-                                line,
-                                col,
-                                stripped_labels: san.stripped_labels.clone(),
-                            });
-                        }
-                    }
-                    return raw;
-                }
-                const GLOBAL_PURE: &str =
-                    "parseInt parseFloat encodeURIComponent decodeURIComponent btoa atob";
-                if !env.contains_key(id.name.as_str())
-                    && GLOBAL_PURE.split(' ').any(|g| g == id.name.as_str())
-                {
-                    return sv(TaintVal::from_labels(args_labels(&arg_svs)));
-                }
-                ValSummary::default()
-            }
-            Expression::StaticMemberExpression(mem) => {
-                let method = mem.property.name.as_str();
-                if let Expression::Identifier(ns_id) = &mem.object
-                    && !env.contains_key(ns_id.name.as_str())
-                    && !self.local_fns[self.mod_idx].contains_key(ns_id.name.as_str())
-                    && let Some(tv) =
-                        Self::eval_ns_call(ns_id.name.as_str(), method, call, &arg_svs, env)
-                {
-                    return sv(tv);
-                }
-                let mut recv_tv = self.eval_expr(&mem.object, env).taint;
-                if let Some(hof_tv) = self.eval_hof_call(method, &recv_tv, call, &arg_svs, env) {
-                    return sv(hof_tv);
-                }
-                if matches!(method, "toSorted" | "sort")
-                    && let Some(Expression::ArrowFunctionExpression(arrow)) =
-                        call.arguments.first().and_then(|a| a.as_expression())
-                {
-                    let elem_sv = sv(recv_tv.get_elem());
-                    let _ = self.eval_arrow(arrow, &[elem_sv.clone(), elem_sv], env);
-                }
-                let orig_recv_tv = recv_tv.clone();
-                const MUTATING: &str = "push set add clear reverse sort shift unshift fill splice";
-                if let Expression::Identifier(obj_id) = &mem.object
-                    && MUTATING.split(' ').any(|m| m == method)
-                {
-                    let entry = env.entry(obj_id.name.to_string()).or_default();
-                    match method {
-                        "push" | "set" | "add" => {
-                            let val_tv = arg_svs
-                                .get(usize::from(method == "set"))
-                                .map_or_else(TaintVal::default, |s| s.taint.clone());
-                            if method == "set"
-                                && let Some(k_sv) = arg_svs.first()
-                            {
-                                entry.taint.direct.extend(k_sv.taint.all_labels());
-                            } else if method == "add" {
-                                entry.taint.direct.extend(val_tv.all_labels());
-                            }
-                            join_elem(&mut entry.taint.elem, &val_tv);
-                            recv_tv.join(&entry.taint);
-                        }
-                        "clear" => entry.taint = TaintVal::default(),
-                        _ => {
-                            let mut elem = entry.taint.get_elem();
-                            let ins_idx = match method {
-                                "unshift" | "fill" => 0,
-                                "splice" => 2,
-                                _ => usize::MAX,
-                            };
-                            if let Some(a) = arg_svs.get(ins_idx) {
-                                elem.join(&a.taint);
-                            }
-                            entry.taint.fields.clear();
-                            entry.taint.elem = Some(Box::new(elem));
-                            recv_tv.join(&entry.taint);
-                        }
-                    }
-                }
-                let out_tv = match method {
-                    "has" | "delete" | "clear" | "startsWith" | "endsWith" | "indexOf"
-                    | "lastIndexOf" | "includes" | "unshift" | "isWellFormed" | "test" => {
-                        TaintVal::default()
-                    }
-                    "add" => {
-                        if let Some(v_sv) = arg_svs.first() {
-                            recv_tv.direct.extend(v_sv.taint.all_labels());
-                            join_elem(&mut recv_tv.elem, &v_sv.taint);
-                        }
-                        recv_tv
-                    }
-                    "pop" | "shift" | "get" | "at" => recv_tv.get_elem(),
-                    "splice" => arr_taint(orig_recv_tv.direct.clone(), orig_recv_tv.get_elem()),
-                    "toSpliced" | "with" | "fill" | "toReversed" | "reverse" | "toSorted"
-                    | "sort" | "concat" | "flat" => {
-                        let mut elem = recv_tv.get_elem();
-                        match method {
-                            "toSpliced" | "with" | "fill" => {
-                                let idx = if method == "toSpliced" {
-                                    2
-                                } else {
-                                    usize::from(method == "with")
-                                };
-                                if let Some(v_sv) = arg_svs.get(idx) {
-                                    elem.join(&v_sv.taint);
-                                }
-                            }
-                            "concat" => {
-                                if let Some(a0) = arg_svs.first() {
-                                    elem.join(&a0.taint.get_elem());
-                                }
-                            }
-                            "flat" => {
-                                for _ in 0..4 {
-                                    let inner = elem.get_elem();
-                                    elem.join(&inner);
-                                }
-                            }
-                            _ => {}
-                        }
-                        arr_taint(recv_tv.direct, elem)
-                    }
-                    "keys" => arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.direct)),
-                    "values" => arr_taint(BTreeSet::new(), recv_tv.get_elem()),
-                    "entries" => entry_list_taint(&recv_tv),
-                    "split" | "match" => {
-                        arr_taint(BTreeSet::new(), TaintVal::from_labels(recv_tv.all_labels()))
-                    }
-                    "charAt" | "charCodeAt" | "codePointAt" | "substring" | "toWellFormed"
-                    | "trim" | "trimStart" | "trimEnd" | "toLowerCase" | "toUpperCase"
-                    | "repeat" | "replace" | "replaceAll" | "padStart" | "padEnd" | "join" => {
-                        let mut all = recv_tv.all_labels();
-                        all.extend(args_labels(&arg_svs));
-                        TaintVal::from_labels(all)
-                    }
-                    _ => recv_tv,
-                };
-                sv(out_tv)
-            }
-            _ => ValSummary::default(),
-        }
-    }
-
-    fn eval_hof_call(
-        &mut self,
-        method: &str,
-        recv_tv: &TaintVal,
-        call: &oxc_ast::ast::CallExpression<'a>,
-        arg_svs: &[ValSummary],
-        env: &mut Env,
-    ) -> Option<TaintVal> {
-        const HOF_METHODS: &str = "map filter forEach flatMap reduce reduceRight find findIndex findLast findLastIndex some every";
-        if !HOF_METHODS.split(' ').any(|m| m == method) {
-            return None;
-        }
-        let Some(Expression::ArrowFunctionExpression(arrow)) =
-            call.arguments.first().and_then(|a| a.as_expression())
-        else {
-            return Some(recv_tv.clone());
-        };
-        let elem_sv = sv(recv_tv.get_elem());
-        if matches!(method, "reduce" | "reduceRight") {
-            let mut acc_sv = arg_svs.get(1).cloned().unwrap_or_default();
-            for _ in 0..2 {
-                let step = self.eval_arrow(
-                    arrow,
-                    &[acc_sv.clone(), elem_sv.clone(), ValSummary::default()],
-                    env,
-                );
-                acc_sv.join(&step);
-            }
-            acc_sv
-                .taint
-                .join(&TaintVal::from_labels(recv_tv.direct.clone()));
-            return Some(acc_sv.taint);
-        }
-        let cb_out = self.eval_arrow(arrow, &[elem_sv.clone(), ValSummary::default()], env);
-        Some(match method {
-            "map" => arr_taint(recv_tv.direct.clone(), cb_out.taint),
-            "flatMap" => {
-                let mut flat_elem = cb_out.taint.clone();
-                flat_elem.join(&cb_out.taint.get_elem());
-                arr_taint(recv_tv.direct.clone(), flat_elem)
-            }
-            "find" | "findLast" => elem_sv.taint,
-            "forEach" | "findIndex" | "findLastIndex" | "some" | "every" => TaintVal::default(),
-            _ => recv_tv.clone(),
-        })
-    }
-
-    fn eval_arrow(
-        &mut self,
-        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-        params: &[ValSummary],
-        env: &mut Env,
-    ) -> ValSummary {
-        let mut cb_env = env.clone();
-        let mut shadowed = HashSet::new();
-        for (idx, p) in arrow.params.items.iter().enumerate() {
-            if let BindingPattern::BindingIdentifier(id) = &p.pattern {
-                shadowed.insert(id.name.as_str());
-                cb_env.insert(
-                    id.name.to_string(),
-                    params.get(idx).cloned().unwrap_or_default(),
-                );
-            }
-        }
-        let cb_ret = if let Some(expr) = arrow.body.as_expression() {
-            self.eval_expr(expr, &mut cb_env)
-        } else {
-            let saved_ctrl = std::mem::take(&mut self.ctrl_stack);
-            let saved_try = std::mem::take(&mut self.try_escapes);
-            let saved_label = self.pending_label.take();
-            let mut acc = ValSummary::default();
-            if let Some(fb) = arrow.body.as_function_body() {
-                let _ = self.eval_stmts(&fb.statements, &mut cb_env, &mut acc, false);
-            }
-            self.ctrl_stack = saved_ctrl;
-            self.try_escapes = saved_try;
-            self.pending_label = saved_label;
-            acc
-        };
-        for (k, v) in env.iter_mut() {
-            if !shadowed.contains(k.as_str())
-                && let Some(cv) = cb_env.get(k)
-            {
-                v.join(cv);
-            }
-        }
-        cb_ret
-    }
-
-    fn eval_static_member(
-        &mut self,
-        mem: &oxc_ast::ast::StaticMemberExpression<'a>,
-        env: &mut Env,
-    ) -> ValSummary {
-        let base = self.eval_expr(&mem.object, env);
-        match mem.property.name.as_str() {
-            "length" | "size" => ValSummary::default(),
-            prop => sv(base.taint.get_field(prop)),
-        }
-    }
-
-    fn eval_computed_member(
-        &mut self,
-        comp: &oxc_ast::ast::ComputedMemberExpression<'a>,
-        env: &mut Env,
-    ) -> ValSummary {
-        let _ = self.eval_expr(&comp.expression, env);
-        sv(self.eval_expr(&comp.object, env).taint.get_elem())
-    }
-
-    fn eval_expr(&mut self, expr: &Expression<'a>, env: &mut Env) -> ValSummary {
-        match expr {
-            Expression::ParenthesizedExpression(p) => self.eval_expr(&p.expression, env),
-            Expression::Identifier(id) => env.get(id.name.as_str()).cloned().unwrap_or_default(),
-            Expression::TemplateLiteral(tpl) => {
-                let direct = tpl
-                    .expressions
-                    .iter()
-                    .flat_map(|sub| self.eval_expr(sub, env).taint.all_labels())
-                    .collect();
-                sv(TaintVal::from_labels(direct))
-            }
-            Expression::ObjectExpression(obj) => {
-                let mut tv = TaintVal::default();
-                for prop in &obj.properties {
-                    match prop {
-                        ObjectPropertyKind::ObjectProperty(p) => {
-                            if let PropertyKey::StaticIdentifier(k) = &p.key {
-                                tv.fields.insert(
-                                    k.name.to_string(),
-                                    self.eval_expr(&p.value, env).taint,
-                                );
-                            }
-                        }
-                        ObjectPropertyKind::SpreadProperty(sp) => {
-                            merge_obj_spread(&mut tv, self.eval_expr(&sp.argument, env).taint);
-                        }
-                    }
-                }
-                ValSummary {
-                    taint: tv,
-                    effects: self.eval_object_effect(obj, env).into_iter().collect(),
-                    turn_sites: Vec::new(),
-                }
-            }
-            Expression::ArrayExpression(arr) => {
-                let (mut tv, mut elem_join, mut saw_spread) =
-                    (TaintVal::default(), TaintVal::default(), false);
-                for (i, el) in arr.elements.iter().enumerate() {
-                    if let ArrayExpressionElement::SpreadElement(sp) = el {
-                        saw_spread = true;
-                        elem_join.join(&self.eval_expr(&sp.argument, env).taint.get_elem());
-                    } else if let Some(e) = el.as_expression() {
-                        let sub = self.eval_expr(e, env).taint;
-                        elem_join.join(&sub);
-                        if !saw_spread {
-                            tv.fields.insert(i.to_string(), sub);
-                        }
-                    }
-                }
-                tv.elem = Some(Box::new(elem_join));
-                let turn_sites = if !saw_spread && arr.elements.len() == 2 {
-                    self.collect_tuple_turn_sites(arr.span.start, arr, false, env)
-                } else {
-                    Vec::new()
-                };
-                ValSummary {
-                    taint: tv,
-                    effects: Vec::new(),
-                    turn_sites,
-                }
-            }
-            Expression::NewExpression(ne) => {
-                let is_set = matches!(&ne.callee, Expression::Identifier(id) if id.name == "Set");
-                let mut tv = TaintVal::default();
-                for e in ne.arguments.iter().filter_map(|a| a.as_expression()) {
-                    let el = self.eval_expr(e, env).taint.get_elem();
-                    if is_set {
-                        tv.direct.extend(el.all_labels());
-                    }
-                    tv.elem = Some(Box::new(el));
-                }
-                sv(tv)
-            }
-            Expression::ChainExpression(chain) => match &chain.expression {
-                ChainElement::StaticMemberExpression(mem) => self.eval_static_member(mem, env),
-                ChainElement::ComputedMemberExpression(comp) => {
-                    self.eval_computed_member(comp, env)
-                }
-                ChainElement::CallExpression(call) => self.eval_call(call, env),
-                _ => ValSummary::default(),
-            },
-            Expression::StaticMemberExpression(mem) => self.eval_static_member(mem, env),
-            Expression::ComputedMemberExpression(comp) => self.eval_computed_member(comp, env),
-            Expression::UnaryExpression(u) => {
-                let inner = self.eval_expr(&u.argument, env).taint;
-                if u.operator == UnaryOperator::LogicalNot {
-                    ValSummary::default()
-                } else {
-                    sv(TaintVal::from_labels(inner.all_labels()))
-                }
-            }
-            Expression::BinaryExpression(b) => {
-                let (l, r) = (
-                    self.eval_expr(&b.left, env).taint,
-                    self.eval_expr(&b.right, env).taint,
-                );
-                if b.operator.is_equality()
-                    || b.operator.is_compare()
-                    || b.operator == BinaryOperator::In
-                {
-                    ValSummary::default()
-                } else {
-                    sv(TaintVal::from_labels(l.joined(&r).all_labels()))
-                }
-            }
-            Expression::LogicalExpression(log) => {
-                let l = self.eval_expr(&log.left, env);
-                l.joined(&self.eval_expr(&log.right, env))
-            }
-            Expression::ConditionalExpression(cond) => {
-                let _ = self.eval_expr(&cond.test, env);
-                let c = self.eval_expr(&cond.consequent, env);
-                c.joined(&self.eval_expr(&cond.alternate, env))
-            }
-            Expression::CallExpression(call) => self.eval_call(call, env),
-            Expression::AwaitExpression(aw) => self.eval_await(aw, env),
-            _ => ValSummary::default(),
-        }
-    }
-
-    fn eval_await(&mut self, aw: &oxc_ast::ast::AwaitExpression<'a>, env: &mut Env) -> ValSummary {
-        let Expression::CallExpression(call) = &aw.argument else {
-            return ValSummary::default();
-        };
-        if let Expression::Identifier(id) = &call.callee
-            && let Some(&fn_id) = self.async_fns[self.mod_idx].get(id.name.as_str())
-        {
-            let arg_svs: Vec<ValSummary> = call
-                .arguments
-                .iter()
-                .filter_map(|a| a.as_expression())
-                .map(|e| self.eval_expr(e, env))
-                .collect();
-            let caps_param = self.fn_asts[fn_id].caps_param;
-            let saved_caps = self.caps_name.clone();
-            if let Some(pos) = caps_param
-                && let Some(param) = self.fn_asts[fn_id].func.params.items.get(pos)
-                && let BindingPattern::BindingIdentifier(pid) = &param.pattern
-            {
-                self.caps_name = Some(pid.name.to_string());
-            }
-            let out = self.eval_function(fn_id, &arg_svs, false);
-            self.caps_name = saved_caps;
-            return out;
-        }
-        let (Expression::StaticMemberExpression(mem), Some(cname)) =
-            (&call.callee, self.caps_name.as_deref())
-        else {
-            return ValSummary::default();
-        };
-        if !matches!(&mem.object, Expression::Identifier(r) if r.name.as_str() == cname) {
-            return ValSummary::default();
-        }
-        let op = mem.property.name.as_str();
-        let arg_exprs: Vec<&Expression<'a>> = call
-            .arguments
-            .iter()
-            .filter_map(|a| a.as_expression())
-            .collect();
-        let arg_taints: Vec<TaintVal> = arg_exprs
-            .iter()
-            .map(|e| self.eval_expr(e, env).taint)
-            .collect();
-        let a0 = arg_exprs.first().copied();
-        let effect = match op {
-            "ask" => Some(CrossingEffect::HostAsk {
-                box_name: a0.and_then(str_lit),
-                taint: arg_taints.iter().fold(TaintVal::default(), |mut a, t| {
-                    a.join(t);
-                    a
-                }),
-            }),
-            "peer" => Some(CrossingEffect::HostPeer {
-                to_name: a0.and_then(extract_direct_peer_target),
-                taint: arg_taints.get(1).cloned().unwrap_or_default(),
-            }),
-            "http" => Some(CrossingEffect::HostHttp {
-                origin_name: a0.and_then(|e| find_obj_prop(e, "origin").and_then(str_lit)),
-                taint: arg_taints.first().cloned().unwrap_or_default(),
-            }),
-            "kv" => Some(CrossingEffect::HostKv {
-                store_name: a0.and_then(|e| find_obj_prop(e, "store").and_then(str_lit)),
-                taint: arg_taints.first().cloned().unwrap_or_default(),
-            }),
-            "crypto" => Some(CrossingEffect::HostCrypto {
-                key_name: a0.and_then(|e| find_obj_prop(e, "key").and_then(str_lit)),
-                taint: arg_taints.first().cloned().unwrap_or_default(),
-            }),
-            "timer" => Some(CrossingEffect::HostTimer),
-            _ => None,
-        };
-        if let Some(eff) = effect {
-            let st_taint = self
-                .state_param_name
-                .as_ref()
-                .and_then(|n| env.get(n))
-                .map_or_else(TaintVal::default, |s| s.taint.clone());
-            let site = self.make_return_site(aw.span.start, st_taint, eff);
-            self.handle_returns.push(site);
-        }
-        sv(self.caps_ans_taint.get(op).cloned().unwrap_or_default())
     }
 }

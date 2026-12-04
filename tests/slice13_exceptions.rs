@@ -950,6 +950,7 @@ export function handle(state: number, msg: Msg): [number, unknown] {
 type Secret = string & { readonly __label?: "secret" };
 interface Msg { readonly s: Secret }
 
+/** @sanitizer */
 function fakeSanitizer(x: Secret): string {
   throw x;
 }

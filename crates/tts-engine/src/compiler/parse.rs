@@ -645,7 +645,7 @@ fn translate_modules_core<'a>(
         .iter()
         .map(|m| m.program.comments.as_slice())
         .collect();
-
+    let annotations = meta::validate_sanitizers(modules, &alias_maps, context.names)?;
     // Pass 2: Check type aliases, emit functions, and compile entry `start` + `handle`.
     let mut start = false;
     let mut handle: Option<&Function> = None;
@@ -1010,9 +1010,8 @@ fn translate_modules_core<'a>(
                     &alias_maps,
                     &local_fns,
                     &context.async_helpers,
-                    context.program.handle,
-                    loops,
-                    await_sites,
+                    (context.program.handle, annotations),
+                    (loops, await_sites),
                     context.names,
                 )
             });

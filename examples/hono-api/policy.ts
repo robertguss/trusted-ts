@@ -105,6 +105,7 @@ export function invariant(state: PolicyState): boolean {
   );
 }
 
+/** @sanitizer */
 export function redactAuditToken(token: SecretToken): string {
   return token.length === 0 ? "none" : `redacted:${token.length}c`;
 }

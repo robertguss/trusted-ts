@@ -741,6 +741,7 @@ export function handle(state: number, msg: { readonly secrets: Secret[] }): [num
         &taint_clean,
         r#"
 type Secret = string & { readonly __label?: "pii" };
+/** @sanitizer */
 function redact(s: Secret): string {
   return s.length > 0 ? "***" : "";
 }

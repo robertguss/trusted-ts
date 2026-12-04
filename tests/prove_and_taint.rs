@@ -229,6 +229,7 @@ fn prove_enforces_crossing_taint_labels_and_manifest_allow_labels() {
           | { from: "http"; tag: number; ok: { status: number; headers: [string, string][]; body: string } }
           | { from: "http"; tag: number; error: string };
 
+        /** @sanitizer */
         function scrub(s: Secret): string {
           return s.length > 0 ? "[masked]" : "";
         }

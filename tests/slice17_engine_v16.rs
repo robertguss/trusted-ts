@@ -786,7 +786,7 @@ export async function handle(
         .path();
     let cache_raw = fs::read_to_string(cache_entry).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v11""#),
+        cache_raw.contains(r#""format":"tts-prove-cache-v12""#),
         "{cache_raw}"
     );
 
@@ -915,6 +915,7 @@ type Secret = string & { readonly __label?: "pii" };
 interface Caps {
   timer(afterMs: number): Promise<{ readonly ok: true } | { readonly error: "cancelled" }>;
 }
+/** @sanitizer */
 function redact(_s: Secret): string {
   return "[redacted]";
 }

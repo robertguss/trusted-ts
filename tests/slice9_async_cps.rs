@@ -508,6 +508,7 @@ interface Caps {
   ask(box: "vault", fn: "read", args: [string]): Promise<VaultAns>;
   http(req: { readonly origin: "public"; readonly method: "POST"; readonly path: string; readonly body: string }): Promise<HttpAns>;
 }
+/** @sanitizer */
 function redact(v: Secret): string {
   return v.length > 0 ? "[redacted]" : "";
 }

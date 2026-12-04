@@ -129,6 +129,7 @@ export function invariant(state: State): boolean {
   );
 }
 
+/** @sanitizer */
 export function sanitizePciHint(hint: PciCardHint): string {
   return `pci:masked:${hint.length}c`;
 }

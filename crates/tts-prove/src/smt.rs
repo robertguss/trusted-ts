@@ -9,26 +9,43 @@ use std::process::{Command, Stdio};
 
 pub const SMT_PRELUDE: &str = r#"(set-logic ALL)
 (set-option :produce-models true)
-(declare-datatypes ((SymNum 0)) (((mk-num (nkind Int) (nval Real)))))
-(define-fun num-finite ((r Real)) SymNum (mk-num 0 r))
-(define-fun num-nan () SymNum (mk-num 2 0.0))
-(define-fun num-pinf () SymNum (mk-num 1 0.0))
-(define-fun num-ninf () SymNum (mk-num (- 1) 0.0))
+(declare-datatypes ((SymNum 0)) (((mk-num (nkind Int) (nval Real) (nzneg Bool)))))
+(define-fun max-value () Real 179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0)
+(define-fun overflow-lim () Real 179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792.0)
+(define-fun abs-real ((r Real)) Real (ite (< r 0.0) (- r) r))
+(define-fun num-finite ((r Real)) SymNum (mk-num 0 r false))
+(define-fun num-nzero () SymNum (mk-num 0 0.0 true))
+(define-fun num-nan () SymNum (mk-num 2 0.0 false))
+(define-fun num-pinf () SymNum (mk-num 1 0.0 false))
+(define-fun num-ninf () SymNum (mk-num (- 1) 0.0 false))
+(define-fun num-negative ((a SymNum)) Bool (or (= (nkind a) (- 1)) (< (nval a) 0.0) (nzneg a)))
+(define-fun num-zero ((negative Bool)) SymNum (ite negative num-nzero (num-finite 0.0)))
+(define-fun num-signed ((r Real) (negative Bool)) SymNum (mk-num 0 r (and (= r 0.0) negative)))
+(define-fun num-inf ((negative Bool)) SymNum (ite negative num-ninf num-pinf))
 (define-fun num-truthy ((a SymNum)) Bool (and (not (= (nkind a) 2)) (or (not (= (nkind a) 0)) (not (= (nval a) 0.0)))))
-(define-fun num-neg ((a SymNum)) SymNum (ite (= (nkind a) 2) num-nan (ite (= (nkind a) 1) num-ninf (ite (= (nkind a) (- 1)) num-pinf (mk-num 0 (- (nval a)))))))
+(define-fun num-neg ((a SymNum)) SymNum
+  (ite (= (nkind a) 2) num-nan
+  (ite (not (= (nkind a) 0)) (num-inf (not (num-negative a)))
+       (num-signed (- (nval a)) (not (nzneg a))))))
 (define-fun num-add ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (= (nkind a) 1) (= (nkind b) (- 1))) (and (= (nkind a) (- 1)) (= (nkind b) 1))) num-nan
-  (ite (or (= (nkind a) 1) (= (nkind b) 1)) num-pinf (ite (or (= (nkind a) (- 1)) (= (nkind b) (- 1))) num-ninf (mk-num 0 (+ (nval a) (nval b)))))))
+  (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (not (= (nkind a) 0)) (not (= (nkind b) 0)) (distinct (nkind a) (nkind b)))) num-nan
+  (ite (not (= (nkind a) 0)) a
+  (ite (not (= (nkind b) 0)) b (num-signed (+ (nval a) (nval b)) (and (nzneg a) (nzneg b)))))))
 (define-fun num-sub ((a SymNum) (b SymNum)) SymNum (num-add a (num-neg b)))
-(define-fun num-sign ((a SymNum)) Int (ite (= (nkind a) 1) 1 (ite (= (nkind a) (- 1)) (- 1) (ite (> (nval a) 0.0) 1 (ite (< (nval a) 0.0) (- 1) 0)))))
 (define-fun num-mul ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (not (= (nkind a) 0)) (= (nkind b) 0) (= (nval b) 0.0)) (and (not (= (nkind b) 0)) (= (nkind a) 0) (= (nval a) 0.0))) num-nan
-  (ite (or (not (= (nkind a) 0)) (not (= (nkind b) 0))) (ite (= (num-sign a) (num-sign b)) num-pinf num-ninf) (mk-num 0 (* (nval a) (nval b))))))
+  (let ((negative (xor (num-negative a) (num-negative b))))
+    (ite (or (= (nkind a) 2) (= (nkind b) 2)
+             (and (not (= (nkind a) 0)) (= (nkind b) 0) (= (nval b) 0.0))
+             (and (not (= (nkind b) 0)) (= (nkind a) 0) (= (nval a) 0.0))) num-nan
+    (ite (or (not (= (nkind a) 0)) (not (= (nkind b) 0))) (num-inf negative)
+         (num-signed (* (nval a) (nval b)) negative)))))
 (define-fun num-div ((a SymNum) (b SymNum)) SymNum
-  (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (not (= (nkind a) 0)) (not (= (nkind b) 0)))) num-nan
-  (ite (not (= (nkind a) 0)) (ite (>= (num-sign b) 0) a (num-neg a))
-  (ite (not (= (nkind b) 0)) (mk-num 0 0.0)
-  (ite (= (nval b) 0.0) (ite (= (nval a) 0.0) num-nan (ite (> (nval a) 0.0) num-pinf num-ninf)) (mk-num 0 (/ (nval a) (nval b))))))))
+  (let ((negative (xor (num-negative a) (or (= (nkind b) (- 1)) (< (nval b) 0.0) (nzneg b)))))
+    (ite (or (= (nkind a) 2) (= (nkind b) 2) (and (not (= (nkind a) 0)) (not (= (nkind b) 0)))) num-nan
+    (ite (not (= (nkind a) 0)) (num-inf negative)
+    (ite (not (= (nkind b) 0)) (num-zero negative)
+    (ite (= (nval b) 0.0) (ite (= (nval a) 0.0) num-nan (num-inf negative))
+         (num-signed (/ (nval a) (nval b)) negative)))))))
 (define-fun num-eq ((a SymNum) (b SymNum)) Bool (and (not (= (nkind a) 2)) (not (= (nkind b) 2)) (= (nkind a) (nkind b)) (or (not (= (nkind a) 0)) (= (nval a) (nval b)))))
 (define-fun num-lt ((a SymNum) (b SymNum)) Bool
   (and (not (= (nkind a) 2)) (not (= (nkind b) 2))
@@ -36,19 +53,19 @@ pub const SMT_PRELUDE: &str = r#"(set-logic ALL)
 (define-fun num-le ((a SymNum) (b SymNum)) Bool (or (num-lt a b) (num-eq a b)))
 (define-fun num-gt ((a SymNum) (b SymNum)) Bool (num-lt b a))
 (define-fun num-ge ((a SymNum) (b SymNum)) Bool (num-le b a))
-(define-fun is-valid-index ((a SymNum)) Bool (and (= (nkind a) 0) (>= (nval a) 0.0) (<= (nval a) 4294967294.0) (is_int (nval a))))
 (define-fun num-is-int ((a SymNum)) Bool (and (= (nkind a) 0) (is_int (nval a))))
 (define-fun num-is-finite ((a SymNum)) Bool (= (nkind a) 0))
 (define-fun num-is-nan ((a SymNum)) Bool (= (nkind a) 2))
 (define-fun num-is-safe-int ((a SymNum)) Bool (and (= (nkind a) 0) (is_int (nval a)) (<= (- 9007199254740991.0) (nval a)) (<= (nval a) 9007199254740991.0)))
-(define-fun num-abs ((a SymNum)) SymNum (ite (= (nkind a) 2) num-nan (ite (not (= (nkind a) 0)) num-pinf (mk-num 0 (ite (>= (nval a) 0.0) (nval a) (- (nval a)))))))
-(define-fun num-floor ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (mk-num 0 (to_real (to_int (nval a))))))
-(define-fun num-ceil ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (mk-num 0 (- (to_real (to_int (- (nval a))))))))
-(define-fun num-trunc ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (ite (>= (nval a) 0.0) (mk-num 0 (to_real (to_int (nval a)))) (mk-num 0 (- (to_real (to_int (- (nval a)))))))))
-(define-fun num-round ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) a (mk-num 0 (to_real (to_int (+ (nval a) 0.5))))))
-(define-fun num-min ((a SymNum) (b SymNum)) SymNum (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan (ite (num-lt a b) a b)))
-(define-fun num-max ((a SymNum) (b SymNum)) SymNum (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan (ite (num-gt a b) a b)))
-(define-fun num-rem1 ((a SymNum)) SymNum (ite (not (= (nkind a) 0)) num-nan (ite (is_int (nval a)) (num-finite 0.0) (ite (>= (nval a) 0.0) (mk-num 0 (- (nval a) (to_real (to_int (nval a))))) (mk-num 0 (- (to_real (to_int (- (nval a)))) (- (nval a))))))))
+(define-fun num-abs ((a SymNum)) SymNum (ite (= (nkind a) 2) num-nan (ite (not (= (nkind a) 0)) num-pinf (num-finite (abs-real (nval a))))))
+(define-fun num-min ((a SymNum) (b SymNum)) SymNum (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan (ite (or (num-lt a b) (and (num-eq a b) (nzneg a))) a b)))
+(define-fun num-max ((a SymNum) (b SymNum)) SymNum (ite (or (= (nkind a) 2) (= (nkind b) 2)) num-nan (ite (or (num-gt a b) (and (num-eq a b) (nzneg b))) a b)))
+(define-fun num-rem1 ((a SymNum)) SymNum
+  (ite (not (= (nkind a) 0)) num-nan
+       (num-signed (ite (>= (nval a) 0.0)
+                        (- (nval a) (to_real (to_int (nval a))))
+                        (- (to_real (to_int (- (nval a)))) (- (nval a))))
+                   (num-negative a))))
 "#;
 
 fn z3_candidates(
@@ -122,6 +139,9 @@ pub(crate) fn smt_int_lit(v: i64) -> String {
 }
 
 pub(crate) fn parse_const_finite(s: &str) -> Option<f64> {
+    if s == "num-nzero" {
+        return Some(-0.0);
+    }
     if let Some(neg) = s
         .strip_prefix("(num-finite (- ")
         .and_then(|r| r.strip_suffix("))"))
@@ -156,7 +176,7 @@ pub(crate) fn smt_not(b: &str) -> String {
 fn smt_join_bool(op: &str, ident: &str, absorb: &str, items: &[String]) -> String {
     let mut kept = Vec::new();
     for item in items {
-        if item == absorb {
+        if item == absorb || kept.contains(&smt_not(item)) {
             return absorb.to_string();
         }
         if item != ident && !kept.contains(item) {
@@ -215,38 +235,25 @@ pub fn smt_real_literal(n: f64) -> String {
         }
         .to_string();
     }
-    if n == 0.0 {
-        return wrap_finite(n.is_sign_negative(), "0.0");
+    if n == 0.0 && n.is_sign_negative() {
+        return "num-nzero".to_string();
     }
     let abs = n.abs();
     let mag = if abs.fract() == 0.0 && abs <= 9_007_199_254_740_992.0 {
         format!("{}.0", abs as u64)
     } else {
-        decimal_to_smt_real(&tts_engine::engine::number::format_f64(abs))
+        let exact = format!("{abs:.1074}");
+        let digits = exact.trim_end_matches('0');
+        if digits.ends_with('.') {
+            format!("{digits}0")
+        } else {
+            digits.to_string()
+        }
     };
     wrap_finite(n < 0.0, &mag)
 }
 
-fn decimal_to_smt_real(s: &str) -> String {
-    let lower = s.to_ascii_lowercase();
-    let (mant, exp_val): (&str, i32) = lower
-        .split_once('e')
-        .map_or((lower.as_str(), 0), |(m, e)| (m, e.parse().unwrap_or(0)));
-    let (int_part, frac_part) = mant.split_once('.').unwrap_or((mant, ""));
-    let digits = format!("{int_part}{frac_part}");
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return "0.0".to_string();
-    }
-    let total_exp = exp_val - (frac_part.len() as i32);
-    match total_exp.cmp(&0) {
-        std::cmp::Ordering::Equal => format!("{trimmed}.0"),
-        std::cmp::Ordering::Greater => format!("{trimmed}{}.0", "0".repeat(total_exp as usize)),
-        std::cmp::Ordering::Less => {
-            format!("(/ {trimmed}.0 1{}.0)", "0".repeat((-total_exp) as usize))
-        }
-    }
-}
+pub(crate) const Z3_MAX_CODE_POINT: u32 = 0x2ffff;
 
 pub fn smt_string_literal(units: &[u16]) -> String {
     let mut out = String::from("\"");
@@ -254,6 +261,12 @@ pub fn smt_string_literal(units: &[u16]) -> String {
         match ch {
             Ok('"') => out.push_str("\"\""),
             Ok(c) if (' '..='~').contains(&c) && c != '\\' => out.push(c),
+            Ok(c) if u32::from(c) > Z3_MAX_CODE_POINT => {
+                let mut pair = [0; 2];
+                for unit in c.encode_utf16(&mut pair) {
+                    let _ = write!(out, "\\u{{{unit:x}}}");
+                }
+            }
             Ok(c) => {
                 let _ = write!(out, "\\u{{{:x}}}", c as u32);
             }
@@ -298,16 +311,20 @@ fn spawn_z3_lines(z3_bin: &Path, timeout_ms: u64, script: &str) -> Result<Vec<St
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to launch z3: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for z3: {e}"))?;
+    let stdin = child.stdin.take();
+    let out = std::thread::scope(|scope| {
+        if let Some(mut stdin) = stdin {
+            scope.spawn(move || {
+                let _ = stdin.write_all(script.as_bytes());
+            });
+        }
+        child.wait_with_output()
+    })
+    .map_err(|e| format!("failed waiting for z3: {e}"))?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("(error"))
+        .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect())
 }
@@ -503,6 +520,57 @@ pub(crate) fn parse_get_value(raw: &str) -> HashMap<String, SmtVal> {
         }
     }
     map
+}
+
+fn decode_smt_str_lit(lit: &str) -> Option<Vec<u16>> {
+    let inner = lit.strip_prefix('"')?.strip_suffix('"')?;
+    let (mut units, mut chars, mut buf) =
+        (Vec::with_capacity(inner.len()), inner.chars(), [0u16; 2]);
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                (chars.next() == Some('"')).then(|| units.push(u16::from(b'"')))?;
+            }
+            '\\' => {
+                if chars.next() != Some('u') || chars.next() != Some('{') {
+                    return None;
+                }
+                let hex: String = chars.by_ref().take_while(|&hc| hc != '}').collect();
+                let cp = u32::from_str_radix(&hex, 16).ok()?;
+                if cp <= 0xFFFF {
+                    units.push(cp as u16);
+                } else {
+                    units.extend_from_slice(char::from_u32(cp)?.encode_utf16(&mut buf));
+                }
+            }
+            _ => units.extend_from_slice(c.encode_utf16(&mut buf)),
+        }
+    }
+    Some(units)
+}
+
+pub(crate) fn resolve_concrete_smt_str(s: &str, conds: &[String]) -> Option<Vec<u16>> {
+    if let Some(u) = decode_smt_str_lit(s) {
+        return Some(u);
+    }
+    let (lhs_pat, rhs_pat) = (format!("(= {s} "), format!(" {s})"));
+    for c in conds {
+        let rest = c
+            .strip_prefix(&lhs_pat)
+            .and_then(|r| r.strip_suffix(')'))
+            .or_else(|| c.strip_prefix("(= ").and_then(|r| r.strip_suffix(&rhs_pat)));
+        if let Some(u) = rest.and_then(decode_smt_str_lit) {
+            return Some(u);
+        }
+    }
+    None
+}
+pub(crate) fn index_eq(a: &str, b: &str) -> String {
+    if a == b {
+        "true".to_string()
+    } else {
+        format!("(= {a} {b})")
+    }
 }
 
 #[cfg(test)]

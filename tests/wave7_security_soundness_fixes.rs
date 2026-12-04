@@ -290,6 +290,7 @@ fn taint_precision_preserved_for_non_leaking_strong_updates_and_sanitizers() {
     let source = format!(
         "{TAINT_HDR}{}",
         r#"
+/** @sanitizer */
 function sanitizeSecret(s: SecretStr): string {
   return `redacted:${s.length}`;
 }

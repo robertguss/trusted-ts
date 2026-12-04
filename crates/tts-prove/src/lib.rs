@@ -5,6 +5,8 @@ mod cache;
 pub mod cert;
 mod domain;
 mod exec;
+mod num_ieee;
+mod obj_sym;
 pub mod sarif;
 pub mod smt;
 pub mod symexec;

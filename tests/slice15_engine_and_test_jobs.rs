@@ -553,7 +553,7 @@ export function handle(state: number, msg: Msg): [number, number] {
     assert_eq!(cache_files.len(), 1);
     let raw_cache = fs::read_to_string(cache_files[0].path()).unwrap();
     assert!(
-        raw_cache.contains(r#""format":"tts-prove-cache-v11""#),
+        raw_cache.contains(r#""format":"tts-prove-cache-v12""#),
         "{raw_cache}"
     );
     assert!(raw_cache.contains("automatic (merge sort)"), "{raw_cache}");

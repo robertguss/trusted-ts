@@ -930,7 +930,7 @@ export function handle(state: State, msg: Msg): [State, string] {
         .path();
     let cache_raw = fs::read_to_string(cache_entry).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v11""#),
+        cache_raw.contains(r#""format":"tts-prove-cache-v12""#),
         "{cache_raw}"
     );
 
@@ -1055,7 +1055,6 @@ export function handle(state: number, msg: Msg): [number, string] {{
         );
     }
 
-    // 5. Untainted metadata (`Set.size`, `Set.has`, `isWellFormed`) + `@sanitizer("pii")` declassification passes!
     let clean_taint = dir.0.join("clean_taint.ts");
     fs::write(
         &clean_taint,
@@ -1064,7 +1063,7 @@ type SecretStr = string & { readonly __label?: "pii" };
 interface Msg { readonly secret: SecretStr }
 export const start: number = 0;
 
-/** @sanitizer("pii") */
+/** @sanitizer */
 function redact(s: SecretStr): string {
   return s.toWellFormed().length > 0 ? "[REDACTED]" : "";
 }

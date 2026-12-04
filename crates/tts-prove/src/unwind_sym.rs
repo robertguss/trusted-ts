@@ -59,7 +59,6 @@ pub(crate) enum RunMode<'f> {
         fn_id: u32,
         head_pc: u32,
         exit_pc: u32,
-        dry_limit: Option<usize>,
     },
 }
 
@@ -272,13 +271,9 @@ pub(crate) fn alloc_bounded_arr(
 pub(crate) fn fold_val_choices(
     ctx: &mut SymCtx<'_>,
     prefix: &str,
-    mut variants: Vec<SymVal>,
+    variants: Vec<SymVal>,
 ) -> SymVal {
-    let mut cur = variants.pop().unwrap_or(SymVal::Undefined);
-    while let Some(v) = variants.pop() {
-        cur = SymVal::choice(ctx.fresh_decl(prefix, "Bool"), v, cur);
-    }
-    cur
+    ctx.fold_choices(prefix, variants)
 }
 
 pub(crate) struct StepQueues<'a, 'p, 'f> {
@@ -415,55 +410,102 @@ fn alloc_runtime_error_sym(heap: &mut SymHeap) -> SymVal {
     SymVal::Obj(heap.alloc_obj(fields))
 }
 
-pub(crate) fn fresh_json_val(ctx: &mut SymCtx<'_>, heap: &mut SymHeap) -> SymVal {
-    let aid = alloc_bounded_arr(
-        ctx,
-        heap,
-        "jp_alen",
-        Some("4294967295"),
-        ElemOrigin::FreshString,
-    );
-    let oid = heap.alloc_obj(BTreeMap::new());
-    let variants = vec![
-        SymVal::Null,
-        SymVal::Bool(ctx.fresh_decl("jp_b_b", "Bool")),
-        ctx.fresh_num("jp_n", false),
-        SymVal::Str(ctx.fresh_decl("jp_s_s", "String")),
-        SymVal::Arr(aid),
-        SymVal::Obj(oid),
-    ];
-    fold_val_choices(ctx, "jp_k", variants)
-}
-
-pub(crate) fn sym_val_has_cycle(
-    heap: &SymHeap,
-    val: &SymVal,
-    active_objs: &mut HashSet<usize>,
-    active_arrs: &mut HashSet<usize>,
-) -> bool {
-    match val {
-        SymVal::Obj(oid) => {
-            if !active_objs.insert(*oid) {
-                return true;
-            }
-            let cyc = heap.objs[*oid].values().any(|f| {
-                f.present == "true" && sym_val_has_cycle(heap, &f.val, active_objs, active_arrs)
-            });
-            active_objs.remove(oid);
-            cyc
+pub(crate) fn sym_val_cycle_cond(heap: &SymHeap, val: &SymVal) -> String {
+    fn origin_cond(
+        heap: &SymHeap,
+        origin: &ElemOrigin,
+        active: &mut HashSet<(bool, usize)>,
+    ) -> String {
+        match origin {
+            ElemOrigin::Filled(v) => visit(heap, v, active),
+            ElemOrigin::Values(values) => smt_or_all(
+                &values
+                    .iter()
+                    .map(|v| visit(heap, v, active))
+                    .collect::<Vec<_>>(),
+            ),
+            ElemOrigin::Union(origins) => smt_or_all(
+                &origins
+                    .iter()
+                    .map(|o| origin_cond(heap, o, active))
+                    .collect::<Vec<_>>(),
+            ),
+            ElemOrigin::Entry(o) => origin_cond(heap, o, active),
+            _ => "false".to_string(),
         }
-        SymVal::Arr(aid) => {
-            if !active_arrs.insert(*aid) {
-                return true;
-            }
-            let (SymArr::Exact(items) | SymArr::Symbolic { pushed: items, .. }) =
-                &heap.arrays[*aid];
-            let cyc = items
-                .iter()
-                .any(|it| sym_val_has_cycle(heap, it, active_objs, active_arrs));
-            active_arrs.remove(aid);
-            cyc
-        }
-        _ => false,
     }
+    fn visit(heap: &SymHeap, val: &SymVal, active: &mut HashSet<(bool, usize)>) -> String {
+        let key = match val {
+            SymVal::Obj(id) => (false, *id),
+            SymVal::Arr(id) => (true, *id),
+            SymVal::Choice {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                return smt_or_all(&[
+                    smt_and_all(&[cond.clone(), visit(heap, then_val, active)]),
+                    smt_and_all(&[smt_not(cond), visit(heap, else_val, active)]),
+                ]);
+            }
+            _ => return "false".to_string(),
+        };
+        if !active.insert(key) {
+            return "true".to_string();
+        }
+        let mut conditions = Vec::new();
+        if key.0 {
+            match heap.array(key.1) {
+                SymArr::Exact(items) => {
+                    conditions.extend(items.iter().map(|v| visit(heap, v, active)))
+                }
+                SymArr::Symbolic {
+                    len_var,
+                    writes,
+                    pushed,
+                    origin,
+                    ..
+                } => {
+                    conditions.extend(pushed.iter().map(|v| visit(heap, v, active)));
+                    conditions.extend(heap.composite_samples(key.1).map(|v| {
+                        smt_and_all(&[format!("(> {len_var} 0)"), visit(heap, v, active)])
+                    }));
+                    conditions.extend(writes.iter().map(|(idx, v)| {
+                        smt_and_all(&[
+                            format!("(and (>= {idx} 0) (< {idx} {len_var}))"),
+                            visit(heap, v, active),
+                        ])
+                    }));
+                    conditions.push(smt_and_all(&[
+                        format!("(> {len_var} 0)"),
+                        origin_cond(heap, origin, active),
+                    ]));
+                }
+            }
+        } else {
+            let obj = heap.object(key.1);
+            for field in obj
+                .fields
+                .values()
+                .chain(obj.dyn_entries.iter().map(|(_, f)| f))
+                .chain(obj.open_reads.values())
+            {
+                if field.present != "false" {
+                    conditions.push(smt_and_all(&[
+                        field.present.clone(),
+                        visit(heap, &field.val, active),
+                    ]));
+                }
+            }
+            if let Some(crate::types::OpenObjKind::FromEntries(origin, len)) = &obj.open_kind {
+                conditions.push(smt_and_all(&[
+                    format!("(> {len} 0)"),
+                    origin_cond(heap, origin, active),
+                ]));
+            }
+        }
+        active.remove(&key);
+        smt_or_all(&conditions)
+    }
+    visit(heap, val, &mut HashSet::new())
 }

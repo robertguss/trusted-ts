@@ -4,11 +4,11 @@ use tts_kernel::bytecode::Builtin;
 
 use super::helpers::{
     OriginCheck, arg_or_undef, clamp_slice_bounds, exact_arg_arr, for_each_str_arg, fresh_int_eq,
-    fresh_str, is_all_str, parse_const_slice_bound, resolve_concrete_smt_str, step_sym_arr_checked,
+    is_all_str, parse_const_slice_bound, step_sym_arr_checked,
 };
 use crate::domain::SymCtx;
 use crate::smt::{const_f64, parse_const_finite, push_conds, smt_real_literal};
-use crate::types::{ElemOrigin, InstSource, IntConstraint, SymArr, SymHeap, SymMap, SymVal};
+use crate::types::{ElemOrigin, IntConstraint, ShapeSource, SymArr, SymHeap, SymMap, SymVal};
 use crate::unwind_sym::{
     PathState, StepQueues, alloc_bounded_arr, branch_choices, flatten_choices,
 };
@@ -52,14 +52,11 @@ pub(super) fn materialize_set_elements(
     heap: &mut SymHeap,
     mid: usize,
 ) -> SymArr {
-    let m = &heap.maps[mid];
+    let m = heap.map(mid);
     if let Some(rows) = exact_map_rows(m, true) {
         return SymArr::Exact(rows.into_iter().map(|(k, _)| SymVal::Str(k)).collect());
     }
-    let origin = m
-        .val_schema
-        .filter(|&vty| vty != SYM_STR_SET_SENTINEL)
-        .map_or(ElemOrigin::FreshString, ElemOrigin::StateSchema);
+    let origin = m.val_origin.clone().unwrap_or(ElemOrigin::FreshString);
     let lv = ctx.fresh_int(
         "set_len",
         IntConstraint::Range(0, Some(4_294_967_295), false),
@@ -93,7 +90,7 @@ pub(super) fn step_s20_builtin(
                 return None;
             };
             for_each_str_arg(&st, args, 0, q, |mut stk, ks, q| {
-                let m = &mut stk.heap.maps[mid];
+                let m = stk.heap.map_mut(mid);
                 m.deleted.retain(|d| d != &ks);
                 let no_deleted = m.deleted.is_empty();
                 push_unique_set_key(&mut m.entries, no_deleted, ks);
@@ -110,7 +107,7 @@ pub(super) fn step_s20_builtin(
                 Some(SymVal::Num(n)) => parse_const_finite(n).map_or(0, |f| f as u8),
                 _ => 0,
             };
-            let m = st.heap.maps[mid].clone();
+            let m = st.heap.map(mid).clone();
             let aid = if let Some(rows) = exact_map_rows(&m, is_set) {
                 let items = rows
                     .into_iter()
@@ -127,29 +124,25 @@ pub(super) fn step_s20_builtin(
                     .collect();
                 st.heap.alloc_arr(SymArr::Exact(items))
             } else {
-                let vschema = m.val_schema.filter(|&v| v != SYM_STR_SET_SENTINEL);
+                let values = m.val_origin.clone().or_else(|| {
+                    m.val_schema
+                        .filter(|&v| v != SYM_STR_SET_SENTINEL)
+                        .map(|ty| ElemOrigin::Shape(ShapeSource::State, ty, 2))
+                });
                 let origin = match mode {
                     0 => ElemOrigin::FreshString,
-                    1 => vschema.map_or(
-                        if is_set {
+                    1 => values.unwrap_or(if is_set {
+                        ElemOrigin::FreshString
+                    } else {
+                        ElemOrigin::FreshNumber
+                    }),
+                    _ => {
+                        let val = if is_set {
                             ElemOrigin::FreshString
                         } else {
-                            ElemOrigin::FreshNumber
-                        },
-                        ElemOrigin::StateSchema,
-                    ),
-                    _ => {
-                        let k_el = fresh_str(ctx, "iter_k");
-                        let v_el = if is_set {
-                            k_el.clone()
-                        } else if let Some(vty) = vschema {
-                            ctx.instantiate(InstSource::State(vty), &mut st.heap, false, 2)
-                                .0
-                        } else {
-                            ctx.fresh_num("iter_v", true)
+                            values.unwrap_or(ElemOrigin::FreshNumber)
                         };
-                        let pid = st.heap.alloc_arr(SymArr::Exact(vec![k_el, v_el]));
-                        ElemOrigin::Filled(Box::new(SymVal::Arr(pid)))
+                        ElemOrigin::Entry(Box::new(val))
                     }
                 };
                 alloc_bounded_arr(ctx, &mut st.heap, "iter_len", Some("4294967295"), origin)
@@ -164,8 +157,7 @@ pub(super) fn step_s20_builtin(
                 q.catchable_error(st);
                 return None;
             };
-            let concrete = resolve_concrete_smt_str(&s, &st.conds);
-            let out = ctx.step_str_well_formed(s, builtin == Builtin::StrToWellFormed, concrete);
+            let out = ctx.step_str_well_formed(s, builtin == Builtin::StrToWellFormed, &st.conds);
             q.push_val(st, f_idx, out);
         }
         Builtin::MathFround => {
@@ -190,7 +182,9 @@ pub(super) fn step_s20_builtin(
                      (=> (and (= (nkind {n}) 0) (>= (nval {n}) (- 340000000000000000000000000000000000000.0)) \
                               (<= (nval {n}) 340000000000000000000000000000000000000.0)) (= {fk} 0)))"
                 ));
-                SymVal::Num(format!("(mk-num {fk} {fv})"))
+                SymVal::Num(format!(
+                    "(mk-num {fk} {fv} (and (= {fk} 0) (= {fv} 0.0) (num-negative {n})))"
+                ))
             };
             q.push_val(st, f_idx, out);
         }
@@ -219,10 +213,10 @@ fn step_set_new(
             }
             SymVal::Null => q.catchable_error(st0),
             SymVal::Set(src_mid) => {
-                let mid = st0.heap.alloc_map(st0.heap.maps[src_mid].clone());
+                let mid = st0.heap.alloc_map(st0.heap.map(src_mid).clone());
                 q.push_val(st0, f_idx, SymVal::Set(mid));
             }
-            SymVal::Arr(aid) => match st0.heap.arrays[aid].clone() {
+            SymVal::Arr(aid) => match st0.heap.array(aid).clone() {
                 SymArr::Exact(items) => {
                     let (mut entries, mut has_choice, mut uncond_bad) = (Vec::new(), false, false);
                     for it in &items {
@@ -265,6 +259,7 @@ fn step_set_new(
                     origin,
                     writes,
                     pushed,
+                    ..
                 } => step_sym_arr_checked(
                     st0,
                     f_idx,
@@ -336,7 +331,7 @@ fn step_arr_splice(
         };
 
         for (mut st1, del_mode) in del_branches {
-            let src_arr = st1.heap.arrays[aid].clone();
+            let src_arr = st1.heap.array(aid).clone();
             let (next_spliced, removed) =
                 if let (SymArr::Exact(items), Some(sr), DelMode::ToEnd | DelMode::Const(_)) =
                     (&src_arr, start_opt, del_mode)
@@ -372,16 +367,22 @@ fn step_arr_splice(
                     };
                     ctx.assert_global(&rem_rel);
                     let kept_lv = fresh_int_eq(ctx, "sp_kept", &format!("(- {src_len} {rem_lv})"));
-                    let sp = SymArr::Symbolic {
-                        len_var: kept_lv,
-                        origin: base_origin.clone(),
-                        writes: Vec::new(),
-                        pushed: ins_opt.iter().cloned().collect(),
+                    let sp = if let Some(inserted) = &ins_opt {
+                        let new_len = fresh_int_eq(ctx, "sp_insert", &format!("(+ {kept_lv} 1)"));
+                        SymArr::symbolic(
+                            new_len,
+                            ElemOrigin::Union(vec![
+                                base_origin.clone(),
+                                ElemOrigin::Filled(Box::new(inserted.clone())),
+                            ]),
+                        )
+                    } else {
+                        SymArr::symbolic(kept_lv, base_origin.clone())
                     };
                     (sp, SymArr::symbolic(rem_lv, base_origin))
                 };
             let out_id = if in_place {
-                st1.heap.arrays[aid] = next_spliced;
+                *st1.heap.array_mut(aid) = next_spliced;
                 st1.heap.alloc_arr(removed)
             } else {
                 st1.heap.alloc_arr(next_spliced)

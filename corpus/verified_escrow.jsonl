@@ -9,5 +9,7 @@
 {"id":9,"op":"send","to":"e","msg":{"op":"refund","amount":30}}
 {"id":10,"op":"send","to":"e","msg":{"op":"release","amount":50}}
 {"id":11,"op":"send","to":"e","msg":{"op":"unknown"}}
-{"id":12,"op":"snapshot","name":"e"}
-{"id":13,"op":"stop","name":"e"}
+{"id":12,"op":"send","to":"e","msg":{"op":"lock","amount":0.01}}
+{"id":13,"op":"send","to":"e","msg":{"op":"lock","amount":0.01}}
+{"id":14,"op":"snapshot","name":"e"}
+{"id":15,"op":"stop","name":"e"}

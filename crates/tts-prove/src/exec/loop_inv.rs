@@ -1,43 +1,27 @@
 //! Z3 Floyd-Hoare inductive loop-invariant verifier (`/** @invariant ... */` & automatic bounded-counter induction, `contract/contract.md` §10.2).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use tts_engine::compiler::loop_meta::{LoopKindMeta, LoopMeta};
 use tts_kernel::bytecode::{Builtin, Function, Op};
 
+use super::mod_set::{ModSet, Tags, ValTag, discover_mod_set};
 use crate::domain::{FracSnapshot, SymCtx};
 use crate::smt::{
-    CheckResult, parse_const_finite, push_conds, smt_and_all, smt_not, smt_real_literal,
+    CheckResult, parse_const_finite, push_conds, smt_and_all, smt_not, smt_or_all, smt_real_literal,
 };
 use crate::types::{
-    InstSource, IntConstraint, LoopFailure, LoopRecord, ObligationStatus, ProveEnv, SymArr,
-    SymField, SymHeap, SymMap, SymVal,
+    ElemOrigin, InstSource, IntConstraint, LoopFailure, LoopRecord, ObligationStatus, ProveEnv,
+    SymArr, SymField, SymHeap, SymMap, SymVal,
 };
 use crate::unwind_sym::{
-    ExecSummary, FaultPath, Frame, PathState, RunMode, flatten_choices, fold_val_choices,
+    ExecSummary, FaultPath, Frame, PathState, RunMode, UnwindPath, fold_val_choices, format_loc,
     make_custom_frame, returns_true_smt,
 };
 
 pub(super) enum InductOutcome {
     Handled,
     NotInducted(Box<PathState>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ValTag {
-    Num,
-    Str,
-    Bool,
-    Null,
-    Undef,
-}
-
-struct ModSet {
-    slots: BTreeMap<u32, BTreeSet<ValTag>>,
-    obj_fields: BTreeSet<(usize, u32)>,
-    arrays: BTreeSet<usize>,
-    maps: BTreeSet<usize>,
-    loop_consts: Vec<f64>,
 }
 
 fn query_z3(ctx: &mut SymCtx<'_>, expr: &str) -> CheckResult {
@@ -51,12 +35,14 @@ fn prune_step(
 ) -> (Vec<AuxPred>, bool) {
     let (mut flat_exprs, mut owners, mut drop_set) = (Vec::new(), Vec::new(), BTreeSet::new());
     for (i, p) in preds.iter().enumerate() {
-        for v in viol_fn(p) {
-            if v == "true" {
+        match smt_or_all(&viol_fn(p)).as_str() {
+            "true" => {
                 drop_set.insert(i);
-            } else if v != "false" {
+            }
+            "false" => {}
+            violation => {
                 owners.push(i);
-                flat_exprs.push(v);
+                flat_exprs.push(violation.to_string());
             }
         }
     }
@@ -99,7 +85,6 @@ where
         fn_id: u32,
         head_pc: u32,
         exit_pc: u32,
-        dry_limit: Option<usize>,
         unwind: usize,
     ) -> ExecSummary {
         let mode = RunMode::LoopBody {
@@ -107,7 +92,6 @@ where
             fn_id,
             head_pc,
             exit_pc,
-            dry_limit,
         };
         (self.run_fn)(self.env, self.ctx, vec![state], mode, unwind)
     }
@@ -149,9 +133,9 @@ where
         state: &PathState,
         live_slots: u32,
         unwind: usize,
-    ) -> (String, Vec<FaultPath>) {
+    ) -> (String, Vec<FaultPath>, Vec<UnwindPath>) {
         let out = self.run_custom(inv_fn, state, live_slots, false, unwind);
-        (returns_true_smt(&out.returns), out.faults)
+        (returns_true_smt(&out.returns), out.faults, out.unwinds)
     }
 }
 
@@ -182,227 +166,149 @@ fn pred_viols(pred: &AuxPred, states: &[PathState], fracs: &FracSnapshot) -> Vec
     out
 }
 
-fn collect_val_tags(val: &SymVal, tags: &mut BTreeSet<ValTag>) {
-    for (_, leaf) in flatten_choices(val) {
-        let tag = match leaf {
-            SymVal::Num(_) => ValTag::Num,
-            SymVal::Str(_) => ValTag::Str,
-            SymVal::Bool(_) => ValTag::Bool,
-            SymVal::Null => ValTag::Null,
-            SymVal::Undefined => ValTag::Undef,
-            _ => continue,
-        };
-        tags.insert(tag);
-    }
-}
-
-fn discover_mod_set<'p, R>(
-    r: &mut LoopRunner<'_, 'p, R>,
-    entry: &PathState,
-    lm: &LoopMeta,
-) -> ModSet
-where
-    R: FnMut(ProveEnv<'p>, &mut SymCtx<'p>, Vec<PathState>, RunMode<'_>, usize) -> ExecSummary,
-{
-    let code = &r.env.program.functions[lm.fn_id as usize].code;
-    let f_idx = entry.frames.len() - 1;
-    let is_cps = r.env.meta.await_sites.iter().any(|s| s.fn_id == lm.fn_id);
-    let (mut slots, mut const_bits, mut loop_consts) =
-        (BTreeMap::new(), BTreeSet::new(), Vec::new());
-
-    for pc in lm.head_pc..lm.exit_pc {
-        if r.env
-            .meta
-            .await_sites
-            .iter()
-            .any(|s| s.fn_id == lm.fn_id && pc > s.suspend_pc && pc < s.after_restore_pc)
-        {
-            continue;
-        }
-        match code[pc as usize] {
-            Op::Store(s) if s < lm.live_slots && !(is_cps && (3..8).contains(&s)) => {
-                collect_val_tags(
-                    &entry.frames[f_idx].slots[s as usize],
-                    slots.entry(s).or_default(),
-                );
-            }
-            Op::Number(at) => {
-                let n = r.env.program.numbers[at as usize];
-                if n.is_finite() && const_bits.insert(n.to_bits()) {
-                    loop_consts.push(n);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let env = r.env;
-    let run_fn = &mut *r.run_fn;
-    let dry_out = r.ctx.with_dry_scope(|ctx| {
-        let mut dry = entry.clone();
-        dry.conds.clear();
-        dry.frames[f_idx].pc = lm.body_pc;
-        for (&s, tags) in &slots {
-            if tags.contains(&ValTag::Num) {
-                dry.frames[f_idx].slots[s as usize] = ctx.fresh_num("dry", true);
-            }
-        }
-        LoopRunner { env, ctx, run_fn }.run_range(
-            dry,
-            lm.fn_id,
-            lm.head_pc,
-            lm.exit_pc,
-            Some(32),
-            2,
-        )
-    });
-
-    let (mut obj_fields, mut arrays, mut maps) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for post in dry_out
-        .back_edges
-        .iter()
-        .chain(&dry_out.exits)
-        .chain(&dry_out.caller_returns)
-    {
-        if let Some(pf) = post.frames.get(f_idx) {
-            for (&s, tags) in &mut slots {
-                collect_val_tags(&pf.slots[s as usize], tags);
-            }
-        }
-        for (oid, pre_obj) in entry.heap.objs.iter().enumerate() {
-            for (&k, pf) in &post.heap.objs[oid] {
-                if pre_obj.get(&k) != Some(pf) {
-                    obj_fields.insert((oid, k));
-                }
-            }
-        }
-        for (aid, pre_arr) in entry.heap.arrays.iter().enumerate() {
-            if pre_arr != &post.heap.arrays[aid] {
-                arrays.insert(aid);
-            }
-        }
-        for (mid, pre_map) in entry.heap.maps.iter().enumerate() {
-            if pre_map != &post.heap.maps[mid] {
-                maps.insert(mid);
-            }
-        }
-    }
-    if is_cps && let Some(SymVal::Arr(frames_aid)) = entry.frames[f_idx].slots.get(4) {
-        arrays.remove(frames_aid);
-    }
-    ModSet {
-        slots,
-        obj_fields,
-        arrays,
-        maps,
-        loop_consts,
-    }
-}
-
-fn havoc_arr(ctx: &mut SymCtx<'_>, arr: &SymArr, prefix: &str) -> SymArr {
-    let lv = ctx.fresh_int(prefix, IntConstraint::Range(0, Some(4_294_967_295), false));
-    SymArr::symbolic(lv, arr.inferred_origin())
-}
-
-fn havoc_sym_field(
+fn havoc_tags(
     ctx: &mut SymCtx<'_>,
-    orig: &SymField,
-    opt_prefix: &str,
+    values: &Tags,
     heap: &mut SymHeap,
-) -> SymField {
-    let val = havoc_value(ctx, &orig.val, None, heap);
-    let present = if orig.present == "true" {
-        "true".to_string()
-    } else {
-        ctx.fresh_decl(opt_prefix, "Bool")
-    };
-    SymField { present, val }
-}
-
-fn havoc_value(
-    ctx: &mut SymCtx<'_>,
-    orig: &SymVal,
-    extra_tags: Option<&BTreeSet<ValTag>>,
-    heap: &mut SymHeap,
-) -> SymVal {
-    let mut tags = BTreeSet::new();
-    collect_val_tags(orig, &mut tags);
-    if let Some(ext) = extra_tags {
-        tags.extend(ext.iter().copied());
+    modified: &ModSet,
+    active: &mut BTreeSet<ValTag>,
+) -> Option<SymVal> {
+    if values.is_empty() {
+        return None;
     }
-    if tags.is_empty() {
-        for (_, leaf) in flatten_choices(orig) {
-            match leaf {
-                SymVal::Arr(aid) => {
-                    let ha = havoc_arr(ctx, &heap.arrays[aid].clone(), "harr_len");
-                    return SymVal::Arr(heap.alloc_arr(ha));
-                }
-                SymVal::Map(mid) | SymVal::Set(mid) => {
-                    let id = heap.alloc_map(SymMap::empty(heap.maps[mid].val_schema.or(Some(0))));
-                    return if matches!(leaf, SymVal::Map(_)) {
-                        SymVal::Map(id)
-                    } else {
-                        SymVal::Set(id)
-                    };
-                }
-                SymVal::Obj(oid) => {
-                    let fields = heap.objs[oid]
-                        .clone()
-                        .into_iter()
-                        .map(|(k, f)| (k, havoc_sym_field(ctx, &f, "hopt", heap)))
-                        .collect();
-                    return SymVal::Obj(heap.alloc_obj(fields));
-                }
-                _ => {}
-            }
-        }
-        return ctx.fresh_num("hval", true);
-    }
-    let variants = tags
-        .into_iter()
-        .map(|tag| match tag {
+    let mut variants = Vec::with_capacity(values.len());
+    for &tag in values {
+        let value = match tag {
             ValTag::Num => ctx.fresh_num("hnum", true),
-            ValTag::Str => SymVal::Str(ctx.fresh_decl("hstr_s", "String")),
-            ValTag::Bool => SymVal::Bool(ctx.fresh_decl("hbool_b", "Bool")),
+            ValTag::Str => SymVal::Str(ctx.fresh_decl("hstr", "String")),
+            ValTag::Bool => SymVal::Bool(ctx.fresh_decl("hbool", "Bool")),
             ValTag::Null => SymVal::Null,
             ValTag::Undef => SymVal::Undefined,
+            ValTag::Obj(id) if heap.object(id).is_closed_shape() => SymVal::Obj(id),
+            ValTag::Arr(id) => SymVal::Arr(id),
+            ValTag::Map(id) => SymVal::Map(id),
+            ValTag::Set(id) => SymVal::Set(id),
+            ValTag::LocalObj(..) if active.insert(tag) => {
+                let mut fields = std::collections::BTreeMap::new();
+                for (key, kinds) in modified.fields(tag) {
+                    let val = havoc_tags(ctx, kinds, heap, modified, active)?;
+                    let present = if modified.definite_on_allocation(tag, key) {
+                        "true".to_string()
+                    } else {
+                        ctx.fresh_decl("havoc_alloc_present", "Bool")
+                    };
+                    fields.insert(key, SymField { val, present });
+                }
+                active.remove(&tag);
+                SymVal::Obj(heap.alloc_obj(fields))
+            }
+            ValTag::LocalArr(..) if active.insert(tag) => {
+                let origin =
+                    havoc_origin(ctx, &modified.values(tag, None), heap, modified, active)?;
+                active.remove(&tag);
+                SymVal::Arr(heap.alloc_arr(havoc_arr(ctx, origin)))
+            }
+            _ => return None,
+        };
+        variants.push(value);
+    }
+    Some(fold_val_choices(ctx, "hch", variants))
+}
+
+fn havoc_origin(
+    ctx: &mut SymCtx<'_>,
+    values: &Tags,
+    heap: &mut SymHeap,
+    modified: &ModSet,
+    active: &mut BTreeSet<ValTag>,
+) -> Option<ElemOrigin> {
+    let refs: Tags = values
+        .iter()
+        .copied()
+        .filter(|v| {
+            !matches!(
+                v,
+                ValTag::Num | ValTag::Str | ValTag::Bool | ValTag::OpaqueTuple
+            )
         })
         .collect();
-    fold_val_choices(ctx, "hch", variants)
+    let mut origins = Vec::new();
+    if values.contains(&ValTag::Num) {
+        origins.push(ElemOrigin::FreshNumber);
+    }
+    if values.contains(&ValTag::Str) {
+        origins.push(ElemOrigin::FreshString);
+    }
+    if values.contains(&ValTag::Bool) {
+        origins.push(ElemOrigin::FreshBool);
+    }
+    if values.contains(&ValTag::OpaqueTuple) {
+        origins.push(ElemOrigin::OpaqueTuple);
+    }
+    for tag in refs {
+        let value = havoc_tags(ctx, &Tags::from([tag]), heap, modified, active)?;
+        origins.push(ElemOrigin::Filled(Box::new(value)));
+    }
+    match origins.len() {
+        0 => Some(ElemOrigin::Values(Vec::new())),
+        1 => origins.pop(),
+        _ => Some(ElemOrigin::Union(origins)),
+    }
+}
+
+fn havoc_arr(ctx: &mut SymCtx<'_>, origin: ElemOrigin) -> SymArr {
+    let len = ctx.fresh_int(
+        "havoc_len",
+        IntConstraint::Range(0, Some(4_294_967_295), false),
+    );
+    SymArr::symbolic(len, origin)
 }
 
 fn build_havoc_base(
     ctx: &mut SymCtx<'_>,
     entry: &PathState,
     lm: &LoopMeta,
-    mod_set: &ModSet,
-) -> PathState {
+    modified: &ModSet,
+) -> Option<PathState> {
     let mut h = entry.clone();
-    let f_idx = h.frames.len() - 1;
-    h.frames[f_idx].pc = lm.head_pc;
+    let frame = h.frames.last_mut()?;
+    frame.pc = lm.head_pc;
     h.inducted_pcs.insert((lm.fn_id, lm.head_pc));
-    for (&s, tags) in &mod_set.slots {
-        let orig = entry.frames[f_idx].slots[s as usize].clone();
-        h.frames[f_idx].slots[s as usize] = havoc_value(ctx, &orig, Some(tags), &mut h.heap);
+    let mut active = BTreeSet::new();
+    for (&slot, kinds) in &modified.slots {
+        frame.slots[slot as usize] = havoc_tags(ctx, kinds, &mut h.heap, modified, &mut active)?;
     }
-    for &(oid, k) in &mod_set.obj_fields {
-        let field = match entry.heap.objs[oid].get(&k) {
-            Some(orig_f) => havoc_sym_field(ctx, orig_f, "hf_opt", &mut h.heap),
-            None => SymField {
-                present: ctx.fresh_decl("hf_new", "Bool"),
-                val: ctx.fresh_num("hf_nv", true),
-            },
+    for &(oid, key) in &modified.obj_fields {
+        let obj = entry.heap.object(oid);
+        if !obj.is_closed_shape() {
+            return None;
+        }
+        let present = if obj.fields.get(&key).is_some_and(|f| f.present == "true") {
+            "true".to_string()
+        } else {
+            ctx.fresh_decl("havoc_present", "Bool")
         };
-        h.heap.objs[oid].insert(k, field);
+        let kinds = modified.values(ValTag::Obj(oid), Some(key));
+        let val = havoc_tags(ctx, &kinds, &mut h.heap, modified, &mut active)?;
+        h.heap
+            .object_mut(oid)
+            .fields
+            .insert(key, SymField { val, present });
     }
-    for &aid in &mod_set.arrays {
-        h.heap.arrays[aid] = havoc_arr(ctx, &entry.heap.arrays[aid], "hm_alen");
+    for &aid in &modified.arrays {
+        let kinds = modified.values(ValTag::Arr(aid), None);
+        let origin = havoc_origin(ctx, &kinds, &mut h.heap, modified, &mut active)?;
+        *h.heap.array_mut(aid) = havoc_arr(ctx, origin);
     }
-    for &mid in &mod_set.maps {
-        h.heap.maps[mid] = SymMap::empty(entry.heap.maps[mid].val_schema.or(Some(0)));
+    for &mid in &modified.maps {
+        let kinds = modified.values(ValTag::Map(mid), None);
+        let origin = havoc_origin(ctx, &kinds, &mut h.heap, modified, &mut active)?;
+        *h.heap.map_mut(mid) = SymMap {
+            val_origin: Some(origin),
+            ..SymMap::empty(entry.heap.map(mid).val_schema.or(Some(0)))
+        };
     }
-    h
+    Some(h)
 }
 
 #[derive(Clone, Copy)]
@@ -427,7 +333,7 @@ impl AuxPred {
         let val = match self.0 {
             PredTarget::Slot(s) => st.frames.last()?.slots.get(s as usize)?,
             PredTarget::Field(o, k) => {
-                let fld = st.heap.objs.get(o)?.get(&k)?;
+                let fld = st.heap.object(o).fields.get(&k)?;
                 (fld.present == "true").then_some(&fld.val)?
             }
         };
@@ -451,7 +357,7 @@ struct AutoBound {
 
 fn arr_len_smt(heap: &SymHeap, val: &SymVal) -> Option<String> {
     let SymVal::Arr(aid) = val else { return None };
-    Some(heap.arrays[*aid].sym_len_num_smt())
+    Some(heap.array(*aid).sym_len_num_smt())
 }
 
 fn detect_auto_counter<'p, R>(
@@ -636,6 +542,11 @@ fn candidate_aux_preds(
                         cands.push(AuxPred(t, PredKind::Le(smt_real_literal(k))));
                     }
                 }
+            } else if init_f <= 36028797018963968.0 {
+                cands.push(AuxPred(
+                    t,
+                    PredKind::Le(smt_real_literal(36028797018963968.0)),
+                ));
             }
         }
     };
@@ -645,7 +556,7 @@ fn candidate_aux_preds(
         }
     }
     for &(oid, k) in &mod_set.obj_fields {
-        if let Some(fld) = entry.heap.objs[oid].get(&k)
+        if let Some(fld) = entry.heap.object(oid).fields.get(&k)
             && fld.present == "true"
             && let SymVal::Num(n) = &fld.val
         {
@@ -663,7 +574,6 @@ pub(super) fn maybe_resume_await(
     popped_frame: &Frame,
     cur_fn: u32,
     cur_pc: u32,
-    dry: bool,
     worklist: &mut Vec<PathState>,
 ) {
     let Some(site) = env
@@ -676,13 +586,18 @@ pub(super) fn maybe_resume_await(
     };
     let mut resumed = base_state.clone();
     let ans_val = ctx
-        .instantiate(InstSource::CapAns(site.op_name), &mut resumed.heap, !dry, 0)
+        .instantiate(
+            InstSource::CapAns(site.op_name),
+            &mut resumed.heap,
+            true,
+            (0, &resumed.conds),
+        )
         .0;
     let mut frame = popped_frame.clone();
     frame.stack.clear();
     if let Some(SymVal::Arr(aid)) = frame.slots.get(4).cloned() {
         let (SymArr::Exact(items) | SymArr::Symbolic { pushed: items, .. }) =
-            &mut resumed.heap.arrays[aid];
+            resumed.heap.array_mut(aid);
         items.pop();
     }
     if frame.slots.len() > 3 {
@@ -726,7 +641,19 @@ where
 {
     let mut viols = Vec::new();
     for st in states {
-        let (inv_expr, inv_faults) = r.eval_inv(inv_fn, st, lm.live_slots, unwind);
+        let (inv_expr, inv_faults, inv_unwinds) = r.eval_inv(inv_fn, st, lm.live_slots, unwind);
+        if inv_unwinds
+            .iter()
+            .any(|u| !is_unsat_under(r.ctx, &st.conds, smt_and_all(&u.conds)))
+        {
+            return Some(record_fail(
+                r.ctx,
+                ObligationStatus::Unproved,
+                &lm.location,
+                format!("loop `@invariant` exceeded the symbolic bound on {phase}"),
+                None,
+            ));
+        }
         for f in &inv_faults {
             let mut fcs = st.conds.clone();
             if push_conds(&mut fcs, &f.conds)
@@ -813,7 +740,8 @@ where
         let SymVal::Arr(src_aid) = entry.frames[f_idx].slots[src_slot as usize] else {
             return InductOutcome::NotInducted(Box::new(entry));
         };
-        let (src_len, origin, exact_pair) = match &entry.heap.arrays[src_aid] {
+        let src = entry.heap.array(src_aid).clone();
+        let (src_len, origin, exact_pair) = match &src {
             SymArr::Exact(items)
                 if items.len() <= 4
                     || (items.len() <= 8
@@ -831,23 +759,32 @@ where
                 );
                 (items.len().to_string(), arr.inferred_origin(), Some(pair))
             }
-            sym @ SymArr::Symbolic { origin, .. } => (sym.sym_len_smt(), origin.clone(), None),
+            sym @ SymArr::Symbolic { .. } => (sym.sym_len_smt(), sym.inferred_origin(), None),
         };
         if let Some(mut cmp_st) = entry.forked_with(format!("(>= {src_len} 2)")) {
             let (left_el, right_el) = exact_pair.unwrap_or_else(|| {
                 (
                     r.ctx
-                        .symbolic_array_elem(src_aid, &origin, None, &mut cmp_st.heap),
+                        .symbolic_array_elem(src_aid, &src, None, &mut cmp_st.heap, &cmp_st.conds),
                     r.ctx
-                        .symbolic_array_elem(src_aid, &origin, None, &mut cmp_st.heap),
+                        .symbolic_array_elem(src_aid, &src, None, &mut cmp_st.heap, &cmp_st.conds),
                 )
             });
+            out.unwinds.extend(
+                r.ctx
+                    .take_inst_unwinds()
+                    .into_iter()
+                    .map(|conds| UnwindPath {
+                        conds,
+                        location: format_loc(env.program, lm.fn_id, lm.head_pc),
+                    }),
+            );
             let f = &mut cmp_st.frames[f_idx];
             f.slots[left_val_slot as usize] = left_el;
             f.slots[right_val_slot as usize] = right_el;
             f.stack.clear();
             f.pc = cmp_start_pc;
-            let cmp_out = r.run_range(cmp_st, lm.fn_id, u32::MAX, cmp_end_pc, None, unwind);
+            let cmp_out = r.run_range(cmp_st, lm.fn_id, u32::MAX, cmp_end_pc, unwind);
             out.absorb(cmp_out, false, worklist);
         }
         let mut post = entry;
@@ -859,7 +796,7 @@ where
         let f = &mut post.frames[f_idx];
         f.slots[src_slot as usize] = SymVal::Arr(post.heap.alloc_arr(sorted.clone()));
         if in_place && let SymVal::Arr(orig_aid) = f.slots[arr_slot as usize] {
-            post.heap.arrays[orig_aid] = sorted;
+            *post.heap.array_mut(orig_aid) = sorted;
         }
         f.stack.clear();
         f.pc = lm.exit_pc;
@@ -873,7 +810,9 @@ where
         return InductOutcome::Handled;
     }
 
-    let mod_set = discover_mod_set(&mut r, &entry, lm);
+    let Some(mod_set) = discover_mod_set(env, &entry, lm) else {
+        return InductOutcome::NotInducted(Box::new(entry));
+    };
     let auto_bound = if lm.inv_fn.is_some() {
         None
     } else if let Some(ab) = detect_auto_counter(&mut r, &entry, lm, &mod_set, unwind) {
@@ -896,10 +835,15 @@ where
         return outcome;
     }
 
-    let mut havoc_base = build_havoc_base(r.ctx, &entry, lm, &mod_set);
+    let Some(mut havoc_base) = build_havoc_base(r.ctx, &entry, lm, &mod_set) else {
+        return InductOutcome::NotInducted(Box::new(entry));
+    };
     havoc_base.back_edges.clear();
     if let Some(inv_fn) = &lm.inv_fn {
-        let (h_inv, _) = r.eval_inv(inv_fn, &havoc_base, lm.live_slots, unwind);
+        let (h_inv, _, bounds) = r.eval_inv(inv_fn, &havoc_base, lm.live_slots, unwind);
+        if !bounds.is_empty() {
+            return InductOutcome::NotInducted(Box::new(entry));
+        }
         if !havoc_base.push_cond(h_inv) {
             return InductOutcome::Handled;
         }
@@ -924,7 +868,7 @@ where
             .filter_map(|p| p.eval(&h_try, &fracs))
             .collect();
         let _ = push_conds(&mut h_try.conds, &aux_exprs);
-        iter_out = r.run_range(h_try, lm.fn_id, lm.head_pc, lm.exit_pc, None, unwind);
+        iter_out = r.run_range(h_try, lm.fn_id, lm.head_pc, lm.exit_pc, unwind);
         if active.is_empty() || iter_out.back_edges.is_empty() {
             break;
         }
@@ -968,8 +912,8 @@ where
             else {
                 return false;
             };
-            let step_ok =
-                format!("(and (num-is-int {post_c}) (>= (nval {post_c}) (+ (nval {pre_c}) 1.0)))");
+            let integer = r.ctx.is_int_smt(post_c, false);
+            let step_ok = format!("(and {integer} (>= (nval {post_c}) (+ (nval {pre_c}) 1.0)))");
             is_unsat_under(r.ctx, &b.conds, smt_not(&step_ok))
         });
         if !progressed {

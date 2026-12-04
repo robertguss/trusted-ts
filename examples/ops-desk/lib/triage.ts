@@ -27,6 +27,7 @@ export type BoardReply =
   | { ok: true; tickets: Ticket[]; open: number; inProgress: number; done: number }
   | { ok: false; error: string };
 
+/** @sanitizer */
 export function redactInternalNote(note: InternalNote): string {
   if (note.length === 0) {
     return "none";

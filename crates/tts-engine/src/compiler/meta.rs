@@ -19,7 +19,8 @@ pub use super::check::taint_types::{
     CrossingEffect, HandleReturnSite, SanitizerCallSite, SanitizerInfo, TaintVal,
 };
 use super::diag::{
-    AliasEntry, AliasTarget, ResolvedNode, line_col, plain_tuple_elem, top_function, top_var_decl,
+    AliasEntry, AliasTarget, Refused, ResolvedNode, line_col, plain_tuple_elem, top_function,
+    top_var_decl,
 };
 
 #[derive(Clone, Debug)]
@@ -404,7 +405,9 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
 
 pub fn schema_to_taint(schema: &ShapeSchema, id: u32, depth: usize) -> TaintVal {
     if depth > 16 {
-        return TaintVal::default();
+        let mut labels = BTreeSet::new();
+        schema.reachable_labels(id, &mut HashSet::new(), &mut labels);
+        return TaintVal::from_labels(labels);
     }
     let Some(node) = schema.nodes.get(id as usize) else {
         return TaintVal::default();
@@ -462,14 +465,74 @@ fn build_schema<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_sanitizers<'a>(
+    modules: &'a [Module<'a>],
+    alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
+    names: &mut Names,
+) -> Result<HashMap<(usize, u32), SanitizerInfo>, (usize, Refused)> {
+    let mut sanitizers = HashMap::new();
+    for (mod_idx, module) in modules.iter().enumerate() {
+        let annotations =
+            super::loop_meta::sanitizer_annotations(module).map_err(|r| (mod_idx, r))?;
+        for (f, at) in annotations {
+            let mut param_labels = BTreeSet::new();
+            let mut ret_labels = BTreeSet::new();
+            for ann in f
+                .params
+                .items
+                .iter()
+                .filter_map(|p| p.type_annotation.as_deref())
+            {
+                build_schema(
+                    mod_idx,
+                    &ann.type_annotation,
+                    alias_maps,
+                    names,
+                    &mut param_labels,
+                );
+            }
+            if let Some(ann) = &f.return_type {
+                let ty = promise_inner(&ann.type_annotation).unwrap_or(&ann.type_annotation);
+                build_schema(mod_idx, ty, alias_maps, names, &mut ret_labels);
+            }
+            let stripped_labels: Vec<_> = param_labels.difference(&ret_labels).cloned().collect();
+            if stripped_labels.is_empty() || f.return_type.is_none() {
+                return Err((
+                    mod_idx,
+                    Refused {
+                        at,
+                        what:
+                            "@sanitizer needs a declared return type that omits a parameter label"
+                                .to_string(),
+                    },
+                ));
+            }
+            let (line, col) = line_col(module.source, f.span.start);
+            sanitizers.insert(
+                (mod_idx, f.span.start),
+                SanitizerInfo {
+                    function: f.id.as_ref().map_or("", |id| id.name.as_str()).to_string(),
+                    file: module.shown.clone(),
+                    line,
+                    col,
+                    stripped_labels,
+                },
+            );
+        }
+    }
+    Ok(sanitizers)
+}
+
 pub(crate) fn extract_meta<'a>(
     modules: &'a [Module<'a>],
     alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
     local_fns: &[HashMap<&'a str, (u32, u32)>],
     async_helpers: &[HelperMap<'a>],
-    handle_fn_id: u32,
-    loops: Vec<super::loop_meta::LoopMeta>,
-    await_sites: Vec<super::loop_meta::AwaitSiteMeta>,
+    (handle_fn_id, annotations): (u32, HashMap<(usize, u32), SanitizerInfo>),
+    (loops, await_sites): (
+        Vec<super::loop_meta::LoopMeta>,
+        Vec<super::loop_meta::AwaitSiteMeta>,
+    ),
     names: &mut Names,
 ) -> ProgramMeta {
     let entry_idx = modules.len() - 1;
@@ -663,19 +726,10 @@ pub(crate) fn extract_meta<'a>(
                 promise_inner(&ret_ann.type_annotation).unwrap_or(&ret_ann.type_annotation);
             build_schema(entry.mod_idx, ret_ty, alias_maps, names, &mut ret_labels);
             declared_labels.extend(ret_labels.iter().cloned());
-            let stripped: Vec<String> = param_labels.difference(&ret_labels).cloned().collect();
-            if !stripped.is_empty() {
-                let (line, col) = line_col(modules[entry.mod_idx].source, f.span.start);
-                let info = SanitizerInfo {
-                    function: fname.to_string(),
-                    file: modules[entry.mod_idx].shown.clone(),
-                    line,
-                    col,
-                    stripped_labels: stripped,
-                };
-                sanitizers.push(info.clone());
-                entry.sanitizer = Some(info);
-            }
+        }
+        if let Some(info) = annotations.get(&(entry.mod_idx, f.span.start)) {
+            sanitizers.push(info.clone());
+            entry.sanitizer = Some(info.clone());
         }
     }
 
@@ -698,7 +752,7 @@ pub(crate) fn extract_meta<'a>(
         local_fns,
         &async_fn_ids,
         &module_const_taints,
-        (caps_name, caps_ans_taint),
+        (caps_name, caps_ans_taint, &declared_labels),
         ((handle_fn_id as usize, state_seed, msg_seed), migrate_seed),
     );
 

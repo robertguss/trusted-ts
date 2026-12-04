@@ -1,10 +1,11 @@
 //! Z3 verification-condition generator (`init_invariant`, `handle_no_panic`, `inductive_invariant`) and VM counterexample confirmer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use tts_engine::compiler::meta::ProgramMeta;
 use tts_engine::runtime::{Config, Kind, Runtime};
+use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
 use tts_engine::sim::synth::{is_async_answer_member, quote_utf16};
 use tts_kernel::bytecode::Program;
 use tts_kernel::image::Image;
@@ -79,6 +80,63 @@ impl CexEnv<'_> {
             vm_confirmation: vm_c,
         }
     }
+
+    fn retry_from_start(&self, cex: &Counterexample) -> Option<Counterexample> {
+        let (mut vm, _) = spawn_vm(self.kind_name, self.env.program, self.env.names, None)?;
+        let snapshot = vm
+            .execute_line(br#"{"id":2,"op":"snapshot","name":"p"}"#, 10_000)
+            .ok()?;
+        let state = snapshot
+            .first()?
+            .strip_prefix(r#"{"id":2,"state":"#)?
+            .strip_suffix('}')?;
+        let confirmed = confirm_in_vm(
+            self.kind_name,
+            self.env.program,
+            self.env.names,
+            Some(state),
+            Some(cex.msg_json.as_deref()?),
+        )?;
+        vm_transition_violation(&confirmed).then(|| Counterexample {
+            state_json: Some(state.to_string()),
+            vm_confirmation: Some(confirmed),
+            ..cex.clone()
+        })
+    }
+}
+
+fn nearby_integer_model(model: &SmtModel) -> SmtModel {
+    model
+        .iter()
+        .map(|(name, val)| {
+            let val = match val {
+                SmtVal::Real(n)
+                    if n.abs() <= 9007199254740991.0 && (n.round() - n).abs() <= 0.000001 =>
+                {
+                    SmtVal::Real(n.round())
+                }
+                other => other.clone(),
+            };
+            (name.clone(), val)
+        })
+        .collect()
+}
+
+fn confirms_transition_violation(cex: &Counterexample) -> bool {
+    cex.vm_confirmation
+        .as_deref()
+        .is_some_and(vm_transition_violation)
+}
+
+fn vm_transition_violation(line: &str) -> bool {
+    let Ok(reply) = parse_json(line) else {
+        return false;
+    };
+    reply
+        .get("id")
+        .and_then(JsonVal::as_u64)
+        .is_some_and(|id| id >= 2)
+        && reply.get("error").and_then(JsonVal::as_str) == Some("invariant_violated")
 }
 
 fn confirm_in_vm(
@@ -88,6 +146,25 @@ fn confirm_in_vm(
     state_json: Option<&str>,
     msg_json: Option<&str>,
 ) -> Option<String> {
+    let first = replay_in_vm(kind_name, program, names, state_json, msg_json, false);
+    if program.async_handle
+        && msg_json.is_some()
+        && !first.as_deref().is_some_and(vm_transition_violation)
+    {
+        let cancelled = replay_in_vm(kind_name, program, names, state_json, msg_json, true);
+        if cancelled.as_deref().is_some_and(vm_transition_violation) {
+            return cancelled;
+        }
+    }
+    first
+}
+
+fn spawn_vm(
+    kind_name: &str,
+    program: &Program,
+    names: &Names,
+    state_json: Option<&str>,
+) -> Option<(Runtime, String)> {
     let kind_units: Vec<u16> = kind_name.encode_utf16().collect();
     let mut rt = Runtime::headless(
         Config::default(),
@@ -102,54 +179,91 @@ fn confirm_in_vm(
         Some(st) => format!(r#"{{"id":1,"op":"spawn","kind":{kind_q},"name":"p","state":{st}}}"#),
         None => format!(r#"{{"id":1,"op":"spawn","kind":{kind_q},"name":"p"}}"#),
     };
-    let spawn_out = rt.execute_line(spawn_line.as_bytes(), 10_000).ok()?;
-    let Some(msg) = msg_json else {
-        return spawn_out.into_iter().next();
-    };
-    if spawn_out.first().is_some_and(|l| l.contains(r#""error":"#)) {
-        return spawn_out.into_iter().next();
-    }
-    let send_line = format!(r#"{{"id":2,"op":"send","to":"p","msg":{msg}}}"#);
-    rt.execute_line(send_line.as_bytes(), 10_000)
+    let spawn_out = rt
+        .execute_line(spawn_line.as_bytes(), 10_000)
         .ok()?
         .into_iter()
-        .next()
+        .next()?;
+    Some((rt, spawn_out))
+}
+
+fn replay_in_vm(
+    kind_name: &str,
+    program: &Program,
+    names: &Names,
+    state_json: Option<&str>,
+    msg_json: Option<&str>,
+    cancelled: bool,
+) -> Option<String> {
+    let (mut rt, spawn_out) = spawn_vm(kind_name, program, names, state_json)?;
+    let Some(msg) = msg_json.filter(|_| !spawn_out.contains(r#""error":"#)) else {
+        return Some(spawn_out);
+    };
+    let send_line = format!(r#"{{"id":2,"op":"send","to":"p","msg":{msg}}}"#);
+    let mut reply = rt
+        .execute_line(send_line.as_bytes(), 10_000)
+        .ok()?
+        .into_iter()
+        .next()?;
+    if program.async_handle {
+        let timer_error = if cancelled {
+            r#","error":"cancelled""#
+        } else {
+            ""
+        };
+        for id in 3..=18 {
+            let Some(tag) = parse_json(&reply).ok().and_then(|out| {
+                let tag = out.get("reply")?.get("timer")?.get("tag")?.as_str()?;
+                Some(quote_utf16(&tag.encode_utf16().collect::<Vec<_>>()))
+            }) else {
+                break;
+            };
+            let resume = format!(
+                r#"{{"id":{id},"op":"send","to":"p","msg":{{"from":"timer","tag":{tag}{timer_error}}}}}"#
+            );
+            reply = rt
+                .execute_line(resume.as_bytes(), 10_000)
+                .ok()?
+                .into_iter()
+                .next()?;
+        }
+    }
+    Some(reply)
 }
 
 struct ObTrack {
     paths: usize,
-    status: ObligationStatus,
-    detail: String,
-    cex: Option<Counterexample>,
+    outcome: (ObligationStatus, String, Option<Counterexample>),
 }
 
 impl ObTrack {
     fn proved(detail: &str) -> Self {
         ObTrack {
             paths: 0,
-            status: ObligationStatus::Proved,
-            detail: detail.to_string(),
-            cex: None,
+            outcome: (ObligationStatus::Proved, detail.to_string(), None),
         }
     }
 
     fn is_proved(&self) -> bool {
-        self.status == ObligationStatus::Proved
+        self.outcome.0 == ObligationStatus::Proved
+    }
+
+    fn add_paths(&mut self, count: usize) {
+        self.paths += count;
     }
 
     fn fail(&mut self, status: ObligationStatus, detail: String, cex: Option<Counterexample>) {
-        self.status = status;
-        self.detail = detail;
-        self.cex = cex;
+        self.outcome = (status, detail, cex);
     }
 
     fn into_report(self, name: &'static str) -> ObligationReport {
+        let (status, detail, counterexample) = self.outcome;
         ObligationReport {
             name,
             paths_checked: self.paths.max(1),
-            status: self.status,
-            detail: self.detail,
-            counterexample: self.cex,
+            status,
+            detail,
+            counterexample,
         }
     }
 }
@@ -265,6 +379,7 @@ pub fn verify_actor_program_with_session(
     );
     let mut loop_certs: Vec<LoopCertEntry> = Vec::new();
     let mut loop_fail: Option<(LoopFailure, Option<String>, Option<String>)> = None;
+    let mut unconfirmed = None;
 
     for branch_ty in branch_types {
         let mut ctx = SymCtx::new(env, session, timeout_ms);
@@ -273,9 +388,22 @@ pub fn verify_actor_program_with_session(
             InstSource::State(meta.state_schema.root),
             &mut heap,
             true,
-            0,
+            (0, &[]),
         );
-        let (msg_val, msg_tpl) = ctx.instantiate(InstSource::Msg(branch_ty), &mut heap, true, 0);
+        let (msg_val, msg_tpl) =
+            ctx.instantiate(InstSource::Msg(branch_ty), &mut heap, true, (0, &[]));
+        if !ctx.take_inst_unwinds().is_empty() {
+            for obligation in [&mut panic, &mut ind] {
+                if obligation.is_proved() {
+                    obligation.fail(
+                        ObligationStatus::Unproved,
+                        "input schema exceeds symbolic instantiation depth".to_string(),
+                        None,
+                    );
+                }
+            }
+            continue;
+        }
         let cex_env = CexEnv {
             kind_name,
             env,
@@ -283,21 +411,35 @@ pub fn verify_actor_program_with_session(
             msg_tpl: &msg_tpl,
         };
 
-        let inv_pre = program.invariant.map_or_else(
-            || "true".to_string(),
-            |inv_fn| {
-                let pre = explore_fn(
-                    env,
-                    &mut ctx,
-                    inv_fn,
-                    std::slice::from_ref(&state_val),
-                    heap.clone(),
-                    Vec::new(),
-                    unwind,
-                );
-                returns_true_smt(&pre.returns)
-            },
-        );
+        let inv_pre = if let Some(inv_fn) = program.invariant {
+            let pre = explore_fn(
+                env,
+                &mut ctx,
+                inv_fn,
+                std::slice::from_ref(&state_val),
+                heap.clone(),
+                Vec::new(),
+                unwind,
+            );
+            if let Some(bound) = first_non_unsat_unwind(&mut ctx, &[], &pre.unwinds)? {
+                for obligation in [&mut panic, &mut ind] {
+                    if obligation.is_proved() {
+                        obligation.fail(
+                            ObligationStatus::Unproved,
+                            format!(
+                                "symbolic bound exceeded in invariant(state) at {}",
+                                bound.location
+                            ),
+                            None,
+                        );
+                    }
+                }
+                continue;
+            }
+            returns_true_smt(&pre.returns)
+        } else {
+            "true".to_string()
+        };
         if inv_pre == "false" {
             continue;
         }
@@ -311,7 +453,7 @@ pub fn verify_actor_program_with_session(
             vec![inv_pre],
             unwind,
         );
-        panic.paths += handle_sum.paths_checked.max(1);
+        panic.add_paths(handle_sum.paths_checked.max(1));
         if let Some(lf) = ctx.finish_loop_results(&mut loop_certs)
             && loop_fail.is_none()
         {
@@ -330,12 +472,25 @@ pub fn verify_actor_program_with_session(
         }
 
         if panic.is_proved() && !handle_sum.faults.is_empty() {
+            let mut common = BTreeMap::<_, Vec<String>>::new();
+            for fault in &handle_sum.faults {
+                common
+                    .entry((&fault.location, fault.reason.as_str()))
+                    .and_modify(|conds| conds.retain(|cond| fault.conds.contains(cond)))
+                    .or_insert_with(|| fault.conds.clone());
+            }
+            let grouped: Vec<_> = common.values().map(|conds| smt_and_all(conds)).collect();
             let exprs: Vec<String> = handle_sum
                 .faults
                 .iter()
                 .map(|f| smt_and_all(&f.conds))
                 .collect();
-            match ctx.check_disjuncts(&exprs)? {
+            let faults = if grouped.len() < exprs.len() && ctx.quick_unsat(&grouped)? {
+                CheckResult::Unsat
+            } else {
+                ctx.check_disjuncts(&exprs)?
+            };
+            match faults {
                 CheckResult::Unsat => {}
                 CheckResult::Unknown(r) => panic.fail(
                     ObligationStatus::Unproved,
@@ -348,6 +503,13 @@ pub fn verify_actor_program_with_session(
                             ObligationStatus::Falsified,
                             format!("reachable `{}` fault in `handle`", f.reason.as_str()),
                             Some(cex_env.build(&ctx, &model, f.location.clone())),
+                        );
+                    } else {
+                        panic.fail(
+                            ObligationStatus::Unproved,
+                            "solver found a possible `handle` fault without an individual witness"
+                                .to_string(),
+                            None,
                         );
                     }
                 }
@@ -375,6 +537,7 @@ pub fn verify_actor_program_with_session(
         }
 
         let mut branch_ind_viols: Vec<String> = Vec::new();
+        let mut common_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (rconds, rheap, rval) in handle_sum.returns {
             for (cs_ret, ret_leaf) in flatten_choices(&rval) {
                 let mut path_cs = rconds.clone();
@@ -400,7 +563,7 @@ pub fn verify_actor_program_with_session(
                 let Some(inv_fn) = program.invariant.filter(|_| ind.is_proved()) else {
                     continue;
                 };
-                let next_state = match &rheap.arrays[ret_aid] {
+                let next_state = match rheap.array(ret_aid) {
                     SymArr::Exact(items) => items.first().cloned().unwrap_or(SymVal::Undefined),
                     SymArr::Symbolic { .. } => SymVal::Undefined,
                 };
@@ -413,7 +576,7 @@ pub fn verify_actor_program_with_session(
                     Vec::new(),
                     unwind,
                 );
-                ind.paths += post_sum.paths_checked.max(1);
+                ind.add_paths(post_sum.paths_checked.max(1));
 
                 if let Some((f, model)) = first_sat_fault(&mut ctx, &path_cs, &post_sum.faults)? {
                     ind.fail(
@@ -429,13 +592,17 @@ pub fn verify_actor_program_with_session(
                         format!("loop bound (--unwind={unwind}) exceeded in `invariant(nextState)` at {}", u.location),
                         Some(plain_cex(u.location.clone(), None)),
                     );
-                } else if push_conds(
-                    &mut path_cs,
-                    &[smt_not(&returns_true_smt(&post_sum.returns))],
-                ) {
-                    let conj = smt_and_all(&path_cs);
-                    if !branch_ind_viols.contains(&conj) {
-                        branch_ind_viols.push(conj);
+                } else {
+                    let violation = smt_not(&returns_true_smt(&post_sum.returns));
+                    if push_conds(&mut path_cs, std::slice::from_ref(&violation)) {
+                        let conj = smt_and_all(&path_cs);
+                        if !branch_ind_viols.contains(&conj) {
+                            branch_ind_viols.push(conj);
+                            common_paths
+                                .entry(violation)
+                                .and_modify(|common| common.retain(|cond| path_cs.contains(cond)))
+                                .or_insert(path_cs);
+                        }
                     }
                 }
             }
@@ -447,35 +614,65 @@ pub fn verify_actor_program_with_session(
         {
             let viol_loc = format_loc(program, inv_fn, 0);
             let viol_msg = "`invariant(nextState)` evaluates to non-`true` (`invariant_violated`)";
-            let res = match ctx.check_disjuncts(&branch_ind_viols)? {
-                CheckResult::Unknown(r) => {
-                    let mut out = CheckResult::Unsat;
-                    for single in &branch_ind_viols {
-                        match ctx.query(single)? {
-                            CheckResult::Unsat => {}
-                            CheckResult::Sat(m) => {
-                                out = CheckResult::Sat(m);
-                                break;
+            let weaker_paths: Vec<_> = common_paths
+                .values()
+                .map(|conds| smt_and_all(conds))
+                .collect();
+            let res =
+                if weaker_paths.len() < branch_ind_viols.len() && ctx.quick_unsat(&weaker_paths)? {
+                    CheckResult::Unsat
+                } else {
+                    match ctx.check_disjuncts(&branch_ind_viols)? {
+                        CheckResult::Unknown(r) => {
+                            let mut out = CheckResult::Unsat;
+                            for single in &branch_ind_viols {
+                                match ctx.query(single)? {
+                                    CheckResult::Unsat => {}
+                                    CheckResult::Sat(m) => {
+                                        out = CheckResult::Sat(m);
+                                        break;
+                                    }
+                                    CheckResult::Unknown(r2) => {
+                                        out = CheckResult::Unknown(format!(
+                                            "{r2}` checking `inductive_invariant` (after `{r}"
+                                        ));
+                                        break;
+                                    }
+                                }
                             }
-                            CheckResult::Unknown(r2) => {
-                                out = CheckResult::Unknown(format!(
-                                    "{r2}` checking `inductive_invariant` (after `{r}"
-                                ));
-                                break;
-                            }
+                            out
                         }
+                        other => other,
                     }
-                    out
-                }
-                other => other,
-            };
+                };
             match res {
                 CheckResult::Unsat => {}
-                CheckResult::Sat(model) => ind.fail(
-                    ObligationStatus::Falsified,
-                    viol_msg.to_string(),
-                    Some(cex_env.build(&ctx, &model, viol_loc)),
-                ),
+                CheckResult::Sat(model) => {
+                    let mut cex = cex_env.build(&ctx, &model, viol_loc.clone());
+                    if !confirms_transition_violation(&cex) {
+                        let nearby = nearby_integer_model(&model);
+                        let alternative = cex_env.build(&ctx, &nearby, viol_loc.clone());
+                        if confirms_transition_violation(&alternative) {
+                            cex = alternative;
+                        } else if let Some(initial) = cex_env.retry_from_start(&alternative) {
+                            cex = initial;
+                        }
+                    }
+                    if !confirms_transition_violation(&cex)
+                        && let CheckResult::Sat(integers) =
+                            ctx.query_with_integer_inputs(&branch_ind_viols)?
+                    {
+                        let alternative = cex_env.build(&ctx, &integers, viol_loc);
+                        if confirms_transition_violation(&alternative) {
+                            cex = alternative;
+                        }
+                    }
+                    if confirms_transition_violation(&cex) {
+                        ind.fail(ObligationStatus::Falsified, viol_msg.to_string(), Some(cex));
+                    } else {
+                        unconfirmed = Some(cex);
+                    }
+                }
                 CheckResult::Unknown(r) => ind.fail(
                     ObligationStatus::Unproved,
                     format!("solver returned `{r}`)"),
@@ -483,6 +680,16 @@ pub fn verify_actor_program_with_session(
                 ),
             }
         }
+    }
+
+    if ind.is_proved()
+        && let Some(cex) = unconfirmed
+    {
+        ind.fail(
+            ObligationStatus::Unproved,
+            "the VM did not reproduce the symbolic invariant violation".to_string(),
+            Some(cex),
+        );
     }
 
     let loop_rep = match loop_fail {
@@ -566,7 +773,22 @@ fn check_migrate_obligations(
     let mut ctx = SymCtx::new(env, session, timeout_ms);
     let mut heap = SymHeap::default();
     let root = env.meta.prev_state_schema.as_ref().map_or(0, |s| s.root);
-    let (old_val, old_tpl) = ctx.instantiate(InstSource::PrevState(root), &mut heap, true, 0);
+    let (old_val, old_tpl) =
+        ctx.instantiate(InstSource::PrevState(root), &mut heap, true, (0, &[]));
+    if !ctx.take_inst_unwinds().is_empty() {
+        let names = ["migrate_no_panic", "migrate_preserves_invariant"];
+        let count = 1 + usize::from(env.program.invariant.is_some());
+        return Ok(names[..count]
+            .iter()
+            .map(|name| ObligationReport {
+                name,
+                paths_checked: 1,
+                status: ObligationStatus::Unproved,
+                detail: "old state schema exceeds symbolic instantiation depth".to_string(),
+                counterexample: None,
+            })
+            .collect());
+    }
     let mut pre_unwind: Option<String> = None;
     let pre_conds = if let Some(prev_inv_fn) = env.program.prev_invariant {
         let pre = explore_fn(
@@ -617,7 +839,7 @@ fn check_migrate_obligations(
     let mut no_panic = ObTrack::proved(
         "0 `error` or `unsupported` faults across all reachable `PrevState` values in `migrate`",
     );
-    no_panic.paths = mig_sum.paths_checked.max(1);
+    no_panic.add_paths(mig_sum.paths_checked.max(1));
     let build_cex = |ctx: &SymCtx<'_>, model: &SmtModel, location: String| {
         let st_j = ctx.materialize(&old_tpl, model);
         let vm_c = confirm_migrate_in_vm(kind_name, env.program, env.names, st_j.as_deref());
@@ -648,6 +870,13 @@ fn check_migrate_obligations(
                         ObligationStatus::Falsified,
                         format!("reachable `{}` fault in `migrate`", f.reason.as_str()),
                         Some(build_cex(&ctx, &model, f.location.clone())),
+                    );
+                } else {
+                    no_panic.fail(
+                        ObligationStatus::Unproved,
+                        "solver found a possible `migrate` fault without an individual witness"
+                            .to_string(),
+                        None,
                     );
                 }
             }
@@ -680,7 +909,7 @@ fn check_migrate_obligations(
         let mut pres = ObTrack::proved(
             "every `migrate(old)` result satisfies `invariant(migrate(old)) === true`",
         );
-        pres.paths = mig_sum.returns.len().max(1);
+        pres.add_paths(mig_sum.returns.len().max(1));
         let mut viols: Vec<String> = Vec::new();
         for (ret_conds, ret_heap, ret_val) in &mig_sum.returns {
             for (r_conds, new_state) in flatten_choices(ret_val) {
@@ -812,7 +1041,7 @@ fn check_init_invariant(
         unwind,
     );
     let mut ob = ObTrack::proved("initial `start` satisfies `invariant(start) === true`");
-    ob.paths = summary.paths_checked;
+    ob.add_paths(summary.paths_checked);
     let init_cex = |location: String| {
         plain_cex(
             location,
