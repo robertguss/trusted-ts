@@ -8,13 +8,73 @@ use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
 
 use crate::wal_read::{HeadlessHost, WalReader, format_json_val, json_quote};
 
-fn is_plain_ident(s: &str) -> bool {
+fn is_literal_key(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
     };
     (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && !tts_kernel::message::refused_property(s.encode_utf16())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn format_snapshot_literal(value: &JsonVal, uses_entries: &mut bool) -> String {
+    match value {
+        JsonVal::Obj(entries) => {
+            if let [(key, JsonVal::Arr(items))] = entries.as_slice() {
+                if key == "__tts_set" {
+                    return format!(
+                        "new Set({})",
+                        format_ts_literal(&JsonVal::Arr(items.clone()))
+                    );
+                }
+                if key == "__tts_map" {
+                    let pairs = items
+                        .iter()
+                        .map(|item| match item {
+                            JsonVal::Arr(parts) if parts.len() == 1 => {
+                                format!("[{}, undefined]", format_ts_literal(&parts[0]))
+                            }
+                            JsonVal::Arr(parts) if parts.len() == 2 => format!(
+                                "[{}, {}]",
+                                format_ts_literal(&parts[0]),
+                                format_snapshot_literal(&parts[1], uses_entries)
+                            ),
+                            other => format_ts_literal(other),
+                        })
+                        .collect::<Vec<_>>();
+                    return format!("new Map([{}])", pairs.join(", "));
+                }
+            }
+            let literal = entries.iter().all(|(key, _)| is_literal_key(key));
+            let fields = entries
+                .iter()
+                .map(|(key, value)| {
+                    let child = format_snapshot_literal(value, uses_entries);
+                    if literal {
+                        format!("{key}: {child}")
+                    } else {
+                        format!("[{}, {child}]", json_quote(key))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if literal {
+                format!("{{ {fields} }}")
+            } else {
+                *uses_entries = true;
+                format!("reproObject([{fields}])")
+            }
+        }
+        JsonVal::Arr(items) => {
+            let parts = items
+                .iter()
+                .map(|child| format_snapshot_literal(child, uses_entries))
+                .collect::<Vec<_>>();
+            format!("[{}]", parts.join(", "))
+        }
+        other => format_ts_literal(other),
+    }
 }
 
 fn format_ts_literal(v: &JsonVal) -> String {
@@ -28,7 +88,7 @@ fn format_ts_literal(v: &JsonVal) -> String {
             format!("[{}]", parts.join(", "))
         }
         JsonVal::Obj(entries) => {
-            if entries.iter().all(|(k, _)| is_plain_ident(k)) {
+            if entries.iter().all(|(k, _)| is_literal_key(k)) {
                 let parts: Vec<String> = entries
                     .iter()
                     .map(|(k, val)| format!("{k}: {}", format_ts_literal(val)))
@@ -169,9 +229,15 @@ pub fn generate_repro_source(
             import_spec
         ));
     }
+    let mut uses_entries = false;
     let pre_ts = parse_json(&pre_state)
-        .map(|v| format_ts_literal(&v))
+        .map(|v| format_snapshot_literal(&v, &mut uses_entries))
         .unwrap_or_else(|_| pre_state.clone());
+    if uses_entries {
+        // A list of dynamic entries preserves even refused property names, without
+        // stringifying nested Maps or Sets or requiring an assertion on the result.
+        src.push_str("function reproObject(entries: unknown[][]) { return Object.fromEntries(entries); }\n\n");
+    }
     let msg_ts = parse_json(&target.envelope_json)
         .map(|v| format_ts_literal(&v))
         .unwrap_or_else(|_| target.envelope_json.clone());

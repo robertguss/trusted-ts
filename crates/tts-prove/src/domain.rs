@@ -4,18 +4,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use tts_engine::compiler::loop_meta::LoopKindMeta;
-use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 use tts_kernel::bytecode::{Builtin, Op};
-use tts_kernel::message::{MessageType, Type};
 
 use super::smt::{
-    CheckResult, SmtVal, parse_const_finite, smt_and_all, smt_int_lit, smt_or_all,
-    smt_real_literal, smt_string_literal,
+    CheckResult, parse_const_finite, smt_and_all, smt_int_lit, smt_or_all, smt_real_literal,
+    smt_string_literal,
 };
 use super::types::{
-    ElemOrigin, InstSource, IntConstraint, JsonTpl, LoopCertEntry, LoopFailure, LoopRecord,
-    ObligationStatus, OpenObjKind, ProveEnv, ShapeSource, SymArr, SymField, SymHeap, SymMap,
-    SymObj, SymVal,
+    IntConstraint, JsonTpl, LoopCertEntry, LoopFailure, LoopRecord, ObligationStatus, ProveEnv,
+    SymHeap, SymVal,
 };
 use super::z3_session::Z3Session;
 
@@ -23,6 +20,14 @@ use super::z3_session::Z3Session;
 pub(crate) struct FracSnapshot {
     frac: HashMap<String, FracInfo>,
     derived: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+struct FracInfo {
+    kind_ok: String,
+    frac_smt: String,
+    min_i: i64,
+    max_excl: i64,
 }
 
 impl FracSnapshot {
@@ -34,14 +39,6 @@ impl FracSnapshot {
             .get(n)
             .map_or_else(|| format!("(num-is-int {n})"), FracInfo::is_int_smt)
     }
-}
-
-#[derive(Clone, Debug)]
-struct FracInfo {
-    kind_ok: String,
-    frac_smt: String,
-    min_i: i64,
-    max_excl: i64,
 }
 
 impl FracInfo {
@@ -70,13 +67,13 @@ const STR_B64: u8 = 8;
 const STR_BMP: u8 = 16;
 
 #[derive(Default)]
-struct SymTables {
+pub(crate) struct SymTables {
     decls: String,
     model_vars: Vec<String>,
-    integer_inputs: Vec<String>,
+    pub(crate) integer_inputs: Vec<String>,
     next_id: usize,
-    arr_elem_cache: HashMap<(usize, u32, String, String), (SymVal, SymHeap)>,
-    arr_elem_tpls: HashMap<(usize, usize), JsonTpl>,
+    pub(crate) arr_elem_cache: HashMap<(usize, u32, String, String), (SymVal, SymHeap)>,
+    pub(crate) arr_elem_tpls: HashMap<(usize, usize), JsonTpl>,
     max_int_bounds: HashMap<String, i64>,
     num_frac_vars: HashMap<String, FracInfo>,
     int_derived_guards: HashMap<String, String>,
@@ -86,17 +83,17 @@ struct SymTables {
     utf16_lens: HashMap<String, String>,
     excluded_guards: HashMap<(String, String), bool>,
     str_guards: HashMap<String, (Vec<String>, Vec<String>)>,
-    inst_unwinds: Vec<Vec<String>>,
+    pub(crate) inst_unwinds: Vec<Vec<String>>,
     loop_certs: Vec<LoopCertEntry>,
     loop_failures: Vec<LoopFailure>,
 }
 
 pub(crate) struct SymCtx<'p> {
-    env: ProveEnv<'p>,
+    pub(crate) env: ProveEnv<'p>,
     session: &'p mut Z3Session,
     timeout_ms: u64,
-    use_frac_decomp: bool,
-    t: SymTables,
+    pub(crate) use_frac_decomp: bool,
+    pub(crate) t: SymTables,
 }
 
 impl<'p> SymCtx<'p> {
@@ -288,13 +285,13 @@ impl<'p> SymCtx<'p> {
         Ok(result)
     }
 
-    fn fresh(&mut self, prefix: &str) -> String {
+    pub(crate) fn fresh(&mut self, prefix: &str) -> String {
         let id = self.t.next_id;
         self.t.next_id += 1;
         format!("{prefix}_{id}")
     }
 
-    fn fresh_const(&mut self, prefix: &str, sort: &str, record_model: bool) -> String {
+    pub(crate) fn fresh_const(&mut self, prefix: &str, sort: &str, record_model: bool) -> String {
         let name = self.fresh(prefix);
         let _ = writeln!(self.t.decls, "(declare-const {name} {sort})");
         if record_model {
@@ -345,7 +342,7 @@ impl<'p> SymCtx<'p> {
             .copied()
     }
 
-    fn insert_frac(
+    pub(crate) fn insert_frac(
         &mut self,
         expr: &str,
         kind_ok: String,
@@ -668,577 +665,6 @@ impl<'p> SymCtx<'p> {
             push_unique_cert(dst_certs, lc.clone());
         }
         self.t.loop_failures.first().cloned()
-    }
-
-    pub(crate) fn materialize(
-        &self,
-        tpl: &JsonTpl,
-        model: &HashMap<String, SmtVal>,
-    ) -> Option<String> {
-        crate::num_ieee::materialize_tpl(tpl, model, &self.t.arr_elem_tpls)
-    }
-
-    pub(crate) fn fresh_num(&mut self, prefix: &str, allow_nan: bool) -> SymVal {
-        self.fresh_num_tpl(prefix, allow_nan, false).0
-    }
-
-    fn fresh_num_tpl(
-        &mut self,
-        prefix: &str,
-        allow_nan: bool,
-        record_model: bool,
-    ) -> (SymVal, JsonTpl) {
-        let kv = self.fresh_const(&format!("{prefix}_nk"), "Int", record_model);
-        let rv = self.fresh_const(&format!("{prefix}_nv"), "Real", record_model);
-        let zv = self.fresh_const(&format!("{prefix}_nz"), "Bool", record_model);
-        let expr = format!("(mk-num {kv} {rv} {zv})");
-        self.assert_global(&crate::num_ieee::input_constraint(&kv, &rv, &zv));
-        if record_model {
-            self.t.integer_inputs.push(format!(
-                "(and (= {kv} 0) (is_int {rv}) (<= (- 2147483648.0) {rv}) (<= {rv} 2147483647.0))"
-            ));
-        }
-        if self.use_frac_decomp {
-            let iv = self.fresh_decl(&format!("{prefix}_ni"), "Int");
-            let fv = self.fresh_decl(&format!("{prefix}_nf"), "Real");
-            self.assert_global(&format!(
-                "(and (>= {fv} 0.0) (< {fv} 1.0) (= {rv} (+ (to_real {iv}) {fv})))"
-            ));
-            self.insert_frac(&expr, format!("(= {kv} 0)"), fv, 0, 1);
-        } else if !self.env.meta.loops.is_empty() {
-            let iv = self.fresh_decl(&format!("{prefix}_ni"), "Int");
-            self.assert_global(&format!("(=> (is_int {rv}) (= {rv} (to_real {iv})))"));
-        }
-        let nan_arm = if allow_nan { " (= {kv} 2)" } else { "" };
-        let kinds = format!(
-            "(or (= {kv} 0) (= {kv} 1) (= {kv} (- 1)){})",
-            nan_arm.replace("{kv}", &kv)
-        );
-        self.assert_global(&format!("(and {kinds} (=> (not (= {kv} 0)) (= {rv} 0.0)))"));
-        (
-            SymVal::Num(expr),
-            JsonTpl::Num {
-                kind_var: kv,
-                val_var: rv,
-                neg_zero_var: zv,
-            },
-        )
-    }
-
-    fn fresh_str_tpl(&mut self, prefix: &str, record_model: bool) -> (SymVal, JsonTpl) {
-        let sv = self.fresh_const(&format!("{prefix}_s"), "String", record_model);
-        (SymVal::Str(sv.clone()), JsonTpl::Str(sv))
-    }
-
-    fn fresh_bool_tpl(&mut self, prefix: &str, record_model: bool) -> (SymVal, JsonTpl) {
-        let bv = self.fresh_const(&format!("{prefix}_b"), "Bool", record_model);
-        (SymVal::Bool(bv.clone()), JsonTpl::Bool(bv))
-    }
-
-    fn alloc_inst_sym_arr(
-        &mut self,
-        prefix: &str,
-        origin: ElemOrigin,
-        heap: &mut SymHeap,
-        record_model: bool,
-    ) -> (SymVal, JsonTpl) {
-        let lv = self.fresh_const(prefix, "Int", record_model);
-        self.assert_global(&format!("(and (>= {lv} 0) (<= {lv} 4294967295))"));
-        let arr_id = heap.alloc_arr(SymArr::symbolic(lv.clone(), origin));
-        (
-            SymVal::Arr(arr_id),
-            JsonTpl::ArraySym {
-                arr_id,
-                len_var: lv,
-            },
-        )
-    }
-
-    fn inst_tuple(items: Vec<(SymVal, JsonTpl)>, heap: &mut SymHeap) -> (SymVal, JsonTpl) {
-        let (vals, tpls): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-        (
-            SymVal::Arr(heap.alloc_arr(SymArr::Exact(vals))),
-            JsonTpl::ArrayExact(tpls),
-        )
-    }
-
-    fn inst_object(
-        &mut self,
-        prefix: &str,
-        fields: Vec<(u32, String, bool, (SymVal, JsonTpl))>,
-        heap: &mut SymHeap,
-        record_model: bool,
-    ) -> (SymVal, JsonTpl) {
-        let (mut map, mut tpl_fields) = (BTreeMap::new(), Vec::with_capacity(fields.len()));
-        for (key, name, optional, (val, t)) in fields {
-            let opt_var = optional.then(|| self.fresh_const(prefix, "Bool", record_model));
-            let present = opt_var.clone().unwrap_or_else(|| "true".to_string());
-            map.insert(key, SymField { present, val });
-            tpl_fields.push((name, opt_var, t));
-        }
-        (
-            SymVal::Obj(heap.alloc_obj(map)),
-            JsonTpl::Object(tpl_fields),
-        )
-    }
-
-    fn fold_union_choices(
-        &mut self,
-        prefix: &str,
-        mut built: Vec<(SymVal, JsonTpl)>,
-        record_model: bool,
-    ) -> (SymVal, JsonTpl) {
-        let Some((mut cur_v, mut cur_t)) = built.pop() else {
-            return (SymVal::Undefined, JsonTpl::Unserializable);
-        };
-        while let Some((v, t)) = built.pop() {
-            let cv = self.fresh_const(prefix, "Bool", record_model);
-            cur_v = SymVal::choice(cv.clone(), v, cur_v);
-            cur_t = JsonTpl::Choice {
-                cond_var: cv,
-                then_tpl: Box::new(t),
-                else_tpl: Box::new(cur_t),
-            };
-        }
-        (cur_v, cur_t)
-    }
-
-    fn instantiation_bound(&mut self, depth: usize, conds: &[String]) -> bool {
-        if depth <= 6 {
-            return false;
-        }
-        self.t.inst_unwinds.push(conds.to_vec());
-        true
-    }
-
-    pub(crate) fn take_inst_unwinds(&mut self) -> Vec<Vec<String>> {
-        std::mem::take(&mut self.t.inst_unwinds)
-    }
-
-    pub(crate) fn instantiate(
-        &mut self,
-        src: InstSource,
-        heap: &mut SymHeap,
-        record_model: bool,
-        scope: (usize, &[String]),
-    ) -> (SymVal, JsonTpl) {
-        let (source, node) = match src {
-            InstSource::State(node) => (ShapeSource::State, Some(node)),
-            InstSource::PrevState(node) => (ShapeSource::PrevState, Some(node)),
-            InstSource::CapAns(op) => (ShapeSource::Cap(op), None),
-            InstSource::Msg(ty) => {
-                return self.instantiate_msg_type(
-                    &self.env.program.message,
-                    ty,
-                    heap,
-                    record_model,
-                    scope,
-                );
-            }
-        };
-        let Some(schema) = source.schema(self.env.meta) else {
-            return (SymVal::Undefined, JsonTpl::Unserializable);
-        };
-        self.instantiate_schema_node(
-            (source, schema),
-            node.unwrap_or(schema.root),
-            heap,
-            record_model,
-            scope,
-        )
-    }
-
-    fn instantiate_schema_node(
-        &mut self,
-        (source, schema): (ShapeSource, &ShapeSchema),
-        node_id: u32,
-        heap: &mut SymHeap,
-        record_model: bool,
-        scope: (usize, &[String]),
-    ) -> (SymVal, JsonTpl) {
-        let (depth, conds) = scope;
-        if self.instantiation_bound(depth, conds) {
-            return (SymVal::Null, JsonTpl::Unserializable);
-        }
-        let Some(node) = schema.nodes.get(node_id as usize) else {
-            return (
-                self.instantiate_elem(&ElemOrigin::JsonVal(depth), heap, false, conds)
-                    .0,
-                JsonTpl::Unserializable,
-            );
-        };
-        let next = depth + 1;
-        let mut child = |id: u32, h: &mut SymHeap| {
-            self.instantiate_schema_node((source, schema), id, h, record_model, (next, conds))
-        };
-        match &node.kind {
-            ShapeKind::Any => {
-                let value = self
-                    .instantiate_elem(&ElemOrigin::JsonVal(depth), heap, false, conds)
-                    .0;
-                let absent = self.fresh_decl("unknown_undef", "Bool");
-                (
-                    SymVal::choice(absent, SymVal::Undefined, value),
-                    JsonTpl::Unserializable,
-                )
-            }
-            ShapeKind::Number => {
-                self.fresh_num_tpl("st", !matches!(source, ShapeSource::Cap(_)), record_model)
-            }
-            ShapeKind::String => self.fresh_str_tpl("st", record_model),
-            ShapeKind::Boolean => self.fresh_bool_tpl("st", record_model),
-            ShapeKind::Null => (SymVal::Null, JsonTpl::Const("null".to_string())),
-            ShapeKind::Undefined => (SymVal::Undefined, JsonTpl::Unserializable),
-            ShapeKind::Literal(lit) => crate::num_ieee::literal_val_and_tpl(lit),
-            ShapeKind::Tuple(items) => {
-                let built = items.iter().map(|&it| child(it, heap)).collect();
-                Self::inst_tuple(built, heap)
-            }
-            ShapeKind::Array(elem_ty) => self.alloc_inst_sym_arr(
-                "st_alen",
-                ElemOrigin::Shape(source, *elem_ty, next),
-                heap,
-                record_model,
-            ),
-            ShapeKind::Map(ty) | ShapeKind::Set(ty) => {
-                let id = heap.alloc_map(SymMap {
-                    val_origin: Some(ElemOrigin::Shape(source, *ty, next)),
-                    ..SymMap::empty(Some(*ty))
-                });
-                let v = if matches!(node.kind, ShapeKind::Map(_)) {
-                    SymVal::Map(id)
-                } else {
-                    SymVal::Set(id)
-                };
-                (v, JsonTpl::Unserializable)
-            }
-            ShapeKind::Object(fields) => {
-                let built = fields
-                    .iter()
-                    .map(|f| (f.key, f.name.clone(), f.optional, child(f.ty, heap)))
-                    .collect();
-                self.inst_object("st_opt", built, heap, record_model)
-            }
-            ShapeKind::Union(members) => {
-                let built = members.iter().map(|&m| child(m, heap)).collect();
-                self.fold_union_choices("st_u", built, record_model)
-            }
-        }
-    }
-
-    fn instantiate_msg_type(
-        &mut self,
-        mt: &MessageType,
-        ty_id: u32,
-        heap: &mut SymHeap,
-        record_model: bool,
-        scope: (usize, &[String]),
-    ) -> (SymVal, JsonTpl) {
-        let (depth, conds) = scope;
-        if self.instantiation_bound(depth, conds) {
-            return (SymVal::Null, JsonTpl::Unserializable);
-        }
-        let next = depth + 1;
-        let names = self.env.names;
-        let mut child = |id: u32, h: &mut SymHeap| {
-            self.instantiate_msg_type(mt, id, h, record_model, (next, conds))
-        };
-        match &mt.types[ty_id as usize] {
-            Type::Number => self.fresh_num_tpl("msg", false, record_model),
-            Type::String => self.fresh_str_tpl("msg", record_model),
-            Type::Boolean => self.fresh_bool_tpl("msg", record_model),
-            Type::Null => (SymVal::Null, JsonTpl::Const("null".to_string())),
-            Type::Undefined => (SymVal::Undefined, JsonTpl::Unserializable),
-            Type::Literal(lit) => crate::num_ieee::literal_val_and_tpl(lit),
-            Type::Tuple(elems) => {
-                let built = elems.iter().map(|&el| child(el, heap)).collect();
-                Self::inst_tuple(built, heap)
-            }
-            Type::Array(elem_ty) => self.alloc_inst_sym_arr(
-                "msg_alen",
-                ElemOrigin::MsgType(*elem_ty, next),
-                heap,
-                record_model,
-            ),
-            Type::Object(obj) => {
-                let built = obj
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let name = String::from_utf16_lossy(names.units(f.key));
-                        (f.key, name, f.optional, child(f.ty, heap))
-                    })
-                    .collect();
-                self.inst_object("msg_opt", built, heap, record_model)
-            }
-            Type::Union(members) => {
-                let built = members.iter().map(|m| child(m.ty, heap)).collect();
-                self.fold_union_choices("msg_u", built, record_model)
-            }
-        }
-    }
-
-    pub(crate) fn symbolic_array_elem(
-        &mut self,
-        arr_id: usize,
-        arr: &SymArr,
-        idx_int_expr: Option<&str>,
-        heap: &mut SymHeap,
-        conds: &[String],
-    ) -> SymVal {
-        let SymArr::Symbolic {
-            origin,
-            epoch,
-            len_var,
-            ..
-        } = arr
-        else {
-            return SymVal::Undefined;
-        };
-        if matches!(
-            origin,
-            ElemOrigin::Filled(_)
-                | ElemOrigin::Values(_)
-                | ElemOrigin::Union(_)
-                | ElemOrigin::Entry(_)
-        ) {
-            return self.instantiate_elem(origin, heap, false, conds).0;
-        }
-        let idx_key = match idx_int_expr {
-            Some(s) => s.to_string(),
-            None => self.fresh("arr_i"),
-        };
-        let key = (arr_id, *epoch, len_var.clone(), idx_key);
-        if let Some((existing, elem_heap)) = self.t.arr_elem_cache.get(&key) {
-            return heap.import_elem(existing, elem_heap);
-        }
-        let concrete_idx = key.3.parse::<usize>().ok();
-        let mut elem_heap = SymHeap::default();
-        let prior_unwinds = self.t.inst_unwinds.len();
-        let (val, tpl) =
-            self.instantiate_elem(origin, &mut elem_heap, concrete_idx.is_some(), conds);
-        if let Some(ci) = concrete_idx {
-            self.t.arr_elem_tpls.insert((arr_id, ci), tpl);
-        }
-        let imported = heap.import_elem(&val, &elem_heap);
-        if self.t.inst_unwinds.len() == prior_unwinds {
-            self.t.arr_elem_cache.insert(key, (val, elem_heap));
-        }
-        imported
-    }
-
-    pub(crate) fn fold_choices(&mut self, prefix: &str, mut values: Vec<SymVal>) -> SymVal {
-        let mut out = values.pop().unwrap_or(SymVal::Undefined);
-        for value in values.into_iter().rev() {
-            out = SymVal::choice(self.fresh_decl(prefix, "Bool"), value, out);
-        }
-        out
-    }
-
-    pub(crate) fn instantiate_elem(
-        &mut self,
-        origin: &ElemOrigin,
-        heap: &mut SymHeap,
-        record_model: bool,
-        conds: &[String],
-    ) -> (SymVal, JsonTpl) {
-        match origin {
-            ElemOrigin::Shape(source, ty, depth) => {
-                let Some(schema) = source.schema(self.env.meta) else {
-                    self.t.inst_unwinds.push(conds.to_vec());
-                    return (SymVal::Undefined, JsonTpl::Unserializable);
-                };
-                self.instantiate_schema_node(
-                    (*source, schema),
-                    *ty,
-                    heap,
-                    record_model,
-                    (*depth, conds),
-                )
-            }
-            ElemOrigin::MsgType(ty, depth) => {
-                self.instantiate(InstSource::Msg(*ty), heap, record_model, (*depth, conds))
-            }
-            ElemOrigin::FreshString => self.fresh_str_tpl("arr_s", false),
-            ElemOrigin::FreshBool => self.fresh_bool_tpl("arr_b", false),
-            ElemOrigin::FreshNumber => self.fresh_num_tpl("arr_n", true, false),
-            ElemOrigin::OpaqueTuple => {
-                self.t.inst_unwinds.push(conds.to_vec());
-                (SymVal::Undefined, JsonTpl::Unserializable)
-            }
-            ElemOrigin::Filled(v) => ((**v).clone(), JsonTpl::Unserializable),
-            ElemOrigin::Values(items) => (
-                self.fold_choices("elem_value", items.clone()),
-                JsonTpl::Unserializable,
-            ),
-            ElemOrigin::Union(origins) => {
-                let values = origins
-                    .iter()
-                    .map(|o| self.instantiate_elem(o, heap, false, conds).0)
-                    .collect();
-                (
-                    self.fold_choices("elem_union", values),
-                    JsonTpl::Unserializable,
-                )
-            }
-            ElemOrigin::Entry(value) => {
-                let key = self.fresh_str_tpl("entry_key", false);
-                let val = self.instantiate_elem(value, heap, false, conds);
-                Self::inst_tuple(vec![key, val], heap)
-            }
-            ElemOrigin::JsonVal(depth) if self.instantiation_bound(*depth, conds) => {
-                (SymVal::Null, JsonTpl::Unserializable)
-            }
-            ElemOrigin::JsonVal(depth) => {
-                let array = self
-                    .alloc_inst_sym_arr("json_len", ElemOrigin::JsonVal(depth + 1), heap, false)
-                    .0;
-                let object = SymVal::Obj(heap.alloc_sym_obj(SymObj {
-                    open_kind: Some(OpenObjKind::Json(depth + 1)),
-                    open_presence: Some(self.fresh_key_predicate()),
-                    ..SymObj::default()
-                }));
-                let variants = vec![
-                    SymVal::Null,
-                    self.fresh_bool_tpl("json_b", false).0,
-                    self.fresh_num("json_n", false),
-                    self.fresh_str_tpl("json_s", false).0,
-                    array,
-                    object,
-                ];
-                (
-                    self.fold_choices("json_kind", variants),
-                    JsonTpl::Unserializable,
-                )
-            }
-        }
-    }
-
-    pub(crate) fn alias_slice_elems(
-        &mut self,
-        src_aid: usize,
-        dst_aid: usize,
-        heap: &SymHeap,
-        count: usize,
-        conds: &[String],
-    ) {
-        let src = heap.array(src_aid);
-        let dst = heap.array(dst_aid);
-        let (
-            SymArr::Symbolic {
-                len_var: source,
-                epoch: source_epoch,
-                ..
-            },
-            SymArr::Symbolic {
-                len_var: target,
-                epoch: target_epoch,
-                ..
-            },
-        ) = (src, dst)
-        else {
-            return;
-        };
-        let mut scratch = SymHeap::default();
-        for i in 0..count {
-            let idx = i.to_string();
-            let _ = self.symbolic_array_elem(src_aid, src, Some(&idx), &mut scratch, conds);
-            if let Some(entry) = self
-                .t
-                .arr_elem_cache
-                .get(&(src_aid, *source_epoch, source.clone(), idx.clone()))
-                .cloned()
-            {
-                self.t
-                    .arr_elem_cache
-                    .insert((dst_aid, *target_epoch, target.clone(), idx), entry);
-            }
-        }
-    }
-
-    pub(crate) fn read_symbolic_elem(
-        &mut self,
-        arr_id: usize,
-        arr: &SymArr,
-        idx: &str,
-        heap: &mut SymHeap,
-        conds: &[String],
-    ) -> SymVal {
-        let SymArr::Symbolic {
-            len_var,
-            writes,
-            pushed,
-            ..
-        } = arr
-        else {
-            return SymVal::Undefined;
-        };
-        let mut arms: Vec<_> = writes
-            .iter()
-            .map(|(key, val)| (crate::smt::index_eq(idx, key), val.clone()))
-            .collect();
-        arms.extend(pushed.iter().enumerate().map(|(i, val)| {
-            let key = if i == 0 {
-                len_var.clone()
-            } else {
-                format!("(+ {len_var} {i})")
-            };
-            (crate::smt::index_eq(idx, &key), val.clone())
-        }));
-        let excludes = arms
-            .iter()
-            .rev()
-            .map(|(case, _)| crate::smt::smt_not(case))
-            .collect::<Vec<_>>();
-        let mut conds = conds.to_vec();
-        conds.push(format!("(and (>= {idx} 0) (< {idx} {len_var}))"));
-        let base = if crate::smt::push_conds(&mut conds, &excludes) {
-            if let Some(known) = heap.sampled_elem(arr_id, len_var, idx) {
-                known.clone()
-            } else {
-                let sampled = self.symbolic_array_elem(arr_id, arr, Some(idx), heap, &conds);
-                let mut candidates: Vec<_> = heap.composite_samples(arr_id).cloned().collect();
-                candidates.push(sampled.clone());
-                let value = self.fold_choices("element_alias", candidates);
-                if value.can_reference_heap() {
-                    heap.save_elem(arr_id, len_var, idx, value.clone(), sampled);
-                }
-                value
-            }
-        } else {
-            SymVal::Undefined
-        };
-        arms.into_iter()
-            .fold(base, |acc, (case, v)| SymVal::choice(case, v, acc))
-    }
-
-    pub(crate) fn consolidate_pushed(&mut self, arr: &mut SymArr) {
-        let SymArr::Symbolic {
-            len_var,
-            writes,
-            pushed,
-            epoch,
-            ..
-        } = arr
-        else {
-            return;
-        };
-        if pushed.is_empty() {
-            return;
-        }
-        let new_len = format!("(+ {len_var} {})", pushed.len());
-        writes.extend(pushed.drain(..).enumerate().map(|(i, val)| {
-            (
-                if i == 0 {
-                    len_var.clone()
-                } else {
-                    format!("(+ {len_var} {i})")
-                },
-                val,
-            )
-        }));
-        *len_var = self.fresh_int("arr_len", IntConstraint::Eq(&new_len, None));
-        *epoch = epoch.wrapping_add(1);
     }
 }
 

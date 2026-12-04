@@ -386,6 +386,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
                 ]),
                 by_key: Box::from([(1, 0), (5, 1)]),
                 required: 1,
+                rest: None,
             }),
             Type::Number,
             Type::Null,
@@ -446,6 +447,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
             }]),
             by_key: Box::from([]),
             required: 1,
+            rest: None,
         },
         Object {
             fields: Box::from([Field {
@@ -455,6 +457,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
             }]),
             by_key: Box::from([(1, 0)]),
             required: 0,
+            rest: None,
         },
         Object {
             fields: Box::from([Field {
@@ -464,6 +467,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
             }]),
             by_key: Box::from([(1, 0)]),
             required: 1,
+            rest: None,
         },
         Object {
             fields: Box::from([
@@ -480,6 +484,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
             ]),
             by_key: Box::from([(2, 0), (1, 1)]),
             required: 2,
+            rest: None,
         },
         Object {
             fields: Box::from([Field {
@@ -489,6 +494,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
             }]),
             by_key: Box::from([(2, 0)]),
             required: 1,
+            rest: None,
         },
         Object {
             fields: Box::from([Field {
@@ -498,6 +504,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
             }]),
             by_key: Box::from([(1, 3)]),
             required: 1,
+            rest: None,
         },
     ];
     for obj in bad_objs {
@@ -517,6 +524,7 @@ fn message_type_well_formedness_accepts_cycles_and_rejects_invalid_graphs() {
         }]),
         by_key: Box::from([(1, 0)]),
         required: 1,
+        rest: None,
     });
     assert!(
         !MessageType {

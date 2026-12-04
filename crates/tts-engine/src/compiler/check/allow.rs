@@ -15,20 +15,26 @@ use super::super::diag::{
     unwrap_parens,
 };
 
-const REFUSED_PROPERTIES: &str = "\
-__defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__ __proto__ \
-anchor at big blink bold charAt charCodeAt codePointAt concat constructor copyWithin \
-endsWith entries every fill filter find findIndex findLast findLastIndex fixed flat flatMap \
-fontcolor fontsize forEach fromEntries hasOwnProperty includes indexOf isPrototypeOf \
-isWellFormed italics join keys lastIndexOf link localeCompare map match matchAll normalize \
-padEnd padStart pop propertyIsEnumerable push reduce reduceRight repeat replace replaceAll \
-reverse search shift slice small some sort splice split startsWith strike sub substr \
-substring sup toExponential toFixed toLocaleLowerCase toLocaleString toLocaleUpperCase \
-toLowerCase toPrecision toReversed toSorted toSpliced toString toUpperCase toWellFormed \
-trim trimEnd trimLeft trimRight trimStart unshift valueOf values with";
+pub(crate) fn static_key<'a>(key: &'a PropertyKey<'a>) -> Option<(&'a str, Span)> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some((id.name.as_str(), id.span)),
+        PropertyKey::StringLiteral(lit) => Some((lit.value.as_str()?, lit.span)),
+        _ => None,
+    }
+}
+
+pub(crate) fn quoted_key(key: &PropertyKey<'_>) -> Allowed<()> {
+    if let PropertyKey::StringLiteral(lit) = key {
+        let Some(name) = lit.value.as_str() else {
+            return refuse(lit.span, "a quoted property key must contain valid Unicode");
+        };
+        property(lit.span, name)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn property(span: Span, name: &str) -> Allowed<()> {
-    if REFUSED_PROPERTIES.split(' ').any(|p| p == name) {
+    if tts_kernel::message::refused_property(name.encode_utf16()) {
         return refuse(span, format!("the property name {name} is not allowed"));
     }
     Ok(())
@@ -232,6 +238,7 @@ pub(crate) fn check_no_disallowed_alias(
                 .type_annotation
                 .as_ref()
                 .map_or(Ok(()), |a| rec(&a.type_annotation)),
+            TSSignature::TSIndexSignature(index) => rec(index_value(index)?),
             _ => Ok(()),
         }),
         _ => Ok(()),
@@ -264,7 +271,7 @@ pub(crate) fn disallowed_caps_aliases<'a>(
     alias_maps[mod_id]
         .iter()
         .filter_map(|(&local, entry)| match *entry {
-            AliasEntry::Defined { module, target }
+            AliasEntry::Defined { module, target, .. }
                 if caps_aliases.contains(&(module, local))
                     || caps_aliases.iter().any(|&(cm, cn)| {
                         cm == module
@@ -331,19 +338,22 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
                     )
                 }
             }
-            TSTypeName::IdentifierReference(name)
-                if reference.type_arguments.as_ref().is_some_and(|args| {
-                    matches!(
+            TSTypeName::IdentifierReference(name) => {
+                let Some(args) = &reference.type_arguments else {
+                    return refuse(reference.span, "expected type arguments");
+                };
+                if !aliases.contains(name.name.as_str())
+                    && !matches!(
                         (name.name.as_str(), args.params.len()),
-                        ("Map", 2) | ("Set", 1)
+                        ("Map" | "Record", 2) | ("Set" | "Array" | "ReadonlyArray", 1)
                     )
-                }) =>
-            {
-                reference
-                    .type_arguments
-                    .as_ref()
-                    .unwrap()
-                    .params
+                {
+                    return refuse(
+                        reference.span,
+                        "this type does not take these type arguments",
+                    );
+                }
+                args.params
                     .iter()
                     .try_for_each(|p| type_at(p, aliases, depth + 1))
             }
@@ -391,13 +401,36 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
     }
 }
 
+pub(crate) fn index_value<'a>(
+    signature: &'a oxc_ast::ast::TSIndexSignature<'a>,
+) -> Allowed<&'a TSType<'a>> {
+    if !matches!(
+        unwrap_parens(&signature.parameter.type_annotation.type_annotation),
+        TSType::TSStringKeyword(_)
+    ) {
+        return refuse(signature.span, "an index signature must have string keys");
+    }
+    Ok(&signature.type_annotation.type_annotation)
+}
+
 fn object_members(members: &[TSSignature], aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
+    let mut has_rest = false;
     members.iter().try_for_each(|member| {
+        if let TSSignature::TSIndexSignature(index) = member {
+            if std::mem::replace(&mut has_rest, true) {
+                return refuse(
+                    index.span,
+                    "an object may have only one string index signature",
+                );
+            }
+            return type_at(index_value(index)?, aliases, depth + 1);
+        }
         if let TSSignature::TSPropertySignature(property) = member
             && !property.computed
-            && let PropertyKey::StaticIdentifier(id) = &property.key
+            && let Some((name, _)) = static_key(&property.key)
         {
-            if property.readonly && id.name == "__label" {
+            quoted_key(&property.key)?;
+            if property.readonly && name == "__label" {
                 return refuse(
                     property.span,
                     "a __label brand must hold one non-empty string literal",
@@ -419,12 +452,11 @@ pub(crate) fn interface_declaration(
     iface: &TSInterfaceDeclaration,
     aliases: &HashSet<&str>,
 ) -> Allowed<()> {
-    if iface.declare || iface.type_parameters.is_some() {
-        return refuse(iface.span, "interface type parameters are not allowed");
+    if iface.declare {
+        return refuse(iface.span, "declare interfaces are not allowed");
     }
     for h in &iface.extends {
-        if h.type_arguments.is_some() || !matches!(&h.type_name, TSTypeName::IdentifierReference(_))
-        {
+        if !matches!(&h.type_name, TSTypeName::IdentifierReference(_)) {
             return refuse(
                 h.span,
                 "interface extends parent must be a plain interface name",
@@ -547,10 +579,10 @@ pub(crate) fn key<'a>(
         && plain.kind == PropertyKind::Init
         && !plain.method
         && !plain.computed
-        && let PropertyKey::StaticIdentifier(name) = &plain.key
+        && let Some((name, span)) = static_key(&plain.key)
     {
-        self::property(name.span, &name.name)?;
-        return Ok((&name.name, name.span, &plain.value));
+        self::property(span, name)?;
+        return Ok((name, span, &plain.value));
     }
     refuse(
         property.span(),

@@ -97,10 +97,10 @@ fn run_prove_cmd(args: &[&str], env_cache: Option<&Path>) -> (i32, String, Strin
 #[test]
 fn slice12_stdlib_compile_refusals_are_enforced() {
     let cases = [
-        ("const x = { fromEntries: 1 };", "fromEntries"),
+        ("const x = { __tts_map: 1 };", "__tts_map"),
         (
-            "const y = { a: 1 }; const z = \"fromEntries\" in y;",
-            "fromEntries",
+            "const y = { a: 1 }; const z = \"__tts_map\" in y;",
+            "__tts_map",
         ),
         (
             "const y = msg.fromEntries([]);",
@@ -110,11 +110,6 @@ fn slice12_stdlib_compile_refusals_are_enforced() {
             "const Object = { a: 1 }; const y = Object.fromEntries([]);",
             "only a declared function or built-in method",
         ),
-        ("const f = msg.at;", "at"),
-        ("const f = msg.flat;", "flat"),
-        ("const f = msg.toReversed;", "toReversed"),
-        ("const f = \"abc\".charAt;", "charAt"),
-        ("const f = \"abc\".substring;", "substring"),
         ("const y = msg.at?.(0);", "optional call"),
         ("const y = msg.flat?.();", "optional call"),
         ("const y = msg.toReversed?.();", "optional call"),
@@ -139,7 +134,7 @@ fn slice12_stdlib_compile_refusals_are_enforced() {
         );
     }
     let prop_read = "export const start = 0;\nexport function handle(s: number, m: { fromEntries: number }) { return [s, m.fromEntries]; }\n";
-    assert!(compile_err(prop_read).contains("fromEntries"));
+    assert!(compile(prop_read, &mut Names::default()).is_ok());
 }
 
 #[test]

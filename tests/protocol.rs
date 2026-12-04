@@ -265,14 +265,19 @@ export function handle(state, msg: "show" | [{ zz: number; aa: number; bb: numbe
         session.send(&format!(r#"[{{"{long}":1}},0]"#)),
         r#""error":"mailbox_full""#
     );
+    let before_anon = session.status("RssAnon:");
     for request in 0..20000 {
         session.write(&format!(
             r#"{{"id":1,"op":"send","to":"nobody","msg":{{"{long}{request}":1}}}}"#
         ));
         assert_eq!(session.read(), r#"{"id":1,"error":"unknown_name"}"#);
     }
-    let resident = session.status("VmRSS:");
-    assert!(resident < 16384, "resident {resident} kB");
+    let anon = session.status("RssAnon:");
+    assert!(
+        anon <= before_anon.saturating_add(4096),
+        "anon grew from {before_anon} kB to {anon} kB"
+    );
+    assert!(anon < 8192, "anon {anon} kB");
 }
 
 #[test]
@@ -448,7 +453,7 @@ fn check_passes_only_what_tsc_and_the_language_rules_both_pass() {
         (
             Some(1),
             format!(
-                "{}:3:3: ForInStatement is not allowed\n  hint: use for (const key of Object.keys(obj)) and index the object with key\n",
+                "{}:3:3: ForInStatement is not allowed\n  hint: use for (const [key, value] of Object.entries(obj))\n",
                 looping.display()
             )
         )
@@ -457,8 +462,6 @@ fn check_passes_only_what_tsc_and_the_language_rules_both_pass() {
 
 #[test]
 fn stop_drains_live_work_with_stopped_reason_and_preserves_generational_fairness() {
-    // 1. Stopping a spinning live process drains active + queued requests in arrival order with
-    //    `reason: "stopped"`, followed by `{"id":...,"ok":true}`, and frees name + reservation.
     let mut session = Session::of(&["--cap=65536", "--names=2"], BOX);
     session.write(&send(10, "p", r#""spin""#));
     assert!(
@@ -488,11 +491,6 @@ fn stop_drains_live_work_with_stopped_reason_and_preserves_generational_fairness
         r#"{"id":15,"error":"unknown_name"}"#
     );
 
-    // 2. Generational ready-queue fairness: within one poll batch, spawn `victim` (slot 0, gen 0),
-    //    wake it, stop it, and spawn `reborn` (slot 0, gen 1) beside `peer` (slot 1, gen 0).
-    //    `reborn` needs 2 turns at `--fuel=5` to finish `"work"`, while `peer` needs 1 turn for `"ping"`.
-    //    Stale `(slot 0, gen 0)` must be ignored so `reborn` does not get two ready-queue entries
-    //    and finish `"work"` ahead of `peer`'s `"ping"`.
     let fair_src = source(
         "fair",
         r#"export const start = 0;
@@ -532,7 +530,6 @@ export function handle(state: number, msg: "work" | "ping") {
     assert_eq!(replies[2], r#"{"id":3,"error":"ended","reason":"stopped"}"#);
     assert_eq!(replies[3], r#"{"id":4,"ok":true}"#);
     assert_eq!(replies[4], r#"{"id":5,"ok":true}"#);
-    // `peer` (id 7) must finish its 1-turn `"ping"` BEFORE `reborn` (id 6) finishes its 2-turn `"work"`.
     assert_eq!(replies[5], r#"{"id":7,"reply":"pong"}"#, "{replies:?}");
     assert_eq!(replies[6], r#"{"id":6,"reply":"done"}"#, "{replies:?}");
 }
@@ -548,12 +545,11 @@ fn one_million_short_lived_actor_cycles_succeed_under_small_names_cap() {
         &["--names=1024", "--cap=16384", "--total=67108864"],
         &[&tiny],
     );
-    // Run 1,000,000 sequential short-lived actor lifecycles (500 concurrent actors x 2,000 rounds)
-    // under `--names=1024` (`~976x` over the name limit): spawn + send -> await replies -> stop.
     const BATCH: usize = 500;
     const ROUNDS: usize = 2000;
     let mut buf = String::with_capacity(BATCH * 140);
     let mut req_id: usize = 1;
+    let mut after_first = 0;
     for round in 0..ROUNDS {
         buf.clear();
         for i in 0..BATCH {
@@ -599,6 +595,9 @@ fn one_million_short_lived_actor_cycles_succeed_under_small_names_cap() {
                 "unexpected stop failure at round {round}: {line}"
             );
         }
+        if round == 0 {
+            after_first = session.status("RssAnon:");
+        }
     }
     let stats = session.ask(r#"{"id":9999999,"op":"stats"}"#);
     assert_eq!(
@@ -606,5 +605,11 @@ fn one_million_short_lived_actor_cycles_succeed_under_small_names_cap() {
         r#"{"id":9999999,"stats":{"live":0,"ended":0,"reserved":0}}"#
     );
     let resident = session.status("VmRSS:");
+    let anon = session.status("RssAnon:");
+    assert!(
+        anon <= after_first.saturating_add(4096),
+        "anon grew from {after_first} kB after round 0 to {anon} kB"
+    );
     assert!(resident < 32768, "resident {resident} kB");
+    assert!(anon < 16384, "anon {anon} kB");
 }

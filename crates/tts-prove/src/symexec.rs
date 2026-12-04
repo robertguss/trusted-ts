@@ -516,7 +516,9 @@ pub fn verify_actor_program_with_session(
             }
         }
 
-        if panic.is_proved() && !handle_sum.unwinds.is_empty() {
+        if (panic.is_proved() || (program.invariant.is_some() && ind.is_proved()))
+            && !handle_sum.unwinds.is_empty()
+        {
             let exprs: Vec<String> = handle_sum
                 .unwinds
                 .iter()
@@ -525,14 +527,18 @@ pub fn verify_actor_program_with_session(
             if !matches!(ctx.check_disjuncts(&exprs)?, CheckResult::Unsat)
                 && let Some(u) = first_non_unsat_unwind(&mut ctx, &[], &handle_sum.unwinds)?
             {
-                panic.fail(
-                    ObligationStatus::Unproved,
-                    format!(
-                        "loop/recursion bound (--unwind={unwind}) exceeded at {}",
-                        u.location
-                    ),
-                    Some(plain_cex(u.location.clone(), None)),
-                );
+                for ob in [&mut panic, &mut ind] {
+                    if ob.is_proved() {
+                        ob.fail(
+                            ObligationStatus::Unproved,
+                            format!(
+                                "incomplete symbolic path (--unwind={unwind}) at {}",
+                                u.location
+                            ),
+                            Some(plain_cex(u.location.clone(), None)),
+                        );
+                    }
+                }
             }
         }
 
@@ -861,26 +867,21 @@ fn check_migrate_obligations(
             }
         }
     }
-    if no_panic.is_proved()
-        && let Some(loc) = pre_unwind
-    {
-        no_panic.fail(
-            ObligationStatus::Unproved,
-            format!("loop bound (--unwind={unwind}) exceeded in `prevInvariant(old)` at {loc}"),
-            None,
-        );
-    }
-    if no_panic.is_proved()
-        && let Some(u) = first_non_unsat_unwind(&mut ctx, &[], &mig_sum.unwinds)?
-    {
-        no_panic.fail(
-            ObligationStatus::Unproved,
+    let incomplete = match pre_unwind {
+        Some(loc) => Some(format!(
+            "incomplete symbolic path in `prevInvariant(old)` at {loc}"
+        )),
+        None => first_non_unsat_unwind(&mut ctx, &[], &mig_sum.unwinds)?.map(|u| {
             format!(
-                "loop in `migrate` exceeded --unwind={unwind} at {}",
+                "incomplete symbolic path in `migrate` (--unwind={unwind}) at {}",
                 u.location
-            ),
-            None,
-        );
+            )
+        }),
+    };
+    if no_panic.is_proved()
+        && let Some(reason) = &incomplete
+    {
+        no_panic.fail(ObligationStatus::Unproved, reason.clone(), None);
     }
 
     let mut reports = vec![no_panic.into_report("migrate_no_panic")];
@@ -943,6 +944,11 @@ fn check_migrate_obligations(
                     None,
                 ),
             }
+        }
+        if pres.is_proved()
+            && let Some(reason) = incomplete
+        {
+            pres.fail(ObligationStatus::Unproved, reason, None);
         }
         reports.push(pres.into_report("migrate_preserves_invariant"));
     }

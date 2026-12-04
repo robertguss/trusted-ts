@@ -234,8 +234,6 @@ export function handle(s: number, msg: string) {
 #[test]
 fn compiler_refuses_invalid_map_and_method_syntax_and_verifier_checks_new_opcodes() {
     let cases = [
-        "export const start = 0; export function handle(s: number, m: string) { return [s, m.slice]; }",
-        "export const start = 0; export function handle(s: number, m: number[]) { return [s, m.pop]; }",
         "export const start = 0; export function handle(s: number, m: number[]) { return [s, m.pop(1)]; }",
         "export const start = 0; export function handle(s: number, m: string) { return [s, m.slice(0, 1, 2)]; }",
         "export const start = 0; export function handle(s: number, m: string) { return [s, m.indexOf()]; }",

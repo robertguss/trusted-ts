@@ -90,15 +90,18 @@ fn find_cycles(
         | Type::Boolean
         | Type::Null
         | Type::Undefined
+        | Type::Set
         | Type::Literal(_) => {}
-        Type::Array(elem) => find_cycles(mt, *elem, visiting, visited, heads),
+        Type::Array(elem) | Type::Map(elem) => find_cycles(mt, *elem, visiting, visited, heads),
         Type::Tuple(elems) => elems
             .iter()
             .for_each(|&e| find_cycles(mt, e, visiting, visited, heads)),
         Type::Object(obj) => obj
             .fields
             .iter()
-            .for_each(|f| find_cycles(mt, f.ty, visiting, visited, heads)),
+            .map(|f| f.ty)
+            .chain(obj.rest)
+            .for_each(|ty| find_cycles(mt, ty, visiting, visited, heads)),
         Type::Union(members) => members
             .iter()
             .for_each(|m| find_cycles(mt, m.ty, visiting, visited, heads)),
@@ -175,21 +178,18 @@ fn render_type(
     extra_tail: Option<&str>,
     is_root: bool,
 ) -> String {
+    let tail = extra_tail.map_or(String::new(), |t| format!(",{t}"));
     if expanding != Some(ty_id)
         && let Some(def_name) = defs.get(&ty_id)
     {
-        return match extra_tail {
-            Some(tail) => format!(r##"{{"$ref":"#/$defs/{def_name}",{tail}}}"##),
-            None => format!(r##"{{"$ref":"#/$defs/{def_name}"}}"##),
-        };
+        return format!(r##"{{"$ref":"#/$defs/{def_name}"{tail}}}"##);
     }
-    let tail = extra_tail.map_or(String::new(), |t| format!(",{t}"));
     match &mt.types[ty_id as usize] {
         Type::Number => format!(r#"{{"type":"number"{tail}}}"#),
         Type::String => format!(r#"{{"type":"string"{tail}}}"#),
         Type::Boolean => format!(r#"{{"type":"boolean"{tail}}}"#),
         Type::Null => format!(r#"{{"type":"null"{tail}}}"#),
-        Type::Undefined => format!(r#"{{"not":{{}}{tail}}}"#),
+        Type::Undefined | Type::Map(_) | Type::Set => format!(r#"{{"not":{{}}{tail}}}"#),
         Type::Literal(lit) => {
             let base = render_literal(lit);
             extra_tail.map_or(base.clone(), |t| {
@@ -392,6 +392,14 @@ fn schema_for_program(
     for &ty_id in &caller_tys {
         find_cycles(mt, ty_id, &mut visiting, &mut visited, &mut heads);
     }
+    if visited
+        .iter()
+        .any(|&id| matches!(&mt.types[id as usize], Type::Object(obj) if obj.rest.is_some()))
+    {
+        return Err(format!(
+            "{shown}: MCP caller input requires closed object types"
+        ));
+    }
     let defs: BTreeMap<u32, String> = heads
         .iter()
         .enumerate()
@@ -523,6 +531,7 @@ export function handle(state: number, msg: In) {
                 fields: fields.into_boxed_slice(),
                 by_key: Box::new([]),
                 required,
+                rest: None,
             })
         };
         let caller_lit = Literal::Text(

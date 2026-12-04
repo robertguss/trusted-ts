@@ -1,5 +1,6 @@
 //! Shared leaf compiler diagnostics, span utilities, brand/alias AST nodes, and top-level helpers.
 
+use std::collections::HashMap;
 use std::fmt::{self, Debug, Write};
 
 use oxc_ast::ast::{
@@ -239,8 +240,25 @@ pub enum AliasEntry<'a> {
     Defined {
         module: usize,
         target: AliasTarget<'a>,
+        specialized: bool,
     },
     Duplicate,
+}
+
+pub(crate) fn is_specialization(aliases: &HashMap<&str, AliasEntry<'_>>, ty: &TSType<'_>) -> bool {
+    let TSType::TSTypeReference(reference) = unwrap_parens(ty) else {
+        return false;
+    };
+    let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &reference.type_name else {
+        return false;
+    };
+    matches!(
+        aliases.get(id.name.as_str()),
+        Some(AliasEntry::Defined {
+            specialized: true,
+            ..
+        })
+    )
 }
 
 #[derive(Clone, Copy)]

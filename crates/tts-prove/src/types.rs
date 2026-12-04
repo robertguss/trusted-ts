@@ -146,7 +146,7 @@ pub(crate) enum ElemOrigin {
     JsonVal(usize),
     Values(Vec<SymVal>),
     Union(Vec<ElemOrigin>),
-    Entry(Box<ElemOrigin>),
+    Entry(Box<ElemOrigin>, bool),
     Filled(Box<SymVal>),
 }
 
@@ -470,6 +470,15 @@ pub(crate) enum JsonTpl {
         len_var: String,
     },
     Object(Vec<(String, Option<String>, JsonTpl)>),
+    OpenObject {
+        fields: Vec<(String, Option<String>, JsonTpl)>,
+        extra: Box<(String, JsonTpl, JsonTpl)>,
+    },
+    Collection {
+        is_map: bool,
+        row: Box<(String, JsonTpl, JsonTpl)>,
+    },
+    Undefined,
     Choice {
         cond_var: String,
         then_tpl: Box<JsonTpl>,

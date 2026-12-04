@@ -224,6 +224,16 @@ mod taint_heap {
             out
         }
 
+        pub(super) fn explicit_field_only(&self, val: &AbsTaintVal, key: &str) -> AbsTaintVal {
+            let mut out = AbsTaintVal::default();
+            for &id in &val.refs {
+                if let Some(field) = self.cells[id].fields.get(key) {
+                    out.join(field);
+                }
+            }
+            out
+        }
+
         pub(super) fn element(&self, val: &AbsTaintVal) -> AbsTaintVal {
             let cell = self.contents(val);
             cell.fields.values().fold(
@@ -357,10 +367,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         let [ObjectPropertyKind::ObjectProperty(prop)] = obj.properties.as_slice() else {
             return None;
         };
-        let PropertyKey::StaticIdentifier(key_id) = &prop.key else {
-            return None;
-        };
-        let key = key_id.name.as_str();
+        let (key, _) = super::allow::static_key(&prop.key)?;
         let clean = TaintVal::default();
         let kind = match key {
             "timer" => CrossingEffect::HostTimer,
@@ -425,11 +432,19 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 let keys = AbsTaintVal::from_labels(self.heap.contents(a0).direct);
                 self.array(at, BTreeSet::new(), keys)
             }
+            ("Array", "from") => {
+                let element = self.heap.element(a0);
+                let pairs = self.entries(at, a0);
+                self.array(at, BTreeSet::new(), element).joined(&pairs)
+            }
             ("Object", "values") => self.array(at, BTreeSet::new(), self.heap.element(a0)),
             ("Object", "entries") => self.entries(at, a0),
             ("Object", "fromEntries") => {
                 let pairs = self.heap.element(a0);
-                self.array(at, self.heap.labels(a0), self.heap.field(&pairs, "1"))
+                let elem = self.heap.field(&pairs, "1");
+                // These names are ordinary data properties here, not collection metadata.
+                let fields = ["length", "size"].map(|key| (key.to_owned(), elem.clone())).into();
+                self.alloc(at, TaintCell { direct: self.heap.labels(a0), fields, elem })
             }
             ("Object", "assign") => {
                 if let Some(src) = arg_svs.get(1) {
@@ -663,7 +678,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
     ) -> ValSummary {
         let base = self.eval_expr(&mem.object, env);
         match mem.property.name.as_str() {
-            "length" | "size" => ValSummary::default(),
+            prop @ ("length" | "size") => sv(self.heap.explicit_field_only(&base.taint, prop)),
             prop => sv(self.heap.field(&base.taint, prop)),
         }
     }
@@ -705,9 +720,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 for prop in &obj.properties {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => {
-                            if let PropertyKey::StaticIdentifier(k) = &p.key {
+                            if let Some((key, _)) = super::allow::static_key(&p.key) {
                                 tv.fields.insert(
-                                    k.name.to_string(),
+                                    key.to_string(),
                                     self.eval_expr(&p.value, env).taint,
                                 );
                             }

@@ -581,10 +581,10 @@ export function handle(state: number, msg: { xs: number[] }): [number, string] {
     assert_eq!(tts_out, node_out);
 
     for bad in [
-        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.forEach; return [s, 0]; }",
-        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.flatMap; return [s, 0]; }",
-        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.findLast; return [s, 0]; }",
-        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.findLastIndex; return [s, 0]; }",
+        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.forEach(); return [s, 0]; }",
+        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.flatMap(); return [s, 0]; }",
+        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.findLast(); return [s, 0]; }",
+        "export const start = 0;\nexport function handle(s: number, m: number[]) { const f = m.findLastIndex(); return [s, 0]; }",
     ] {
         assert!(compile(bad, &mut Names::default()).is_err());
     }

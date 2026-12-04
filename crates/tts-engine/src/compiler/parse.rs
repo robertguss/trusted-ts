@@ -1,8 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::env;
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{BindingPattern, Function, Statement, VariableDeclarationKind};
@@ -15,14 +12,15 @@ use tts_kernel::names::Names;
 use super::bundle::{Module, load_graph};
 use super::check::allow::{self, PrimConst};
 use super::check::async_helpers::{self, AsyncHelper, HelperMap};
-use super::check::cps_caps;
 use super::check::message;
 use super::check::start_const::{constant, find_direct_call_in_fn, starting_state};
+use super::check::{cps_caps, index_check};
 use super::diag::{
-    self, AliasEntry, AliasTarget, Allowed, Refused, format_refused, line_col, refuse,
-    top_function, top_interface, top_type_alias, top_var_decl,
+    self, AliasEntry, Allowed, Refused, format_refused, line_col, refuse, top_function,
+    top_interface, top_type_alias, top_var_decl,
 };
 use super::emit::{Context, Emitter};
+use super::generics::{self, Specialized};
 use super::meta;
 
 #[derive(Debug)]
@@ -43,111 +41,69 @@ pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
     })
 }
 
-pub const TSC_FLAGS: [&str; 12] = [
-    "--noEmit",
-    "--strict",
-    "--noUncheckedIndexedAccess",
-    "--exactOptionalPropertyTypes",
-    "--erasableSyntaxOnly",
-    "--allowImportingTsExtensions",
-    "--types",
-    "",
-    "--target",
-    "esnext",
-    "--module",
-    "nodenext",
-];
-
-fn first_ts_binary(dir: &Path) -> Option<PathBuf> {
-    ["tsgo", "tsc"]
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
-fn resolve_tsc(
-    explicit: Option<&OsStr>,
-    local_starts: &[PathBuf],
-    exe_dir: Option<&Path>,
-    toolchain_dir: Option<&OsStr>,
-    home: Option<&Path>,
-    path_dirs: &[PathBuf],
-) -> PathBuf {
-    if let Some(explicit) = explicit.filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
-    }
-    let toolchain = toolchain_dir.filter(|v| !v.is_empty()).map(PathBuf::from);
-    let mut dirs: Vec<PathBuf> = local_starts
-        .iter()
-        .flat_map(|start| start.ancestors().map(|a| a.join("node_modules/.bin")))
-        .collect();
-    dirs.extend(exe_dir.map(|dir| dir.join("toolchain/bin")));
-    if let Some(dir) = &toolchain {
-        dirs.push(dir.clone());
-        dirs.push(dir.join("bin"));
-    }
-    dirs.extend(home.map(|dir| dir.join(".local/share/trusted-ts/toolchain/bin")));
-    dirs.extend(path_dirs.iter().cloned());
-    dirs.iter()
-        .find_map(|dir| first_ts_binary(dir))
-        .unwrap_or_else(|| PathBuf::from("tsc"))
-}
-
-pub fn find_tsc() -> PathBuf {
-    let current_exe = env::current_exe().ok();
-    let argv0 = env::args_os().next().map(PathBuf::from);
-    let local_starts = [env::current_dir().ok(), argv0, current_exe.clone()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let path_dirs = env::var_os("PATH").map_or_else(Vec::new, |paths| {
-        env::split_paths(&paths).collect::<Vec<_>>()
-    });
-    resolve_tsc(
-        env::var_os("TTS_TSC").as_deref(),
-        &local_starts,
-        current_exe.as_deref().and_then(Path::parent),
-        env::var_os("TTS_TOOLCHAIN_DIR").as_deref(),
-        env::var_os("HOME").as_deref().map(Path::new),
-        &path_dirs,
-    )
-}
-
-pub fn typecheck_files<P: AsRef<OsStr>>(files: &[P]) -> bool {
-    match Command::new(find_tsc())
-        .args(TSC_FLAGS)
-        .args(files)
-        .status()
-    {
-        Ok(status) => status.success(),
-        Err(error) => {
-            eprintln!("tsc could not be run: {error}");
-            false
-        }
-    }
-}
-
-fn compile_path_inner(
+pub(super) fn compile_path_inner(
     path: &Path,
     names: &mut Names,
     want_meta: bool,
     entry_mode: EntryMode,
 ) -> Result<TranslatedModules, String> {
     let allocator = Allocator::default();
-    let modules = load_graph(path, &allocator)?;
+    let mut modules = load_graph(path, &allocator)?;
+    let specialized =
+        generics::specialize(&mut modules, &allocator).map_err(|(index, refusal)| {
+            format_refused(&modules[index].shown, modules[index].source, refusal)
+        })?;
     let mut ignored = None;
-    translate_modules_inner(&modules, names, &mut ignored, want_meta, entry_mode)
+    translate_modules_inner(
+        &modules,
+        &specialized,
+        names,
+        &mut ignored,
+        want_meta,
+        entry_mode,
+    )
+}
+
+pub fn subset_refusals(path: &Path) -> Vec<String> {
+    let allocator = Allocator::default();
+    let mut modules = match load_graph(path, &allocator) {
+        Ok(modules) => modules,
+        Err(error) => return vec![error],
+    };
+    let mut diagnostics = Vec::new();
+    let mode = if path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().ends_with(".test.ts"))
+    {
+        EntryMode::Test
+    } else {
+        EntryMode::Actor
+    };
+    match generics::specialize(&mut modules, &allocator) {
+        Ok(types) => {
+            if let Err(error) = translate_modules_core(
+                &modules,
+                &types,
+                &mut Names::default(),
+                false,
+                mode,
+                Some(&mut diagnostics),
+            ) {
+                diagnostics.push(error);
+            }
+        }
+        Err(error) => diagnostics.push(error),
+    }
+    diagnostics
+        .into_iter()
+        .map(|(module, error)| {
+            format_refused(&modules[module].shown, modules[module].source, error)
+        })
+        .collect()
 }
 
 pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
     compile_path_inner(path, names, false, EntryMode::Actor).map(|o| o.program)
-}
-
-pub fn compile_test_file(
-    path: &Path,
-    names: &mut Names,
-) -> Result<(Program, Vec<(String, u32)>), String> {
-    compile_path_inner(path, names, false, EntryMode::Test).map(|o| (o.program, o.test_fns))
 }
 
 pub fn compile_file_with_meta(
@@ -175,16 +131,19 @@ fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
             );
         }
     }
-    let module = Module {
+    let mut module = Module {
         shown: "<input>".to_string(),
         source,
         program: parsed.program,
         imports: Vec::new(),
         is_entry: true,
     };
+    let specialized = generics::specialize(std::slice::from_mut(&mut module), &allocator)
+        .map_err(|(_, refusal)| refusal)?;
     let mut single_err: Option<Refused> = None;
     translate_modules_inner(
         std::slice::from_ref(&module),
+        &specialized,
         names,
         &mut single_err,
         false,
@@ -195,7 +154,7 @@ fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryMode {
+pub(super) enum EntryMode {
     Actor,
     Test,
 }
@@ -213,10 +172,10 @@ fn check_non_caps_brands<'a>(
     message::check_type_brands(mod_id, ty, aliases, root, 0)
 }
 
-struct TranslatedModules {
-    program: Program,
-    meta: Option<meta::ProgramMeta>,
-    test_fns: Vec<(String, u32)>,
+pub(super) struct TranslatedModules {
+    pub(super) program: Program,
+    pub(super) meta: Option<meta::ProgramMeta>,
+    pub(super) test_fns: Vec<(String, u32)>,
 }
 
 fn err_at<T>(mod_idx: usize, at: u32, what: impl Into<String>) -> Result<T, (usize, Refused)> {
@@ -231,30 +190,35 @@ fn err_at<T>(mod_idx: usize, at: u32, what: impl Into<String>) -> Result<T, (usi
 
 fn translate_modules_inner<'a>(
     modules: &'a [Module<'a>],
+    specialized: &[(&'a str, Specialized<'a>)],
     names: &mut Names,
     raw_out: &mut Option<Refused>,
     want_meta: bool,
     entry_mode: EntryMode,
 ) -> Result<TranslatedModules, String> {
-    translate_modules_core(modules, names, want_meta, entry_mode).map_err(|(mod_idx, r)| {
-        let msg = format_refused(
-            &modules[mod_idx].shown,
-            modules[mod_idx].source,
-            Refused {
-                at: r.at,
-                what: r.what.clone(),
-            },
-        );
-        *raw_out = Some(r);
-        msg
-    })
+    translate_modules_core(modules, specialized, names, want_meta, entry_mode, None).map_err(
+        |(mod_idx, r)| {
+            let msg = format_refused(
+                &modules[mod_idx].shown,
+                modules[mod_idx].source,
+                Refused {
+                    at: r.at,
+                    what: r.what.clone(),
+                },
+            );
+            *raw_out = Some(r);
+            msg
+        },
+    )
 }
 
 fn translate_modules_core<'a>(
     modules: &'a [Module<'a>],
+    specialized: &[(&'a str, Specialized<'a>)],
     names: &mut Names,
     want_meta: bool,
     entry_mode: EntryMode,
+    mut diagnostics: Option<&mut Vec<(usize, Refused)>>,
 ) -> Result<TranslatedModules, (usize, Refused)> {
     let n_mods = modules.len();
     let entry_idx = n_mods - 1;
@@ -283,7 +247,6 @@ fn translate_modules_core<'a>(
         vec![HashMap::<&'a str, AliasEntry<'a>>::new(); n_mods],
     );
 
-    // Pass 1: Resolve imports, register function signatures, consts & type aliases in topological order.
     for (m_idx, module) in modules.iter().enumerate() {
         let is_actor = module.is_entry && entry_mode == EntryMode::Actor;
         let ast_prog = &module.program;
@@ -514,27 +477,7 @@ fn translate_modules_core<'a>(
                     exported_consts[m_idx].insert(name, pval);
                 }
             } else if let Some((name, span, target, is_iface, is_exported)) =
-                top_type_alias(statement)
-                    .map(|(a, e)| {
-                        (
-                            a.id.name.as_str(),
-                            a.id.span,
-                            AliasTarget::Type(&a.type_annotation),
-                            false,
-                            e,
-                        )
-                    })
-                    .or_else(|| {
-                        top_interface(statement).map(|(i, e)| {
-                            (
-                                i.id.name.as_str(),
-                                i.id.span,
-                                AliasTarget::Interface(i),
-                                true,
-                                e,
-                            )
-                        })
-                    })
+                generics::declaration(statement)
             {
                 let dup = seen_import_locals.contains(name) || alias_maps[m_idx].contains_key(name);
                 if (is_iface && dup) || (!is_iface && seen_interfaces.contains(name)) {
@@ -554,6 +497,7 @@ fn translate_modules_core<'a>(
                     AliasEntry::Defined {
                         module: m_idx,
                         target,
+                        specialized: false,
                     }
                 };
                 alias_maps[m_idx].insert(name, next_entry);
@@ -564,6 +508,29 @@ fn translate_modules_core<'a>(
         }
     }
 
+    for (name, generated) in specialized {
+        let entry = match *generated {
+            Specialized::Instance(entry) => entry,
+            Specialized::Link(module, original) => {
+                let Some(&entry) = alias_maps[module].get(original) else {
+                    continue;
+                };
+                entry
+            }
+        };
+        for (aliases, types) in alias_maps.iter_mut().zip(&mut local_types) {
+            aliases.insert(name, entry);
+            types.insert(name);
+        }
+    }
+    for (index, module) in modules.iter().enumerate() {
+        let errors = index_check::scan(&module.program.body, index, &alias_maps);
+        if let Some(diagnostics) = &mut diagnostics {
+            diagnostics.extend(errors.into_iter().map(|error| (index, error)));
+        } else if let Some(error) = errors.into_iter().next() {
+            return Err((index, error));
+        }
+    }
     let mut entry_async_handle: Option<&Function<'a>> = None;
     let mut caps_aliases: HashSet<(usize, &'a str)> = HashSet::new();
     for (m_idx, module) in modules.iter().enumerate() {
@@ -646,7 +613,6 @@ fn translate_modules_core<'a>(
         .map(|m| m.program.comments.as_slice())
         .collect();
     let annotations = meta::validate_sanitizers(modules, &alias_maps, context.names)?;
-    // Pass 2: Check type aliases, emit functions, and compile entry `start` + `handle`.
     let mut start = false;
     let mut handle: Option<&Function> = None;
     let mut migrate_fn: Option<&Function> = None;
@@ -688,20 +654,7 @@ fn translate_modules_core<'a>(
                     );
                 }
                 if is_test && exported && name.starts_with("test_") {
-                    if function.r#async {
-                        return err_at(
-                            m_idx,
-                            function.span.start,
-                            "test functions may not be async",
-                        );
-                    }
-                    if !function.params.items.is_empty() || function.params.rest.is_some() {
-                        return err_at(
-                            m_idx,
-                            function.params.span.start,
-                            "test functions must take zero parameters",
-                        );
-                    }
+                    super::test_entry::validate(function).map_err(at_m)?;
                 }
                 if context.functions.get(name).is_some_and(|e| e.0 != index) {
                     return err_at(
@@ -825,9 +778,12 @@ fn translate_modules_core<'a>(
                 continue;
             }
             if let Some((alias, _)) = top_type_alias(statement)
-                && alias.type_parameters.is_none()
                 && !alias.declare
             {
+                if alias.type_parameters.is_some() {
+                    generics::validate_generic_alias(alias, &context.aliases).map_err(at_m)?;
+                    continue;
+                }
                 if !caps_aliases.contains(&(m_idx, alias.id.name.as_str())) {
                     allow::alias_type(&alias.type_annotation, &context.aliases).map_err(at_m)?;
                     let dis = Some(&context.disallowed_aliases);
@@ -837,6 +793,10 @@ fn translate_modules_core<'a>(
                 continue;
             }
             if let Some((iface, _)) = top_interface(statement) {
+                if iface.type_parameters.is_some() {
+                    generics::validate_generic_interface(iface, &context.aliases).map_err(at_m)?;
+                    continue;
+                }
                 if !caps_aliases.contains(&(m_idx, iface.id.name.as_str())) {
                     allow::interface_declaration(iface, &context.aliases).map_err(at_m)?;
                     for h in &iface.extends {
@@ -938,18 +898,7 @@ fn translate_modules_core<'a>(
     }
 
     if entry_mode == EntryMode::Test {
-        debug_assert!(
-            context
-                .program
-                .functions
-                .iter()
-                .all(|f| context.program.verify_function_stack(f))
-        );
-        return Ok(TranslatedModules {
-            program: context.program,
-            meta: None,
-            test_fns,
-        });
+        return Ok(super::test_entry::finish(context.program, test_fns));
     }
 
     match (start, handle) {
@@ -1023,176 +972,5 @@ fn translate_modules_core<'a>(
         }
         (false, _) => err_at(entry_idx, Span::default().start, "missing export: start"),
         (_, None) => err_at(entry_idx, Span::default().start, "missing export: handle"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::resolve_tsc;
-
-    struct Tree(PathBuf);
-
-    impl Tree {
-        fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "tts-parse-test-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create temp tree");
-            Self(path)
-        }
-
-        fn file(&self, rel: &str) -> PathBuf {
-            let path = self.0.join(rel);
-            fs::create_dir_all(path.parent().expect("file parent")).expect("create parent");
-            fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write executable stub");
-            path
-        }
-    }
-
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn resolve(
-        explicit: Option<&OsStr>,
-        starts: &[PathBuf],
-        exe_dir: Option<&Path>,
-        toolchain: Option<&OsStr>,
-        home: Option<&Path>,
-        path: &[PathBuf],
-    ) -> PathBuf {
-        resolve_tsc(explicit, starts, exe_dir, toolchain, home, path)
-    }
-
-    #[test]
-    fn explicit_tts_tsc_wins_without_existence_check() {
-        let explicit = OsStr::new("/definitely/missing/tsgo");
-        assert_eq!(
-            resolve(Some(explicit), &[], None, None, None, &[]),
-            PathBuf::from(explicit)
-        );
-    }
-
-    #[test]
-    fn nearest_node_modules_prefers_tsgo_then_tsc() {
-        let tree = Tree::new();
-        let tsgo = tree.file("repo/node_modules/.bin/tsgo");
-        let start = tree.0.join("repo/src/deep");
-        fs::create_dir_all(&start).expect("create nested source");
-        assert_eq!(
-            resolve(None, std::slice::from_ref(&start), None, None, None, &[]),
-            tsgo
-        );
-        fs::remove_file(&tsgo).expect("remove tsgo");
-        let tsc = tree.file("repo/node_modules/.bin/tsc");
-        assert_eq!(resolve(None, &[start], None, None, None, &[]), tsc);
-    }
-
-    #[test]
-    fn bundled_toolchain_order_is_exe_then_env_then_home_then_path() {
-        let tree = Tree::new();
-        let exe = tree.file("exe/toolchain/bin/tsgo");
-        let env_ts = tree.file("envtool/bin/tsgo");
-        let home_ts = tree.file("home/.local/share/trusted-ts/toolchain/bin/tsgo");
-        let path_ts = tree.file("path/tsgo");
-        let exe_dir = tree.0.join("exe");
-        let envtool = tree.0.join("envtool");
-        let env_dir = envtool.as_os_str();
-        let home = tree.0.join("home");
-        let path_dirs = [tree.0.join("path")];
-        assert_eq!(
-            resolve(
-                None,
-                &[],
-                Some(&exe_dir),
-                Some(env_dir),
-                Some(&home),
-                &path_dirs
-            ),
-            exe
-        );
-        fs::remove_file(&exe).expect("remove exe tsgo");
-        assert_eq!(
-            resolve(
-                None,
-                &[],
-                Some(&exe_dir),
-                Some(env_dir),
-                Some(&home),
-                &path_dirs
-            ),
-            env_ts
-        );
-        fs::remove_file(&env_ts).expect("remove env tsgo");
-        assert_eq!(
-            resolve(
-                None,
-                &[],
-                Some(&exe_dir),
-                Some(env_dir),
-                Some(&home),
-                &path_dirs
-            ),
-            home_ts
-        );
-        fs::remove_file(&home_ts).expect("remove home tsgo");
-        assert_eq!(
-            resolve(
-                None,
-                &[],
-                Some(&exe_dir),
-                Some(env_dir),
-                Some(&home),
-                &path_dirs
-            ),
-            path_ts
-        );
-    }
-
-    #[test]
-    fn toolchain_dir_accepts_direct_binary_and_path_prefers_tsgo() {
-        let tree = Tree::new();
-        let direct = tree.file("toolchain/tsgo");
-        let toolchain_dir = tree.0.join("toolchain");
-        let toolchain = toolchain_dir.as_os_str();
-        assert_eq!(resolve(None, &[], None, Some(toolchain), None, &[]), direct);
-        fs::remove_file(&direct).expect("remove direct tsgo");
-        let tsc = tree.file("path/tsc");
-        tree.file("path/tsgo");
-        assert_eq!(
-            resolve(None, &[], None, None, None, &[tree.0.join("path")]),
-            tree.0.join("path/tsgo")
-        );
-        fs::remove_file(tree.0.join("path/tsgo")).expect("remove path tsgo");
-        assert_eq!(
-            resolve(None, &[], None, None, None, &[tree.0.join("path")]),
-            tsc
-        );
-    }
-
-    #[test]
-    fn empty_overrides_are_ignored_and_missing_everything_falls_back_to_tsc() {
-        assert_eq!(
-            resolve(
-                Some(OsStr::new("")),
-                &[],
-                None,
-                Some(OsStr::new("")),
-                None,
-                &[]
-            ),
-            PathBuf::from("tsc")
-        );
     }
 }

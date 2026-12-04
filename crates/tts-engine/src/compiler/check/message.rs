@@ -1,8 +1,9 @@
+use super::super::diag::unwrap_parens;
 use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
-    BindingPattern, Expression, Function, PropertyKey, TSInterfaceDeclaration, TSLiteral,
-    TSSignature, TSType, TSTypeLiteral, TSTypeName,
+    BindingPattern, Expression, Function, TSInterfaceDeclaration, TSLiteral, TSSignature, TSType,
+    TSTypeLiteral, TSTypeName,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
@@ -26,7 +27,9 @@ enum MemberInfo<'a> {
     Simple,
     Array,
     Tuple(usize),
-    Object(Vec<Prop<'a>>),
+    Object(Vec<Prop<'a>>, bool),
+    Map,
+    Set,
 }
 
 struct Builder<'a, 's, 'n> {
@@ -35,6 +38,7 @@ struct Builder<'a, 's, 'n> {
     names: &'n mut Names,
     types: Vec<Type>,
     ready: HashMap<(usize, usize), u32>,
+    allow_collections: bool,
 }
 
 pub fn build<'a>(
@@ -60,6 +64,7 @@ pub(crate) fn build_from_type<'a>(
         names,
         types: Vec::new(),
         ready: HashMap::new(),
+        allow_collections: true,
     };
     let root = b.prepare(mod_id, ty, 0)?;
     Ok(MessageType {
@@ -81,6 +86,7 @@ pub(crate) fn validate_crossing_type<'a>(
         names,
         types: Vec::new(),
         ready: HashMap::new(),
+        allow_collections: false,
     };
     b.prepare(mod_id, ty, 0).map(|_| ())
 }
@@ -115,6 +121,7 @@ pub(crate) fn build_with_envelopes<'a>(
         names,
         types: Vec::new(),
         ready: HashMap::new(),
+        allow_collections: false,
     };
     let root = if envelopes.is_empty() {
         b.prepare(entry_mod, &annotation.type_annotation, 0)?
@@ -134,7 +141,7 @@ fn lookup_defined_alias<'a>(
 ) -> Allowed<(usize, AliasTarget<'a>)> {
     let name = id.name.as_str();
     match aliases[mod_id].get(name) {
-        Some(AliasEntry::Defined { module, target }) => Ok((*module, *target)),
+        Some(AliasEntry::Defined { module, target, .. }) => Ok((*module, *target)),
         Some(AliasEntry::Duplicate) => {
             refuse(id.span, format!("the type {name} is declared twice"))
         }
@@ -161,7 +168,9 @@ fn check_pairwise_apart(
 }
 
 fn describe(source: &str, span: Span) -> String {
-    source[span.start as usize..span.end as usize]
+    source
+        .get(span.start as usize..span.end as usize)
+        .unwrap_or("<type>")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -201,13 +210,14 @@ fn signature_prop<'a>(member: &'a TSSignature<'a>) -> Allowed<(&'a str, bool, &'
             "only plain properties are allowed in an object type",
         );
     };
-    let (false, PropertyKey::StaticIdentifier(id)) = (property.computed, &property.key) else {
+    let (false, Some((name, _))) = (property.computed, super::allow::static_key(&property.key))
+    else {
         return refuse(
             member.span(),
             "only plain properties are allowed in an object type",
         );
     };
-    let name = id.name.as_str();
+    super::allow::quoted_key(&property.key)?;
     if property.readonly && name == "__label" {
         return refuse(
             property.span,
@@ -227,6 +237,9 @@ fn dedup_sigs<'a>(
 ) -> Allowed<Vec<RawProp<'a>>> {
     let mut props: Vec<RawProp<'a>> = Vec::new();
     for (smod, member) in sigs {
+        if matches!(member, TSSignature::TSIndexSignature(_)) {
+            continue;
+        }
         let (name, opt, fty) = signature_prop(member)?;
         if props.iter().any(|&(_, seen, _, _)| seen == name) {
             return refuse(member.span(), format!("the key {name} is declared twice"));
@@ -291,6 +304,82 @@ fn flatten_iface_into<'a>(
     Ok(())
 }
 
+pub(crate) fn referenced_array<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
+    let TSType::TSTypeReference(reference) = ty else {
+        return None;
+    };
+    let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+        return None;
+    };
+    let [element] = reference.type_arguments.as_ref()?.params.as_slice() else {
+        return None;
+    };
+    matches!(id.name.as_str(), "Array" | "ReadonlyArray").then_some(element)
+}
+
+fn collection_type<'a>(ty: &'a TSType<'a>) -> Option<Option<&'a TSType<'a>>> {
+    let TSType::TSTypeReference(reference) = ty else {
+        return None;
+    };
+    let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+        return None;
+    };
+    match (
+        id.name.as_str(),
+        reference.type_arguments.as_ref()?.params.as_slice(),
+    ) {
+        ("Map", [key, value]) if matches!(unwrap_parens(key), TSType::TSStringKeyword(_)) => {
+            Some(Some(value))
+        }
+        ("Set", [element]) if matches!(unwrap_parens(element), TSType::TSStringKeyword(_)) => {
+            Some(None)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn record_value<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
+    let TSType::TSTypeReference(reference) = ty else {
+        return None;
+    };
+    let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+        return None;
+    };
+    let [key, value] = reference.type_arguments.as_ref()?.params.as_slice() else {
+        return None;
+    };
+    (id.name == "Record" && matches!(unwrap_parens(key), TSType::TSStringKeyword(_)))
+        .then_some(value)
+}
+
+pub(crate) fn node_rest<'a>(
+    mod_id: usize,
+    node: ResolvedNode<'a>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    depth: usize,
+) -> Allowed<Option<(usize, &'a TSType<'a>)>> {
+    let sigs = match node {
+        ResolvedNode::Interface(iface) => flatten_interface_sigs(mod_id, iface, aliases, depth)?,
+        ResolvedNode::Type(TSType::TSTypeLiteral(literal)) => {
+            literal.members.iter().map(|m| (mod_id, m)).collect()
+        }
+        ResolvedNode::Type(ty) => return Ok(record_value(ty).map(|value| (mod_id, value))),
+    };
+    let mut rest = None;
+    for (source, member) in sigs {
+        if let TSSignature::TSIndexSignature(index) = member {
+            if rest.is_some() {
+                return refuse(
+                    index.span,
+                    "an object may have only one string index signature",
+                );
+            }
+            rest = Some((source, allow::index_value(index)?));
+        }
+    }
+    Ok(rest)
+}
+
 pub(crate) fn node_props<'a>(
     mod_id: usize,
     node: ResolvedNode<'a>,
@@ -303,6 +392,7 @@ pub(crate) fn node_props<'a>(
             .map(|(n, o, t)| (mod_id, n, o, t))
             .collect(),
         ResolvedNode::Interface(iface) => flatten_interface_props(mod_id, iface, aliases, depth)?,
+        ResolvedNode::Type(ty) if record_value(ty).is_some() => Vec::new(),
         _ => return Ok(None),
     }))
 }
@@ -319,17 +409,19 @@ pub(crate) fn flatten_interface_props<'a>(
 fn apart(left: &MemberInfo, right: &MemberInfo) -> bool {
     match (left, right) {
         (MemberInfo::Simple, _) | (_, MemberInfo::Simple) => true,
-        (MemberInfo::Object(_), MemberInfo::Array | MemberInfo::Tuple(_))
-        | (MemberInfo::Array | MemberInfo::Tuple(_), MemberInfo::Object(_)) => true,
+        (MemberInfo::Map, MemberInfo::Map) | (MemberInfo::Set, MemberInfo::Set) => false,
+        (MemberInfo::Map | MemberInfo::Set, _) | (_, MemberInfo::Map | MemberInfo::Set) => true,
+        (MemberInfo::Object(..), MemberInfo::Array | MemberInfo::Tuple(_))
+        | (MemberInfo::Array | MemberInfo::Tuple(_), MemberInfo::Object(..)) => true,
         (MemberInfo::Tuple(a), MemberInfo::Tuple(b)) => a != b,
         (MemberInfo::Array, MemberInfo::Array | MemberInfo::Tuple(_))
         | (MemberInfo::Tuple(_), MemberInfo::Array) => false,
-        (MemberInfo::Object(a), MemberInfo::Object(b)) => {
+        (MemberInfo::Object(a, open_a), MemberInfo::Object(b, open_b)) => {
             let unique_required = |from: &[Prop], other: &[Prop]| {
                 from.iter()
                     .any(|p| !p.optional && !other.iter().any(|q| q.name == p.name))
             };
-            if unique_required(a, b) || unique_required(b, a) {
+            if (!open_b && unique_required(a, b)) || (!open_a && unique_required(b, a)) {
                 return true;
             }
             a.iter().any(|p| {
@@ -379,7 +471,10 @@ impl<'a> FlattenWalk<'a, '_> {
                 self.visit(mod_id, &inter.types[0], depth + 1)
             }
             TSType::TSTypeReference(reference) if reference.type_arguments.is_some() => {
-                if self.allow_generic_leaf {
+                if self.allow_generic_leaf
+                    || record_value(ty).is_some()
+                    || referenced_array(ty).is_some()
+                {
                     self.out.push((mod_id, ResolvedNode::Type(ty)));
                     Ok(())
                 } else {
@@ -461,6 +556,7 @@ pub(crate) fn unwrap_alias_node<'a>(
                         && let Some(AliasEntry::Defined {
                             module: next_mod,
                             target,
+                            ..
                         }) = aliases[mod_id].get(name)
                     {
                         match *target {
@@ -499,7 +595,8 @@ impl<'a> Builder<'a, '_, '_> {
         ty: &'a TSType<'a>,
         depth: usize,
     ) -> Allowed<Option<Vec<Literal>>> {
-        let flat = flatten_union_nodes(mod_id, ty, self.aliases, false, depth + 1)?;
+        let flat =
+            flatten_union_nodes(mod_id, ty, self.aliases, self.allow_collections, depth + 1)?;
         let mut values = Vec::new();
         for (_, member) in flat {
             match member {
@@ -535,6 +632,14 @@ impl<'a> Builder<'a, '_, '_> {
                 | TSType::TSUndefinedKeyword(_)
                 | TSType::TSLiteralType(_) => Ok(MemberInfo::Simple),
                 TSType::TSArrayType(_) => Ok(MemberInfo::Array),
+                ty if referenced_array(ty).is_some() => Ok(MemberInfo::Array),
+                ty if self.allow_collections && collection_type(ty).is_some() => {
+                    Ok(if collection_type(ty).flatten().is_some() {
+                        MemberInfo::Map
+                    } else {
+                        MemberInfo::Set
+                    })
+                }
                 TSType::TSTupleType(tuple) => Ok(MemberInfo::Tuple(tuple.element_types.len())),
                 other => refuse(other.span(), "this type is not allowed in a message type"),
             };
@@ -552,11 +657,14 @@ impl<'a> Builder<'a, '_, '_> {
                 literals,
             });
         }
-        Ok(MemberInfo::Object(props))
+        Ok(MemberInfo::Object(
+            props,
+            node_rest(mod_id, node, self.aliases, depth + 1)?.is_some(),
+        ))
     }
 }
 
-fn finish_object(fields: Vec<Field>) -> Type {
+fn finish_object(fields: Vec<Field>, rest: Option<u32>) -> Type {
     let required = fields.iter().filter(|f| !f.optional).count();
     let mut by_key: Vec<(u32, u32)> = fields
         .iter()
@@ -568,11 +676,12 @@ fn finish_object(fields: Vec<Field>) -> Type {
         fields: fields.into_boxed_slice(),
         by_key: by_key.into_boxed_slice(),
         required,
+        rest,
     })
 }
 
 fn union_member_tags(i: usize, infos: &[MemberInfo<'_>]) -> Box<[TagKey]> {
-    let MemberInfo::Object(props) = &infos[i] else {
+    let MemberInfo::Object(props, _) = &infos[i] else {
         return Box::new([]);
     };
     props
@@ -582,7 +691,7 @@ fn union_member_tags(i: usize, infos: &[MemberInfo<'_>]) -> Box<[TagKey]> {
             let values = prop.literals.as_ref()?;
             let shared = infos.iter().enumerate().any(|(j, other)| {
                 j != i
-                    && matches!(other, MemberInfo::Object(op) if op
+                    && matches!(other, MemberInfo::Object(op, _) if op
                         .iter()
                         .any(|q| q.name == prop.name && q.literals.is_some()))
             });
@@ -597,7 +706,8 @@ fn union_member_tags(i: usize, infos: &[MemberInfo<'_>]) -> Box<[TagKey]> {
 impl<'a> Builder<'a, '_, '_> {
     fn build_object(
         &mut self,
-        raw: Vec<(usize, &'a str, bool, &'a TSType<'a>)>,
+        raw: Vec<RawProp<'a>>,
+        rest: Option<(usize, &'a TSType<'a>)>,
         depth: usize,
     ) -> Allowed<Type> {
         let mut fields = Vec::with_capacity(raw.len());
@@ -606,7 +716,10 @@ impl<'a> Builder<'a, '_, '_> {
             let ty = self.prepare(pmod, field_ty, depth + 1)?;
             fields.push(Field { key, optional, ty });
         }
-        Ok(finish_object(fields))
+        let rest = rest
+            .map(|(m, ty)| self.prepare(m, ty, depth + 1))
+            .transpose()?;
+        Ok(finish_object(fields, rest))
     }
 
     fn build_single(
@@ -616,11 +729,26 @@ impl<'a> Builder<'a, '_, '_> {
         depth: usize,
     ) -> Allowed<Type> {
         if let Some(raw) = node_props(mod_id, node, self.aliases, depth + 1)? {
-            return self.build_object(raw, depth);
+            return self.build_object(
+                raw,
+                node_rest(mod_id, node, self.aliases, depth + 1)?,
+                depth,
+            );
         }
         let ResolvedNode::Type(ty) = node else {
             unreachable!()
         };
+        if let Some(element) = referenced_array(ty) {
+            return Ok(Type::Array(self.prepare(mod_id, element, depth + 1)?));
+        }
+        if self.allow_collections
+            && let Some(collection) = collection_type(ty)
+        {
+            return Ok(match collection {
+                Some(value) => Type::Map(self.prepare(mod_id, value, depth + 1)?),
+                None => Type::Set,
+            });
+        }
         Ok(match ty {
             TSType::TSNumberKeyword(_) => Type::Number,
             TSType::TSStringKeyword(_) => Type::String,
@@ -697,13 +825,20 @@ impl<'a> Builder<'a, '_, '_> {
             return too_deep(ty.span().start as usize);
         }
         let (unwrapped_mod, unwrapped_node) = unwrap_alias_node(mod_id, ty, self.aliases, true);
-        let key = (unwrapped_mod, unwrapped_node.ptr_key());
-        if let Some(&id) = self.ready.get(&key) {
+        let key = (!super::super::diag::is_specialization(&self.aliases[mod_id], ty))
+            .then(|| (unwrapped_mod, unwrapped_node.ptr_key()));
+        if let Some(key) = key
+            && let Some(&id) = self.ready.get(&key)
+        {
             return Ok(id);
         }
-        let list = flatten_union_nodes(mod_id, ty, self.aliases, false, depth)?;
+        let list = flatten_union_nodes(mod_id, ty, self.aliases, self.allow_collections, depth)?;
         if let [(only_mod, only)] = list.as_slice() {
-            return self.build_cached(*only_mod, *only, Some(key), depth);
+            if key.is_none() {
+                let built = self.build_single(*only_mod, *only, depth + 1)?;
+                return Ok(self.push_type(built));
+            }
+            return self.build_cached(*only_mod, *only, key, depth);
         }
         let infos = list
             .iter()
@@ -718,7 +853,9 @@ impl<'a> Builder<'a, '_, '_> {
             )
         })?;
         let id = self.reserve();
-        self.ready.insert(key, id);
+        if let Some(key) = key {
+            self.ready.insert(key, id);
+        }
         let tys = list
             .iter()
             .map(|&(m_id, member)| self.prepare_node(m_id, member, depth + 1))
@@ -771,7 +908,7 @@ impl<'a> Builder<'a, '_, '_> {
                     literals,
                 });
             }
-            infos.push(MemberInfo::Object(props));
+            infos.push(MemberInfo::Object(props, false));
             labels.push(format!("{{ {} }}", desc_parts.join("; ")));
         }
         check_pairwise_apart(&infos, |i, j| {
@@ -811,7 +948,7 @@ impl<'a> Builder<'a, '_, '_> {
                 ty: fty,
             });
         }
-        self.types[obj_id as usize] = finish_object(fields);
+        self.types[obj_id as usize] = finish_object(fields, None);
         Ok(obj_id)
     }
 }
@@ -927,6 +1064,9 @@ pub fn check_type_brands<'a>(
                     && let Some(ann) = &prop.type_annotation
                 {
                     rec(&ann.type_annotation)?;
+                }
+                if let TSSignature::TSIndexSignature(index) = member {
+                    rec(allow::index_value(index)?)?;
                 }
                 Ok(())
             })

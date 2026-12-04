@@ -6,11 +6,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use tts_kernel::names::Names;
-
 use super::bundle::display_path_from;
 use super::hints::refusal_hint;
-use super::parse::{TSC_FLAGS, compile_file, compile_test_file, find_tsc};
+use super::parse::subset_refusals;
+use super::toolchain::{TSC_FLAGS, find_tsc};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CheckDiagnostic {
@@ -194,6 +193,11 @@ pub fn check_files_json(files: &[OsString]) -> Result<(bool, String), String> {
     for line in combined_tsc.lines() {
         if let Some(diag) = parse_tsc_line(line) {
             diagnostics.push(diag);
+        } else if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(previous) = diagnostics.last_mut()
+        {
+            previous.message.push('\n');
+            previous.message.push_str(line);
         }
     }
     if !tsc_out.status.success() && diagnostics.is_empty() {
@@ -212,18 +216,11 @@ pub fn check_files_json(files: &[OsString]) -> Result<(bool, String), String> {
 
     for file in files {
         let path = Path::new(file);
-        let is_test = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".test.ts"));
-        let err_opt = if is_test {
-            compile_test_file(path, &mut Names::default()).err()
-        } else {
-            compile_file(path, &mut Names::default()).err()
-        };
-        if let Some(err_str) = err_opt {
-            diagnostics.push(parse_tts_refusal(&err_str, path));
-        }
+        diagnostics.extend(
+            subset_refusals(path)
+                .iter()
+                .map(|error| parse_tts_refusal(error, path)),
+        );
     }
 
     diagnostics.sort();

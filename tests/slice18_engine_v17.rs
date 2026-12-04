@@ -499,12 +499,8 @@ export function handle(state: number, msg: Msg): [number, string] {
             "codePointAt takes between 1 and 1 arguments",
         ),
         (
-            "export const start = 0;\nexport function handle(s: number, _m: number) { const f = 'a'.codePointAt; return [s, f]; }",
-            "codePointAt may appear only as a method call",
-        ),
-        (
-            "export const start = 0;\nexport function handle(s: number, _m: number) { const o = { codePointAt: 1 }; return [s, o]; }",
-            "the property name codePointAt is not allowed",
+            "export const start = 0;\nexport function handle(s: number, _m: number) { const o = { __tts_set: 1 }; return [s, o]; }",
+            "the property name __tts_set is not allowed",
         ),
         (
             "export const start = 0;\nexport function handle(s: number, _m: number) { return [s, String.fromCodePoint()]; }",

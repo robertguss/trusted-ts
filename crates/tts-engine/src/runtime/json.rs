@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use tts_kernel::image::Image;
 use tts_kernel::names::{Names, key_index};
-use tts_kernel::value::Value;
+use tts_kernel::value::{Tag, Value};
 
 pub struct Bad;
 
@@ -255,4 +255,121 @@ impl<'a> Reader<'a> {
             _ => self.number().map(Value::number),
         }
     }
+}
+
+pub(super) fn state_value(image: Image, names: &Names) -> Result<Image, Bad> {
+    if !has_collection_envelope(&image, names, image.root()) {
+        return Ok(image);
+    }
+    let mut decoded = Image::default();
+    let root = decode_state(&image, names, image.root(), &mut decoded)?;
+    decoded.seal(root);
+    Ok(decoded)
+}
+
+pub(super) fn entry_name<'a>(image: &'a Image, names: &'a Names, key: u64) -> &'a [u16] {
+    u32::try_from(key).map_or_else(
+        |_| image.units(Value::from_bits(key)),
+        |name| names.units(name),
+    )
+}
+
+pub(super) fn collection_kind(key: &[u16]) -> Option<Tag> {
+    if key.iter().copied().eq("__tts_map".encode_utf16()) {
+        Some(Tag::Map)
+    } else if key.iter().copied().eq("__tts_set".encode_utf16()) {
+        Some(Tag::Set)
+    } else {
+        None
+    }
+}
+
+fn has_collection_envelope(image: &Image, names: &Names, value: Value) -> bool {
+    match value.tag() {
+        Tag::Arr => (0..image.array_len(value))
+            .any(|index| has_collection_envelope(image, names, image.array_item(value, index))),
+        Tag::Obj => (0..image.object_len(value)).any(|index| {
+            let (key, child) = image.object_entry(value, index);
+            collection_kind(entry_name(image, names, key)).is_some()
+                || has_collection_envelope(image, names, child)
+        }),
+        _ => false,
+    }
+}
+
+fn decode_state(image: &Image, names: &Names, value: Value, out: &mut Image) -> Result<Value, Bad> {
+    Ok(match value.tag() {
+        Tag::Str => out.string(image.units(value)),
+        Tag::Arr => {
+            let children = (0..image.array_len(value))
+                .map(|index| decode_state(image, names, image.array_item(value, index), out))
+                .collect::<Result<Vec<_>, _>>()?;
+            out.array(&children)
+        }
+        Tag::Obj => {
+            let len = image.object_len(value);
+            let mut entries = Vec::with_capacity(len);
+            for index in 0..len {
+                let (key, child) = image.object_entry(value, index);
+                if let Some(kind) = collection_kind(entry_name(image, names, key)) {
+                    if len != 1 || child.tag() != Tag::Arr {
+                        return Err(Bad);
+                    }
+                    return decode_collection(image, names, kind, child, out);
+                }
+                let key = if u32::try_from(key).is_ok() {
+                    key
+                } else {
+                    out.string(image.units(Value::from_bits(key))).bits()
+                };
+                entries.push((key, decode_state(image, names, child, out)?));
+            }
+            out.object(entries.into_iter())
+        }
+        _ => value,
+    })
+}
+
+fn decode_collection(
+    image: &Image,
+    names: &Names,
+    kind: Tag,
+    items: Value,
+    out: &mut Image,
+) -> Result<Value, Bad> {
+    let mut positions = HashMap::new();
+    let mut entries: Vec<(Value, Value)> = Vec::new();
+    for index in 0..image.array_len(items) {
+        let item = image.array_item(items, index);
+        let (key, value) = if kind == Tag::Map {
+            if item.tag() != Tag::Arr || !(1..=2).contains(&image.array_len(item)) {
+                return Err(Bad);
+            }
+            let key = image.array_item(item, 0);
+            let value = if image.array_len(item) == 2 {
+                decode_state(image, names, image.array_item(item, 1), out)?
+            } else {
+                Value::UNDEFINED
+            };
+            (key, value)
+        } else {
+            (item, Value::UNDEFINED)
+        };
+        if key.tag() != Tag::Str {
+            return Err(Bad);
+        }
+        let units = image.units(key);
+        let position = positions.entry(units).or_insert(entries.len());
+        if *position == entries.len() {
+            entries.push((out.string(units), value));
+        } else {
+            entries[*position].1 = value;
+        }
+    }
+    Ok(if kind == Tag::Map {
+        out.map(&entries)
+    } else {
+        let keys: Vec<_> = entries.into_iter().map(|(key, _)| key).collect();
+        out.set(&keys)
+    })
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use oxc_ast::ast::{BindingPattern, Function, PropertyKey, TSSignature, TSType, TSTypeName};
+use oxc_ast::ast::{BindingPattern, Function, TSSignature, TSType, TSTypeName};
 use tts_kernel::message::Literal;
 use tts_kernel::names::Names;
 
@@ -42,7 +42,10 @@ pub enum ShapeKind {
     Literal(Literal),
     Array(u32),
     Tuple(Vec<u32>),
-    Object(Vec<ShapeField>),
+    Object {
+        fields: Vec<ShapeField>,
+        rest: Option<u32>,
+    },
     Map(u32),
     Set(u32),
     Union(Vec<u32>),
@@ -94,9 +97,12 @@ fn reachable_labels_in(
                 reachable_labels_in(nodes, item, seen, out);
             }
         }
-        ShapeKind::Object(fields) => {
+        ShapeKind::Object { fields, rest } => {
             for f in fields {
                 reachable_labels_in(nodes, f.ty, seen, out);
+            }
+            if let Some(rest) = rest {
+                reachable_labels_in(nodes, *rest, seen, out);
             }
         }
         _ => {}
@@ -193,7 +199,7 @@ fn encode_schema_node(
             }
             out.push(']');
         }
-        ShapeKind::Object(fields) => {
+        ShapeKind::Object { fields, rest } => {
             out.push_str("obj{");
             let mut sorted: Vec<&ShapeField> = fields.iter().collect();
             sorted.sort_by(|a, b| a.name.cmp(&b.name));
@@ -201,6 +207,10 @@ fn encode_schema_node(
                 let _ = write!(out, "{}:{}{}:", f.name.len(), f.name, u8::from(f.optional));
                 encode_schema_node(schema, f.ty, seen, out);
                 out.push(';');
+            }
+            if let Some(rest) = rest {
+                out.push_str("*:");
+                encode_schema_node(schema, *rest, seen, out);
             }
             out.push('}');
         }
@@ -248,6 +258,7 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
     fn build_fields(
         &mut self,
         props: impl IntoIterator<Item = (usize, &'a str, bool, &'a TSType<'a>)>,
+        rest: Option<(usize, &'a TSType<'a>)>,
         key: (usize, usize),
         depth: usize,
     ) -> u32 {
@@ -261,7 +272,8 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                 ty: self.build(pmod, fty_ast, depth + 1),
             })
             .collect();
-        self.nodes[slot as usize].kind = ShapeKind::Object(fields);
+        let rest = rest.map(|(module, ty)| self.build(module, ty, depth + 1));
+        self.nodes[slot as usize].kind = ShapeKind::Object { fields, rest };
         slot
     }
 
@@ -288,7 +300,17 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                 self.alloc(base_kind, labels)
             }
             TSType::TSTypeReference(r) => {
+                if let Some(rest) = super::message::record_value(ty) {
+                    return self.build_fields([], Some((mod_id, rest)), key, depth);
+                }
                 if let TSTypeName::IdentifierReference(id_ref) = &r.type_name {
+                    if let Some(targs) = &r.type_arguments
+                        && let [element] = targs.params.as_slice()
+                        && matches!(id_ref.name.as_str(), "Array" | "ReadonlyArray")
+                    {
+                        let element = self.build(mod_id, element, depth + 1);
+                        return self.leaf(ShapeKind::Array(element));
+                    }
                     if let Some(targs) = &r.type_arguments
                         && matches!(
                             (id_ref.name.as_str(), targs.params.len()),
@@ -314,9 +336,14 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                         && let Some(AliasEntry::Defined {
                             module: target_mod,
                             target,
+                            specialized,
                         }) = self.aliases[mod_id].get(id_ref.name.as_str())
                     {
-                        let slot = self.alloc_memo(key);
+                        let slot = if *specialized {
+                            self.leaf(ShapeKind::Any)
+                        } else {
+                            self.alloc_memo(key)
+                        };
                         let built = match *target {
                             AliasTarget::Type(target_ty) => {
                                 self.build(*target_mod, target_ty, depth + 1)
@@ -331,7 +358,15 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
                                         0,
                                     )
                                     .unwrap_or_default();
-                                    self.build_fields(props, ikey, depth + 1)
+                                    let rest = super::message::node_rest(
+                                        *target_mod,
+                                        ResolvedNode::Interface(iface),
+                                        self.aliases,
+                                        0,
+                                    )
+                                    .ok()
+                                    .flatten();
+                                    self.build_fields(props, rest, ikey, depth + 1)
                                 })
                             }
                         };
@@ -388,15 +423,19 @@ impl<'a> SchemaBuilder<'a, '_, '_> {
             TSType::TSTypeLiteral(lit) => {
                 let props = lit.members.iter().filter_map(|m| {
                     if let TSSignature::TSPropertySignature(p) = m
-                        && let PropertyKey::StaticIdentifier(k) = &p.key
+                        && let Some((name, _)) = super::check::allow::static_key(&p.key)
                         && let Some(a) = &p.type_annotation
                     {
-                        Some((mod_id, k.name.as_str(), p.optional, &a.type_annotation))
+                        Some((mod_id, name, p.optional, &a.type_annotation))
                     } else {
                         None
                     }
                 });
-                self.build_fields(props, key, depth)
+                let rest =
+                    super::message::node_rest(mod_id, ResolvedNode::Type(ty), self.aliases, 0)
+                        .ok()
+                        .flatten();
+                self.build_fields(props, rest, key, depth)
             }
             _ => self.leaf(ShapeKind::Any),
         }
@@ -426,10 +465,19 @@ pub fn schema_to_taint(schema: &ShapeSchema, id: u32, depth: usize) -> TaintVal 
             }
             tv.elem = Some(Box::new(elem_join));
         }
-        ShapeKind::Object(fields) => {
+        ShapeKind::Object { fields, rest } => {
             for f in fields {
                 tv.fields
                     .insert(f.name.clone(), schema_to_taint(schema, f.ty, depth + 1));
+            }
+            if let Some(rest) = rest {
+                let extra = schema_to_taint(schema, *rest, depth + 1);
+                for name in ["length", "size"] {
+                    tv.fields
+                        .entry(name.to_string())
+                        .or_insert_with(|| extra.clone());
+                }
+                tv.elem = Some(Box::new(extra));
             }
         }
         ShapeKind::Union(members) => {
@@ -792,16 +840,15 @@ fn extract_caps_taint<'a>(
             _ => return,
         };
     for (smod, sig) in sigs {
-        let (op_name, ret_ty) = match sig {
+        let (key, ret_ty) = match sig {
             TSSignature::TSMethodSignature(m) => {
-                let (PropertyKey::StaticIdentifier(id), Some(ra)) = (&m.key, &m.return_type) else {
+                let Some(ra) = &m.return_type else {
                     continue;
                 };
-                (id.name.as_str(), &ra.type_annotation)
+                (&m.key, &ra.type_annotation)
             }
             TSSignature::TSPropertySignature(p) => {
-                let (PropertyKey::StaticIdentifier(id), Some(pa)) = (&p.key, &p.type_annotation)
-                else {
+                let Some(pa) = &p.type_annotation else {
                     continue;
                 };
                 let (_, ResolvedNode::Type(TSType::TSFunctionType(f))) =
@@ -809,11 +856,13 @@ fn extract_caps_taint<'a>(
                 else {
                     continue;
                 };
-                (id.name.as_str(), &f.return_type.type_annotation)
+                (&p.key, &f.return_type.type_annotation)
             }
             _ => continue,
         };
-        if let Some(ans_ty) = promise_inner(ret_ty) {
+        if let Some((op_name, _)) = super::check::allow::static_key(key)
+            && let Some(ans_ty) = promise_inner(ret_ty)
+        {
             let schema = build_schema(smod, ans_ty, alias_maps, names, declared_labels);
             out.insert(
                 op_name.to_string(),

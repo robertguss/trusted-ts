@@ -416,12 +416,8 @@ fn arr_fill_object_assign_math_pow_and_math_imul_semantics_refusals_and_node24_p
             "fill takes between 1 and 3 arguments",
         ),
         (
-            "export const start = 0;\nexport function handle(s: number, _m: number) { const a = [1]; const f = a.fill; return [s, f]; }",
-            "fill may appear only as a method call",
-        ),
-        (
-            "export const start = 0;\nexport function handle(s: number, _m: number) { const o = { fill: 1 }; return [s, o.fill]; }",
-            "the property name fill is not allowed",
+            "export const start = 0;\nexport function handle(s: number, _m: number) { const o = { __tts_set: 1 }; return [s, o]; }",
+            "the property name __tts_set is not allowed",
         ),
         (
             "export const start = 0;\nexport function handle(s: number, _m: number) { Object.assign({}); return [s, 0]; }",

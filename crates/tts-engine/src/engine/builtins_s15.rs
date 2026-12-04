@@ -12,6 +12,26 @@ use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
 
 impl Machine {
+    fn array_iteration(&mut self, recv: Value, mode: u8, fuel: &mut i64) -> Result<Value, End> {
+        let len = self.region.array_len(recv);
+        *fuel -= len as i64;
+        match mode {
+            0 => self.alloc_array_from(len, |_, i| Value::number(i as f64)),
+            1 => self.alloc_array_from(len, |region, i| region.item(recv, i)),
+            _ => {
+                let out = self.region.new_array(&mut self.meter, len)?;
+                for i in 0..len {
+                    let pair = self.region.new_array(&mut self.meter, 2)?;
+                    let item = self.region.item(recv, i);
+                    self.region.set_item(pair, 0, Value::number(i as f64));
+                    self.region.set_item(pair, 1, item);
+                    self.region.set_item(out, i, pair);
+                }
+                Ok(out)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn builtin_s15(
         &mut self,
@@ -317,9 +337,14 @@ impl Machine {
                 )?;
                 Ok(recv)
             }
-            Builtin::SetValues => {
-                let mode = arg0.as_number().unwrap_or(0.0) as u8;
+            Builtin::SetValues | Builtin::ArrayFrom => {
+                let mode = if builtin == Builtin::ArrayFrom {
+                    if recv.tag() == Tag::Map { 2 } else { 1 }
+                } else {
+                    arg0.as_number().unwrap_or(0.0) as u8
+                };
                 match recv.tag() {
+                    Tag::Arr => self.array_iteration(recv, mode, fuel),
                     Tag::Map if mode >= 2 => {
                         self.region.map_entries_array(&mut self.meter, recv, fuel)
                     }

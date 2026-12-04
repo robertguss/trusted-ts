@@ -234,7 +234,6 @@ export function handle(state: State, msg: Msg) {
         "expected spin completion, got: {pair:?}"
     );
 
-    // 3. Snapshot of Map-holding state returns `bad_reply`.
     assert_eq!(
         ask(
             &mut stdin,
@@ -249,7 +248,7 @@ export function handle(state: State, msg: Msg) {
             &mut stdout,
             r#"{"id":9,"op":"snapshot","name":"a1"}"#
         ),
-        r#"{"id":9,"error":"bad_reply"}"#
+        r#"{"id":9,"state":{"n":15,"tags":["from_snap","t1"],"kv":{"__tts_map":[["k",7]]}}}"#
     );
 
     // 4. Spawn whose initial `state` exceeds `cap` fails with `no_memory`.

@@ -68,18 +68,23 @@ impl SiteRef<'_> {
             &mut HashSet::new(),
             &mut allowed_in_state,
         );
-        if let Some(root_node) = state_schema.nodes.get(state_schema.root as usize)
-            && let ShapeKind::Object(fields) = &root_node.kind
+        let carried = if let Some(root_node) = state_schema.nodes.get(state_schema.root as usize)
+            && let ShapeKind::Object { fields, rest } = &root_node.kind
         {
+            let mut extra_allowed = root_node.labels.clone();
+            if let Some(rest) = rest {
+                state_schema.reachable_labels(*rest, &mut HashSet::new(), &mut extra_allowed);
+            }
             for (fname, ftaint) in &state_taint.fields {
-                let mut field_allowed = root_node.labels.clone();
-                if let Some(decl_field) = fields.iter().find(|f| &f.name == fname) {
-                    state_schema.reachable_labels(
-                        decl_field.ty,
-                        &mut HashSet::new(),
-                        &mut field_allowed,
-                    );
-                }
+                let field_allowed = if let Some(decl_field) =
+                    fields.iter().find(|f| &f.name == fname)
+                {
+                    let mut allowed = root_node.labels.clone();
+                    state_schema.reachable_labels(decl_field.ty, &mut HashSet::new(), &mut allowed);
+                    allowed
+                } else {
+                    extra_allowed.clone()
+                };
                 self.check(
                     &format!("state.{fname}"),
                     ftaint.all_labels(),
@@ -87,20 +92,14 @@ impl SiteRef<'_> {
                     violations,
                 );
             }
-            self.check(
-                "state",
-                state_taint.direct.clone(),
-                &allowed_in_state,
-                violations,
-            );
-            return;
-        }
-        self.check(
-            "state",
-            state_taint.all_labels(),
-            &allowed_in_state,
-            violations,
-        );
+            if let Some(elem) = &state_taint.elem {
+                self.check("state[*]", elem.all_labels(), &extra_allowed, violations);
+            }
+            state_taint.direct.clone()
+        } else {
+            state_taint.all_labels()
+        };
+        self.check("state", carried, &allowed_in_state, violations);
     }
 }
 

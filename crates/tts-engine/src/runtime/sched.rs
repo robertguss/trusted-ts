@@ -308,7 +308,12 @@ impl Process {
                         self.phase = Phase::Idle;
                         continue;
                     };
-                    match check.step(&program.message, &message.image, &mut self.fuel) {
+                    match check.step(
+                        &program.message,
+                        &message.image,
+                        limits.names,
+                        &mut self.fuel,
+                    ) {
                         Outcome::Pending => break,
                         Outcome::Misfit(place) => {
                             let message = self

@@ -222,3 +222,4 @@ jobs:
       - run: cargo test --test reuse
       - run: cargo test --test phase0_consolidation_and_wire
       - run: cargo test --test phase1_kernel_pages_and_bounds
+      - run: cargo test --test phase2_1_contract_v24

@@ -2,6 +2,7 @@
 
 mod ext;
 mod helpers;
+pub(crate) mod obj_sym;
 mod s12;
 mod s15;
 mod s20;
@@ -229,7 +230,7 @@ pub(crate) fn step_builtin(
                                 q.unsupported(sto);
                                 continue;
                             };
-                            let has = crate::obj_sym::has(q.env.names, sto.heap.object(oid), ks);
+                            let has = obj_sym::has(q.env.names, sto.heap.object(oid), ks);
                             q.push_val(sto, f_idx, SymVal::Bool(has));
                         }
                         SymVal::Choice { .. } => unreachable!(),

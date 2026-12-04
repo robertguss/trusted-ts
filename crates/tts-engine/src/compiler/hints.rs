@@ -1,20 +1,20 @@
 //! Actionable rewrite hints for human-facing strict TypeScript compiler refusals.
 
 const TABLE: &str = "\
-^the property name 	rename the object property so it does not collide with a JavaScript prototype member, or use the supported array method as a call such as items.map(...)
-$ may appear only as a method call	rename the object property so it does not collide with a JavaScript prototype member, or use the supported array method as a call such as items.map(...)
+^the property name 	rename the property to avoid prototype and snapshot names
 ^TSAsExpression	remove the type assertion and narrow at runtime with typeof, Array.isArray, in, or explicit null/undefined checks
 ^TSSatisfiesExpression	remove the type assertion and narrow at runtime with typeof, Array.isArray, in, or explicit null/undefined checks
 ^TSNonNullExpression	remove the type assertion and narrow at runtime with typeof, Array.isArray, in, or explicit null/undefined checks
 =the operator == is not allowed	use === and make the operand types match explicitly
 =the operator != is not allowed	use !== and make the operand types match explicitly
-^ForInStatement	use for (const key of Object.keys(obj)) and index the object with key
+^string bracket indexing	use str.at(i), str.charAt(i), or str.charCodeAt(i)
+^object or string-key bracket indexing	use Map<string, V> (.get/.set), Object.hasOwn(obj, k), or Object.entries(obj)
+^ForInStatement	use for (const [key, value] of Object.entries(obj))
 ^ArrowFunctionExpression	use a top-level named function, or a supported inline callback directly inside an array method such as map/filter/reduce
 ^FunctionExpression	use a top-level named function, or a supported inline callback directly inside an array method such as map/filter/reduce
 ^ClassDeclaration	use a plain interface plus top-level functions instead of a class
 ^ClassExpression	use a plain interface plus top-level functions instead of a class
-^TSEnumDeclaration	use a string literal union or plain interface without type parameters; generics are outside the strict subset
-^interface type parameters	use a string literal union or plain interface without type parameters; generics are outside the strict subset
+^TSEnumDeclaration	use a string literal union or an object type instead of an enum
 =var is not allowed	use const for immutable bindings or let for bindings that are reassigned
 =a declaration without an initialiser is not allowed	initialise the binding explicitly, even if the value is undefined or 0
 =async functions, generators, generics, this parameters and overloads are not allowed	use synchronous functions or a non-recursive async helper; generators, generics, this parameters and overloads are not allowed
@@ -25,7 +25,7 @@ $ may appear only as a method call	rename the object property so it does not col
 ^only primitive const declarations are allowed at top level	move executable logic into functions; top level may contain imports, types, functions, start, invariant, handle, and primitive const declarations
 ^a rest parameter is not allowed	pass a fixed number of arguments or an array value explicitly instead of using rest/spread syntax
 ^SpreadElement	pass a fixed number of arguments or an array value explicitly instead of using rest/spread syntax
-^only plain properties are allowed in an object literal	use plain identifier properties with values; object methods, getters, setters, spreads, and computed keys are not supported
+^only plain properties are allowed in an object literal	use an identifier or quoted key with a value
 ~backreference	rewrite the regular expression using the supported linear-time NFA subset without backreferences, lookaround, or Unicode property classes
 ~lookaround	rewrite the regular expression using the supported linear-time NFA subset without backreferences, lookaround, or Unicode property classes
 ~Unicode property	rewrite the regular expression using the supported linear-time NFA subset without backreferences, lookaround, or Unicode property classes
@@ -75,8 +75,9 @@ mod tests {
     #[test]
     fn matches_every_refusal_family() {
         let cases = [
-            "the property name map is not allowed",
-            "map may appear only as a method call",
+            "the property name constructor is not allowed",
+            "string bracket indexing is not allowed",
+            "object or string-key bracket indexing is not allowed",
             "TSAsExpression is not allowed",
             "TSSatisfiesExpression is not allowed",
             "TSNonNullExpression is not allowed",
@@ -88,7 +89,6 @@ mod tests {
             "ClassDeclaration is not allowed",
             "ClassExpression is not allowed",
             "TSEnumDeclaration is not allowed",
-            "interface type parameters are not allowed",
             "var is not allowed",
             "a declaration without an initialiser is not allowed",
             "async functions, generators, generics, this parameters and overloads are not allowed",

@@ -437,7 +437,7 @@ pub(crate) fn sym_val_cycle_cond(
                     .map(|o| origin_cond(ctx, names, heap, o, active))
                     .collect::<Vec<_>>(),
             ),
-            ElemOrigin::Entry(o) => origin_cond(ctx, names, heap, o, active),
+            ElemOrigin::Entry(o, _) => origin_cond(ctx, names, heap, o, active),
             _ => "false".to_string(),
         }
     }

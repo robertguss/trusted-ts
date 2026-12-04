@@ -57,16 +57,6 @@ fn method_builtin(name: &str) -> Option<(Builtin, usize, usize)> {
     })
 }
 
-fn is_method_only_property(name: &str) -> bool {
-    !matches!(name, "get" | "set" | "add" | "has" | "delete" | "clear")
-        && (method_builtin(name).is_some()
-            || HofKind::parse(name).is_some()
-            || matches!(
-                name,
-                "toSorted" | "sort" | "fill" | "splice" | "toSpliced" | "match"
-            ))
-}
-
 fn namespace_const(ns: &str, prop: &str) -> Option<f64> {
     Some(match (ns, prop) {
         ("Math", "PI") => std::f64::consts::PI,
@@ -110,6 +100,7 @@ fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, bool, usize, usiz
         ("Object", "assign") => (Builtin::ObjAssign, false, 2, 2),
         ("Object", "is") => (Builtin::ObjIs, false, 2, 2),
         ("Array", "isArray") => (Builtin::ArrIsArray, true, 1, 1),
+        ("Array", "from") => (Builtin::ArrayFrom, false, 1, 1),
         ("String", "fromCharCode") => (Builtin::StrFromCharCode, true, 1, 1),
         ("Math", "floor") => (Builtin::MathFloor, true, 1, 1),
         ("Math", "ceil") => (Builtin::MathCeil, true, 1, 1),
@@ -269,6 +260,18 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         Self::check_expr_args(arguments)?;
         match method_name {
+            "keys" | "values" | "entries" => {
+                Self::check_argc(call_span, method_name, arguments.len(), 0, 0)?;
+                self.emit(Op::Receiver);
+                let mode = match method_name {
+                    "keys" => 0.0,
+                    "values" => 1.0,
+                    _ => 2.0,
+                };
+                self.emit_number(mode);
+                self.emit(Op::Builtin(Builtin::SetValues, 1));
+                Ok(())
+            }
             "push" => {
                 let [argument] = arguments else {
                     return refuse(call_span, "push takes exactly one argument");
@@ -494,18 +497,6 @@ impl<'a> Emitter<'a, '_, '_> {
         match prop {
             "length" => self.emit(Op::Length),
             "size" => self.emit(Op::Size),
-            "push" => {
-                return refuse(
-                    member.property.span,
-                    "push may appear only as a call a.push(v)",
-                );
-            }
-            _ if is_method_only_property(prop) => {
-                return refuse(
-                    member.property.span,
-                    format!("{prop} may appear only as a method call"),
-                );
-            }
             _ => {
                 allow::property(member.property.span, prop)?;
                 let key = self.context.names.intern_str(prop);
@@ -634,9 +625,28 @@ impl<'a> Emitter<'a, '_, '_> {
             seen_written.push(key);
         }
         if !has_spread {
-            for property in &object.properties {
-                let (_, _, value) = allow::key(property)?;
-                self.expression(value)?;
+            if seen_written
+                .iter()
+                .any(|key| self.context.names.index(*key).is_some())
+            {
+                let saved = self.slots;
+                let mut fields = Vec::with_capacity(seen_written.len());
+                for (key, property) in seen_written.into_iter().zip(&object.properties) {
+                    let (_, _, value) = allow::key(property)?;
+                    self.expression(value)?;
+                    fields.push((key, self.emit_store_scratch()));
+                }
+                fields.sort_by_key(|(key, _)| self.context.names.index(*key).unwrap_or(u32::MAX));
+                seen_written = fields.iter().map(|(key, _)| *key).collect();
+                for (_, slot) in fields {
+                    self.emit(Op::Load(slot));
+                }
+                self.slots = saved;
+            } else {
+                for property in &object.properties {
+                    let (_, _, value) = allow::key(property)?;
+                    self.expression(value)?;
+                }
             }
             let at = self.intern_shape(seen_written);
             self.emit(Op::Object(at));

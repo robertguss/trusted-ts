@@ -237,8 +237,13 @@ fn flat_origin(env: ProveEnv<'_>, heap: &SymHeap, src: &ElemOrigin, depth: usize
                 .map(|item| flat_origin(env, heap, item, depth))
                 .collect(),
         ),
-        ElemOrigin::Entry(value) => {
-            ElemOrigin::Union(vec![ElemOrigin::FreshString, project(value)])
+        ElemOrigin::Entry(value, numeric) => {
+            let key = if *numeric {
+                ElemOrigin::FreshNumber
+            } else {
+                ElemOrigin::FreshString
+            };
+            ElemOrigin::Union(vec![key, project(value)])
         }
         _ => src.clone(),
     }
@@ -342,7 +347,7 @@ fn entry_value_origin(
                 |k| ElemOrigin::MsgType(*k, depth + 1),
             )
         }
-        ElemOrigin::Entry(o) => (**o).clone(),
+        ElemOrigin::Entry(o, _) => (**o).clone(),
         ElemOrigin::Filled(v) => ElemOrigin::Values(item(v)?),
         ElemOrigin::Values(values) => {
             let values = values.iter().map(item).collect::<Option<Vec<_>>>()?;
@@ -476,7 +481,7 @@ pub(super) fn step_obj_has_own(
         match obj_v {
             SymVal::Null | SymVal::Undefined => q.catchable_error(sto),
             SymVal::Obj(oid) => for_each_str_arg(&sto, args, 1, q, |stk, ks, q| {
-                let has = crate::obj_sym::has(q.env.names, stk.heap.object(oid), &ks);
+                let has = super::obj_sym::has(q.env.names, stk.heap.object(oid), &ks);
                 q.push_val(stk, f_idx, SymVal::Bool(has));
             }),
             _ => q.unsupported(sto),

@@ -724,12 +724,12 @@ export async function handle(s: number, _m: number, c: Caps): Promise<[number, n
     let bad_actor = tmp.0.join("bad_quote.ts");
     fs::write(
         &bad_actor,
-        "export const start = 0;\nexport function handle(s: number, _m: number): [number, unknown] { return [s, { keys: \"a\\tb\" }]; }\n",
+        "export const start = 0;\nexport function handle(s: number, _m: number): [number, unknown] { return [s, { __tts_map: \"a\\tb\" }]; }\n",
     )
     .unwrap();
     let (c_bad, out_bad, _) = run_cmd(TTS, &["check", "--json", bad_actor.to_str().unwrap()]);
     assert_eq!(c_bad, 1, "{out_bad}");
-    assert!(out_bad.contains(r#""ok":false"#) && out_bad.contains("keys"));
+    assert!(out_bad.contains(r#""ok":false"#) && out_bad.contains("__tts_map"));
 
     let (c_dir, _, err_dir) = run_cmd(TTS, &["check", "--json", tmp.0.to_str().unwrap()]);
     assert_eq!(c_dir, 2);

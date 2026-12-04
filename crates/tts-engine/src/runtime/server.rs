@@ -166,7 +166,7 @@ impl Runtime {
     }
 
     pub(super) fn request(&mut self, line: &[u8]) -> Option<Vec<u8>> {
-        let Ok(request) = protocol::read(line, self.config.json_depth, &self.names) else {
+        let Ok(mut request) = protocol::read(line, self.config.json_depth, &self.names) else {
             return Some(failure(None, "bad_request"));
         };
         let Some(id) = valid_id(&request.id) else {
@@ -176,6 +176,12 @@ impl Runtime {
             return Some(failure(Some(id), "bad_request"));
         };
         let outcome = if is(op, "spawn") {
+            if let Some(image) = request.state.take() {
+                match super::json::state_value(image, &self.names) {
+                    Ok(decoded) => request.state = Some(decoded),
+                    Err(_) => return Some(failure(Some(id), "bad_request")),
+                }
+            }
             self.spawn(&request).map(|()| Some(done(id, "\"ok\":true")))
         } else if is(op, "send") {
             self.send(id, request)
@@ -233,7 +239,7 @@ impl Runtime {
             let mut chk = Check::new(prev_ty, start);
             let mut fuel = i64::MAX / 4;
             loop {
-                match chk.step(prev_ty, start, &mut fuel) {
+                match chk.step(prev_ty, start, &self.names, &mut fuel) {
                     Outcome::Pending => fuel = i64::MAX / 4,
                     Outcome::Fits => break,
                     Outcome::Misfit(_) => return Err("bad_state"),

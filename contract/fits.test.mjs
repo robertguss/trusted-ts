@@ -359,7 +359,7 @@ test("slice 8 interface, export interface, and readonly properties work in fits.
   );
   assert.throws(
     () => messageType(program("Box", "interface Box<T> { val: T }\n")),
-    /interface type parameters are not allowed/,
+    /wrong number of type arguments/,
   );
   assert.throws(
     () => messageType(program('{ a: number; readonly __label?: "secret" }')),

@@ -88,6 +88,7 @@ pub enum Builtin {
     SetNew,
     SetAdd,
     SetValues,
+    ArrayFrom,
     ArrToSpliced,
     ArrSplice,
     StrIsWellFormed,

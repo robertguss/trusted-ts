@@ -39,7 +39,7 @@ fn origin_can_hold_map(
         ElemOrigin::Union(origins) => origins
             .iter()
             .any(|o| origin_can_hold_map(env, heap, o, seen_objs, seen_arrs)),
-        ElemOrigin::Entry(o) => origin_can_hold_map(env, heap, o, seen_objs, seen_arrs),
+        ElemOrigin::Entry(o, _) => origin_can_hold_map(env, heap, o, seen_objs, seen_arrs),
         _ => origin_matches(env, origin, OriginCheck::CanHoldMap).unwrap_or(true),
     }
 }
@@ -259,9 +259,14 @@ pub(super) fn step_global_or_ns_builtin(
                 let (mut s_o, mut s_a) = (HashSet::new(), HashSet::new());
                 if matches!(v0, SymVal::Undefined) {
                     q.push_val(st0, f_idx, SymVal::Undefined);
-                } else if sym_val_can_hold_map(q.env, &st0.heap, &v0, &mut s_o, &mut s_a) {
+                } else if matches!(v0, SymVal::Map(_) | SymVal::Set(_)) {
                     q.unsupported(st0);
                 } else {
+                    if sym_val_can_hold_map(q.env, &st0.heap, &v0, &mut s_o, &mut s_a) {
+                        // A rest field or array element might be absent.
+                        // Explore both the fault and the continuation.
+                        q.unsupported(st0.clone());
+                    }
                     let cycle = sym_val_cycle_cond(ctx, q.env.names, &st0.heap, &v0);
                     if let Some(ok) = fork_err_cond(st0, cycle, true, q) {
                         let out = fresh_str(ctx, "json_s");
@@ -381,7 +386,7 @@ pub(crate) fn step_prop_or_metric(
                 .map_or(SymVal::Undefined, SymField::get_val),
             SymVal::Obj(oid) => {
                 let key = smt_string_literal(q.env.names.units(obj_key));
-                crate::obj_sym::get(ctx, q.env.names, &mut st, *oid, &key)
+                super::obj_sym::get(ctx, q.env.names, &mut st, *oid, &key)
             }
             _ => non_obj(ctx, &st, &leaf),
         };
@@ -513,7 +518,7 @@ fn emit_obj_iter(
         let origin = match builtin {
             Builtin::ObjKeys => ElemOrigin::FreshString,
             Builtin::ObjValues => value_origin,
-            _ => ElemOrigin::Entry(Box::new(value_origin)),
+            _ => ElemOrigin::Entry(Box::new(value_origin), false),
         };
         let aid = alloc_bounded_arr(ctx, &mut st0.heap, "obj_iter", Some(&max), origin);
         let len_sym = st0.heap.array(aid).sym_len_smt();

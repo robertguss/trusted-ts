@@ -823,11 +823,12 @@ export function handle(state: { hits: number }, msg: In) {
         "mapper.ts",
         r#"type Cmd = { op: "put"; k: string; v: number } | { op: "sum3" };
 type In = { from: "caller"; msg: Cmd };
-type State = { kv: Map<string, number> };
+type State = { kv: Map<string, number>; cycle?: State };
 export const start: State = { kv: new Map<string, number>() };
 export function handle(state: State, msg: In) {
   if (msg.msg.op === "put") {
     state.kv.set(msg.msg.k, msg.msg.v);
+    state.cycle = state;
     return [state, { reply: state.kv.get(msg.msg.k) ?? 0 }];
   }
   return [state, { reply: (state.kv.get("a") ?? 0) + (state.kv.get("b") ?? 0) + (state.kv.get("c") ?? 0) }];
@@ -931,7 +932,6 @@ export function handle(state: State, msg: In) {
         let rp = send_sync(8, "counter", r#"{"op":"peer_inc","key":"alpha"}"#);
         assert!(rp.contains(r#""reply":5"#), "{rp}");
 
-        // 3 `Map`-state turns on `mapper` (`snapshot` returns `bad_reply`, so zero snapshots!).
         for (id, k, v) in [(9, "a", 10), (10, "b", 20), (11, "c", 30)] {
             let rm = send_sync(
                 id,

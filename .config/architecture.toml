@@ -15,9 +15,9 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Live crossing summaries, conservative loop and JSON models, and scoped SMT checks.
-core_token_lines = 56496
-crate = { "tts-kernel" = 6609, "tts-wal" = 2273, "tts-engine" = 21079, "tts-prove" = 11229, tts = 15306 }
+# Engine Contract v24 buys strict TypeScript syntax, open wire validation, and ordered collection snapshots.
+core_token_lines = 58389
+crate = { "tts-kernel" = 6636, "tts-wal" = 2273, "tts-engine" = 22695, "tts-prove" = 11481, tts = 15304 }
 
 [surface]
 "tts-kernel" = 210

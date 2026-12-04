@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
     ArrayExpressionElement, AssignmentExpression, AssignmentTarget, BindingPattern, ChainElement,
-    Expression, ForStatementInit, ForStatementLeft, ObjectPropertyKind, PropertyKey, Statement,
+    Expression, ForStatementInit, ForStatementLeft, ObjectPropertyKind, Statement,
 };
 use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 
@@ -107,7 +107,7 @@ fn find_obj_prop<'a>(expr: &'a Expression<'a>, key_name: &str) -> Option<&'a Exp
     };
     obj.properties.iter().find_map(|prop| match prop {
         ObjectPropertyKind::ObjectProperty(p)
-            if matches!(&p.key, PropertyKey::StaticIdentifier(k) if k.name == key_name) =>
+            if super::allow::static_key(&p.key).is_some_and(|(key, _)| key == key_name) =>
         {
             Some(&p.value)
         }
@@ -370,9 +370,9 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             BindingPattern::ObjectPattern(obj) => {
                 let mut rest_cell = self.heap.contents(&val.taint);
                 for prop in &obj.properties {
-                    if let PropertyKey::StaticIdentifier(k) = &prop.key {
-                        rest_cell.fields.remove(k.name.as_str());
-                        let field = self.heap.field(&val.taint, k.name.as_str());
+                    if let Some((key, _)) = super::allow::static_key(&prop.key) {
+                        rest_cell.fields.remove(key);
+                        let field = self.heap.field(&val.taint, key);
                         self.bind_pattern(&prop.value, &sv(field), env);
                     }
                 }

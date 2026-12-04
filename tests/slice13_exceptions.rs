@@ -210,8 +210,8 @@ export function handle(state: number, msg: number): [number, number] {
             "a catch parameter must be a plain identifier",
         ),
         (
-            "export const start = 0;\nexport function handle(s: number, m: number) { try {} catch (e: unknown) {} return [s, m]; }",
-            "a catch parameter may not have a type annotation",
+            "export const start = 0;\nexport function handle(s: number, m: number) { try {} catch (e: number) {} return [s, m]; }",
+            "a catch parameter annotation must be unknown",
         ),
         (
             "export const start = 0;\nexport function handle(s: number, m: number) { try {} catch (undefined) {} return [s, m]; }",

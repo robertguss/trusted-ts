@@ -449,7 +449,7 @@ export function handle(state: number, msg: Msg) {
     );
     assert_eq!(
         s.send(r#"{"kind":"bad_recv","raw":[1,2]}"#),
-        r#""reply":111"#
+        r#""reply":203"#
     );
     assert_eq!(
         s.send(r#"{"kind":"bad_recv","raw":{"a":1}}"#),
@@ -458,16 +458,16 @@ export function handle(state: number, msg: Msg) {
 
     for (bad, needle) in [
         (
-            "export const start = 0;\nexport function handle(s: number, m: number) { const mp = new Map<string, number>(); const it = mp.keys(); return [s, 0]; }",
-            "only a declared function or built-in method may be called",
+            "export const start = 0;\nexport function handle(s: number, m: number) { const mp = new Map<string, number>(); const it = mp.keys(1); return [s, 0]; }",
+            "keys takes between 0 and 0 arguments",
         ),
         (
-            "export const start = 0;\nexport function handle(s: number, m: number) { const mp = new Map<string, number>(); const it = mp.values(); return [s, 0]; }",
-            "only a declared function or built-in method may be called",
+            "export const start = 0;\nexport function handle(s: number, m: number) { const mp = new Map<string, number>(); const it = mp.values(1); return [s, 0]; }",
+            "values takes between 0 and 0 arguments",
         ),
         (
-            "export const start = 0;\nexport function handle(s: number, m: number) { const mp = new Map<string, number>(); const it = mp.entries(); return [s, 0]; }",
-            "only a declared function or built-in method may be called",
+            "export const start = 0;\nexport function handle(s: number, m: number) { const mp = new Map<string, number>(); const it = mp.entries(1); return [s, 0]; }",
+            "entries takes between 0 and 0 arguments",
         ),
         (
             "export const start = 0;\nexport function handle(s: number, m: number) { const mp = new Map<string, number>(); const xs = [...mp.keys(1)]; return [s, xs.length]; }",
@@ -580,14 +580,6 @@ export function handle(state: number, msg: Msg) {
     assert_eq!(
         s.ask(r#"{"id":13,"op":"send","to":"w3","msg":{"kind":"bad_sign","raw":true}}"#),
         r#"{"id":13,"error":"ended","reason":"unsupported"}"#
-    );
-
-    let prop_err = compile_err(
-        "export const start = 0;\nexport function handle(s: number, m: number) { const f = [1].with; return [s, 0]; }",
-    );
-    assert!(
-        prop_err.contains("with may appear only as a method call"),
-        "{prop_err}"
     );
 
     let dir = TempDir::new("cmp_node");

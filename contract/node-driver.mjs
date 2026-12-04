@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,7 +9,24 @@ const kinds = new Map();
 const processes = new Map();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const maxId = 2 ** 53;
+const jsonDepth = Number(process.argv.slice(2).find((arg) => arg.startsWith("--json-depth="))?.slice("--json-depth=".length) ?? 64);
 const mailboxLimit = Number(process.argv.slice(2).find((arg) => arg.startsWith("--mailbox="))?.slice("--mailbox=".length) ?? Infinity);
+
+const actorCall = new AsyncLocalStorage();
+
+for (const proto of [Array.prototype, Map.prototype, Set.prototype]) {
+  for (const name of ["keys", "values", "entries"]) {
+    const original = proto[name];
+    proto[name] = function () {
+      const iterator = original.call(this);
+      return actorCall.getStore() ? Array.from(iterator) : iterator;
+    };
+  }
+}
+
+function invoke(fn, ...args) {
+  return actorCall.run(true, fn, ...args);
+}
 
 function refuse(message) {
   process.stderr.write(message + "\n");
@@ -54,13 +72,74 @@ for (const file of files) {
   }
 }
 
-function hasMap(value, seen = new Set()) {
-  if (value instanceof Map || value instanceof Set) return true;
-  if (value === null || typeof value !== "object") return false;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  if (Array.isArray(value)) return value.some((item) => hasMap(item, seen));
-  return Object.values(value).some((item) => hasMap(item, seen));
+// The Node TS loader uses Object.prototype. Only change the comparison realm
+// after all actor modules have loaded, so `in` sees no inherited data keys.
+for (const key of ["toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]) {
+  delete Object.prototype[key];
+}
+
+function define(out, key, value) {
+  Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+function copy(value, depth = 2) {
+  if (value === null || typeof value !== "object") return value;
+  if (depth > jsonDepth) throw new Error("state exceeds JSON depth");
+  if (Array.isArray(value)) return value.map((item) => copy(item, depth + 1));
+  const keys = Object.keys(value);
+  if (Object.hasOwn(value, "__tts_map") || Object.hasOwn(value, "__tts_set")) {
+    const [key] = keys;
+    if (keys.length !== 1 || !Array.isArray(value[key])) throw new Error("malformed snapshot collection");
+    if (key === "__tts_set") {
+      if (value[key].some((item) => typeof item !== "string")) throw new Error("malformed snapshot Set");
+      if (depth + 1 > jsonDepth) throw new Error("state exceeds JSON depth");
+      return new Set(value[key]);
+    }
+    const map = new Map();
+    if (depth + 1 > jsonDepth) throw new Error("state exceeds JSON depth");
+    for (const entry of value[key]) {
+      if (!Array.isArray(entry) || entry.length < 1 || entry.length > 2 || typeof entry[0] !== "string") {
+        throw new Error("malformed snapshot Map");
+      }
+      if (depth + 2 > jsonDepth) throw new Error("state exceeds JSON depth");
+      map.set(entry[0], copy(entry[1], depth + 3));
+    }
+    return map;
+  }
+  const out = {};
+  for (const key of keys) define(out, key, copy(value[key], depth + 1));
+  return out;
+}
+
+function jsonValue(value, collections, ancestors = new Set(), depth = 2) {
+  if (value === null || typeof value !== "object") return value;
+  if (depth > jsonDepth || ancestors.has(value)) throw new Error("invalid reply value");
+  ancestors.add(value);
+  let out;
+  if (value instanceof Map) {
+    if (!collections || depth + 1 > jsonDepth || (value.size > 0 && depth + 2 > jsonDepth)) throw new Error("invalid reply Map");
+    out = { __tts_map: [...value].map(([key, item]) => {
+      if (typeof key !== "string") throw new Error("invalid snapshot Map key");
+      return item === undefined ? [key] : [key, jsonValue(item, collections, ancestors, depth + 3)];
+    }) };
+  } else if (value instanceof Set) {
+    if (!collections || depth + 1 > jsonDepth) throw new Error("invalid reply Set");
+    const items = [...value];
+    if (items.some((item) => typeof item !== "string")) throw new Error("invalid snapshot Set element");
+    out = { __tts_set: items };
+  } else if (Array.isArray(value)) {
+    out = Array.from(value, (item) => jsonValue(item, collections, ancestors, depth + 1));
+  } else {
+    out = Object.create(null);
+    for (const key of Object.keys(value)) {
+      if (collections && (key === "__tts_map" || key === "__tts_set") && value[key] !== undefined) {
+        throw new Error("ambiguous snapshot collection key");
+      }
+      define(out, key, jsonValue(value[key], collections, ancestors, depth + 1));
+    }
+  }
+  ancestors.delete(value);
+  return out;
 }
 
 function fail(id, error) {
@@ -77,25 +156,31 @@ function spawn(request) {
   if (cap !== undefined && !(Number.isInteger(cap) && cap >= 1)) return fail(id, "bad_request");
   if (migrate !== undefined && typeof migrate !== "boolean") return fail(id, "bad_request");
   if (migrate === true && !("state" in request)) return fail(id, "bad_request");
+  let provided;
+  try {
+    if (Object.hasOwn(request, "state")) provided = copy(request.state);
+  } catch {
+    return fail(id, "bad_request");
+  }
   if (!kinds.has(kind)) return fail(id, "unknown_kind");
   if (processes.has(name)) return fail(id, "name_taken");
   const { module, type, prevStateType, isAsync, capsOps, answerFroms } = kinds.get(kind);
   let initial;
   if (migrate === true) {
     if (module.migrate === undefined || prevStateType === undefined) return fail(id, "no_migrate");
-    if (misfit(prevStateType, request.state) !== undefined) return fail(id, "bad_state");
+    if (misfit(prevStateType, provided) !== undefined) return fail(id, "bad_state");
     try {
-      initial = structuredClone(module.migrate(structuredClone(request.state)));
+      initial = structuredClone(invoke(module.migrate, provided));
     } catch {
       return fail(id, "migrate_failed");
     }
   } else {
-    initial = "state" in request ? structuredClone(request.state) : structuredClone(module.start);
+    initial = Object.hasOwn(request, "state") ? provided : structuredClone(module.start);
   }
   if (module.invariant !== undefined) {
     let ok = false;
     try {
-      ok = module.invariant(structuredClone(initial)) === true;
+      ok = invoke(module.invariant, structuredClone(initial)) === true;
     } catch {
       ok = false;
     }
@@ -136,7 +221,7 @@ function stripAnswer(msg) {
   }
   const out = {};
   for (const [k, v] of Object.entries(msg)) {
-    if (k !== "from" && k !== "tag") out[k] = structuredClone(v);
+    if (k !== "from" && k !== "tag") define(out, k, structuredClone(v));
   }
   return out;
 }
@@ -191,7 +276,7 @@ async function stepFrame(target, workingState, entryMsg, existingFrame, resumePa
     }
     Object.freeze(caps);
     try {
-      frame.donePromise = Promise.resolve(target.handle(workingState, entryMsg, caps)).then(
+      frame.donePromise = Promise.resolve(invoke(target.handle, workingState, entryMsg, caps)).then(
         (result) => ({ kind: "returned", result }),
         (error) => ({ kind: "threw", error }),
       );
@@ -229,7 +314,7 @@ async function rebuildPausedFrame(target, saved) {
 function checkInvariant(target, candidate) {
   if (target.invariant === undefined) return { endedReason: null, ok: true };
   try {
-    return { endedReason: null, ok: target.invariant(structuredClone(candidate)) === true };
+    return { endedReason: null, ok: invoke(target.invariant, structuredClone(candidate)) === true };
   } catch (error) {
     return { endedReason: error instanceof RangeError ? "stack" : "error", ok: false };
   }
@@ -298,10 +383,9 @@ async function sendAsync(id, target, msg) {
     target.nextTag = nextTagNum;
     frame.resumeFn = outcome.resumeFn;
     target.frames.set(tag, frame);
-    if (hasMap(effect)) return fail(id, "bad_reply");
     let line;
     try {
-      line = JSON.stringify({ id, reply: effect });
+      line = JSON.stringify({ id, reply: jsonValue(effect, false) });
     } catch {
       return fail(id, "bad_reply");
     }
@@ -327,10 +411,9 @@ async function sendAsync(id, target, msg) {
   }
   target.state = result[0];
   if (target.frames.size === 0) target.nextTag = 0;
-  if (hasMap(result[1])) return fail(id, "bad_reply");
   let line;
   try {
-    line = JSON.stringify({ id, reply: result[1] });
+    line = JSON.stringify({ id, reply: jsonValue(result[1], false) });
   } catch {
     return fail(id, "bad_reply");
   }
@@ -374,7 +457,7 @@ async function runTurn(id, target, msg) {
   const working = target.invariant !== undefined ? structuredClone(target.state) : target.state;
   let result;
   try {
-    result = target.handle(working, msg);
+    result = invoke(target.handle, working, msg);
   } catch (error) {
     target.reason = error instanceof RangeError ? "stack" : "error";
     return ended(id, target.reason);
@@ -386,7 +469,7 @@ async function runTurn(id, target, msg) {
   if (target.invariant !== undefined) {
     let ok;
     try {
-      ok = target.invariant(structuredClone(result[0]));
+      ok = invoke(target.invariant, structuredClone(result[0]));
     } catch (error) {
       target.reason = error instanceof RangeError ? "stack" : "error";
       return ended(id, target.reason);
@@ -394,10 +477,9 @@ async function runTurn(id, target, msg) {
     if (ok !== true) return fail(id, "invariant_violated");
   }
   target.state = result[0];
-  if (hasMap(result[1])) return fail(id, "bad_reply");
   let line;
   try {
-    line = JSON.stringify({ id, reply: result[1] });
+    line = JSON.stringify({ id, reply: jsonValue(result[1], false) });
   } catch {
     return fail(id, "bad_reply");
   }
@@ -443,9 +525,8 @@ function snapshot(request) {
   if (target === undefined) return fail(id, "unknown_name");
   if (target.reason !== null) return ended(id, target.reason);
   if (target.pendingTriggers.length > 0) return fail(id, "busy");
-  if (hasMap(target.state)) return fail(id, "bad_reply");
   try {
-    return JSON.stringify({ id, state: target.state });
+    return JSON.stringify({ id, state: jsonValue(target.state, true) });
   } catch {
     return fail(id, "bad_reply");
   }

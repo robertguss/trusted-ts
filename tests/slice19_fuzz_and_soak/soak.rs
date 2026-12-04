@@ -59,7 +59,6 @@ export function handle(state: State, msg: ListenMsg): [State, unknown] {
     )
     .unwrap();
 
-    // Actor 2: Non-snapshottable `Map` state actor (`snapshot` unsupported -> turns retained across compaction).
     fs::write(
         tmp.0.join("kv.ts"),
         r#"interface ListenMsg {
@@ -70,13 +69,15 @@ export function handle(state: State, msg: ListenMsg): [State, unknown] {
   readonly headers: [string, string][];
   readonly body: string;
 }
-export const start: Map<string, number> = new Map<string, number>();
-export function invariant(s: Map<string, number>): boolean { return s.size >= 0; }
-export function handle(state: Map<string, number>, msg: ListenMsg): [Map<string, number>, unknown] {
+type State = { kv: Map<string, number>; cycle?: State };
+export const start: State = { kv: new Map() };
+export function invariant(s: State): boolean { return s.kv.size >= 0; }
+export function handle(state: State, msg: ListenMsg): [State, unknown] {
   if (msg.method === "POST") {
-    state.set(msg.path, state.size + 1);
+    state.kv.set(msg.path, state.kv.size + 1);
+    state.cycle = state;
   }
-  return [state, { reply: { status: 200, json: { size: state.size, hasKey: state.has(msg.path) } } }];
+  return [state, { reply: { status: 200, json: { size: state.kv.size, hasKey: state.kv.has(msg.path) } } }];
 }
 "#,
     )
