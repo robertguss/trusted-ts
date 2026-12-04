@@ -270,7 +270,10 @@ impl Host {
                         PreparedKv::Error { tag, code } => {
                             (PostKvAction::Error { tag, code }, None)
                         }
-                        PreparedKv::Op { tag, op } => (PostKvAction::Apply { tag }, Some(op)),
+                        PreparedKv::Op(req) => (
+                            PostKvAction::Apply,
+                            Some(tts_wal::PendingKvOp::Request(req)),
+                        ),
                     };
                     (PostCommitAction::Kv(action), op)
                 }
@@ -307,7 +310,7 @@ impl Host {
             "peer" => self.peer_call(frame_id, value),
             "http" => self.http_call(frame_id, value),
             "timer" => self.timer_call(frame_id, value),
-            "kv" => self.kv_call(frame_id, value),
+            "kv" => self.kv_call(frame_id, value, None),
             "crypto" => self.crypto_call(frame_id, value),
             _ => unreachable!(),
         }
@@ -482,6 +485,7 @@ impl Host {
                     ],
                 );
                 self.listen.write_duration_prometheus(&mut body);
+                self.refresh_kv_bytes();
                 let h = &*self;
                 write_metrics(
                     &mut body,
@@ -819,7 +823,10 @@ impl Host {
                     }
                 }
             }
-            self.expire();
+            let now = Instant::now();
+            self.expire_boxes(now);
+            self.expire_http(now);
+            self.expire_timers_and_streams(now);
             self.restart_boxes();
             self.flush_deferred_inbound();
             let inbound = self.listen.drive(&fds[listen_base..], Instant::now());
@@ -900,7 +907,7 @@ impl Host {
             .wal
             .as_mut()
             .expect("wal_batch requires wal")
-            .commit_batch(&items)
+            .commit_batch_with(&items, &super::kv_seal::StoreCodec(&self.manifest.kv))
         {
             Ok(committed) => committed,
             Err(err) => {
@@ -908,6 +915,9 @@ impl Host {
                 self.finish(1);
             }
         };
+        if items.iter().any(|(_, op)| op.is_some()) {
+            self.refresh_kv_bytes();
+        }
         self.turns_since_compact += items.len() as u64;
         for (idx, ((actor_id, frame_id, action), (seq, kv_out))) in
             posts.into_iter().zip(committed).enumerate()
@@ -1008,9 +1018,9 @@ impl Host {
                                 false,
                             );
                         }
-                        PostKvAction::Apply { tag } => {
-                            if let Some(outcome) = kv_out {
-                                self.apply_kv_outcome(frame_id, &tag, outcome);
+                        PostKvAction::Apply => {
+                            if let Some(tts_wal::PendingKvOutcome::Answer(answer)) = kv_out {
+                                self.deliver_kv_answer(frame_id, &answer);
                             }
                         }
                     }

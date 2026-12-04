@@ -15,13 +15,13 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Engine Contract v24 buys strict TypeScript syntax, open wire validation, and ordered collection snapshots.
-core_token_lines = 58389
-crate = { "tts-kernel" = 6636, "tts-wal" = 2273, "tts-engine" = 22695, "tts-prove" = 11481, tts = 15304 }
+# Box Contract v29 buys atomic KV writes, expiry, recovery of committed KV answers, and binary HTTP.
+core_token_lines = 59100
+crate = { "tts-kernel" = 6636, "tts-wal" = 2740, "tts-engine" = 22744, "tts-prove" = 11503, tts = 15477 }
 
 [surface]
 "tts-kernel" = 210
-"tts-wal" = 80
+"tts-wal" = 104
 "tts-engine" = 250
 "tts-prove" = 120
 tts = 200

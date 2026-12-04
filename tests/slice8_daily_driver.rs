@@ -672,21 +672,9 @@ fn run_linux_serve_replay_and_mcp(tmp: &Path, repo_root: &Path) {
         .iter()
         .find(|r| r.get("process").and_then(JVal::as_str) == Some("board:alpha"))
         .expect("board:alpha state in replay output");
-    let replay_tickets = board_row
-        .get("state")
-        .unwrap()
-        .get("tickets")
-        .and_then(JVal::as_arr)
-        .unwrap();
-    assert_eq!(replay_tickets.len(), 2, "{replay_stdout}");
-    assert_eq!(
-        replay_tickets[0].get("title").and_then(JVal::as_str),
-        Some("Database failover drill")
-    );
-    assert_eq!(
-        replay_tickets[1].get("title").and_then(JVal::as_str),
-        Some("Rotate edge TLS certs")
-    );
+    let state = board_row.get("state").unwrap();
+    assert_eq!(state.get("totalCreated").and_then(JVal::as_num), Some(2.0));
+    assert_eq!(state.get("nextId").and_then(JVal::as_num), Some(3.0));
 
     // 5. `tts-box mcp --db=<tmp>/ops-desk.db <temp-manifest>` against the same SQLite DB after `serve` exits.
     let listen_file_3 = tmp.join("listen-3.json");
@@ -785,6 +773,40 @@ fn run_linux_serve_replay_and_mcp(tmp: &Path, repo_root: &Path) {
             .and_then(JVal::as_str),
         Some("in_progress")
     );
+
+    for id in 5..=15 {
+        let create = mcp.call(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"desk","arguments":{{"op":"create","project":"alpha","title":"Extra ticket {id}","severity":2}}}}}}"#
+        ));
+        let result = create.get("result").unwrap();
+        let payload = result.get("content").and_then(JVal::as_arr).unwrap()[0]
+            .get("text")
+            .and_then(JVal::as_str)
+            .unwrap();
+        assert_eq!(
+            JVal::parse(payload).get("ok").and_then(JVal::as_bool),
+            Some(true),
+            "{payload}"
+        );
+    }
+    let listed = mcp.call(r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"desk","arguments":{"op":"list","project":"alpha"}}}"#);
+    let text = listed
+        .get("result")
+        .unwrap()
+        .get("content")
+        .and_then(JVal::as_arr)
+        .unwrap()[0]
+        .get("text")
+        .and_then(JVal::as_str)
+        .unwrap();
+    let listed = JVal::parse(text);
+    let tickets = listed
+        .get("board")
+        .unwrap()
+        .get("tickets")
+        .and_then(JVal::as_arr)
+        .unwrap();
+    assert_eq!(tickets.len(), 13);
 
     let (mcp_code, mcp_err) = mcp.shutdown();
     assert_eq!(mcp_code, Some(0), "mcp stderr:\n{mcp_err}");

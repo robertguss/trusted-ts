@@ -1,11 +1,18 @@
 {
-  "flags": ["--cap=1048576"],
+  "flags": [
+    "--cap=1048576"
+  ],
   "processes": [
     {
       "name": "webhook",
       "program": "actor.ts",
       "description": "Durable idempotent Stripe-style payment webhook processor with ledger circuit-breaking.",
-      "http": ["ledger"]
+      "http": [
+        "ledger"
+      ],
+      "kv": [
+        "idempotency"
+      ]
     }
   ],
   "listen": [
@@ -15,7 +22,10 @@
       "mode": "http",
       "to": "webhook",
       "parse": "json",
-      "allowCidrs": ["127.0.0.0/8", "::1/128"],
+      "allowCidrs": [
+        "127.0.0.0/8",
+        "::1/128"
+      ],
       "maxBodyBytes": 65536,
       "rateLimit": {
         "requestsPerSecond": 50,
@@ -37,7 +47,10 @@
       "name": "admin",
       "bind": "127.0.0.1:8801",
       "mode": "admin",
-      "allowCidrs": ["127.0.0.0/8", "::1/128"]
+      "allowCidrs": [
+        "127.0.0.0/8",
+        "::1/128"
+      ]
     }
   ],
   "boxes": [],
@@ -54,7 +67,12 @@
         "maxAttempts": 3,
         "initialBackoffMs": 25,
         "maxBackoffMs": 250,
-        "retryStatuses": [429, 502, 503, 504]
+        "retryStatuses": [
+          429,
+          502,
+          503,
+          504
+        ]
       },
       "circuitBreaker": {
         "failureThreshold": 2,
@@ -75,5 +93,10 @@
     "waiting": 64,
     "snapshotEvery": 5,
     "compactEvery": 10
-  }
+  },
+  "kv": [
+    {
+      "name": "idempotency"
+    }
+  ]
 }

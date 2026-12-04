@@ -608,12 +608,29 @@ impl<'a> CapChecker<'a, '_> {
                     CapOp::Http => (
                         &["origin", "method", "path"],
                         &[
-                            "origin", "method", "path", "headers", "body", "json", "parse",
+                            "origin",
+                            "method",
+                            "path",
+                            "headers",
+                            "body",
+                            "bodyBase64",
+                            "json",
+                            "parse",
                         ],
                     ),
                     CapOp::Kv => (
                         &["store", "op"],
-                        &["store", "op", "key", "value", "prefix", "limit"],
+                        &[
+                            "store",
+                            "op",
+                            "key",
+                            "value",
+                            "expected",
+                            "ttlMs",
+                            "prefix",
+                            "limit",
+                            "includeValues",
+                        ],
                     ),
                     CapOp::Crypto => (
                         &["op"],

@@ -1,4 +1,4 @@
-import type { ListenHeader, WebhookHttpOrigin } from "./.tts/caps.ts";
+import type { ListenHeader, WebhookHttpOrigin, WebhookKvReq } from "./.tts/caps.ts";
 
 const MAX_COUNT = 1_000_000_000;
 const MAX_CENTS = 100_000_000_000;
@@ -53,6 +53,9 @@ type LedgerHttpAns =
 
 interface Caps {
   http(req: LedgerSettlementReq): Promise<LedgerHttpAns>;
+  kv(req: WebhookKvReq): Promise<
+    { ok: { value: string | null } | { inserted: boolean; current: string } } | { error: string }
+  >;
 }
 
 export interface State {
@@ -62,8 +65,6 @@ export interface State {
   duplicateCount: number;
   failedCount: number;
   auditTurns: number;
-  lastEventId: string;
-  prevEventId: string;
 }
 
 export type ListenIn = {
@@ -102,8 +103,6 @@ export const start: State = {
   duplicateCount: 0,
   failedCount: 0,
   auditTurns: 0,
-  lastEventId: "",
-  prevEventId: "",
 };
 
 export function invariant(state: State): boolean {
@@ -182,16 +181,8 @@ export function summarizeLineItemsForAudit(
   return { primaryItemCents, extraItemsCents, uniqueAmounts: seenBuckets.size };
 }
 
-export function isDuplicateEventId(
-  lastEventId: string,
-  prevEventId: string,
-  candidateId: string,
-): boolean {
-  const dedup = new Map<string, boolean>();
-  dedup.set(lastEventId, true);
-  dedup.set(prevEventId, true);
-  dedup.delete("");
-  return dedup.has(candidateId);
+export function hasSettledEvent(value: string | null): boolean {
+  return value !== null;
 }
 
 function clampCount(n: number): number {
@@ -202,63 +193,24 @@ function clampCents(cur: number, delta: number): number {
   return cur + delta <= MAX_CENTS ? cur + delta : MAX_CENTS;
 }
 
-function buildStatusReply(status: number, state: State): HttpOut {
-  return {
-    reply: {
-      status,
-      json: {
-        ok: status < 400,
-        settledCents: state.settledCents,
-        refundedCents: state.refundedCents,
-        processedCount: state.processedCount,
-        duplicateCount: state.duplicateCount,
-        failedCount: state.failedCount,
-        auditTurns: state.auditTurns,
-      },
-    },
+function buildStatusReply(status: number, state: State, error?: string): HttpOut {
+  const body = {
+    ok: status < 400,
+    settledCents: state.settledCents,
+    refundedCents: state.refundedCents,
+    processedCount: state.processedCount,
+    duplicateCount: state.duplicateCount,
+    failedCount: state.failedCount,
+    auditTurns: state.auditTurns,
   };
+  return { reply: { status, json: error === undefined ? body : { ...body, error } } };
 }
 
-interface SettlementAttempt {
-  readonly receiptId: string;
-  readonly failureCode: string;
-  readonly auditTurns: number;
-}
-
-async function settleWithLedger(caps: Caps, req: LedgerSettlementReq): Promise<LedgerHttpAns> {
-  const upstream = await caps.http(req);
-  return upstream;
-}
-
-async function attemptSettlement(
-  caps: Caps,
-  req: LedgerSettlementReq,
-  auditTurns: number,
-): Promise<SettlementAttempt> {
-  let receiptId = "";
-  let failureCode = "";
-  let audited = auditTurns;
-  try {
-    const upstream = await settleWithLedger(caps, req);
-    if ("error" in upstream) {
-      throw upstream.error;
-    }
-    if (
-      !Number.isInteger(upstream.ok.status) ||
-      upstream.ok.status < 200 ||
-      upstream.ok.status >= 300 ||
-      !upstream.ok.body.accepted ||
-      upstream.ok.body.receiptId.length === 0
-    ) {
-      throw "ledger_rejected";
-    }
-    receiptId = upstream.ok.body.receiptId;
-  } catch (err) {
-    failureCode = typeof err === "string" && err.length > 0 ? err : "ledger_error";
-  } finally {
-    audited = clampCount(auditTurns);
-  }
-  return { receiptId, failureCode, auditTurns: audited };
+function failedSettlement(state: State, error: string): [State, HttpOut] {
+  const next: State = {
+    ...state, failedCount: clampCount(state.failedCount), auditTurns: clampCount(state.auditTurns),
+  };
+  return [next, buildStatusReply(error === "circuit_open" ? 503 : 502, next, error)];
 }
 
 /**
@@ -270,24 +222,7 @@ export async function handle(state: State, msg: ListenIn, caps: Caps): Promise<[
   }
 
   if (msg.method !== "POST" || msg.path !== "/webhooks/stripe" || msg.body === null) {
-    return [
-      state,
-      {
-        reply: {
-          status: 400,
-          json: {
-            ok: false,
-            error: "invalid_webhook_request",
-            settledCents: state.settledCents,
-            refundedCents: state.refundedCents,
-            processedCount: state.processedCount,
-            duplicateCount: state.duplicateCount,
-            failedCount: state.failedCount,
-            auditTurns: state.auditTurns,
-          },
-        },
-      },
-    ];
+    return [state, buildStatusReply(400, state, "invalid_webhook_request")];
   }
 
   const { eventId, eventType, ...details } = msg.body;
@@ -299,27 +234,14 @@ export async function handle(state: State, msg: ListenIn, caps: Caps): Promise<[
     details.amountCents <= 0 ||
     details.amountCents > 1_000_000_000
   ) {
-    return [
-      state,
-      {
-        reply: {
-          status: 400,
-          json: {
-            ok: false,
-            error: "invalid_payment_event",
-            settledCents: state.settledCents,
-            refundedCents: state.refundedCents,
-            processedCount: state.processedCount,
-            duplicateCount: state.duplicateCount,
-            failedCount: state.failedCount,
-            auditTurns: state.auditTurns,
-          },
-        },
-      },
-    ];
+    return [state, buildStatusReply(400, state, "invalid_payment_event")];
   }
 
-  if (isDuplicateEventId(state.lastEventId, state.prevEventId, eventId)) {
+  const seen = await caps.kv({ store: "idempotency", op: "get", key: eventId });
+  if ("error" in seen || !("value" in seen.ok)) {
+    return [state, buildStatusReply(503, state)];
+  }
+  if (hasSettledEvent(seen.ok.value)) {
     const dupState: State = {
       settledCents: state.settledCents,
       refundedCents: state.refundedCents,
@@ -327,8 +249,6 @@ export async function handle(state: State, msg: ListenIn, caps: Caps): Promise<[
       duplicateCount: clampCount(state.duplicateCount),
       failedCount: state.failedCount,
       auditTurns: clampCount(state.auditTurns),
-      lastEventId: state.lastEventId,
-      prevEventId: state.prevEventId,
     };
     return [
       dupState,
@@ -352,61 +272,35 @@ export async function handle(state: State, msg: ListenIn, caps: Caps): Promise<[
 
   const maskedPci = details.pciHint !== undefined ? sanitizePciHint(details.pciHint) : "pci:none";
 
-  const attempt = await attemptSettlement(
-    caps,
-    {
-      origin: "ledger",
-      method: "PUT",
-      path: "/v1/settlements",
-      json: {
-        eventId,
-        eventType,
-        accountId: details.accountId,
-        amountCents: details.amountCents,
-        currency: details.currency,
-        lineCount: details.lineAmounts.length,
-        maskedPci,
-      },
-      parse: "json",
+  const upstream = await caps.http({
+    origin: "ledger",
+    method: "PUT",
+    path: "/v1/settlements",
+    json: {
+      eventId, eventType,
+      accountId: details.accountId,
+      amountCents: details.amountCents,
+      currency: details.currency,
+      lineCount: details.lineAmounts.length,
+      maskedPci,
     },
-    state.auditTurns,
-  );
-  const receiptId = attempt.receiptId;
-  const failureCode = attempt.failureCode;
-  const audited = attempt.auditTurns;
-
-  if (failureCode.length > 0) {
-    const failedState: State = {
-      settledCents: state.settledCents,
-      refundedCents: state.refundedCents,
-      processedCount: state.processedCount,
-      duplicateCount: state.duplicateCount,
-      failedCount: clampCount(state.failedCount),
-      auditTurns: audited,
-      lastEventId: state.lastEventId,
-      prevEventId: state.prevEventId,
-    };
-    const errStatus = failureCode === "circuit_open" ? 503 : 502;
-    return [
-      failedState,
-      {
-        reply: {
-          status: errStatus,
-          json: {
-            ok: false,
-            error: failureCode,
-            settledCents: failedState.settledCents,
-            refundedCents: failedState.refundedCents,
-            processedCount: failedState.processedCount,
-            duplicateCount: failedState.duplicateCount,
-            failedCount: failedState.failedCount,
-            auditTurns: failedState.auditTurns,
-          },
-        },
-      },
-    ];
+    parse: "json",
+  });
+  if ("error" in upstream) {
+    return failedSettlement(state, upstream.error);
   }
+  const ack = upstream.ok.body;
+  if (upstream.ok.status < 200 || upstream.ok.status >= 300 || !ack.accepted || ack.receiptId.length === 0) {
+    return failedSettlement(state, "ledger_rejected");
+  }
+  const receiptId = ack.receiptId;
 
+  const recorded = await caps.kv({
+    store: "idempotency", op: "putIfAbsent", key: eventId, value: receiptId, ttlMs: 86_400_000,
+  });
+  if ("error" in recorded || !("inserted" in recorded.ok)) {
+    return [state, buildStatusReply(503, state)];
+  }
   const [firstItem, ...extraItems] = details.lineAmounts;
   const primaryItemCents = firstItem !== undefined ? clampLineItem(firstItem) : details.amountCents;
   const nextState: State = {
@@ -421,9 +315,7 @@ export async function handle(state: State, msg: ListenIn, caps: Caps): Promise<[
     processedCount: clampCount(state.processedCount),
     duplicateCount: state.duplicateCount,
     failedCount: state.failedCount,
-    auditTurns: audited,
-    lastEventId: eventId,
-    prevEventId: state.lastEventId,
+    auditTurns: clampCount(state.auditTurns),
   };
   return [
     nextState,

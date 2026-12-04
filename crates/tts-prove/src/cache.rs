@@ -272,11 +272,12 @@ pub(crate) fn compute_actor_cache_key(
             for (n, kv) in &manifest.kv {
                 let _ = writeln!(
                     material,
-                    "kv:{n}:{}:{}:{}:{}",
+                    "kv:{n}:{}:{}:{}:{}:{}",
                     kv.max_keys,
                     kv.max_value_bytes,
                     kv.max_total_bytes,
-                    kv.allow_labels.join(",")
+                    kv.allow_labels.join(","),
+                    kv.encrypted
                 );
             }
             for (n, cr) in &manifest.crypto {

@@ -656,7 +656,7 @@ fn payments_webhook_reference_service_end_to_end() {
     assert_eq!(
         upstream_hits.load(Ordering::SeqCst),
         2,
-        "idempotent Map deduplication must skip upstream HTTP call"
+        "KV deduplication must skip upstream HTTP call"
     );
 
     // 5. Transient upstream 503 -> `http[].retry` recovers cleanly on attempt 2!
@@ -700,6 +700,12 @@ fn payments_webhook_reference_service_end_to_end() {
     let r4 = send_signed("POST", "/webhooks/stripe", evt4, cur_secret);
     assert_eq!(r4.status, 200, "half-open recovery failed: {}", r4.body);
 
+    let upstream_before = upstream_hits.load(Ordering::SeqCst);
+    let old_duplicate = send_signed("POST", "/webhooks/stripe", evt1, cur_secret);
+    assert_eq!(old_duplicate.status, 200, "{}", old_duplicate.body);
+    assert!(old_duplicate.body.contains(r#""deduplicated":true"#));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), upstream_before);
+
     for _ in 0..8 {
         let st = send_signed("GET", "/ledger", "", cur_secret);
         assert_eq!(st.status, 200);
@@ -721,7 +727,7 @@ fn payments_webhook_reference_service_end_to_end() {
     );
     assert_eq!(
         live_json.get("duplicateCount").and_then(JsonVal::as_u64),
-        Some(1)
+        Some(2)
     );
     assert_eq!(
         live_json.get("failedCount").and_then(JsonVal::as_u64),
@@ -729,7 +735,7 @@ fn payments_webhook_reference_service_end_to_end() {
     );
     assert_eq!(
         live_json.get("auditTurns").and_then(JsonVal::as_u64),
-        Some(8)
+        Some(9)
     );
 
     let met = plain_request(
@@ -875,15 +881,18 @@ fn tenant_mcp_hub_reference_service_end_to_end() {
       "name": "hub",
       "program": "router.ts",
       "description": "Multi-tenant AI tool-calling router dispatching to isolated tenant:* pool actors.",
-      "peers": ["tenant:*"]
+      "peers": ["tenant:*"],
+      "kv": ["hub_tenants"]
     }
   ],
+  "kv": [{"name": "hub_tenants"}, {"name": "tenant_docs"}],
   "pools": [
     {
       "name": "tenant",
       "program": "tenant.ts",
       "cap": 524288,
-      "allowLabels": ["tenant_raw"]
+      "allowLabels": ["tenant_raw"],
+      "kv": ["tenant_docs"]
     }
   ],
   "listen": [
@@ -896,7 +905,7 @@ fn tenant_mcp_hub_reference_service_end_to_end() {
       "maxBodyBytes": 65536,
       "rateLimit": {
         "requestsPerSecond": 1,
-        "burst": 7,
+        "burst": 11,
         "key": "ip",
         "maxKeys": 1024
       },
@@ -1044,7 +1053,25 @@ fn tenant_mcp_hub_reference_service_end_to_end() {
     );
     assert_eq!(call_globex.status, 200);
 
-    // Search `security` inside `globex` -> 0 matches; inside `acme` -> 1 match; `hub_status` -> 2 tenants!
+    for (id, tenant, title) in [
+        (10, "north", "North Runbook"),
+        (11, "south", "South Runbook"),
+        (12, "acme", "Acme Playbook"),
+        (13, "acme", "Acme Checklist"),
+    ] {
+        let result = mcp_post(
+            mcp_addr,
+            cur_tok,
+            Some(&sid),
+            None,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"hub","arguments":{{"op":"upsert_doc","tenant":"{tenant}","title":"{title}","tags":["Security"]}}}}}}"#
+            ),
+        );
+        assert_eq!(result.status, 200, "{}", result.body);
+        assert!(result.body.contains(title), "{}", result.body);
+    }
+
     let search_globex = mcp_post(
         mcp_addr,
         cur_tok,
@@ -1063,7 +1090,9 @@ fn tenant_mcp_hub_reference_service_end_to_end() {
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"hub","arguments":{"op":"search_docs","tenant":"acme","queryTag":"security"}}}"#,
     );
     assert_eq!(search_acme.status, 200);
-    assert!(search_acme.body.contains("Acme SOC2 Policy"));
+    for title in ["Acme SOC2 Policy", "Acme Playbook", "Acme Checklist"] {
+        assert!(search_acme.body.contains(title), "{}", search_acme.body);
+    }
 
     let hub_stat = mcp_post(
         mcp_addr,
@@ -1073,9 +1102,8 @@ fn tenant_mcp_hub_reference_service_end_to_end() {
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"hub","arguments":{"op":"hub_status"}}}"#,
     );
     assert_eq!(hub_stat.status, 200);
-    assert!(hub_stat.body.contains(r#"\"activeTenantCount\":2"#));
+    assert!(hub_stat.body.contains(r#"\"activeTenantCount\":4"#));
 
-    // 6. 8th authenticated request from same peer IP exceeds `burst: 7` -> 429 even with spoofed XFF!
     let limited = mcp_post(
         mcp_addr,
         cur_tok,
@@ -1093,8 +1121,8 @@ fn tenant_mcp_hub_reference_service_end_to_end() {
     assert_eq!(met.status, 200);
     let mvals = parse_prometheus_metrics(&met.body);
     assert_eq!(
-        mvals["tts_box_actors_live"], 3,
-        "expected hub + tenant:acme + tenant:globex live"
+        mvals["tts_box_actors_live"], 5,
+        "expected the hub and four tenant actors"
     );
     assert!(mvals["tts_box_mcp_calls_total"] >= 5);
     assert!(mvals["tts_box_http_ip_denied_total"] >= 1);

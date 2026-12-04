@@ -14,38 +14,62 @@ export interface CallerIn {
 
 export interface State {
   total: number;
-  notes: NoteItem[];
 }
 
 export interface ToolReply {
   readonly ok: boolean;
+  readonly error?: string;
   readonly total: number;
   readonly notes: NoteItem[];
 }
 
-export const start: State = { total: 0, notes: [] };
+type NoteRequest =
+  | { store: "notes"; op: "putIfAbsent"; key: string; value: string }
+  | { store: "notes"; op: "list"; limit: number; includeValues: boolean };
 
-export function invariant(state: State): boolean {
-  return (
-    Number.isInteger(state.total) &&
-    state.total >= 0 &&
-    state.total <= 1000000000 &&
-    state.notes.length <= 32 &&
-    state.notes.length <= state.total
-  );
+interface Caps {
+  kv(req: NoteRequest): Promise<
+    { error: string } | { ok: { inserted: boolean; current: string } | { keys: string[]; entries?: [string, string][] } }
+  >;
 }
 
-/** Add and list bounded notes exposed as an MCP tool. */
-export function handle(
+export const start: State = { total: 0 };
+
+export function invariant(state: State): boolean {
+  return Number.isInteger(state.total) && state.total >= 0 && state.total <= 1_000_000_000;
+}
+
+export function noteKey(id: number): string {
+  return `0000000000${id}`.slice(-10);
+}
+
+export function readNotes(entries: [string, string][]): NoteItem[] {
+  return entries.map((entry: [string, string]): NoteItem => ({
+    id: parseInt(entry[0], 10), title: entry[1],
+  }));
+}
+
+export async function handle(
   state: State,
   envelope: CallerIn,
-): [State, { readonly reply: ToolReply }] {
-  if (envelope.msg.op === "add" && envelope.msg.title.length > 0 && state.total < 1000000000) {
-    const nextTotal = state.total + 1;
-    const item: NoteItem = { id: nextTotal, title: envelope.msg.title };
-    const nextNotes = state.notes.length < 32 ? [...state.notes, item] : state.notes;
-    const next: State = { total: nextTotal, notes: nextNotes };
-    return [next, { reply: { ok: true, total: next.total, notes: next.notes } }];
+  caps: Caps,
+): Promise<[State, { readonly reply: ToolReply }]> {
+  const msg = envelope.msg;
+  let next: State = state;
+  if (msg.op === "add" && msg.title.length > 0 && state.total < 1_000_000_000) {
+    const total = state.total + 1;
+    const saved = await caps.kv({ store: "notes", op: "putIfAbsent", key: noteKey(total), value: msg.title });
+    if ("error" in saved) {
+      return [state, { reply: { ok: false, error: saved.error, total: state.total, notes: [] } }];
+    }
+    if ("inserted" in saved.ok && saved.ok.inserted) {
+      next = { total };
+    }
   }
-  return [state, { reply: { ok: true, total: state.total, notes: state.notes } }];
+  const listed = await caps.kv({ store: "notes", op: "list", includeValues: true, limit: 1000 });
+  if ("error" in listed) {
+    return [next, { reply: { ok: false, error: listed.error, total: next.total, notes: [] } }];
+  }
+  const entries = "entries" in listed.ok ? listed.ok.entries ?? [] : [];
+  return [next, { reply: { ok: true, total: next.total, notes: readNotes(entries) } }];
 }

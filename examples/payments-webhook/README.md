@@ -5,12 +5,14 @@
 ## Capabilities Showcased
 
 - **Async `try` / `catch` / `finally` across `await caps.http(...)`** (`actor.ts`): settles payment & refund events via idempotent `PUT /v1/settlements`, classifies upstream `"circuit_open"` (`503`) vs `5xx`/network errors (`502`) inside `catch`, and updates `auditTurns` across `await` inside `finally`.
-- **Engine Contract v15–v17 ergonomics**: `interface StripeWebhookBody extends BaseStripeEvent`, object & array rest destructuring (`{ eventId, eventType, ...details }`, `[headAmount = fallback, ...extraAmounts]`), `Map<string, DedupEntry>` idempotent event deduplication, `a.with(...)`, `Object.hasOwn`, and `JSON.parse` error recovery.
+- **Engine Contract v15–v17 ergonomics**: `interface StripeWebhookBody extends BaseStripeEvent`, object & array rest destructuring (`{ eventId, eventType, ...details }`, `[headAmount = fallback, ...extraAmounts]`), `a.with(...)`, `Object.hasOwn`, and `JSON.parse` error recovery.
 - **Phantom `__label` PCI taint isolation (`PciCardHint`)**: `sanitizePciHint` redacts raw card hints before outbound `ledger` HTTP calls or HTTP responses, proven by `tts prove --sarif --cert`.
 - **Host-edge defense in depth (`manifest.json`)**:
   - `listen[0]` (`stripe`): `allowCidrs`, `maxBodyBytes: 65536`, bounded per-IP `rateLimit` (`key: "ip", maxKeys: 1024`), and constant-time dual-secret `hmac-sha256` (`STRIPE_WEBHOOK_SECRET` + `STRIPE_WEBHOOK_PREV_SECRET`, `stripHeader: true`).
   - `http[0]` (`ledger`): edge-injected `Authorization: Bearer <LEDGER_API_TOKEN>`, HTTP/1.1 `keepAlive` pooling, idempotent `retry` (`maxAttempts: 3`), and `circuitBreaker` (`failureThreshold: 2, resetTimeoutMs: 500`).
   - `--db` SQLite WAL durability with online `limits.compactEvery: 10` auto-compaction and read-only `"admin"` `/healthz`, `/readyz`, and 21-metric `/metrics`.
+
+The webhook checks `idempotency` before making a ledger request. A successful settlement stores its receipt against the event ID for 24 hours. With `--db`, the marker survives restarts.
 
 ## Verify & Run
 

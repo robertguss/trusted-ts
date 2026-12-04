@@ -885,6 +885,7 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             })
             .collect();
         let a0 = arg_exprs.first().copied();
+        let first_arg = || arg_taints.first().cloned().unwrap_or_default();
         let effect = match op {
             "ask" => Some(CrossingEffect::HostAsk {
                 box_name: a0.and_then(str_lit),
@@ -897,10 +898,17 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 to_name: a0.and_then(extract_direct_peer_target),
                 taint: arg_taints.get(1).cloned().unwrap_or_default(),
             }),
-            "http" => Some(CrossingEffect::HostHttp {
-                origin_name: a0.and_then(|e| find_obj_prop(e, "origin").and_then(str_lit)),
-                taint: arg_taints.first().cloned().unwrap_or_default(),
-            }),
+            "http" => {
+                let mut taint = first_arg();
+                taint.fields.retain(|key, _| {
+                    matches!(key.as_str(), "origin" | "method" | "path" | "headers" | "body" | "json" | "parse")
+                        || key == "bodyBase64"
+                });
+                Some(CrossingEffect::HostHttp {
+                    origin_name: a0.and_then(|e| find_obj_prop(e, "origin").and_then(str_lit)),
+                    taint,
+                })
+            }
             "kv" => Some(CrossingEffect::HostKv {
                 store_name: a0.and_then(|e| find_obj_prop(e, "store").and_then(str_lit)),
                 taint: arg_taints.first().cloned().unwrap_or_default(),
@@ -917,7 +925,15 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             let site = self.make_return_site(aw.span.start, st_taint, eff);
             self.handle_returns.push(site);
         }
-        let ans = self.caps_ans_taint.get(op).cloned().unwrap_or_default();
+        let mut ans = self.caps_ans_taint.get(op).cloned().unwrap_or_default();
+        if op == "kv" {
+            let store = a0.and_then(|e| find_obj_prop(e, "store")).and_then(str_lit);
+            let source = format!("\0kv:{}", store.as_deref().unwrap_or("*"));
+            let ok = ans.fields.entry("ok".into()).or_default();
+            for field in ["value", "current", "entries"] {
+                ok.fields.entry(field.into()).or_default().direct.insert(source.clone());
+            }
+        }
         sv(self.seed(aw.span.start, 0, ans))
     }
 }

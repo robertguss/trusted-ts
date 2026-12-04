@@ -98,7 +98,7 @@ const Host = defineActor({
     },
     expire: {
       description: "An open ask passed its deadline: answers timeout, kills the box, and schedules backoff.",
-      sources: ["src/bin/tts-box/host/calls.rs#Host::expire", "src/bin/tts-box/host/calls.rs#Host::kill"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::expire_boxes", "src/bin/tts-box/host/calls.rs#Host::kill"],
       when: (s) => s.alive && s.open.length > 0,
       sends: [Answer],
       run(state, _, ctx): void {

@@ -11,6 +11,8 @@
   - `listen[0]` (`mode: "mcp"`, `path: "/mcp"`): Streamable HTTP MCP `2025-03-26` with `Mcp-Session-Id`, loopback `Origin` DNS-rebinding defense, `allowCidrs`, `maxBodyBytes`, bounded per-IP `rateLimit` (`key: "ip", maxKeys: 1024`), and constant-time dual-secret `bearer` rotation (`MCP_HUB_TOKEN` + `MCP_HUB_PREV_TOKEN`).
   - `listen[1]` (`mode: "admin"`): `/healthz`, `/readyz`, and 21-metric Prometheus `/metrics`.
 
+The hub records each distinct tenant in `hub_tenants`. Tenant actors persist sanitized documents in `tenant_docs` under a tenant-specific prefix. Search ranks the first 1,000 documents under that prefix in ID order.
+
 ## Verify & Run
 
 ```sh

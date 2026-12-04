@@ -1,18 +1,8 @@
-import { type CallerIn, type NoteItem, type State, handle, invariant } from "./actor.ts";
+import { invariant, noteKey, readNotes } from "./actor.ts";
 
-export function test_add_and_list_notes(): boolean {
-  const s0: State = { total: 0, notes: [] };
-  const addAlpha: CallerIn = { from: "caller", msg: { op: "add", title: "alpha" } };
-  const [s1] = handle(s0, addAlpha);
-  const [s2, listed] = handle(s1, { from: "caller", msg: { op: "list" } });
-  const titles = listed.reply.notes.map((n: NoteItem): string => n.title);
-  return (
-    invariant(s0) &&
-    invariant(s1) &&
-    invariant(s2) &&
-    s2.total === 1 &&
-    titles.length === 1 &&
-    titles[0] === "alpha" &&
-    typeof s2.total === "number"
-  );
+export function test_note_encoding_and_counter(): boolean {
+  const notes = readNotes([[noteKey(9), "alpha"], [noteKey(33), "beta"]]);
+  return invariant({ total: 33 }) && !invariant({ total: -1 })
+    && noteKey(9) < noteKey(33)
+    && notes[0]?.id === 9 && notes[1]?.id === 33 && notes[1]?.title === "beta";
 }

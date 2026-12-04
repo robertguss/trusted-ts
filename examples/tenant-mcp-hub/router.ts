@@ -11,6 +11,9 @@ type PeerAns =
   | { readonly error: string };
 
 interface Caps {
+  kv(req: { store: "hub_tenants"; op: "putIfAbsent"; key: string; value: string }): Promise<
+    { ok: { inserted: boolean; current: string } } | { error: string }
+  >;
   peer(to: string, msg: TenantCmd): Promise<PeerAns>;
 }
 
@@ -44,8 +47,7 @@ export interface HubState {
   totalCalls: number;
   routedCalls: number;
   rejectedCalls: number;
-  lastTenant: string;
-  prevTenant: string;
+  distinctTenants: number;
 }
 
 export interface HubReply {
@@ -63,8 +65,7 @@ export const start: HubState = {
   totalCalls: 0,
   routedCalls: 0,
   rejectedCalls: 0,
-  lastTenant: "",
-  prevTenant: "",
+  distinctTenants: 0,
 };
 
 export function invariant(state: HubState): boolean {
@@ -77,7 +78,10 @@ export function invariant(state: HubState): boolean {
     state.routedCalls >= 0 &&
     state.routedCalls <= state.totalCalls &&
     state.rejectedCalls >= 0 &&
-    state.rejectedCalls <= state.totalCalls
+    state.rejectedCalls <= state.totalCalls &&
+    Number.isInteger(state.distinctTenants) &&
+    state.distinctTenants >= 0 &&
+    state.distinctTenants <= MAX_CALLS
   );
 }
 
@@ -94,14 +98,6 @@ export function computeLoadBand(routedCalls: number): number {
     band += 1;
   } while (band < 2 && routedCalls >= 10);
   return band;
-}
-
-export function countDistinctTenants(lastTenant: string, prevTenant: string): number {
-  const m = new Map<string, boolean>();
-  m.set(lastTenant, true);
-  m.set(prevTenant, true);
-  m.delete("");
-  return m.size;
 }
 
 function bump(n: number): number {
@@ -124,8 +120,7 @@ export async function handle(
       totalCalls: nextTotal,
       routedCalls: state.routedCalls,
       rejectedCalls: state.rejectedCalls,
-      lastTenant: state.lastTenant,
-      prevTenant: state.prevTenant,
+      distinctTenants: state.distinctTenants,
     };
     return [
       statusState,
@@ -135,7 +130,7 @@ export async function handle(
           totalCalls: statusState.totalCalls,
           routedCalls: statusState.routedCalls,
           rejectedCalls: statusState.rejectedCalls,
-          activeTenantCount: countDistinctTenants(state.lastTenant, state.prevTenant),
+          activeTenantCount: state.distinctTenants,
           loadBand: computeLoadBand(statusState.routedCalls),
         },
       },
@@ -149,8 +144,7 @@ export async function handle(
       totalCalls: nextTotal,
       routedCalls: state.routedCalls,
       rejectedCalls: nextRejected,
-      lastTenant: state.lastTenant,
-      prevTenant: state.prevTenant,
+      distinctTenants: state.distinctTenants,
     };
     return [
       rejState,
@@ -161,7 +155,7 @@ export async function handle(
           totalCalls: rejState.totalCalls,
           routedCalls: rejState.routedCalls,
           rejectedCalls: rejState.rejectedCalls,
-          activeTenantCount: countDistinctTenants(state.lastTenant, state.prevTenant),
+          activeTenantCount: state.distinctTenants,
           loadBand: computeLoadBand(rejState.routedCalls),
         },
       },
@@ -204,8 +198,7 @@ export async function handle(
       totalCalls: nextTotal,
       routedCalls: state.routedCalls,
       rejectedCalls: nextRejected,
-      lastTenant: state.lastTenant,
-      prevTenant: state.prevTenant,
+      distinctTenants: state.distinctTenants,
     };
     return [
       errState,
@@ -216,7 +209,7 @@ export async function handle(
           totalCalls: errState.totalCalls,
           routedCalls: errState.routedCalls,
           rejectedCalls: errState.rejectedCalls,
-          activeTenantCount: countDistinctTenants(state.lastTenant, state.prevTenant),
+          activeTenantCount: state.distinctTenants,
           loadBand: computeLoadBand(errState.routedCalls),
         },
       },
@@ -224,14 +217,20 @@ export async function handle(
   }
 
   const nextRouted = state.routedCalls < nextTotal ? bump(state.routedCalls) : state.routedCalls;
-  const nextPrev = cmd.tenant === state.lastTenant ? state.prevTenant : state.lastTenant;
+  const registry = await caps.kv({ store: "hub_tenants", op: "putIfAbsent", key: cmd.tenant, value: "1" });
   const okState: HubState = {
     totalCalls: nextTotal,
     routedCalls: nextRouted,
     rejectedCalls: state.rejectedCalls,
-    lastTenant: cmd.tenant,
-    prevTenant: nextPrev,
+    distinctTenants: "ok" in registry && registry.ok.inserted ? bump(state.distinctTenants) : state.distinctTenants,
   };
+  if ("error" in registry) {
+    return [okState, { reply: {
+      ok: false, error: registry.error, totalCalls: okState.totalCalls,
+      routedCalls: okState.routedCalls, rejectedCalls: okState.rejectedCalls,
+      activeTenantCount: okState.distinctTenants, loadBand: computeLoadBand(okState.routedCalls),
+    } }];
+  }
   return [
     okState,
     {
@@ -240,7 +239,7 @@ export async function handle(
         totalCalls: okState.totalCalls,
         routedCalls: okState.routedCalls,
         rejectedCalls: okState.rejectedCalls,
-        activeTenantCount: countDistinctTenants(okState.lastTenant, okState.prevTenant),
+        activeTenantCount: okState.distinctTenants,
         loadBand: computeLoadBand(okState.routedCalls),
         tenantResult: ans.ok,
       },
