@@ -622,28 +622,7 @@ pub fn verify_actor_program_with_session(
                 if weaker_paths.len() < branch_ind_viols.len() && ctx.quick_unsat(&weaker_paths)? {
                     CheckResult::Unsat
                 } else {
-                    match ctx.check_disjuncts(&branch_ind_viols)? {
-                        CheckResult::Unknown(r) => {
-                            let mut out = CheckResult::Unsat;
-                            for single in &branch_ind_viols {
-                                match ctx.query(single)? {
-                                    CheckResult::Unsat => {}
-                                    CheckResult::Sat(m) => {
-                                        out = CheckResult::Sat(m);
-                                        break;
-                                    }
-                                    CheckResult::Unknown(r2) => {
-                                        out = CheckResult::Unknown(format!(
-                                            "{r2}` checking `inductive_invariant` (after `{r}"
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                            out
-                        }
-                        other => other,
-                    }
+                    ctx.check_disjuncts_with_retry(&branch_ind_viols, true)?
                 };
             match res {
                 CheckResult::Unsat => {}

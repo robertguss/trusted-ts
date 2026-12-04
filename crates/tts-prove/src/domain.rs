@@ -234,6 +234,14 @@ impl<'p> SymCtx<'p> {
     }
 
     pub(crate) fn check_disjuncts(&mut self, exprs: &[String]) -> Result<CheckResult, String> {
+        self.check_disjuncts_with_retry(exprs, false)
+    }
+
+    pub(crate) fn check_disjuncts_with_retry(
+        &mut self,
+        exprs: &[String],
+        retry_unknown: bool,
+    ) -> Result<CheckResult, String> {
         let owned: Vec<String> = exprs
             .iter()
             .filter(|e| e.as_str() != "false")
@@ -251,22 +259,33 @@ impl<'p> SymCtx<'p> {
             decided => return Ok(decided),
         }
         let statuses = self.batch_statuses(self.timeout_ms, &owned)?;
-        if statuses.len() == owned.len() && statuses.iter().all(|s| s == "unsat") {
-            return Ok(CheckResult::Unsat);
+        if statuses.len() != owned.len() {
+            return Ok(CheckResult::Unknown(
+                "incomplete batch z3 output".to_string(),
+            ));
         }
-        for (i, st) in statuses.iter().enumerate() {
-            if st == "sat"
-                && let Some(e) = owned.get(i)
-            {
-                return self.query(e);
+        let mut result = CheckResult::Unsat;
+        for (expr, status) in owned.iter().zip(statuses) {
+            match status.as_str() {
+                "unsat" => {}
+                "sat" => match self.query(expr)? {
+                    sat @ CheckResult::Sat(_) => return Ok(sat),
+                    unknown @ CheckResult::Unknown(_) => result = unknown,
+                    CheckResult::Unsat => {
+                        result = CheckResult::Unknown(
+                            "solver did not recover a model for a satisfiable disjunct".to_string(),
+                        )
+                    }
+                },
+                _ if retry_unknown => match self.query(expr)? {
+                    sat @ CheckResult::Sat(_) => return Ok(sat),
+                    unknown @ CheckResult::Unknown(_) => return Ok(unknown),
+                    CheckResult::Unsat => {}
+                },
+                _ => result = CheckResult::Unknown(status),
             }
         }
-        Ok(CheckResult::Unknown(
-            statuses
-                .into_iter()
-                .find(|s| s != "unsat")
-                .unwrap_or_else(|| "incomplete batch z3 output".to_string()),
-        ))
+        Ok(result)
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
