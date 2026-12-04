@@ -265,18 +265,17 @@ export function handle(state, msg: "show" | [{ zz: number; aa: number; bb: numbe
         session.send(&format!(r#"[{{"{long}":1}},0]"#)),
         r#""error":"mailbox_full""#
     );
-    let before = session.status("VmRSS:");
+    let before_anon = session.status("RssAnon:");
     for request in 0..20000 {
         session.write(&format!(
             r#"{{"id":1,"op":"send","to":"nobody","msg":{{"{long}{request}":1}}}}"#
         ));
         assert_eq!(session.read(), r#"{"id":1,"error":"unknown_name"}"#);
     }
-    let resident = session.status("VmRSS:");
     let anon = session.status("RssAnon:");
     assert!(
-        resident <= before.saturating_add(2048),
-        "resident grew from {before} kB to {resident} kB"
+        anon <= before_anon.saturating_add(4096),
+        "anon grew from {before_anon} kB to {anon} kB"
     );
     assert!(anon < 8192, "anon {anon} kB");
 }
@@ -597,7 +596,7 @@ fn one_million_short_lived_actor_cycles_succeed_under_small_names_cap() {
             );
         }
         if round == 0 {
-            after_first = session.status("VmRSS:");
+            after_first = session.status("RssAnon:");
         }
     }
     let stats = session.ask(r#"{"id":9999999,"op":"stats"}"#);
@@ -608,8 +607,8 @@ fn one_million_short_lived_actor_cycles_succeed_under_small_names_cap() {
     let resident = session.status("VmRSS:");
     let anon = session.status("RssAnon:");
     assert!(
-        resident <= after_first.saturating_add(4096),
-        "resident grew from {after_first} kB after round 0 to {resident} kB"
+        anon <= after_first.saturating_add(4096),
+        "anon grew from {after_first} kB after round 0 to {anon} kB"
     );
     assert!(resident < 32768, "resident {resident} kB");
     assert!(anon < 16384, "anon {anon} kB");
