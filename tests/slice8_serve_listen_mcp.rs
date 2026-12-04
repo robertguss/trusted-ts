@@ -710,7 +710,8 @@ fn upgraded_ops_desk_runs_end_to_end_under_serve_and_mcp() {
       "name": "board",
       "program": {board_ts:?},
       "cap": 262144,
-      "allowLabels": ["internal"]
+      "allowLabels": ["internal"],
+      "kv": ["tickets"]
     }}
   ],
   "listen": [
@@ -722,6 +723,7 @@ fn upgraded_ops_desk_runs_end_to_end_under_serve_and_mcp() {
     }}
   ],
   "boxes": [],
+  "kv": [{{"name": "tickets"}}],
   "limits": {{
     "deadline": 5000,
     "waiting": 64,
