@@ -278,10 +278,7 @@ impl Encoder {
                             regions[usize::from(new)].units(text)
                         }
                     };
-                    if self.allow_collections
-                        && (units.iter().copied().eq("__tts_map".encode_utf16())
-                            || units.iter().copied().eq("__tts_set".encode_utf16()))
-                    {
+                    if self.allow_collections && super::json::collection_kind(units).is_some() {
                         return Ok(Progress::BadReply);
                     }
                     *fuel -= units.len() as i64 / 8;

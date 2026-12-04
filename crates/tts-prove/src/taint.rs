@@ -68,7 +68,7 @@ impl SiteRef<'_> {
             &mut HashSet::new(),
             &mut allowed_in_state,
         );
-        if let Some(root_node) = state_schema.nodes.get(state_schema.root as usize)
+        let carried = if let Some(root_node) = state_schema.nodes.get(state_schema.root as usize)
             && let ShapeKind::Object { fields, rest } = &root_node.kind
         {
             let mut extra_allowed = root_node.labels.clone();
@@ -95,20 +95,11 @@ impl SiteRef<'_> {
             if let Some(elem) = &state_taint.elem {
                 self.check("state[*]", elem.all_labels(), &extra_allowed, violations);
             }
-            self.check(
-                "state",
-                state_taint.direct.clone(),
-                &allowed_in_state,
-                violations,
-            );
-            return;
-        }
-        self.check(
-            "state",
-            state_taint.all_labels(),
-            &allowed_in_state,
-            violations,
-        );
+            state_taint.direct.clone()
+        } else {
+            state_taint.all_labels()
+        };
+        self.check("state", carried, &allowed_in_state, violations);
     }
 }
 

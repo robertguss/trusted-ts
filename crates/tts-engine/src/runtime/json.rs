@@ -274,7 +274,7 @@ pub(super) fn entry_name<'a>(image: &'a Image, names: &'a Names, key: u64) -> &'
     )
 }
 
-fn collection_kind(key: &[u16]) -> Option<Tag> {
+pub(super) fn collection_kind(key: &[u16]) -> Option<Tag> {
     if key.iter().copied().eq("__tts_map".encode_utf16()) {
         Some(Tag::Map)
     } else if key.iter().copied().eq("__tts_set".encode_utf16()) {
