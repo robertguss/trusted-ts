@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -206,6 +206,20 @@ fn request(addr: SocketAddr, path: &str) -> TcpStream {
     stream
 }
 
+fn post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
+    let timeout = Duration::from_secs(5);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    reply(stream)
+}
+
 fn reply(mut stream: TcpStream) -> (u16, String) {
     let mut raw = String::new();
     stream.read_to_string(&mut raw).unwrap();
@@ -365,8 +379,83 @@ export async function handle(s: number, msg: Msg, caps: Caps) {
     assert_eq!(turns[1].effect_kind, "abort");
     assert_eq!(turns[1].workflow_id, turns[0].workflow_id);
     assert!(tts_wal::PendingWorkflow::collect(&turns).is_empty());
+    let abort_seq = turns[1].seq;
     drop(wal);
     let addr = server.restart();
     assert_eq!(reply(request(addr, "/next")), (200, "3".into()));
     server.verify_wal();
+
+    let mut studio = Command::new(BOX)
+        .args(["studio", "--listen=127.0.0.1:0", "manifest.json", "wal.db"])
+        .current_dir(&server.dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(studio.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let studio_addr: SocketAddr = line
+        .trim()
+        .strip_prefix("tts-studio listening on http://")
+        .unwrap_or_else(|| panic!("unexpected studio line {line:?}"))
+        .parse()
+        .unwrap();
+    let abort_state = reply(request(studio_addr, &format!("/api/state?seq={abort_seq}")));
+    let abort_fork = post(
+        studio_addr,
+        "/api/fork",
+        &format!(
+            r#"{{"seq":{abort_seq},"msg":{{"from":"listen","listener":"web","method":"GET","path":"/next","headers":[],"body":""}}}}"#
+        ),
+    );
+    let abort_repro = reply(request(studio_addr, &format!("/api/repro?seq={abort_seq}")));
+    let _ = studio.kill();
+    let _ = studio.wait();
+    assert_eq!(abort_state.0, 200, "{}", abort_state.1);
+    assert!(
+        abort_state.1.contains(r#""abort":"invariant_violated""#),
+        "{}",
+        abort_state.1
+    );
+    assert_eq!(abort_fork.0, 400, "{}", abort_fork.1);
+    assert_eq!(abort_repro.0, 404, "{}", abort_repro.1);
+
+    let candidate_dir = server.dir.join("candidate");
+    fs::create_dir_all(&candidate_dir).unwrap();
+    fs::write(
+        candidate_dir.join("a.ts"),
+        r#"
+type Msg = { from: "listen"; listener: string; method: string; path: string; headers: [string, string][]; body: string };
+interface Caps { timer(ms: number): Promise<{ ok: true }>; }
+export const start = 0;
+export function invariant(s: number): boolean { return s >= 0; }
+export async function handle(s: number, msg: Msg, _caps: Caps) {
+  if (msg.path === "/fail") {
+    return [s, { reply: { status: 200, body: "ok" } }];
+  }
+  return [s + 1, { reply: { status: 200, body: `${s + 1}` } }];
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        candidate_dir.join("manifest.json"),
+        r#"{"processes":[{"name":"a","program":"a.ts","timer":true}],"boxes":[],"listen":[{"name":"web","bind":"127.0.0.1:0","to":"a"}]}"#,
+    )
+    .unwrap();
+    let shadow = Command::new(BOX)
+        .args(["shadow", "--json", "candidate/manifest.json", "wal.db"])
+        .current_dir(&server.dir)
+        .output()
+        .unwrap();
+    let shadow_out = String::from_utf8(shadow.stdout).unwrap();
+    assert!(
+        shadow.status.success()
+            && shadow_out.contains(r#""ok":true"#)
+            && shadow_out.contains(r#""diffs":1"#)
+            && shadow_out.contains(r#""skippedDivergedAnswers":1"#),
+        "{shadow_out} {}",
+        String::from_utf8_lossy(&shadow.stderr)
+    );
 }

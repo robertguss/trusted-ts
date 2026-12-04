@@ -115,7 +115,7 @@ fn replay_process(
         }
         if t.seq >= from_seq
             && diverged_wfs.contains(&t.workflow_id)
-            && is_capability_answer_envelope(&t.envelope_json)
+            && (t.effect_kind == "abort" || is_capability_answer_envelope(&t.envelope_json))
         {
             out.skipped_diverged_answers += 1;
             continue;
@@ -186,7 +186,9 @@ fn replay_process(
                     });
                 } else if ek != &t.effect_kind {
                     out.diffs += 1;
-                    if !matches!(ek.as_str(), "reply" | "stop") {
+                    if !matches!(ek.as_str(), "reply" | "stop")
+                        || !matches!(t.effect_kind.as_str(), "reply" | "stop" | "abort")
+                    {
                         diverged_wfs.insert(t.workflow_id);
                     }
                     out.push_diff(DiffItem {

@@ -201,7 +201,7 @@ impl HeadlessHost {
         Ok((turns, pre_state))
     }
 
-    pub(crate) fn replay_turn(&mut self, turn: &TurnRow) -> Result<String, String> {
+    pub fn replay_turn(&mut self, turn: &TurnRow) -> Result<String, String> {
         if turn.effect_kind == "abort" {
             if !self.rt.abort_suspended_workflow(&turn.process) {
                 return Err(format!(
