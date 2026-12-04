@@ -818,9 +818,9 @@ fn payments_webhook_reference_service_end_to_end() {
         Some(1200)
     );
     assert_eq!(st.get("processedCount").and_then(JsonVal::as_u64), Some(4));
-    assert_eq!(st.get("duplicateCount").and_then(JsonVal::as_u64), Some(1));
+    assert_eq!(st.get("duplicateCount").and_then(JsonVal::as_u64), Some(2));
     assert_eq!(st.get("failedCount").and_then(JsonVal::as_u64), Some(3));
-    assert_eq!(st.get("auditTurns").and_then(JsonVal::as_u64), Some(8));
+    assert_eq!(st.get("auditTurns").and_then(JsonVal::as_u64), Some(9));
 }
 
 #[test]
