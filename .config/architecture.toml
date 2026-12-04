@@ -16,8 +16,8 @@ core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
 # Box Contract v29 buys atomic KV writes, expiry, recovery of committed KV answers, and binary HTTP.
-core_token_lines = 59100
-crate = { "tts-kernel" = 6636, "tts-wal" = 2740, "tts-engine" = 22744, "tts-prove" = 11503, tts = 15477 }
+core_token_lines = 59112
+crate = { "tts-kernel" = 6636, "tts-wal" = 2752, "tts-engine" = 22744, "tts-prove" = 11503, tts = 15477 }
 
 [surface]
 "tts-kernel" = 210

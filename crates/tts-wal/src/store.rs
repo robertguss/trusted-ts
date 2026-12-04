@@ -11,7 +11,7 @@ use crate::chain::{
     load_next_seq, write_compaction_anchor,
 };
 use crate::group::{
-    KvCodec, PendingKvOp, PendingKvOutcome, PendingWalTurn, PlainKv, clear_kv_tail,
+    KvCodec, KvRequest, PendingKvOp, PendingKvOutcome, PendingWalTurn, PlainKv, clear_kv_tail,
     ensure_v29_kv_columns, kv_delete_in, kv_get_in, kv_list_in, kv_now_ms, kv_purge, kv_put_in,
     save_kv_tail,
 };
@@ -140,7 +140,7 @@ pub type ProcessPlan = (Option<SnapshotRow>, Vec<TurnRow>);
 /// Read-write SQLite WAL store used by `tts-box` host, serve, and mcp modes.
 pub struct WalStore {
     path: PathBuf,
-    pub(crate) conn: Connection,
+    conn: Connection,
     turns_since_snap: HashMap<String, u64>,
     last_seq: HashMap<String, u64>,
     last_snap_seq: HashMap<String, u64>,
@@ -686,6 +686,20 @@ impl WalStore {
             turns_by_proc: idx.turns_by_proc,
             all_turns,
         })
+    }
+
+    pub fn kv_tail(&self, workflow: u64, seq: u64) -> Result<Option<String>, String> {
+        crate::group::kv_tail(&self.conn, workflow, seq)
+    }
+
+    pub fn execute_kv_tail(
+        &mut self,
+        workflow: u64,
+        seq: u64,
+        request: &KvRequest,
+        codec: &impl KvCodec,
+    ) -> Result<String, String> {
+        crate::group::execute_kv_tail(&mut self.conn, workflow, seq, request, codec)
     }
 
     /// Returns total UTF-8 key+value bytes across all KV stores persisted in `wal_kv`.

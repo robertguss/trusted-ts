@@ -643,39 +643,39 @@ pub(crate) fn clear_kv_tail(conn: &Connection, workflow: u64) -> Result<(), Stri
         .map_err(kv_err)
 }
 
-impl crate::store::WalStore {
-    pub fn kv_tail(&self, workflow: u64, seq: u64) -> Result<Option<String>, String> {
-        let saved: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT v FROM wal_meta WHERE k = ?1",
-                [format!("kv_tail:{workflow}")],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("wal kv tail: {e}"))?;
-        Ok(saved.and_then(|entry| {
-            let (saved_seq, answer) = entry.split_once(':')?;
-            (saved_seq.parse() == Ok(seq)).then(|| answer.to_string())
-        }))
-    }
+pub(crate) fn kv_tail(
+    conn: &Connection,
+    workflow: u64,
+    seq: u64,
+) -> Result<Option<String>, String> {
+    let saved: Option<String> = conn
+        .query_row(
+            "SELECT v FROM wal_meta WHERE k = ?1",
+            [format!("kv_tail:{workflow}")],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("wal kv tail: {e}"))?;
+    Ok(saved.and_then(|entry| {
+        let (saved_seq, answer) = entry.split_once(':')?;
+        (saved_seq.parse() == Ok(seq)).then(|| answer.to_string())
+    }))
+}
 
-    pub fn execute_kv_tail(
-        &mut self,
-        workflow: u64,
-        seq: u64,
-        request: &KvRequest,
-        codec: &impl KvCodec,
-    ) -> Result<String, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("wal kv transaction: {e}"))?;
-        let now_ms = kv_now_ms();
-        kv_purge(&tx, now_ms)?;
-        let answer = request.execute_sql(&tx, now_ms, codec)?;
-        save_kv_tail(&tx, workflow, seq, &answer)?;
-        tx.commit().map_err(|e| format!("wal kv commit: {e}"))?;
-        Ok(answer)
-    }
+pub(crate) fn execute_kv_tail(
+    conn: &mut Connection,
+    workflow: u64,
+    seq: u64,
+    request: &KvRequest,
+    codec: &impl KvCodec,
+) -> Result<String, String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("wal kv transaction: {e}"))?;
+    let now_ms = kv_now_ms();
+    kv_purge(&tx, now_ms)?;
+    let answer = request.execute_sql(&tx, now_ms, codec)?;
+    save_kv_tail(&tx, workflow, seq, &answer)?;
+    tx.commit().map_err(|e| format!("wal kv commit: {e}"))?;
+    Ok(answer)
 }
