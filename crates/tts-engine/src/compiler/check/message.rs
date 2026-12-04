@@ -881,23 +881,25 @@ impl<'a> Builder<'a, '_, '_> {
                 Vec::with_capacity(env.fields.len()),
                 Vec::with_capacity(env.fields.len()),
             );
-            for &(fname, optional, sfield) in &env.fields {
+            for (fname, optional, sfield) in &env.fields {
+                let (fname, optional) = (*fname, *optional);
                 let (literals, desc) = match sfield {
                     SynthField::LiteralStr(s) => (
                         (!optional).then(|| vec![Literal::Text(s.encode_utf16().collect())]),
                         format!("{fname}: {s:?}"),
                     ),
                     SynthField::AnyString => (None, format!("{fname}: string")),
+                    SynthField::AstUnion(_) => (None, format!("{fname}: peer overload union")),
                     SynthField::AstType(m, fty) => (
                         if optional {
                             None
                         } else {
-                            self.literals_of(m, fty, 1)?
+                            self.literals_of(*m, fty, 1)?
                         },
                         format!(
                             "{fname}{}: {}",
                             if optional { "?" } else { "" },
-                            describe(self.sources[m], fty.span())
+                            describe(self.sources[*m], fty.span())
                         ),
                     ),
                 };
@@ -933,23 +935,50 @@ impl<'a> Builder<'a, '_, '_> {
     fn build_synth_envelope(&mut self, env: &SynthEnvelope<'a>) -> Allowed<u32> {
         let obj_id = self.reserve();
         let mut fields = Vec::with_capacity(env.fields.len());
-        for &(fname, optional, sfield) in &env.fields {
+        for (fname, optional, sfield) in &env.fields {
             let key = self.names.intern_str(fname);
             let fty = match sfield {
                 SynthField::LiteralStr(s) => {
                     self.push_type(Type::Literal(Literal::Text(s.encode_utf16().collect())))
                 }
                 SynthField::AnyString => self.push_type(Type::String),
-                SynthField::AstType(m, ast_ty) => self.prepare(m, ast_ty, 1)?,
+                SynthField::AstUnion(choices) => self.prepare_peer_union(choices, env.span)?,
+                SynthField::AstType(m, ast_ty) => self.prepare(*m, ast_ty, 1)?,
             };
             fields.push(Field {
                 key,
-                optional,
+                optional: *optional,
                 ty: fty,
             });
         }
         self.types[obj_id as usize] = finish_object(fields, None);
         Ok(obj_id)
+    }
+
+    fn prepare_peer_union(
+        &mut self,
+        choices: &[(usize, &'a TSType<'a>)],
+        span: Span,
+    ) -> Allowed<u32> {
+        let mut members = Vec::new();
+        let mut infos = Vec::new();
+        let mut labels = Vec::new();
+        let mut seen = HashSet::new();
+        for &(module, ty) in choices {
+            for (module, node) in flatten_union_nodes(module, ty, self.aliases, false, 1)? {
+                if !seen.insert((module, node.ptr_key())) {
+                    continue;
+                }
+                infos.push(self.member_info(module, node, 1)?);
+                labels.push(describe(self.sources[module], node.span()));
+                members.push(self.prepare_node(module, node, 1)?);
+            }
+        }
+        check_pairwise_apart(&infos, |left, right| {
+            (span, labels[left].clone(), labels[right].clone())
+        })?;
+        let root = self.reserve();
+        Ok(self.finish_union(root, &infos, members))
     }
 }
 

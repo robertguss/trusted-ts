@@ -144,7 +144,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         Ok(em.into_function("handle", 2, 2))
     }
 
-    fn emit_get_to_slot(&mut self, src_slot: u32, key: u32, dst_slot: u32) {
+    pub(super) fn emit_get_to_slot(&mut self, src_slot: u32, key: u32, dst_slot: u32) {
         self.emit_ops(&[Op::Load(src_slot), Op::Get(key), Op::Store(dst_slot)]);
     }
 
@@ -179,7 +179,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         self.land(not_null);
     }
 
-    fn emit_is_wrapped_state(&mut self, slot: u32, k_frames: u32) {
+    pub(super) fn emit_is_wrapped_state(&mut self, slot: u32, k_frames: u32) {
         self.emit_is_not_nullish(slot);
         let not_nullish = self.jump(Op::And);
         self.emit_ops(&[Op::Load(slot), Op::Get(k_frames), Op::Undefined, Op::Ne]);
@@ -619,7 +619,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         self.emit_ops(&[Op::Object(inner_sh), Op::Object(outer_sh)]);
     }
 
-    pub(super) fn emit_await_suspend(&mut self, aw: &'a AwaitExpression<'a>) -> Allowed<()> {
+    pub(super) fn emit_actor_await(&mut self, aw: &'a AwaitExpression<'a>) -> Allowed<()> {
         let (cap_op, args) = match self.parse_await_call(aw)? {
             AwaitCall::Cap(cap_op, args) => (cap_op, args),
             AwaitCall::Helper(helper, args) => {

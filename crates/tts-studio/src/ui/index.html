@@ -5,140 +5,244 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>tts studio</title>
 <style>
-  :root { color-scheme: light dark; --line: #8884; --hit: #2a7; --miss: #d44; }
-  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; display: grid; grid-template-columns: minmax(280px, 36%) 1fr; height: 100vh; }
-  header { grid-column: 1 / 3; padding: 8px 12px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-  header input[type=range] { flex: 1; min-width: 160px; }
-  #list, #detail { overflow: auto; padding: 8px 12px; }
-  #list { border-right: 1px solid var(--line); }
-  table { border-collapse: collapse; width: 100%; }
-  td, th { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  tr.turn { cursor: pointer; }
-  tr.turn:hover, tr.turn:focus { background: #8882; }
-  tr.selected { background: #48f3; }
-  pre, textarea, code { font: 12px/1.4 ui-monospace, monospace; }
-  pre { white-space: pre-wrap; word-break: break-word; background: #8881; padding: 8px; margin: 4px 0 12px; }
-  textarea { width: 100%; min-height: 90px; box-sizing: border-box; }
-  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .bad { color: var(--miss); } .good { color: var(--hit); }
-  h2 { font-size: 14px; margin: 14px 0 4px; }
-  @media (max-width: 760px) { body { grid-template-columns: 1fr; height: auto; } header { grid-column: 1; } }
+:root { color-scheme: light; --paper: #f7f5ee; --ink: #232820; --muted: #535d52; --line: #d8dbce; --accent: #345745; --plate: #edeee5; --mono: ui-monospace, "SFMono-Regular", Consolas, monospace; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 96rem; padding: clamp(1rem, 4vw, 4rem); background: var(--paper); color: var(--ink); font: 1rem/1.5 system-ui, sans-serif; }
+header { border-bottom: 2px solid var(--ink); padding-bottom: 1rem; margin-bottom: 1.5rem; }
+h1, h2 { font: 400 2rem/1.12 Georgia, serif; margin: 0 0 1rem; }
+h1 { font-size: clamp(2.5rem, 5vw, 4rem); }
+h3 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+p { margin: .5rem 0 1rem; }
+label, .muted { color: var(--muted); }
+button, select, textarea, input { font: inherit; font-size: 16px; color: inherit; }
+button, select, textarea { padding: .45rem .65rem; max-width: 100%; background: var(--paper); border: 1px solid var(--line); border-radius: 4px; }
+button, select { cursor: pointer; }
+button:hover, button:focus-visible, tr[data-seq]:hover { background: var(--plate); }
+a { color: var(--accent); }
+.controls, .panehead { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; justify-content: space-between; }
+.scrub { display: flex; align-items: center; gap: .75rem; margin: .75rem 0 0; }
+.scrub input { flex: 1; min-width: 0; accent-color: var(--accent); }
+.numerals, code, pre { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: clamp(1rem, 4vw, 3rem); }
+main > section, .cols > div { min-width: 0; }
+#detail { border-left: 1px solid var(--line); padding-left: clamp(1rem, 3vw, 2rem); }
+table { table-layout: fixed; width: 100%; border-collapse: collapse; overflow-wrap: anywhere; font-size: .875rem; }
+th, td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); padding: .5rem .2rem; }
+th { color: var(--muted); font-weight: 500; }
+tr[data-seq] { cursor: pointer; }
+tr[aria-selected="true"] { background: #dce7d9; }
+pre { margin: 0; padding: .75rem; background: var(--plate); white-space: pre-wrap; overflow-wrap: anywhere; font-size: .875rem; }
+textarea { width: 100%; min-height: 8rem; font-family: var(--mono); }
+.cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.steps { list-style: none; padding: 0; margin: 0; border-left: 2px solid var(--line); }
+.steps li { margin: .25rem 0 .25rem clamp(.3rem, calc(var(--step) * .5rem), 4rem); }
+.steps button { width: 100%; text-align: left; overflow-wrap: anywhere; }
+.badge { display: inline-block; border: 1px solid #8d7957; color: #664e25; border-radius: 4px; padding: .05rem .35rem; margin: .25rem .35rem 0 0; overflow-wrap: anywhere; max-width: 100%; }
+.error { color: #8a342d; }
+@media (max-width: 760px) {
+  main, .cols { grid-template-columns: minmax(0, 1fr); }
+  #detail { border-left: 0; border-top: 1px solid var(--line); padding: 1.5rem 0 0; }
+}
 </style>
 </head>
 <body>
 <header>
-  <strong>tts studio</strong>
-  <label>Process <select id="process"><option value="">all</option></select></label>
-  <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Scrub through turns">
-  <span id="count"></span>
-  <button id="more" hidden>Load more</button>
+  <h1>tts studio</h1>
+  <div class="controls">
+    <label>Process <select id="process"><option value="">All processes</option></select></label>
+    <span id="count" class="muted numerals"></span>
+  </div>
+  <div class="scrub">
+    <input id="scrub" type="range" min="1" max="1" value="1" aria-label="Turn sequence">
+    <output id="sequence" for="scrub" class="numerals"></output>
+  </div>
 </header>
-<section id="list">
-  <table>
-    <thead><tr><th>seq</th><th>process</th><th>workflow</th><th>effect</th></tr></thead>
-    <tbody id="turns"></tbody>
-  </table>
-</section>
-<section id="detail"><p>Select a turn to see the state before and after it.</p></section>
+<main>
+  <section aria-label="Timeline">
+    <div class="panehead"><h2>Timeline</h2><button id="more" hidden>Next page</button></div>
+    <table>
+      <thead><tr><th scope="col">Sequence</th><th scope="col">Process</th><th scope="col">Effect</th></tr></thead>
+      <tbody id="turns"></tbody>
+    </table>
+  </section>
+  <section id="detail" aria-label="Turn detail"><p>Select a turn to inspect its state.</p></section>
+</main>
 <script>
 const $ = (id) => document.getElementById(id);
-const el = (tag, text, cls) => { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; };
-const pretty = (v) => JSON.stringify(v, null, 2);
-const api = async (path, init) => {
-  const res = await fetch(path, init);
-  const body = res.headers.get("content-type").startsWith("application/json") ? await res.json() : await res.text();
-  if (!res.ok) throw new Error(body.error || res.statusText);
-  return body;
+const el = (tag, text, cls) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
 };
-let turns = [], total = 0;
-
-function block(parent, title, value) {
-  parent.append(el("h2", title), el("pre", typeof value === "string" ? value : pretty(value)));
+const pretty = (value) => JSON.stringify(value, null, 2);
+const formatSeq = new Intl.NumberFormat().format;
+async function api(path, init) {
+  const response = await fetch(path, init);
+  const body = response.headers.get("content-type")?.startsWith("application/json") ? await response.json() : await response.text();
+  if (!response.ok) throw new Error(body?.error || response.statusText);
+  return body;
 }
 
+let processes = [], turns = [], selection, timeline, debounce;
+const detail = $("detail");
+const showError = (parent, error) => parent.replaceChildren(el("p", error.message, "error"));
+
+function labels(value, found = new Set()) {
+  if (value && typeof value === "object") {
+    if (typeof value.__label === "string") found.add(value.__label);
+    for (const child of Object.values(value)) labels(child, found);
+  }
+  return found;
+}
+function block(parent, title, value, declared = []) {
+  parent.append(el("h3", title), el("pre", typeof value === "string" ? value : pretty(value)));
+  for (const label of labels(value, new Set(declared))) {
+    const badge = el("span", label, "badge");
+    badge.title = "__label";
+    parent.append(badge);
+  }
+}
+function changes(parent, title, values) {
+  if (values.length === 0) return;
+  const table = el("table");
+  const head = el("tr");
+  for (const name of ["Path", "Before", "After"]) head.append(el("th", name));
+  table.append(head);
+  for (const value of values) {
+    const row = el("tr");
+    row.append(el("td", value.path || "(root)"), el("td", JSON.stringify(value.before) ?? "—"), el("td", JSON.stringify(value.after) ?? "—"));
+    table.append(row);
+  }
+  parent.append(el("h3", title), table);
+}
 function showRun(parent, run) {
-  const verdict = el("p", run.invariantOk ? (run.ok ? "Turn completed." : "Turn ended with an error.") : "The invariant was violated; the state was rolled back.", run.ok ? "good" : "bad");
-  parent.append(verdict);
-  parent.append(el("h2", "State changes"));
-  if (run.stateDiff.length === 0) parent.append(el("p", "No field changed."));
-  else {
-    const table = el("table");
-    const head = el("tr"); head.append(el("th", "path"), el("th", "before"), el("th", "after")); table.append(head);
-    for (const change of run.stateDiff) {
-      const row = el("tr");
-      row.append(el("td", change.path || "(root)"), el("td", "before" in change ? JSON.stringify(change.before) : "—"), el("td", "after" in change ? JSON.stringify(change.after) : "—"));
-      table.append(row);
-    }
-    parent.append(table);
-  }
+  if (!run.ok) parent.append(el("p", run.invariantOk ? "Turn ended with an error." : "Invariant failed. State rolled back.", "error"));
+  changes(parent, "State changes", run.stateDiff);
   const cols = el("div", undefined, "cols"), before = el("div"), after = el("div");
-  block(before, "State before", run.preState); block(after, "State after", run.postState);
-  cols.append(before, after); parent.append(cols);
-  block(parent, "Reply", run.reply);
+  block(before, "State before", run.preState, run.labels?.state);
+  block(after, "State after", run.postState, run.labels?.state);
+  cols.append(before, after);
+  parent.append(cols);
+  if (run.preFrame || run.postFrame) {
+    changes(parent, "CPS frame changes", run.frameDiff);
+    block(parent, "Suspended frame", run.postFrame ?? run.preFrame);
+  }
+  block(parent, "Reply", run.reply, run.labels?.output);
 }
-
-async function select(index) {
-  const turn = turns[index];
-  if (!turn) return;
-  $("scrub").value = index;
-  for (const row of $("turns").children) row.classList.toggle("selected", row.dataset.seq == turn.seq);
-  const detail = $("detail");
-  detail.replaceChildren(el("p", "Replaying turn " + turn.seq + "…"));
+function waterfall(parent, steps, seq) {
+  const list = el("ol", undefined, "steps");
+  for (const [index, step] of steps.entries()) {
+    const item = el("li");
+    item.style.setProperty("--step", index);
+    const button = el("button", formatSeq(step.seq) + " · " + step.process + " · " + step.effectKind, "numerals");
+    if (step.seq === seq) button.setAttribute("aria-current", "step");
+    button.onclick = () => select(step.seq);
+    item.append(button);
+    list.append(item);
+  }
+  parent.append(el("h3", "Capability waterfall"), list);
+}
+async function select(seq) {
+  selection?.abort();
+  const controller = new AbortController();
+  selection = controller;
+  const signal = controller.signal;
+  $("scrub").value = seq;
+  $("sequence").value = formatSeq(seq);
+  for (const row of $("turns").children) row.setAttribute("aria-selected", String(Number(row.dataset.seq) === seq));
+  detail.replaceChildren(el("p", "Replaying turn " + formatSeq(seq) + "…"));
   try {
-    const run = await api("/api/state?seq=" + turn.seq);
-    detail.replaceChildren(el("h2", "Turn " + turn.seq + " · " + turn.process + " · workflow " + turn.workflowId));
-    block(detail, "Message", run.envelope);
-    block(detail, "Recorded effect (" + turn.effectKind + ")", turn.effect);
+    const [run, flow] = await Promise.all([
+      api("/api/state?seq=" + seq, { signal }),
+      api("/api/workflow?seq=" + seq, { signal })
+    ]);
+    if (signal.aborted) return;
+    detail.replaceChildren(el("h2", "Turn " + formatSeq(seq)));
+    detail.append(el("p", run.turn.process + " · workflow " + formatSeq(flow.workflowId), "muted"));
+    const link = el("a", "Download repro test");
+    link.href = "/api/repro?seq=" + seq;
+    link.download = "repro-seq-" + seq + ".test.ts";
+    detail.append(link);
+    waterfall(detail, flow.steps, seq);
+    block(detail, "Message", run.envelope, run.labels?.message);
+    block(detail, "Recorded " + run.turn.effectKind, run.turn.effect);
     showRun(detail, run);
-
-    const copy = el("button", "Copy repro test");
-    copy.onclick = async () => {
-      const src = await api("/api/repro?seq=" + turn.seq);
-      try { await navigator.clipboard.writeText(src); copy.textContent = "Copied"; }
-      catch { block(detail, "Repro test", src); }
-    };
-    detail.append(el("h2", "Reproduce"), copy);
-
-    const box = el("textarea"); box.value = pretty(run.envelope); box.setAttribute("aria-label", "Message to run instead");
-    const go = el("button", "Run this message instead"), out = el("div");
+    const box = el("textarea");
+    box.value = pretty(run.envelope);
+    box.setAttribute("aria-label", "Counterfactual message");
+    const go = el("button", "Run message"), output = el("div");
     go.onclick = async () => {
-      try { out.replaceChildren(); showRun(out, await api("/api/fork", { method: "POST", body: JSON.stringify({ seq: turn.seq, msg: JSON.parse(box.value) }) })); }
-      catch (e) { out.replaceChildren(el("p", String(e.message || e), "bad")); }
+      go.disabled = true;
+      output.replaceChildren();
+      try {
+        const fork = await api("/api/fork", { method: "POST", signal, body: JSON.stringify({ seq, msg: JSON.parse(box.value) }) });
+        showRun(output, fork);
+      } catch (error) {
+        if (!signal.aborted) showError(output, error);
+      } finally { go.disabled = false; }
     };
-    detail.append(el("h2", "Fork from turn " + turn.seq), box, go, out);
-  } catch (e) {
-    detail.replaceChildren(el("p", String(e.message || e), "bad"));
+    detail.append(el("h3", "Fork from this turn"), box, go, output);
+  } catch (error) {
+    if (!signal.aborted) showError(detail, error);
   }
 }
-
-async function load(reset) {
-  if (reset) { turns = []; $("turns").replaceChildren(); }
-  const page = await api("/api/turns?limit=200&offset=" + turns.length + "&process=" + encodeURIComponent($("process").value));
-  total = page.total;
-  for (const turn of page.turns) {
-    const index = turns.push(turn) - 1;
-    const row = el("tr", undefined, "turn");
-    row.dataset.seq = turn.seq; row.tabIndex = 0;
-    row.append(el("td", turn.seq), el("td", turn.process), el("td", turn.workflowId), el("td", turn.effectKind));
-    row.onclick = () => select(index);
-    row.onkeydown = (e) => { if (e.key === "Enter") select(index); };
-    $("turns").append(row);
-  }
-  $("scrub").max = Math.max(turns.length - 1, 0);
-  $("count").textContent = turns.length + " of " + total + " turns";
-  $("more").hidden = turns.length >= total;
-}
-
-$("process").onchange = () => load(true);
-$("more").onclick = () => load(false);
-$("scrub").oninput = (e) => select(Number(e.target.value));
-(async () => {
+async function load(after, choose) {
+  timeline?.abort();
+  const controller = new AbortController();
+  timeline = controller;
+  const signal = controller.signal;
   try {
-    const meta = await api("/api/meta");
-    for (const p of meta.processes) { const o = el("option", p.name + " (" + p.turns + ")"); o.value = p.name; $("process").append(o); }
-    await load(true);
-  } catch (e) { $("detail").replaceChildren(el("p", String(e.message || e), "bad")); }
-})();
+    const process = encodeURIComponent($("process").value);
+    const page = await api("/api/turns?limit=60&after_seq=" + after + "&process=" + process, { signal });
+    if (signal.aborted) return;
+    turns = page.turns;
+    $("turns").replaceChildren();
+    for (const turn of turns) {
+      const row = el("tr");
+      row.dataset.seq = turn.seq;
+      row.tabIndex = 0;
+      row.onclick = () => select(turn.seq);
+      row.onkeydown = (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(turn.seq); }
+      };
+      row.append(el("td", formatSeq(turn.seq), "numerals"), el("td", turn.process), el("td", turn.effectKind));
+      $("turns").append(row);
+    }
+    $("more").hidden = page.total <= turns.length;
+    if (choose && turns.length) await select(turns[0].seq);
+  } catch (error) {
+    if (!signal.aborted) showError(detail, error);
+  }
+}
+function filter() {
+  clearTimeout(debounce);
+  selection?.abort();
+  const visible = processes.filter((process) => !$("process").value || process.name === $("process").value);
+  $("scrub").min = visible.reduce((n, row) => Math.min(n, row.firstSeq), Infinity) || 1;
+  $("scrub").max = visible.reduce((n, row) => Math.max(n, row.lastSeq), 1);
+  $("count").textContent = formatSeq(visible.reduce((n, row) => n + row.turns, 0)) + " turns";
+  load(0, true);
+}
+$("process").onchange = filter;
+$("more").onclick = () => load(turns.at(-1)?.seq ?? 0, true);
+$("scrub").oninput = () => {
+  clearTimeout(debounce);
+  selection?.abort();
+  timeline?.abort();
+  const seq = Number($("scrub").value);
+  $("sequence").value = formatSeq(seq);
+  debounce = setTimeout(() => load(seq - 1, true), 90);
+};
+api("/api/meta").then((meta) => {
+  processes = meta.processes;
+  for (const process of processes) {
+    const option = el("option", process.name);
+    option.value = process.name;
+    $("process").append(option);
+  }
+  filter();
+}).catch((error) => showError(detail, error));
 </script>
 </body>
 </html>

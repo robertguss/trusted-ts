@@ -283,7 +283,6 @@ export function handle(
     assert_eq!(rc_st, 0, "{out_st} {err_st}");
     assert!(out_st.contains(r#""seq":27"#), "{out_st}");
 
-    // 3. Repro test synthesis -> < 35 lines, passes `tts check` AND `tts test`!
     let repro_file = tmp.0.join("repro_27.test.ts");
     let (rc_rep, out_rep, err_rep) = run(
         box_bin,
@@ -304,7 +303,17 @@ export function handle(
     assert_eq!(rc_chk, 0, "tts check failed:\n{src}\n{out_chk}\n{err_chk}");
 
     let (rc_tst, out_tst, err_tst) = run(Path::new(TTS), &["test", repro_file.to_str().unwrap()]);
-    assert_eq!(rc_tst, 0, "tts test failed:\n{src}\n{out_tst}\n{err_tst}");
+    assert_eq!(rc_tst, 1, "{src}\n{out_tst}\n{err_tst}");
+    let actor = tmp.0.join("vault.ts");
+    let fixed = fs::read_to_string(&actor)
+        .unwrap()
+        .replace("corrupt ? 500 : 200", "200");
+    fs::write(actor, fixed).unwrap();
+    let (rc_fixed, out_fixed, err_fixed) = run(
+        Path::new(TTS),
+        &["test", "--compare-node", repro_file.to_str().unwrap()],
+    );
+    assert_eq!(rc_fixed, 0, "{src}\n{out_fixed}\n{err_fixed}");
 }
 
 #[test]

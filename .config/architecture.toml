@@ -15,16 +15,17 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Box Contract v29 buys atomic KV writes, expiry, recovery of committed KV answers, and binary HTTP. Existing module splits restore the file ceilings.
-core_token_lines = 59160
-crate = { "tts-kernel" = 6648, "tts-wal" = 2752, "tts-engine" = 22758, "tts-prove" = 11508, tts = 15494 }
+# Async tests reuse CPS bytecode. Indexed WAL queries and event-driven dev replace full scans and polling.
+core_token_lines = 60148
+crate = { "tts-kernel" = 6648, "tts-wal" = 2898, "tts-engine" = 23387, "tts-prove" = 11508, tts = 15707 }
 
 [surface]
-"tts-kernel" = 210
-"tts-wal" = 104
-"tts-engine" = 250
-"tts-prove" = 120
-tts = 200
+# The WAL reader exposes indexed pages, workflow rows, and snapshot lookups to the debugger.
+"tts-kernel" = 170
+"tts-wal" = 116
+"tts-engine" = 244
+"tts-prove" = 46
+tts = 133
 
 [crate_graph]
 rule = [

@@ -419,7 +419,44 @@ export async function handle(s: number, msg: Msg, caps: Caps) {
         abort_state.1
     );
     assert_eq!(abort_fork.0, 400, "{}", abort_fork.1);
-    assert_eq!(abort_repro.0, 404, "{}", abort_repro.1);
+    assert_eq!(abort_repro.0, 200, "{}", abort_repro.1);
+    let reproducer = server.dir.join("abort.test.ts");
+    fs::write(&reproducer, &abort_repro.1).unwrap();
+    let tts = env!("CARGO_BIN_EXE_tts");
+    let failed_test = Command::new(tts)
+        .arg("test")
+        .arg(&reproducer)
+        .output()
+        .unwrap();
+    assert_eq!(
+        failed_test.status.code(),
+        Some(1),
+        "{} {}",
+        abort_repro.1,
+        String::from_utf8_lossy(&failed_test.stderr)
+    );
+
+    let fixed_dir = server.dir.join("fixed");
+    fs::create_dir_all(&fixed_dir).unwrap();
+    let actor = fs::read_to_string(server.dir.join("a.ts")).unwrap();
+    fs::write(
+        fixed_dir.join("a.ts"),
+        actor.replace("return [-1,", "return [s,"),
+    )
+    .unwrap();
+    let fixed_test = fixed_dir.join("abort.test.ts");
+    fs::write(&fixed_test, &abort_repro.1).unwrap();
+    let passed_test = Command::new(tts)
+        .args(["test", "--compare-node"])
+        .arg(fixed_test)
+        .output()
+        .unwrap();
+    assert!(
+        passed_test.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&passed_test.stdout),
+        String::from_utf8_lossy(&passed_test.stderr)
+    );
 
     let candidate_dir = server.dir.join("candidate");
     fs::create_dir_all(&candidate_dir).unwrap();

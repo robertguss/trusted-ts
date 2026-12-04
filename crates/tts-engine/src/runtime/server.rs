@@ -77,6 +77,20 @@ impl Runtime {
         true
     }
 
+    pub fn inspect_cps_state(&self, name: &str) -> Option<Vec<u8>> {
+        let units: Vec<_> = name.encode_utf16().collect();
+        let &slot = self.table.get(&units)?;
+        let Slot::Live { process, .. } = &self.slots[slot] else {
+            return None;
+        };
+        let limits = encode::Limits {
+            line: self.config.line,
+            depth: self.config.json_depth,
+            names: &self.names,
+        };
+        process.inspect_cps_state(&self.kinds[process.kind].program, &limits)
+    }
+
     pub fn headless(config: Config, kinds: Vec<Kind>, names: Names) -> Runtime {
         #[cfg(target_os = "linux")]
         // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`1, 0, 0, 0`) and mutates

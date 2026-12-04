@@ -1,5 +1,6 @@
 import {
   computeLoadBand,
+  handle,
   invariant as hubInvariant,
   isValidTenantSlug,
   type HubState,
@@ -79,4 +80,26 @@ export function test_tenant_registry_dedup_and_hub_invariant(): boolean {
 
 export function test_tenant_counter_invariant(): boolean {
   return tenantInvariant(emptyTenantState()) && !tenantInvariant({ totalIndexed: 3, nextDocId: 2 });
+}
+
+export async function test_tenant_routes_and_registers_with_scripted_capabilities(): Promise<boolean> {
+  let step = 0;
+  const mockCaps = {
+    peer(to: string) {
+      if (to !== "tenant:acme" || step !== 0) throw "unexpected peer call";
+      step += 1;
+      return Promise.resolve({ ok: {
+        ok: true, tenantId: "acme", docCount: 4, totalIndexed: 4, uniqueTags: 2, retentionTier: 1,
+      } });
+    },
+    kv() {
+      if (step !== 1) throw "unexpected kv call";
+      step += 1;
+      return Promise.resolve({ ok: { inserted: true, current: "1" } });
+    },
+  };
+  const [state, out] = await handle(
+    emptyHubState(), { from: "caller", msg: { op: "tenant_stats", tenant: "acme" } }, mockCaps,
+  );
+  return step === 2 && hubInvariant(state) && out.reply.ok && state.distinctTenants === 1;
 }

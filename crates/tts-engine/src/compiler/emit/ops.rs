@@ -125,7 +125,7 @@ fn namespace_builtin(ns: &str, prop: &str) -> Option<(Builtin, bool, usize, usiz
 }
 
 impl<'a> Emitter<'a, '_, '_> {
-    fn is_local_or_const(&self, name: &str, span: Span) -> Allowed<bool> {
+    pub(super) fn is_local_or_const(&self, name: &str, span: Span) -> Allowed<bool> {
         Ok(self.caps_name == Some(name)
             || self.resolve(name, span)?.is_some()
             || self.has_local_regex(name)
@@ -371,7 +371,38 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
+    pub(super) fn emit_test_promise(&mut self, call: &'a CallExpression<'a>) -> Allowed<bool> {
+        if !self.context.test_mode
+            || !self.allow_await
+            || !matches!(&call.callee, Expression::StaticMemberExpression(member)
+                if member.property.name == "resolve" && !member.optional
+                    && matches!(&member.object, Expression::Identifier(id) if id.name == "Promise"))
+            || self.is_local_or_const("Promise", call.span)?
+            || self.context.functions.contains_key("Promise")
+        {
+            return Ok(false);
+        }
+        if call.optional || call.arguments.len() > 1 {
+            return refuse(
+                call.span,
+                "Promise.resolve takes at most one argument in an async test",
+            );
+        }
+        if let Some(arg) = call.arguments.first() {
+            let Some(expr) = arg.as_expression() else {
+                return refuse(arg.span(), "spread arguments are not allowed");
+            };
+            self.expression(expr)?;
+        } else {
+            self.emit(Op::Undefined);
+        }
+        Ok(true)
+    }
+
     fn call(&mut self, call: &'a CallExpression<'a>) -> Allowed<()> {
+        if self.emit_test_promise(call)? {
+            return Ok(());
+        }
         if call.optional || call.type_arguments.is_some() {
             return refuse(
                 call.span,
@@ -388,6 +419,9 @@ impl<'a> Emitter<'a, '_, '_> {
                     );
                 }
                 if let Some(&(callee, params)) = self.context.functions.get(name.name.as_str()) {
+                    if self.context.test_handles.contains_key(&callee) {
+                        return refuse(call.span, "async handle must be called with await");
+                    }
                     for (at, argument) in call.arguments.iter().enumerate() {
                         self.argument(argument)?;
                         if at as u32 >= params {
@@ -754,6 +788,9 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn expression_inner(&mut self, expression: &'a Expression<'a>) -> Allowed<()> {
+        if self.emit_async_test_expression(expression)? {
+            return Ok(());
+        }
         match expression {
             Expression::NumericLiteral(literal) => {
                 let value = allow::number(literal)?;

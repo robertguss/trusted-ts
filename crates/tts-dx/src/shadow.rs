@@ -1,15 +1,13 @@
 //! Offline counterfactual WAL replay against a candidate manifest (`tts-box shadow`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use tts_engine::sim::manifest_spec::{JsonVal, parse_json};
 
-use crate::wal_read::{
-    HeadlessHost, SnapshotRow, TurnRow, WalReader, format_json_val, json_eq, json_quote,
-};
+use crate::wal_read::{HeadlessHost, WalReader, format_json_val, json_eq, json_quote};
 
 const USAGE: &str = "usage: tts-box shadow [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--fail-on-diff] [--json] <candidate-manifest> <db>";
 
@@ -93,134 +91,140 @@ struct DiffItem {
 fn replay_process(
     host: &mut HeadlessHost,
     proc_name: &str,
-    turns: &[TurnRow],
-    snaps: &[SnapshotRow],
+    wal: &WalReader,
     from_seq: u64,
+    to_seq: Option<u64>,
     out: &mut ShadowSummary,
 ) -> Result<(), String> {
-    let base_snap = snaps.iter().rev().find(|s| s.snap_seq < from_seq);
-    let snap_seq = base_snap.map_or(0, |s| s.snap_seq);
+    let base_snap = wal.latest_snapshot_before(proc_name, from_seq)?;
+    let snap_seq = base_snap.as_ref().map_or(0, |s| s.snap_seq);
     let mut alive = false;
-    if let Some(s) = base_snap {
+    if let Some(s) = &base_snap {
         if host.spawn_from_snap(&s.kind, proc_name, s.cap, Some(s))? {
             out.migrated_snapshots += 1;
         }
         alive = true;
     }
-    let mut diverged_wfs: HashSet<u64> = HashSet::new();
-    for t in turns.iter().filter(|t| t.seq > snap_seq) {
-        if !alive {
-            host.spawn_from_snap(&t.kind, proc_name, t.cap, None)?;
-            alive = true;
-        }
-        if t.seq >= from_seq
-            && diverged_wfs.contains(&t.workflow_id)
-            && (t.effect_kind == "abort" || is_capability_answer_envelope(&t.envelope_json))
-        {
-            out.skipped_diverged_answers += 1;
-            continue;
-        }
-        let resp = host.replay_turn(t)?;
-        let parsed = parse_json(&resp).map_err(|e| format!("bad engine reply: {e}"))?;
-        let in_window = t.seq >= from_seq;
-        if in_window {
-            out.turns_replayed += 1;
-        }
-        if let Some(err_code) = parsed.get("error").and_then(JsonVal::as_str) {
-            if err_code == "ended" {
-                let reason = parsed
-                    .get("reason")
-                    .and_then(JsonVal::as_str)
-                    .unwrap_or("error");
-                host.stop(proc_name);
-                alive = false;
-                if in_window && (t.effect_kind != "ended" || t.effect_json != reason) {
+    let mut diverged_workflows = HashSet::new();
+    wal.for_each_turn_chunk(Some(proc_name), snap_seq + 1, to_seq, 1024, |turns| {
+        for t in turns {
+            if !alive {
+                host.spawn_from_snap(&t.kind, proc_name, t.cap, None)?;
+                alive = true;
+            }
+            let terminal = matches!(t.effect_kind.as_str(), "abort" | "reply" | "stop" | "ended");
+            if diverged_workflows.contains(&t.workflow_id)
+                && (t.effect_kind == "abort" || is_capability_answer_envelope(&t.envelope_json))
+            {
+                if terminal {
+                    diverged_workflows.remove(&t.workflow_id);
+                }
+                if t.seq >= from_seq {
+                    out.skipped_diverged_answers += 1;
+                }
+                continue;
+            }
+            let resp = host.replay_turn(t)?;
+            let parsed = parse_json(&resp).map_err(|e| format!("bad engine reply: {e}"))?;
+            let in_window = t.seq >= from_seq;
+            if in_window {
+                out.turns_replayed += 1;
+            }
+            if let Some(err_code) = parsed.get("error").and_then(JsonVal::as_str) {
+                if err_code == "ended" {
+                    let reason = parsed
+                        .get("reason")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("error");
+                    host.stop(proc_name);
+                    alive = false;
+                    if in_window && (t.effect_kind != "ended" || t.effect_json != reason) {
+                        out.new_errors += 1;
+                        out.push_diff(DiffItem {
+                            seq: t.seq,
+                            process: proc_name.to_string(),
+                            kind: "new_error",
+                            recorded: format!("{}:{}", t.effect_kind, t.effect_json),
+                            candidate: format!("ended:{reason}"),
+                        });
+                    }
+                } else if err_code == "invariant_violated" {
+                    if in_window {
+                        out.new_invariant_violations += 1;
+                        out.push_diff(DiffItem {
+                            seq: t.seq,
+                            process: proc_name.to_string(),
+                            kind: "new_invariant_violation",
+                            recorded: format!("{}:{}", t.effect_kind, t.effect_json),
+                            candidate: "invariant_violated".to_string(),
+                        });
+                    }
+                } else if in_window {
                     out.new_errors += 1;
                     out.push_diff(DiffItem {
                         seq: t.seq,
                         process: proc_name.to_string(),
                         kind: "new_error",
                         recorded: format!("{}:{}", t.effect_kind, t.effect_json),
-                        candidate: format!("ended:{reason}"),
+                        candidate: err_code.to_string(),
                     });
                 }
-            } else if err_code == "invariant_violated" {
+                continue;
+            }
+            if let Some(JsonVal::Obj(entries)) = parsed.get("reply")
+                && let [(ek, ev)] = entries.as_slice()
+            {
+                if ek == "stop" {
+                    host.stop(proc_name);
+                    alive = false;
+                }
                 if in_window {
-                    out.new_invariant_violations += 1;
-                    out.push_diff(DiffItem {
-                        seq: t.seq,
-                        process: proc_name.to_string(),
-                        kind: "new_invariant_violation",
-                        recorded: format!("{}:{}", t.effect_kind, t.effect_json),
-                        candidate: "invariant_violated".to_string(),
-                    });
-                }
-            } else if in_window {
-                out.new_errors += 1;
-                out.push_diff(DiffItem {
-                    seq: t.seq,
-                    process: proc_name.to_string(),
-                    kind: "new_error",
-                    recorded: format!("{}:{}", t.effect_kind, t.effect_json),
-                    candidate: err_code.to_string(),
-                });
-            }
-            continue;
-        }
-        if let Some(JsonVal::Obj(entries)) = parsed.get("reply")
-            && let [(ek, ev)] = entries.as_slice()
-        {
-            if ek == "stop" {
-                host.stop(proc_name);
-                alive = false;
-            }
-            if in_window {
-                if t.effect_kind == "ended" {
-                    out.fixed_errors += 1;
-                    out.push_diff(DiffItem {
-                        seq: t.seq,
-                        process: proc_name.to_string(),
-                        kind: "fixed_error",
-                        recorded: format!("ended:{}", t.effect_json),
-                        candidate: format!("{ek}:{}", format_json_val(ev)),
-                    });
-                } else if ek != &t.effect_kind {
-                    out.diffs += 1;
-                    if !matches!(ek.as_str(), "reply" | "stop")
-                        || !matches!(t.effect_kind.as_str(), "reply" | "stop" | "abort")
+                    if t.effect_kind == "ended" {
+                        out.fixed_errors += 1;
+                        out.push_diff(DiffItem {
+                            seq: t.seq,
+                            process: proc_name.to_string(),
+                            kind: "fixed_error",
+                            recorded: format!("ended:{}", t.effect_json),
+                            candidate: format!("{ek}:{}", format_json_val(ev)),
+                        });
+                    } else if ek != &t.effect_kind {
+                        out.diffs += 1;
+                        if !terminal {
+                            diverged_workflows.insert(t.workflow_id);
+                        }
+                        out.push_diff(DiffItem {
+                            seq: t.seq,
+                            process: proc_name.to_string(),
+                            kind: "effect_changed",
+                            recorded: format!("{}:{}", t.effect_kind, t.effect_json),
+                            candidate: format!("{ek}:{}", format_json_val(ev)),
+                        });
+                    } else if let Ok(rec_val) = parse_json(&t.effect_json)
+                        && !json_eq(ev, &rec_val)
                     {
-                        diverged_wfs.insert(t.workflow_id);
+                        let status_changed = ev
+                            .get("status")
+                            .zip(rec_val.get("status"))
+                            .is_some_and(|(a, b)| !json_eq(a, b));
+                        out.diffs += 1;
+                        out.push_diff(DiffItem {
+                            seq: t.seq,
+                            process: proc_name.to_string(),
+                            kind: if status_changed {
+                                "status_changed"
+                            } else {
+                                "reply_changed"
+                            },
+                            recorded: t.effect_json.clone(),
+                            candidate: format_json_val(ev),
+                        });
                     }
-                    out.push_diff(DiffItem {
-                        seq: t.seq,
-                        process: proc_name.to_string(),
-                        kind: "effect_changed",
-                        recorded: format!("{}:{}", t.effect_kind, t.effect_json),
-                        candidate: format!("{ek}:{}", format_json_val(ev)),
-                    });
-                } else if let Ok(rec_val) = parse_json(&t.effect_json)
-                    && !json_eq(ev, &rec_val)
-                {
-                    let status_changed = ev
-                        .get("status")
-                        .zip(rec_val.get("status"))
-                        .is_some_and(|(a, b)| !json_eq(a, b));
-                    out.diffs += 1;
-                    out.push_diff(DiffItem {
-                        seq: t.seq,
-                        process: proc_name.to_string(),
-                        kind: if status_changed {
-                            "status_changed"
-                        } else {
-                            "reply_changed"
-                        },
-                        recorded: t.effect_json.clone(),
-                        candidate: format_json_val(ev),
-                    });
                 }
             }
         }
-    }
+        Ok(true)
+    })?;
     if alive {
         if let Some((used, _)) = host.stats(proc_name) {
             out.peak_used_bytes = out.peak_used_bytes.max(used);
@@ -264,7 +268,7 @@ pub fn cli(arguments: &[OsString]) -> i32 {
         }
     };
     let start = Instant::now();
-    let wal = match WalReader::open(&args.db) {
+    let wal = match WalReader::open_fast_readonly(&args.db) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("tts-box: {e}");
@@ -278,34 +282,29 @@ pub fn cli(arguments: &[OsString]) -> i32 {
             return 2;
         }
     };
-    let turns = match wal.load_turns(args.process.as_deref(), args.to_seq) {
-        Ok(t) => t,
+    let actors = match wal.actor_summaries() {
+        Ok(actors) => actors,
         Err(e) => {
             eprintln!("tts-box: {e}");
             return 2;
         }
     };
-    let snaps = match wal.load_snapshots(args.process.as_deref()) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("tts-box: {e}");
-            return 2;
-        }
-    };
-
-    let mut by_proc: BTreeMap<String, Vec<TurnRow>> = BTreeMap::new();
-    for t in turns {
-        by_proc.entry(t.process.clone()).or_default().push(t);
-    }
     let mut summary = ShadowSummary::default();
-    for (proc_name, proc_turns) in &by_proc {
-        let proc_snaps = snaps.get(proc_name).map_or(&[][..], Vec::as_slice);
+    for actor in actors {
+        if args
+            .process
+            .as_ref()
+            .is_some_and(|name| name != &actor.process)
+            || args.to_seq.is_some_and(|end| end < actor.first_seq)
+        {
+            continue;
+        }
         if let Err(e) = replay_process(
             &mut host,
-            proc_name,
-            proc_turns,
-            proc_snaps,
+            &actor.process,
+            &wal,
             args.from_seq,
+            args.to_seq,
             &mut summary,
         ) {
             eprintln!("tts-box: {e}");

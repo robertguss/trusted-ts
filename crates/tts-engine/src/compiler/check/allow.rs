@@ -314,6 +314,11 @@ fn type_at(ty: &TSType, aliases: &HashSet<&str>, depth: usize) -> Allowed<()> {
         | TSType::TSNullKeyword(_)
         | TSType::TSUndefinedKeyword(_)
         | TSType::TSUnknownKeyword(_) => Ok(()),
+        TSType::TSTemplateLiteralType(template)
+            if matches!(template.types.as_slice(), [TSType::TSStringKeyword(_)]) =>
+        {
+            Ok(())
+        }
         TSType::TSLiteralType(literal) => match &literal.literal {
             TSLiteral::BooleanLiteral(_) | TSLiteral::StringLiteral(_) => Ok(()),
             TSLiteral::NumericLiteral(value) => number(value).map(drop),

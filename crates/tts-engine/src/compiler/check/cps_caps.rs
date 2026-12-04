@@ -301,7 +301,12 @@ impl<'a> CapChecker<'a, '_> {
         let list = self.flat(mod_id, ty)?;
         Ok(!list.is_empty()
             && list.iter().all(|m| match m {
-                (_, ResolvedNode::Type(TSType::TSStringKeyword(_))) => true,
+                (
+                    _,
+                    ResolvedNode::Type(
+                        TSType::TSStringKeyword(_) | TSType::TSTemplateLiteralType(_),
+                    ),
+                ) => true,
                 (_, ResolvedNode::Type(TSType::TSLiteralType(l))) => {
                     matches!(l.literal, TSLiteral::StringLiteral(_))
                 }
@@ -523,7 +528,7 @@ impl<'a> CapChecker<'a, '_> {
             }
         };
 
-        if !seen_keys.insert(op_name) {
+        if !seen_keys.insert(op_name) && op_name != "peer" {
             return refuse(span, format!("the key {op_name} is declared twice"));
         }
         let Some(cap_op) = CapOp::parse(op_name) else {
@@ -707,11 +712,11 @@ impl<'a> CapChecker<'a, '_> {
             );
         }
         info.caps_ops.insert(cap_op);
-        let from_lit = SynthField::LiteralStr(cap_op.envelope_from());
+        let from = cap_op.envelope_from();
         let push_env =
             |info: &mut CapsInfo<'a>, span: Span, extra: Vec<(&'a str, bool, SynthField<'a>)>| {
                 let mut fields = vec![
-                    ("from", false, from_lit),
+                    ("from", false, SynthField::LiteralStr(from)),
                     ("tag", false, SynthField::AnyString),
                 ];
                 fields.extend(extra);
@@ -867,7 +872,37 @@ fn validate_caps_sigs<'a>(
     for (smod, member) in sigs {
         checker.validate_cap_member(smod, member, &mut seen_keys, &mut info)?;
     }
+    merge_peer_envelopes(&mut info.envelopes);
     Ok(info)
+}
+
+fn merge_peer_envelopes(envelopes: &mut Vec<SynthEnvelope<'_>>) {
+    let mut peer_fields = HashMap::<&str, usize>::new();
+    let mut merged: Vec<SynthEnvelope<'_>> = Vec::with_capacity(envelopes.len());
+    for envelope in envelopes.drain(..) {
+        if let [
+            (_, _, SynthField::LiteralStr("peer")),
+            _,
+            (name, _, SynthField::AstType(module, ty)),
+        ] = envelope.fields.as_slice()
+        {
+            if let Some(&index) = peer_fields.get(name) {
+                let field = &mut merged[index].fields[2].2;
+                match field {
+                    SynthField::AstType(first_module, first_ty) => {
+                        *field =
+                            SynthField::AstUnion(vec![(*first_module, *first_ty), (*module, *ty)]);
+                    }
+                    SynthField::AstUnion(members) => members.push((*module, *ty)),
+                    SynthField::LiteralStr(_) | SynthField::AnyString => unreachable!(),
+                }
+                continue;
+            }
+            peer_fields.insert(*name, merged.len());
+        }
+        merged.push(envelope);
+    }
+    *envelopes = merged;
 }
 
 pub(crate) fn validate_caps_interface<'a>(

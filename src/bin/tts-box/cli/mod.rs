@@ -5,6 +5,7 @@ pub(crate) mod doctor;
 pub(crate) mod init;
 pub(crate) mod mcp;
 pub(crate) mod wal_verify;
+mod watch;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

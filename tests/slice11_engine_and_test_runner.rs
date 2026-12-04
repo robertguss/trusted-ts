@@ -419,7 +419,6 @@ export function test_actor_helper(): boolean {
     let stdout = String::from_utf8_lossy(&run_test.stdout);
     assert!(stdout.contains(r#""passed":1,"failed":0"#), "{stdout}");
 
-    // Refusal when importing `start` or importing `async` `handle`
     let bad_imp_start = dir.0.join("bad_start.test.ts");
     fs::write(
         &bad_imp_start,
@@ -435,7 +434,7 @@ export function test_actor_helper(): boolean {
     let bad_imp_async = dir.0.join("bad_async.test.ts");
     fs::write(
         &bad_imp_async,
-        "import { handle } from \"./actor.ts\";\nexport function test_x(): boolean { return true; }\n",
+        "import { handle } from \"./actor.ts\";\nexport function test_x(): boolean { handle(0, [], {}); return true; }\n",
     )
     .unwrap();
     let ref2 = Command::new(tts_bin())
@@ -444,8 +443,7 @@ export function test_actor_helper(): boolean {
         .unwrap();
     assert_eq!(ref2.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&ref2.stderr)
-            .contains("importing async function handle is not allowed"),
+        String::from_utf8_lossy(&ref2.stderr).contains("async handle must be called with await"),
         "{}",
         String::from_utf8_lossy(&ref2.stderr)
     );
@@ -579,10 +577,10 @@ fn tts_test_cli_discovery_verdicts_limits_and_refusals() {
         Some(2)
     );
 
-    let async_test = dir.0.join("async_bad.test.ts");
+    let async_test = dir.0.join("async_good.test.ts");
     fs::write(
         &async_test,
-        "export async function test_bad() { return true; }\n",
+        "export async function test_good(): Promise<boolean> { return true; }\n",
     )
     .unwrap();
     assert_eq!(
@@ -592,7 +590,7 @@ fn tts_test_cli_discovery_verdicts_limits_and_refusals() {
             .unwrap()
             .status
             .code(),
-        Some(2)
+        Some(0)
     );
 
     // Fuel exhaustion, stack depth fault, empty string failure, and invalid verdict number

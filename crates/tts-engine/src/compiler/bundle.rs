@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -101,6 +101,50 @@ pub fn display_path_from(path: &Path, anchor_dir: Option<&Path>) -> String {
         }
     }
     abs.to_string_lossy().into_owned()
+}
+
+pub fn collect_module_paths(entry: &Path) -> BTreeSet<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut pending = vec![lexical_normalize(&cwd.join(entry))];
+    let mut paths = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !paths.insert(path.clone()) {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if canonical != path && !paths.insert(canonical.clone()) {
+            continue;
+        }
+        let (Ok(source), Some(parent)) = (fs::read_to_string(&canonical), canonical.parent())
+        else {
+            continue;
+        };
+        if diag::nesting(&source).is_err() {
+            continue;
+        }
+        let arena = Allocator::default();
+        let parsed = Parser::new(&arena, &source, SourceType::ts().with_module(true)).parse();
+        let from_ast = parsed.program.body.iter().filter_map(|stmt| {
+            let specifier = match stmt {
+                Statement::ImportDeclaration(import) => &import.source,
+                Statement::ExportFromDeclaration(export) => &export.source,
+                Statement::ExportAllDeclaration(export) => &export.source,
+                _ => return None,
+            };
+            specifier.value.as_str()
+        });
+        let from_record = parsed
+            .module_record
+            .requested_modules
+            .keys()
+            .map(|key| key.as_str());
+        for spec in from_ast.chain(from_record) {
+            if (spec.starts_with("./") || spec.starts_with("../")) && spec.ends_with(".ts") {
+                pending.push(lexical_normalize(&parent.join(spec)));
+            }
+        }
+    }
+    paths
 }
 
 struct Loader<'a> {

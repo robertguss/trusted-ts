@@ -320,7 +320,7 @@ fn payments_webhook_dogfood_checks_tests_and_proves() {
     assert_eq!(code, 0, "{err}");
     let (code, out, err) = run(Path::new(TTS), &["test", test]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("4 passed"), "{out}");
+    assert!(out.contains("5 passed"), "{out}");
     let (code, out, err) = run(
         Path::new(TTS),
         &[

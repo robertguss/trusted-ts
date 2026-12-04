@@ -1,4 +1,5 @@
 import {
+  handle,
   invariant,
   hasSettledEvent,
   parseMetaTag,
@@ -75,4 +76,31 @@ export function test_state_invariant_accepts_valid_and_rejects_negative(): boole
     settledCents: -1,
   };
   return invariant(s0) && invariant(valid) && !invariant(invalidNeg);
+}
+
+export async function test_webhook_settles_with_scripted_capabilities(): Promise<boolean> {
+  let step = 0;
+  const mockCaps = {
+    kv() {
+      step += 1;
+      if (step === 1) return Promise.resolve({ ok: { value: null } });
+      if (step === 3) return Promise.resolve({ ok: { inserted: true, current: "receipt-1" } });
+      throw "unexpected kv call";
+    },
+    http() {
+      step += 1;
+      if (step !== 2) throw "unexpected http call";
+      const headers: [string, string][] = [];
+      return Promise.resolve({ ok: { status: 200, headers, body: { accepted: true, receiptId: "receipt-1" } } });
+    },
+  };
+  const [state, out] = await handle(
+    { settledCents: 0, refundedCents: 0, processedCount: 0, duplicateCount: 0, failedCount: 0, auditTurns: 0 },
+    { from: "listen", listener: "stripe", method: "POST", path: "/webhooks/stripe", headers: [], body: {
+      eventId: "evt_1", eventType: "payment_intent.succeeded", accountId: "acct_1", amountCents: 150,
+      currency: "USD", lineAmounts: [150],
+    } },
+    mockCaps,
+  );
+  return step === 3 && invariant(state) && state.settledCents === 150 && out.reply.status === 200;
 }
