@@ -4,7 +4,8 @@ export interface ListenInText { readonly from: "listen"; readonly listener: stri
 export interface HttpTextOut { readonly status: number; readonly headers: ListenHeader[]; readonly body: string; }
 export type KvOk = { readonly value: string | null } | { readonly existed: boolean } | { readonly inserted: boolean; readonly current: string } | { readonly swapped: boolean; readonly current: string | null } | { readonly keys: string[]; readonly entries?: [string, string][] };
 export type KvAns = { readonly ok: KvOk } | { readonly error: string };
-export type CryptoAns = { readonly ok: { readonly hex?: string; readonly base64?: string; readonly valid?: boolean } } | { readonly error: string };
+export type CryptoKeylessReq = { readonly op: "sha256"; readonly data: string } | { readonly op: "ctEqual"; readonly a: string; readonly b: string };
+export type CryptoAns = { readonly ok: { readonly hex: string; readonly base64: string } | { readonly valid: boolean } } | { readonly error: string };
 export type HttpJson = null | boolean | number | string | HttpJson[] | { [key: string]: HttpJson };
 export type HttpCapAns = { readonly ok: { readonly status: number; readonly headers: ListenHeader[]; readonly body: HttpJson } } | { readonly error: string };
 export type TimerAns = { readonly ok: true } | { readonly error: string };
@@ -20,4 +21,5 @@ export type WebhookKvReq =
 export interface WebhookCaps {
   http(req: { readonly origin: WebhookHttpOrigin; readonly method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"; readonly path: string; readonly headers?: ListenHeader[]; readonly body?: string; readonly bodyBase64?: string; readonly json?: HttpJson; readonly parse?: "text" | "json" | "base64" }): Promise<HttpCapAns>;
   kv(req: WebhookKvReq): Promise<KvAns>;
+  crypto(req: CryptoKeylessReq): Promise<CryptoAns>;
 }

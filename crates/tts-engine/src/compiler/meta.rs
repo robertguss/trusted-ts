@@ -122,6 +122,8 @@ pub struct ProgramMeta {
     pub prev_state_schema: Option<ShapeSchema>,
     pub state_schema_hash: String,
     pub msg_schema: ShapeSchema,
+    pub out_schema: ShapeSchema,
+    pub async_handle: bool,
     pub declared_labels: BTreeSet<String>,
     pub sanitizers: Vec<SanitizerInfo>,
     pub sanitizer_calls: Vec<SanitizerCallSite>,
@@ -497,13 +499,29 @@ fn build_schema<'a>(
     names: &mut Names,
     labels_out: &mut BTreeSet<String>,
 ) -> ShapeSchema {
+    build_schema_choices([(mod_id, ty)], aliases, names, labels_out)
+}
+
+fn build_schema_choices<'a>(
+    choices: impl IntoIterator<Item = (usize, &'a TSType<'a>)>,
+    aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    names: &mut Names,
+    labels_out: &mut BTreeSet<String>,
+) -> ShapeSchema {
     let mut sb = SchemaBuilder {
         aliases,
         names,
         nodes: Vec::new(),
         memo: HashMap::new(),
     };
-    let root = sb.build(mod_id, ty, 0);
+    let roots: Vec<_> = choices
+        .into_iter()
+        .map(|(module, ty)| sb.build(module, ty, 0))
+        .collect();
+    let root = match roots.as_slice() {
+        [root] => *root,
+        _ => sb.leaf(ShapeKind::Union(roots)),
+    };
     let schema = ShapeSchema {
         root,
         nodes: sb.nodes,
@@ -718,6 +736,19 @@ pub(crate) fn extract_meta<'a>(
         build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
     });
 
+    let out_schema = handle_ast
+        .and_then(|handle| {
+            let annotation = &handle.return_type.as_ref()?.type_annotation;
+            if handle.r#async {
+                promise_inner(annotation)
+            } else {
+                Some(annotation)
+            }
+        })
+        .map_or_else(ShapeSchema::default, |ty| {
+            build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
+        });
+
     let (mut caps_name, mut caps_ans_taint, mut caps_ans_schemas) =
         (None, HashMap::new(), HashMap::new());
     if let Some(h) = handle_ast
@@ -810,6 +841,8 @@ pub(crate) fn extract_meta<'a>(
         prev_state_schema,
         state_schema_hash,
         msg_schema,
+        out_schema,
+        async_handle: handle_ast.is_some_and(|handle| handle.r#async),
         declared_labels,
         sanitizers,
         sanitizer_calls,
@@ -839,6 +872,7 @@ fn extract_caps_taint<'a>(
             }
             _ => return,
         };
+    let mut answers = std::collections::BTreeMap::<_, Vec<_>>::new();
     for (smod, sig) in sigs {
         let (key, ret_ty) = match sig {
             TSSignature::TSMethodSignature(m) => {
@@ -863,12 +897,15 @@ fn extract_caps_taint<'a>(
         if let Some((op_name, _)) = super::check::allow::static_key(key)
             && let Some(ans_ty) = promise_inner(ret_ty)
         {
-            let schema = build_schema(smod, ans_ty, alias_maps, names, declared_labels);
-            out.insert(
-                op_name.to_string(),
-                schema_to_taint(&schema, schema.root, 0),
-            );
-            schemas_out.insert(op_name.to_string(), schema);
+            answers.entry(op_name).or_default().push((smod, ans_ty));
         }
+    }
+    for (op_name, choices) in answers {
+        let schema = build_schema_choices(choices, alias_maps, names, declared_labels);
+        out.insert(
+            op_name.to_string(),
+            schema_to_taint(&schema, schema.root, 0),
+        );
+        schemas_out.insert(op_name.to_string(), schema);
     }
 }

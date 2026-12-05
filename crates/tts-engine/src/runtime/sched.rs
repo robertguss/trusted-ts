@@ -244,6 +244,12 @@ impl Process {
         encode::snapshot(id, region, limits, state)
     }
 
+    pub(super) fn inspect_cps_state(&self, program: &Program, limits: &Limits) -> Option<Vec<u8>> {
+        let region = &self.machine.region;
+        suspended_state(program, limits.names, region, self.state)?;
+        encode::snapshot(0.0, region, limits, self.state).ok()
+    }
+
     fn queue_for_turn(&mut self) -> bool {
         !mem::replace(&mut self.queued, true)
     }

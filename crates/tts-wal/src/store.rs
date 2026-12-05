@@ -1160,7 +1160,7 @@ pub(crate) fn query_all_turns(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn validate_wal_schema(conn: &Connection, path: &Path) -> Result<(), String> {
+pub(crate) fn validate_wal_tables(conn: &Connection, path: &Path) -> Result<(), String> {
     let err = path_err(path);
     let count: i64 = conn
         .query_row(
@@ -1172,6 +1172,12 @@ pub(crate) fn validate_wal_schema(conn: &Connection, path: &Path) -> Result<(), 
     if count != 2 {
         return Err(format!("{}: not a tts-box WAL database", path.display()));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_wal_schema(conn: &Connection, path: &Path) -> Result<(), String> {
+    validate_wal_tables(conn, path)?;
+    let err = path_err(path);
     let check: String = conn
         .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
         .map_err(&err)?;

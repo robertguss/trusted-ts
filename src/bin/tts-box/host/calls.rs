@@ -28,6 +28,7 @@ impl Host {
         frame_id: FrameId,
         caller_detail: &str,
         peer_code: &'static str,
+        failed_envelope: Option<String>,
     ) {
         let Some(actor) = self.router.frame(frame_id).map(|f| f.actor) else {
             return;
@@ -40,7 +41,7 @@ impl Host {
             && let Some(effect) = self.make_wal_effect(
                 frame_id,
                 actor,
-                "null".into(),
+                failed_envelope.unwrap_or_else(|| "null".into()),
                 &quoted(peer_code),
                 PostCommitAction::Abort {
                     detail: caller_detail.into(),
@@ -107,7 +108,7 @@ impl Host {
         } else {
             "peer_ended"
         };
-        self.fail_frame_detail(frame_id, &detail, peer_code);
+        self.fail_frame_detail(frame_id, &detail, peer_code, None);
     }
 
     fn finish_listen_reply(&mut self, actor: ActorId, conn_id: u64, raw: &str) {

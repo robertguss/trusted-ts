@@ -413,6 +413,8 @@ When `--manifest=<path> --box=<name>` is passed, step 4 additionally replaces `b
 
 `tts-box sync [--check] [--out=<path>] <manifest>` runs directly inside `tts-box` and is cross-platform. It renders deterministic strict TypeScript capability definitions containing `TTS_MANIFEST_SHA256` (the SHA-256 of the exact manifest bytes), canonical capability wire types, and one narrowed `Caps` interface per process or pool actor with at least one capability grant. The default output is `<manifest-dir>/.tts/caps.ts`; `--out=<path>` selects another path. Writes are atomic through a sibling temporary file and rename. With `--check`, no file is written: exit `0` means the output is byte-for-byte up to date, exit `1` means it is missing or drifted, and exit `2` means invalid usage or an invalid manifest.
 
+Each declared peer target uses the request type of its `from: "peer"` input branch and the reply type of its output. Pool grants use a template literal target type such as `` `workers:${string}` ``. Generated request and reply types retain phantom `__label` taint brands. Untyped peer targets use the canonical text answer type.
+
 ## 4. Inside a box
 
 A box is started as `node <folder>/entry.mjs` behind the launcher. Install writes `entry.mjs`, and it is the same for every box. It reads calls on standard input and writes answers on standard output, one JSON object on one line each.
@@ -995,9 +997,9 @@ Any `listen` entry with `"mode": "admin"` serves read-only operational inspectio
 - **`tts-box bisect [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--json] (<predicate>) <manifest> <db>`**:
   - Cross-platform (built into `tts-box`). Accepts one declarative predicate (`--invariant-fail`, `--effect=<kind>`, `--status=<op><code>`, or `--state-path=<dot.path><op><json-literal>`), binary-searches WAL history using snapshots as checkpoints, and reports the earliest culprit sequence, actor, pre/post state, envelope, and `tts-box repro --seq=<n>` command (`0` found, `1` not reproduced, `2` bad usage).
 - **`tts-box repro --seq=<n> [--workflow] [--out=<file.test.ts>] <manifest> <db>`**:
-  - Cross-platform (built into `tts-box`). Reconstructs the actor's exact pre-state at `seq - 1` offline and emits a deterministic strict-TS `test_repro_seq_<n>()` file runnable under `tts test`.
+  - Cross-platform (built into `tts-box`). Reconstructs the actor's exact pre-state at `seq - 1` offline and emits a deterministic strict-TS `test_repro_seq_<n>()` file runnable under `tts test` and `tts test --compare-node`. For a suspended async workflow, the test starts at the original trigger and supplies recorded capability answers in order. With `--workflow`, the reproducer includes participating actors and peer hops through the selected turn. Healthy turns assert recorded state and replies. Incidents assert healthy behavior so the test fails until the underlying bug is fixed.
 - **`tts-box studio [--listen=<addr:port>] [--allow-remote] <manifest> <db>`**:
-  - Cross-platform (built into `tts-box`). Opens `<db>` read-only, binds strictly to loopback (`127.0.0.1:4319` by default; refuses non-loopback unless `--allow-remote` is given), and serves an embedded air-gapped Time-Travel Debugger UI (`/`) and read-only/counterfactual JSON API (`/api/meta`, `/api/turns`, `/api/state`, `POST /api/fork`, `/api/repro`).
+  - Cross-platform (built into `tts-box`). Opens `<db>` read-only, binds strictly to loopback (`127.0.0.1:4319` by default; refuses non-loopback unless `--allow-remote` is given), and serves an embedded air-gapped Time-Travel Debugger UI (`/`) and read-only/counterfactual JSON API (`/api/meta`, `/api/turns`, `/api/state`, `POST /api/fork`, `/api/repro`, `/api/workflow`). `GET /api/workflow?seq=<n>` or `GET /api/workflow?workflow_id=<id>` returns ordered causal steps across participating actors. The state endpoint exposes suspended async frames with their pending capability, saved state and locals.
 
 ## 9. A worked example
 

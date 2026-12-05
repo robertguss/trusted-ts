@@ -3,8 +3,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tts_engine::compiler::{
+    meta::{ProgramMeta, ShapeKind, ShapeSchema},
+    metadata_with_generated_caps,
+};
 use tts_engine::sim::manifest_spec::{ActorSpec, load_manifest_spec};
 use tts_kernel::crypto::sha256_hex;
+use tts_kernel::message::Literal;
 
 fn ts_string(value: &str) -> String {
     let mut out = String::from("\"");
@@ -61,18 +66,154 @@ fn pascal_names(actors: &[&ActorSpec]) -> BTreeMap<String, String> {
     out
 }
 
-fn union_literals(values: &[String], pool_string: bool) -> String {
-    let mut values = values.to_vec();
-    values.sort();
-    values.dedup();
-    if pool_string {
-        return "string".to_string();
-    }
+fn union_literals(values: &[String]) -> String {
     values
         .iter()
         .map(|v| ts_string(v))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+fn peer_target(value: &str) -> String {
+    value.strip_suffix(":*").map_or_else(
+        || ts_string(value),
+        |pool| {
+            let escaped = pool
+                .replace('\\', "\\\\")
+                .replace('`', "\\`")
+                .replace("${", "\\${");
+            format!("`{escaped}:${{string}}`")
+        },
+    )
+}
+
+fn branches(schema: &ShapeSchema, id: u32) -> &[u32] {
+    match &schema.nodes[id as usize].kind {
+        ShapeKind::Union(items) => items,
+        _ => &[],
+    }
+}
+
+fn field(schema: &ShapeSchema, id: u32, name: &str) -> Option<u32> {
+    let ShapeKind::Object { fields, .. } = &schema.nodes[id as usize].kind else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.ty)
+}
+
+fn render_shape(schema: &ShapeSchema, id: u32, aliases: &str, used: &mut BTreeSet<u32>) -> String {
+    let node = &schema.nodes[id as usize];
+    let mut child = |id| {
+        used.insert(id);
+        format!("{aliases}{id}")
+    };
+    let mut ty = match &node.kind {
+        ShapeKind::Any => "unknown".into(),
+        ShapeKind::Number => "number".into(),
+        ShapeKind::String => "string".into(),
+        ShapeKind::Boolean => "boolean".into(),
+        ShapeKind::Null | ShapeKind::Literal(Literal::Null) => "null".into(),
+        ShapeKind::Undefined => "undefined".into(),
+        ShapeKind::Literal(Literal::Bool(value)) => value.to_string(),
+        ShapeKind::Literal(Literal::Number(value)) => value.to_string(),
+        ShapeKind::Literal(Literal::Text(value)) => ts_string(&String::from_utf16_lossy(value)),
+        ShapeKind::Array(item) => format!("{}[]", child(*item)),
+        ShapeKind::Map(item) => format!("Map<string, {}>", child(*item)),
+        ShapeKind::Set(item) => format!("Set<{}>", child(*item)),
+        ShapeKind::Tuple(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|&id| child(id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ShapeKind::Union(items) => items
+            .iter()
+            .map(|&id| child(id))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        ShapeKind::Object { fields, rest } => {
+            let mut out = String::from("{ ");
+            for field in fields {
+                out.push_str(&format!(
+                    "readonly {}{}: {}; ",
+                    ts_string(&field.name),
+                    if field.optional { "?" } else { "" },
+                    child(field.ty)
+                ));
+            }
+            if let Some(rest) = rest {
+                out.push_str(&format!("[key: string]: {}; ", child(*rest)));
+            }
+            out.push('}');
+            out
+        }
+    };
+    for label in &node.labels {
+        ty = format!("({ty}) & {{ readonly __label?: {} }}", ts_string(label));
+    }
+    ty
+}
+
+fn export_shape(out: &mut String, schema: &ShapeSchema, name: &str, roots: BTreeSet<u32>) {
+    let aliases = format!("{name}Shape");
+    let types = roots
+        .iter()
+        .map(|id| format!("{aliases}{id}"))
+        .collect::<Vec<_>>();
+    out.push_str(&format!("export type {name} = {};\n", types.join(" | ")));
+    let mut pending = roots;
+    let mut done = BTreeSet::new();
+    while let Some(id) = pending.pop_first() {
+        if done.insert(id) {
+            let ty = render_shape(schema, id, &aliases, &mut pending);
+            out.push_str(&format!("type {aliases}{id} = {ty};\n"));
+        }
+    }
+}
+
+fn peer_types(out: &mut String, meta: &ProgramMeta, name: &str) -> bool {
+    let msg = &meta.msg_schema;
+    let request: BTreeSet<_> = [msg.root]
+        .into_iter()
+        .chain(branches(msg, msg.root).iter().copied())
+        .filter(|&id| {
+            field(msg, id, "from").is_some_and(|from| {
+                matches!(&msg.nodes[from as usize].kind, ShapeKind::Literal(Literal::Text(text))
+                if text.iter().copied().eq("peer".encode_utf16()))
+            })
+        })
+        .filter_map(|id| field(msg, id, "msg"))
+        .filter(|&id| !matches!(msg.nodes[id as usize].kind, ShapeKind::Any))
+        .collect();
+    let output = &meta.out_schema;
+    let reply: BTreeSet<_> = [output.root]
+        .into_iter()
+        .chain(branches(output, output.root).iter().copied())
+        .filter_map(|id| match &output.nodes[id as usize].kind {
+            ShapeKind::Tuple(items) => items.get(1).copied(),
+            _ => None,
+        })
+        .flat_map(|id| [id].into_iter().chain(branches(output, id).iter().copied()))
+        .flat_map(|id| {
+            ["reply", "stop"]
+                .into_iter()
+                .filter_map(move |key| field(output, id, key))
+        })
+        .filter(|&id| !matches!(output.nodes[id as usize].kind, ShapeKind::Any))
+        .collect();
+    if request.is_empty() || reply.is_empty() {
+        return false;
+    }
+    export_shape(out, msg, &format!("{name}PeerRequest"), request);
+    export_shape(out, output, &format!("{name}PeerReply"), reply);
+    true
 }
 
 fn shared_types(hash: &str) -> String {
@@ -83,7 +224,8 @@ export interface ListenInText {{ readonly from: \"listen\"; readonly listener: s
 export interface HttpTextOut {{ readonly status: number; readonly headers: ListenHeader[]; readonly body: string; }}\n\
 export type KvOk = {{ readonly value: string | null }} | {{ readonly existed: boolean }} | {{ readonly inserted: boolean; readonly current: string }} | {{ readonly swapped: boolean; readonly current: string | null }} | {{ readonly keys: string[]; readonly entries?: [string, string][] }};\n\
 export type KvAns = {{ readonly ok: KvOk }} | {{ readonly error: string }};\n\
-export type CryptoAns = {{ readonly ok: {{ readonly hex?: string; readonly base64?: string; readonly valid?: boolean }} }} | {{ readonly error: string }};\n\
+export type CryptoKeylessReq = {{ readonly op: \"sha256\"; readonly data: string }} | {{ readonly op: \"ctEqual\"; readonly a: string; readonly b: string }};\n\
+export type CryptoAns = {{ readonly ok: {{ readonly hex: string; readonly base64: string }} | {{ readonly valid: boolean }} }} | {{ readonly error: string }};\n\
 export type HttpJson = null | boolean | number | string | HttpJson[] | {{ [key: string]: HttpJson }};\n\
 export type HttpCapAns = {{ readonly ok: {{ readonly status: number; readonly headers: ListenHeader[]; readonly body: HttpJson }} }} | {{ readonly error: string }};\n\
 export type TimerAns = {{ readonly ok: true }} | {{ readonly error: string }};\n\
@@ -93,82 +235,142 @@ export type PeerTextAns = {{ readonly ok: string }} | {{ readonly error: string 
     )
 }
 
-fn capability_lines(actor: &ActorSpec, name: &str, out: &mut String) {
-    let mut granted = false;
+fn capability_lines(
+    actor: &ActorSpec,
+    name: &str,
+    peers: &BTreeMap<String, String>,
+    out: &mut String,
+) {
     if !actor.http.is_empty() {
-        let ty = union_literals(&actor.http, false);
+        let ty = union_literals(&actor.http);
         out.push_str(&format!("export type {name}HttpOrigin = {ty};\n"));
     }
     if !actor.kv.is_empty() {
-        let ty = union_literals(&actor.kv, false);
+        let ty = union_literals(&actor.kv);
         out.push_str(&format!("export type {name}KvStore = {ty};\n"));
         out.push_str(&format!("export type {name}KvReq =\n  | {{ readonly store: {name}KvStore; readonly op: \"get\" | \"delete\"; readonly key: string }}\n  | {{ readonly store: {name}KvStore; readonly op: \"put\" | \"putIfAbsent\"; readonly key: string; readonly value: string; readonly ttlMs?: number }}\n  | {{ readonly store: {name}KvStore; readonly op: \"cas\"; readonly key: string; readonly expected: string | null; readonly value: string; readonly ttlMs?: number }}\n  | {{ readonly store: {name}KvStore; readonly op: \"list\"; readonly prefix?: string; readonly limit?: number; readonly includeValues?: boolean }};\n"));
     }
     if !actor.crypto.is_empty() {
-        let ty = union_literals(&actor.crypto, false);
+        let ty = union_literals(&actor.crypto);
         out.push_str(&format!("export type {name}CryptoKey = {ty};\n"));
     }
     if !actor.boxes.is_empty() {
-        let ty = union_literals(&actor.boxes, false);
+        let ty = union_literals(&actor.boxes);
         out.push_str(&format!("export type {name}BoxName = {ty};\n"));
     }
     if !actor.peers.is_empty() {
-        let pool = actor.peers.iter().any(|p| p.ends_with(":*"));
-        let ty = union_literals(&actor.peers, pool);
+        let ty = actor
+            .peers
+            .iter()
+            .map(|p| peer_target(p))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(" | ");
         out.push_str(&format!("export type {name}PeerTarget = {ty};\n"));
     }
     let mut methods = String::new();
     if !actor.http.is_empty() {
         methods.push_str(&format!("  http(req: {{ readonly origin: {name}HttpOrigin; readonly method: \"GET\" | \"POST\" | \"PUT\" | \"PATCH\" | \"DELETE\" | \"HEAD\"; readonly path: string; readonly headers?: ListenHeader[]; readonly body?: string; readonly bodyBase64?: string; readonly json?: HttpJson; readonly parse?: \"text\" | \"json\" | \"base64\" }}): Promise<HttpCapAns>;\n"));
-        granted = true;
     }
     if !actor.kv.is_empty() {
         methods.push_str(&format!("  kv(req: {name}KvReq): Promise<KvAns>;\n"));
-        granted = true;
     }
+    methods.push_str("  crypto(req: CryptoKeylessReq");
     if !actor.crypto.is_empty() {
-        methods.push_str(&format!("  crypto(req: {{ readonly op: \"sha256\" | \"ctEqual\" | \"hmacSign\" | \"hmacVerify\"; readonly data?: string; readonly a?: string; readonly b?: string; readonly key?: {name}CryptoKey; readonly signature?: string; readonly encoding?: \"hex\" | \"base64\" }}): Promise<CryptoAns>;\n"));
-        granted = true;
+        methods.push_str(&format!(" | {{ readonly op: \"hmacSign\"; readonly key: {name}CryptoKey; readonly data: string }} | {{ readonly op: \"hmacVerify\"; readonly key: {name}CryptoKey; readonly data: string; readonly signature: string; readonly encoding?: \"hex\" | \"base64\" }}"));
     }
+    methods.push_str("): Promise<CryptoAns>;\n");
     if actor.timer {
         methods.push_str("  timer(afterMs: number): Promise<TimerAns>;\n");
-        granted = true;
     }
     if !actor.boxes.is_empty() {
         methods.push_str(&format!(
             "  ask(box: {name}BoxName, fn: string, args: string[]): Promise<BoxTextAns>;\n"
         ));
-        granted = true;
     }
-    if !actor.peers.is_empty() {
-        methods.push_str(&format!(
-            "  peer(to: {name}PeerTarget, msg: string): Promise<PeerTextAns>;\n"
-        ));
-        granted = true;
+    for target in actor.peers.iter().collect::<BTreeSet<_>>() {
+        let to = peer_target(target);
+        if let Some(peer) = peers.get(target) {
+            methods.push_str(&format!(
+                "  peer(to: {to}, msg: {peer}PeerRequest): Promise<{{ readonly ok: {peer}PeerReply }} | {{ readonly error: string }}>;\n"
+            ));
+        } else {
+            methods.push_str(&format!(
+                "  peer(to: {to}, msg: string): Promise<PeerTextAns>;\n"
+            ));
+        }
     }
-    if granted {
-        out.push_str(&format!("export interface {name}Caps {{\n{methods}}}\n"));
-    }
+    out.push_str(&format!("export interface {name}Caps {{\n{methods}}}\n"));
 }
 
 pub fn render_manifest(path: &Path) -> Result<(String, PathBuf), String> {
     let spec = load_manifest_spec(path)?;
     let hash = sha256_hex(&spec.raw_bytes);
-    let mut out = shared_types(&hash);
+    let base = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let default_out = base.join(".tts/caps.ts");
+    let caps_path = fs::canonicalize(base)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .join(".tts/caps.ts");
     let mut actors = spec.actors.iter().collect::<Vec<_>>();
     actors.sort_by(|a, b| a.name.cmp(&b.name));
     let names = pascal_names(&actors);
-    for actor in actors {
-        let Some(name) = names.get(&actor.name) else {
-            continue;
-        };
-        capability_lines(actor, name, &mut out);
+    let targets: BTreeSet<_> = actors
+        .iter()
+        .flat_map(|actor| actor.peers.iter().cloned())
+        .collect();
+    let mut pending = actors
+        .iter()
+        .filter_map(|&actor| {
+            let target = if actor.is_pool {
+                format!("{}:*", actor.name)
+            } else {
+                actor.name.clone()
+            };
+            targets.contains(&target).then_some((actor, target))
+        })
+        .collect::<Vec<_>>();
+    let mut shapes = BTreeMap::<_, String>::new();
+    let mut peers = BTreeMap::new();
+    loop {
+        let mut out = shared_types(&hash);
+        for shape in shapes.values() {
+            out.push_str(shape);
+        }
+        for actor in &actors {
+            capability_lines(actor, &names[&actor.name], &peers, &mut out);
+        }
+        if pending.is_empty() {
+            return Ok((out, default_out));
+        }
+        // Bootstrap from manifest grants, never from a previous sync. An actor
+        // importing another target's generated types can resolve on a later pass.
+        let before = pending.len();
+        let mut failure = None;
+        pending.retain(|(actor, target)| {
+            match metadata_with_generated_caps(&actor.program, &caps_path, &out) {
+                Ok(meta) => {
+                    let name = &names[&actor.name];
+                    let mut shape = String::new();
+                    if peer_types(&mut shape, &meta, name) {
+                        shapes.insert(&actor.name, shape);
+                        peers.insert(target.clone(), name.clone());
+                    }
+                    false
+                }
+                Err(err) => {
+                    failure.get_or_insert(err);
+                    true
+                }
+            }
+        });
+        if pending.len() == before {
+            return Err(failure.unwrap());
+        }
     }
-    let default_out = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".tts/caps.ts");
-    Ok((out, default_out))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

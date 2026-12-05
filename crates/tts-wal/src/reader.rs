@@ -5,13 +5,14 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Params, params};
 
 use crate::chain::{ChainVerdict, SnapHashView, TurnHashView, has_column};
 use crate::json_scan::{disk_bytes, quoted, settled};
 use crate::store::{
     ProcessPlan, SnapshotRow, TurnRow, map_snapshot_row, map_turn_row, path_err,
     pending_workflow_ids_from_meta, query_turn_meta, table_counts, validate_wal_schema,
+    validate_wal_tables,
 };
 
 /// Unified read-only SQLite WAL reader used by `replay`, `wal status`, `wal backup`, `tts-dx`, and `tts-studio`.
@@ -20,15 +21,42 @@ pub struct WalReader {
     conn: Connection,
 }
 
+pub struct ActorSummary {
+    pub process: String,
+    pub count: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+}
+
+pub struct TurnSummaryRow {
+    pub seq: u64,
+    pub workflow_id: u64,
+    pub process: String,
+    pub kind: String,
+    pub effect_kind: String,
+    pub envelope_json: String,
+    pub effect_json: String,
+}
+
+fn sqlite_seq(seq: u64) -> i64 {
+    i64::try_from(seq).unwrap_or(i64::MAX)
+}
+
 impl WalReader {
     /// Opens `<path>` read-only and verifies `wal_turns`/`wal_snapshots` schema plus `PRAGMA quick_check(1)`.
     pub fn open(path: &Path) -> Result<Self, String> {
+        let wal = Self::open_fast_readonly(path)?;
+        validate_wal_schema(&wal.conn, path)?;
+        Ok(wal)
+    }
+
+    pub fn open_fast_readonly(path: &Path) -> Result<Self, String> {
         if !path.is_file() {
             return Err(format!("{}: database file does not exist", path.display()));
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags).map_err(path_err(path))?;
-        validate_wal_schema(&conn, path)?;
+        validate_wal_tables(&conn, path)?;
         Ok(Self {
             path: path.to_path_buf(),
             conn,
@@ -61,36 +89,170 @@ impl WalReader {
         process: &str,
         target_seq: u64,
     ) -> Result<Option<ProcessPlan>, String> {
-        let snap_sql = if has_column(&self.conn, "wal_snapshots", "turn_hash") {
-            "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash FROM wal_snapshots WHERE process = ?1 AND snap_seq <= ?2 ORDER BY snap_seq DESC LIMIT 1"
-        } else {
-            "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots WHERE process = ?1 AND snap_seq <= ?2 ORDER BY snap_seq DESC LIMIT 1"
-        };
-        let snap = self
-            .conn
-            .query_row(
-                snap_sql,
-                params![process, target_seq as i64],
-                map_snapshot_row,
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
+        let snap = self.latest_snapshot_at(process, target_seq)?;
         let after_seq = snap.as_ref().map_or(0, |s| s.snap_seq);
-        let turns_sql = if has_column(&self.conn, "wal_turns", "row_hash") {
-            "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash FROM wal_turns WHERE process = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC"
-        } else {
-            "SELECT seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json FROM wal_turns WHERE process = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq ASC"
-        };
-        let mut stmt = self.conn.prepare(turns_sql).map_err(|e| e.to_string())?;
-        let turns = stmt
-            .query_map(
-                params![process, after_seq as i64, target_seq as i64],
-                map_turn_row,
-            )
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+        let turns = self.turns_in_range(process, after_seq, target_seq)?;
         Ok((snap.is_some() || !turns.is_empty()).then_some((snap, turns)))
+    }
+
+    pub fn actor_summaries(&self) -> Result<Vec<ActorSummary>, String> {
+        self.query(
+            "SELECT process, COUNT(*), MIN(seq), MAX(seq) FROM wal_turns GROUP BY process ORDER BY process",
+            [],
+            |r| Ok(ActorSummary {
+                process: r.get(0)?,
+                count: r.get::<_, i64>(1)?.max(0) as u64,
+                first_seq: r.get::<_, i64>(2)?.max(0) as u64,
+                last_seq: r.get::<_, i64>(3)?.max(0) as u64,
+            }),
+        )
+    }
+
+    /// Change token comparable only across reads on this connection.
+    pub fn data_version(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn turns_page(
+        &self,
+        process: Option<&str>,
+        from_seq: Option<u64>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(u64, Vec<TurnSummaryRow>), String> {
+        let filter = if process.is_some() {
+            " AND process = ?2"
+        } else {
+            " AND ?2 IS NULL"
+        };
+        let from = sqlite_seq(from_seq.unwrap_or(0));
+        let count_sql = format!("SELECT COUNT(*) FROM wal_turns WHERE seq > ?1{filter}");
+        let count = self
+            .conn
+            .query_row(&count_sql, params![from, process], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        let sql = format!(
+            "SELECT t.seq, t.workflow_id, t.process, t.kind, t.effect_kind, t.envelope_json, t.effect_json FROM (SELECT seq FROM wal_turns WHERE seq > ?1{filter} ORDER BY seq LIMIT ?3 OFFSET ?4) AS page JOIN wal_turns AS t ON t.seq = page.seq ORDER BY page.seq"
+        );
+        let rows = self.query(
+            &sql,
+            params![
+                from,
+                process,
+                sqlite_seq(limit as u64),
+                sqlite_seq(offset as u64)
+            ],
+            |r| {
+                Ok(TurnSummaryRow {
+                    seq: r.get::<_, i64>(0)?.max(0) as u64,
+                    workflow_id: r.get::<_, i64>(1)?.max(0) as u64,
+                    process: r.get(2)?,
+                    kind: r.get(3)?,
+                    effect_kind: r.get(4)?,
+                    envelope_json: r.get(5)?,
+                    effect_json: r.get(6)?,
+                })
+            },
+        )?;
+        Ok((count.max(0) as u64, rows))
+    }
+
+    pub fn latest_snapshot_before(
+        &self,
+        process: &str,
+        before_seq: u64,
+    ) -> Result<Option<SnapshotRow>, String> {
+        match before_seq.checked_sub(1) {
+            Some(seq) => self.latest_snapshot_at(process, seq),
+            None => Ok(None),
+        }
+    }
+
+    fn latest_snapshot_at(&self, process: &str, seq: u64) -> Result<Option<SnapshotRow>, String> {
+        let sql = format!(
+            "SELECT {} FROM wal_snapshots WHERE process = ?1 AND snap_seq <= ?2 ORDER BY snap_seq DESC LIMIT 1",
+            self.snapshot_columns()
+        );
+        self.conn
+            .query_row(&sql, params![process, sqlite_seq(seq)], map_snapshot_row)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn turns_in_range(
+        &self,
+        process: &str,
+        after_seq: u64,
+        up_to_seq: u64,
+    ) -> Result<Vec<TurnRow>, String> {
+        self.turn_batch(Some(process), after_seq, up_to_seq, i64::MAX)
+    }
+
+    pub fn last_turn_before(&self, process: &str, end: u64) -> Result<Option<TurnRow>, String> {
+        let sql = format!(
+            "SELECT {} FROM wal_turns WHERE process = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT 1",
+            self.turn_columns()
+        );
+        self.conn
+            .query_row(&sql, params![process, sqlite_seq(end)], map_turn_row)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn workflow_turns(&self, workflow_id: u64) -> Result<Vec<TurnRow>, String> {
+        self.workflow_page(workflow_id, 0, usize::MAX)
+    }
+
+    pub fn workflow_page(
+        &self,
+        workflow_id: u64,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<TurnRow>, String> {
+        let sql = format!(
+            "SELECT {} FROM wal_turns WHERE workflow_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            self.turn_columns()
+        );
+        self.query(
+            &sql,
+            [
+                sqlite_seq(workflow_id),
+                sqlite_seq(after),
+                sqlite_seq(limit as u64),
+            ],
+            map_turn_row,
+        )
+    }
+
+    pub fn for_each_turn_chunk(
+        &self,
+        process: Option<&str>,
+        from_seq: u64,
+        to_seq: Option<u64>,
+        chunk_size: usize,
+        mut f: impl FnMut(&[TurnRow]) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        if chunk_size == 0 {
+            return Err("WAL chunk size must be positive".to_string());
+        }
+        let mut after = from_seq.saturating_sub(1);
+        let end = match to_seq {
+            Some(seq) => seq,
+            None => self.max_seq()?,
+        };
+        loop {
+            let rows = self.turn_batch(process, after, end, sqlite_seq(chunk_size as u64))?;
+            let Some(last) = rows.last() else {
+                break;
+            };
+            if !f(&rows)? || rows.len() < chunk_size {
+                break;
+            }
+            after = last.seq;
+        }
+        Ok(())
     }
 
     /// Loads recorded WAL turns filtered optionally by process and maximum sequence.
@@ -99,31 +261,58 @@ impl WalReader {
         process: Option<&str>,
         max_seq: Option<u64>,
     ) -> Result<Vec<TurnRow>, String> {
-        let limit = max_seq.unwrap_or(i64::MAX as u64) as i64;
-        let has_hash = has_column(&self.conn, "wal_turns", "row_hash");
-        let cols = if has_hash {
+        self.turn_batch(process, 0, max_seq.unwrap_or(i64::MAX as u64), i64::MAX)
+    }
+
+    fn turn_batch(
+        &self,
+        process: Option<&str>,
+        after: u64,
+        end: u64,
+        limit: i64,
+    ) -> Result<Vec<TurnRow>, String> {
+        let filter = if process.is_some() {
+            " AND process = ?4"
+        } else {
+            " AND ?4 IS NULL"
+        };
+        let sql = format!(
+            "SELECT {} FROM wal_turns WHERE seq > ?1 AND seq <= ?2{filter} ORDER BY seq LIMIT ?3",
+            self.turn_columns()
+        );
+        self.query(
+            &sql,
+            params![sqlite_seq(after), sqlite_seq(end), limit, process],
+            map_turn_row,
+        )
+    }
+
+    fn query<T>(
+        &self,
+        sql: &str,
+        bindings: impl Params,
+        map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, String> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+        stmt.query_map(bindings, map)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    fn turn_columns(&self) -> &'static str {
+        if has_column(&self.conn, "wal_turns", "row_hash") {
             "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash"
         } else {
             "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json"
-        };
-        if let Some(p) = process {
-            let sql = format!(
-                "SELECT {cols} FROM wal_turns WHERE process = ?1 AND seq <= ?2 ORDER BY seq ASC"
-            );
-            let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = st
-                .query_map(params![p, limit], map_turn_row)
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn snapshot_columns(&self) -> &'static str {
+        if has_column(&self.conn, "wal_snapshots", "turn_hash") {
+            "process, snap_seq, kind, cap, state_json, turn_hash, schema_hash"
         } else {
-            let sql = format!("SELECT {cols} FROM wal_turns WHERE seq <= ?1 ORDER BY seq ASC");
-            let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = st
-                .query_map(params![limit], map_turn_row)
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())
+            "process, snap_seq, kind, cap, state_json"
         }
     }
 
@@ -132,12 +321,7 @@ impl WalReader {
         &self,
         process: Option<&str>,
     ) -> Result<BTreeMap<String, Vec<SnapshotRow>>, String> {
-        let has_hash = has_column(&self.conn, "wal_snapshots", "turn_hash");
-        let cols = if has_hash {
-            "process, snap_seq, kind, cap, state_json, turn_hash, schema_hash"
-        } else {
-            "process, snap_seq, kind, cap, state_json"
-        };
+        let cols = self.snapshot_columns();
         let mut by_proc: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
         if let Some(p) = process {
             let sql = format!(
@@ -168,15 +352,10 @@ impl WalReader {
 
     /// Loads the single turn matching `seq`, if present.
     pub fn turn_by_seq(&self, seq: u64) -> Result<Option<TurnRow>, String> {
-        let has_hash = has_column(&self.conn, "wal_turns", "row_hash");
-        let cols = if has_hash {
-            "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash"
-        } else {
-            "seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json"
-        };
+        let cols = self.turn_columns();
         let sql = format!("SELECT {cols} FROM wal_turns WHERE seq = ?1");
         let mut st = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-        st.query_row(params![seq as i64], map_turn_row)
+        st.query_row(params![sqlite_seq(seq)], map_turn_row)
             .optional()
             .map_err(|e| e.to_string())
     }

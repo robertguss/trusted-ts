@@ -131,7 +131,7 @@ impl<'a> Emitter<'a, '_, '_> {
         slot
     }
 
-    fn lookup_scope(&self, name: &str, span: Span) -> Allowed<ScopeHit<'_>> {
+    pub(super) fn lookup_scope(&self, name: &str, span: Span) -> Allowed<ScopeHit<'_>> {
         for scope in self.scopes.iter().rev() {
             if let Some(&local) = scope.declared.get(name) {
                 return Ok(Ok(Some(local)));

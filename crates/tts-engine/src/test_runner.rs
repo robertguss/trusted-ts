@@ -316,7 +316,7 @@ const mod = await import(pathToFileURL(process.env.TTS_TEST_FILE).href);
 const fn = mod[process.env.TTS_TEST_FN];
 let out;
 try {
-  const v = fn();
+  const v = await fn();
   if (v === true) out = "true";
   else if (v === null) out = "null";
   else if (v === undefined) out = "undefined";

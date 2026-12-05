@@ -283,11 +283,12 @@ impl<'a> ResolvedNode<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum SynthField<'a> {
     LiteralStr(&'static str),
     AnyString,
     AstType(usize, &'a TSType<'a>),
+    AstUnion(Vec<(usize, &'a TSType<'a>)>),
 }
 
 #[derive(Clone)]

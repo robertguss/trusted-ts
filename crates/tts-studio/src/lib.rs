@@ -1,14 +1,18 @@
 //! Loopback Time-Travel Debugger over a recorded WAL (`tts-box studio`).
 
 mod api;
+mod connection;
+#[cfg(test)]
+mod tests;
 
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use tts_dx::wal_read::HeadlessHost;
+use tts_dx::wal_read::CompiledManifest;
 use tts_wal::WalReader;
 
 use api::Reply;
@@ -21,6 +25,7 @@ Serves a read-only Time-Travel Debugger for the WAL in <db>:
   GET  /api/meta              actors, processes and turn counts
   GET  /api/turns             recorded turns (process=, offset=, limit=)
   GET  /api/state?seq=<n>     state before and after turn <n>, with the diff
+  GET  /api/workflow          ordered workflow steps (seq= or workflow_id=, after_seq=, limit=)
   POST /api/fork              {\"seq\": <n>, \"msg\": <envelope>} run another message at turn <n>
   GET  /api/repro?seq=<n>     a tts test file that reproduces turn <n>
 
@@ -46,6 +51,8 @@ struct Args {
 struct Session<'a> {
     allow_remote: bool,
     manifest: &'a Path,
+    compiled: &'a CompiledManifest,
+    summaries: &'a Mutex<api::Summaries>,
     db: &'a Path,
 }
 
@@ -168,6 +175,8 @@ fn answer(session: &Session<'_>, stream: &TcpStream) -> Reply {
     }
     api::route(
         session.manifest,
+        session.compiled,
+        session.summaries,
         session.db,
         &request.method,
         &request.target,
@@ -175,51 +184,61 @@ fn answer(session: &Session<'_>, stream: &TcpStream) -> Reply {
     )
 }
 
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Content Too Large",
-        _ => "Internal Server Error",
-    }
-}
-
-fn serve_one(session: &Session<'_>, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let reply = answer(session, &stream);
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'\r\n\r\n",
-        reply.status,
-        reason(reply.status),
-        reply.content_type,
-        reply.body.len(),
-    );
-    let _ = stream
-        .write_all(head.as_bytes())
-        .and_then(|()| stream.write_all(reply.body.as_bytes()));
-    let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(DRAIN_TIMEOUT));
-    let _ = io::copy(&mut (&stream).take(2 * MAX_BODY as u64), &mut io::sink());
-}
-
 pub fn serve(listener: &TcpListener, manifest: &Path, db: &Path, allow_remote: bool) {
-    let session = Session {
-        allow_remote,
-        manifest,
-        db,
-    };
-    for stream in listener.incoming().flatten() {
-        serve_one(&session, stream);
+    match CompiledManifest::compile(manifest) {
+        Ok(compiled) => serve_compiled(listener, manifest, db, allow_remote, Arc::new(compiled)),
+        Err(error) => {
+            refuse(error);
+        }
     }
 }
 
-fn check_inputs(manifest: &Path, db: &Path) -> Result<(), String> {
-    WalReader::open(db)?;
-    HeadlessHost::from_manifest(manifest).map(|_| ())
+fn serve_compiled(
+    listener: &TcpListener,
+    manifest: &Path,
+    db: &Path,
+    allow_remote: bool,
+    compiled: Arc<CompiledManifest>,
+) {
+    let summaries = match api::Summaries::open(db) {
+        Ok(summaries) => Mutex::new(summaries),
+        Err(error) => {
+            refuse(error);
+            return;
+        }
+    };
+    let (sender, receiver) = mpsc::sync_channel(32);
+    let receiver = Mutex::new(receiver);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let receiver = &receiver;
+            let compiled = Arc::clone(&compiled);
+            let summaries = &summaries;
+            scope.spawn(move || {
+                let session = Session {
+                    allow_remote,
+                    manifest,
+                    db,
+                    compiled: &compiled,
+                    summaries,
+                };
+                loop {
+                    let received = receiver
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                    let Ok(stream) = received else { break };
+                    connection::serve_one(&session, stream);
+                }
+            });
+        }
+        for stream in listener.incoming().flatten() {
+            if sender.send(stream).is_err() {
+                break;
+            }
+        }
+        drop(sender);
+    });
 }
 
 fn refuse(message: impl std::fmt::Display) -> i32 {
@@ -243,66 +262,24 @@ pub fn cli(arguments: &[OsString]) -> i32 {
         Ok(args) => args,
         Err(message) => return refuse(message),
     };
-    if let Err(message) = check_inputs(&args.manifest, &args.db) {
-        return refuse(message);
-    }
+    let compiled = match WalReader::open_fast_readonly(&args.db)
+        .and_then(|_| CompiledManifest::compile(&args.manifest))
+    {
+        Ok(compiled) => Arc::new(compiled),
+        Err(message) => return refuse(message),
+    };
     let listener = match TcpListener::bind(args.listen) {
         Ok(listener) => listener,
         Err(error) => return refuse(format!("{}: {error}", args.listen)),
     };
     let bound = listener.local_addr().unwrap_or(args.listen);
     println!("tts-studio listening on http://{bound}");
-    serve(&listener, &args.manifest, &args.db, args.allow_remote);
+    serve_compiled(
+        &listener,
+        &args.manifest,
+        &args.db,
+        args.allow_remote,
+        compiled,
+    );
     0
-}
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsString;
-
-    use super::{cli, host_is_loopback, parse_args};
-
-    fn args(items: &[&str]) -> Vec<OsString> {
-        items.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn help_and_version_exit_zero_and_bad_usage_exits_two() {
-        assert_eq!(cli(&args(&["--help"])), 0);
-        assert_eq!(cli(&args(&["--version"])), 0);
-        assert_eq!(cli(&[]), 2);
-        assert_eq!(cli(&args(&["--bogus", "m.json", "w.db"])), 2);
-        assert_eq!(cli(&args(&["--listen=nonsense", "m.json", "w.db"])), 2);
-        assert_eq!(cli(&args(&["missing.json", "missing.db"])), 2);
-    }
-
-    #[test]
-    fn a_non_loopback_listen_address_needs_allow_remote() {
-        assert!(parse_args(&args(&["--listen=0.0.0.0:4319", "m.json", "w.db"])).is_err());
-        assert!(parse_args(&args(&["--listen=[::]:4319", "m.json", "w.db"])).is_err());
-        assert!(parse_args(&args(&["--listen=[::1]:0", "m.json", "w.db"])).is_ok());
-        let remote = ["--listen=0.0.0.0:4319", "--allow-remote", "m.json", "w.db"];
-        assert!(parse_args(&args(&remote)).is_ok_and(|parsed| parsed.allow_remote));
-    }
-
-    #[test]
-    fn only_loopback_host_headers_pass_the_rebinding_guard() {
-        for host in [
-            "127.0.0.1:4319",
-            "localhost:4319",
-            "localhost",
-            "[::1]:4319",
-            "127.0.0.9",
-        ] {
-            assert!(host_is_loopback(host), "{host}");
-        }
-        for host in [
-            "evil.example:4319",
-            "192.168.1.5:4319",
-            "",
-            "localhost.evil.example",
-        ] {
-            assert!(!host_is_loopback(host), "{host}");
-        }
-    }
 }

@@ -46,9 +46,10 @@ pub(super) fn compile_path_inner(
     names: &mut Names,
     want_meta: bool,
     entry_mode: EntryMode,
+    virtual_module: Option<(&Path, &str)>,
 ) -> Result<TranslatedModules, String> {
     let allocator = Allocator::default();
-    let mut modules = load_graph(path, &allocator)?;
+    let mut modules = load_graph(path, &allocator, virtual_module)?;
     let specialized =
         generics::specialize(&mut modules, &allocator).map_err(|(index, refusal)| {
             format_refused(&modules[index].shown, modules[index].source, refusal)
@@ -66,7 +67,7 @@ pub(super) fn compile_path_inner(
 
 pub fn subset_refusals(path: &Path) -> Vec<String> {
     let allocator = Allocator::default();
-    let mut modules = match load_graph(path, &allocator) {
+    let mut modules = match load_graph(path, &allocator, None) {
         Ok(modules) => modules,
         Err(error) => return vec![error],
     };
@@ -103,14 +104,32 @@ pub fn subset_refusals(path: &Path) -> Vec<String> {
 }
 
 pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
-    compile_path_inner(path, names, false, EntryMode::Actor).map(|o| o.program)
+    compile_path_inner(path, names, false, EntryMode::Actor, None).map(|o| o.program)
 }
 
 pub fn compile_file_with_meta(
     path: &Path,
     names: &mut Names,
 ) -> Result<(Program, meta::ProgramMeta), String> {
-    compile_path_inner(path, names, true, EntryMode::Actor).map(|o| (o.program, o.meta.unwrap()))
+    compile_path_inner(path, names, true, EntryMode::Actor, None)
+        .map(|o| (o.program, o.meta.unwrap()))
+}
+
+/// Extract metadata with an in-memory replacement for the generated caps module.
+/// `caps_path` is the absolute path under the manifest's canonical parent directory.
+pub fn metadata_with_generated_caps(
+    path: &Path,
+    caps_path: &Path,
+    caps_source: &str,
+) -> Result<meta::ProgramMeta, String> {
+    compile_path_inner(
+        path,
+        &mut Names::default(),
+        true,
+        EntryMode::Actor,
+        Some((caps_path, caps_source)),
+    )
+    .map(|o| o.meta.unwrap())
 }
 
 fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
@@ -225,6 +244,7 @@ fn translate_modules_core<'a>(
     let sources: Vec<&'a str> = modules.iter().map(|m| m.source).collect();
     let files: Vec<String> = modules.iter().map(|m| m.shown.clone()).collect();
     let mut context = Context::new_base(names, files, want_meta);
+    context.test_mode = entry_mode == EntryMode::Test;
 
     let (
         mut exported_fns,
@@ -362,12 +382,25 @@ fn translate_modules_core<'a>(
                         format!("the function {name} is declared twice"),
                     );
                 }
-                if !module.is_entry && is_exported && name == "handle" && function.r#async {
+                if !context.test_mode
+                    && !module.is_entry
+                    && is_exported
+                    && name == "handle"
+                    && function.r#async
+                {
                     exported_async_fns[m_idx].insert(name);
                     continue;
                 }
-                let entry_async = is_actor && is_exported && name == "handle" && function.r#async;
-                if function.r#async && !entry_async {
+                let entry_async = (is_actor || !module.is_entry && context.test_mode)
+                    && is_exported
+                    && name == "handle"
+                    && function.r#async;
+                let test_async = context.test_mode
+                    && module.is_entry
+                    && is_exported
+                    && name.starts_with("test_")
+                    && function.r#async;
+                if function.r#async && !entry_async && !test_async {
                     if matches!(name, "handle" | "invariant" | "migrate" | "prevInvariant")
                         || name.starts_with("test_")
                     {
@@ -524,7 +557,12 @@ fn translate_modules_core<'a>(
         }
     }
     for (index, module) in modules.iter().enumerate() {
-        let errors = index_check::scan(&module.program.body, index, &alias_maps);
+        let errors = index_check::scan(
+            &module.program.body,
+            index,
+            &alias_maps,
+            context.test_mode && module.is_entry,
+        );
         if let Some(diagnostics) = &mut diagnostics {
             diagnostics.extend(errors.into_iter().map(|error| (index, error)));
         } else if let Some(error) = errors.into_iter().next() {
@@ -631,11 +669,21 @@ fn translate_modules_core<'a>(
             }
             if let Some((function, exported)) = top_function(statement) {
                 let name = function.id.as_ref().map_or("", |id| id.name.as_str());
-                if !module.is_entry && exported && name == "handle" && function.r#async {
+                if !context.test_mode
+                    && !module.is_entry
+                    && exported
+                    && name == "handle"
+                    && function.r#async
+                {
                     continue;
                 }
-                let entry_async = is_actor && exported && name == "handle" && function.r#async;
-                if function.r#async && !entry_async {
+                let entry_async = (is_actor || !module.is_entry && context.test_mode)
+                    && exported
+                    && name == "handle"
+                    && function.r#async;
+                let test_async =
+                    is_test && exported && name.starts_with("test_") && function.r#async;
+                if function.r#async && !entry_async && !test_async {
                     if let Some(helper) = context.async_helpers[m_idx].get(name).cloned() {
                         Emitter::validate_async_helper(&mut context, helper).map_err(at_m)?;
                     }
@@ -674,10 +722,33 @@ fn translate_modules_core<'a>(
                     );
                 }
                 if entry_async {
-                    let cinfo = entry_caps_info.clone().unwrap_or_default();
+                    let cinfo = if is_actor {
+                        entry_caps_info.clone().unwrap_or_default()
+                    } else {
+                        cps_caps::validate_async_handle(
+                            &sources,
+                            m_idx,
+                            function,
+                            &local_types,
+                            &alias_maps,
+                            &local_fns[m_idx],
+                            &caps_aliases,
+                            context.names,
+                        )
+                        .map_err(at_m)?
+                    };
                     let compiled = Emitter::compile_async_handle(&mut context, function, &cinfo)
                         .map_err(at_m)?;
                     context.program.functions.push(compiled);
+                    if !is_actor {
+                        let invariant = exported_fns[m_idx]
+                            .get("invariant")
+                            .and_then(|&(id, arity)| (arity == 1).then_some(id));
+                        context
+                            .test_handles
+                            .insert(index, (cinfo.caps_from_mask(), invariant));
+                        continue;
+                    }
                     context.program.handle = index;
                     context.program.async_handle = cinfo.caps_name.is_some();
                     context.program.caps_from_mask = cinfo.caps_from_mask();
@@ -757,8 +828,12 @@ fn translate_modules_core<'a>(
                     }
                 }
                 let allow_defaults = !(is_actor && exported && entry_export);
-                let compiled = Emitter::compile_function(&mut context, function, allow_defaults)
-                    .map_err(at_m)?;
+                let compiled = if test_async {
+                    Emitter::compile_async_test(&mut context, function)
+                } else {
+                    Emitter::compile_function(&mut context, function, allow_defaults)
+                }
+                .map_err(at_m)?;
                 context.program.functions.push(compiled);
                 if is_actor && exported {
                     if name == "handle" {

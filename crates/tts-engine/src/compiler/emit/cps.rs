@@ -144,7 +144,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         Ok(em.into_function("handle", 2, 2))
     }
 
-    fn emit_get_to_slot(&mut self, src_slot: u32, key: u32, dst_slot: u32) {
+    pub(super) fn emit_get_to_slot(&mut self, src_slot: u32, key: u32, dst_slot: u32) {
         self.emit_ops(&[Op::Load(src_slot), Op::Get(key), Op::Store(dst_slot)]);
     }
 
@@ -179,7 +179,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         self.land(not_null);
     }
 
-    fn emit_is_wrapped_state(&mut self, slot: u32, k_frames: u32) {
+    pub(super) fn emit_is_wrapped_state(&mut self, slot: u32, k_frames: u32) {
         self.emit_is_not_nullish(slot);
         let not_nullish = self.jump(Op::And);
         self.emit_ops(&[Op::Load(slot), Op::Get(k_frames), Op::Undefined, Op::Ne]);
@@ -336,6 +336,20 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         self.emit_get_to_slot(matched_slot, k_locals, SLOT_LOCALS);
         self.emit_get_to_slot(matched_slot, k_k, SLOT_RESUME_K);
 
+        if self.context.test_mode {
+            self.emit_ops(&[Op::Load(SLOT_MSG), Op::Store(SLOT_ANS)]);
+        } else {
+            self.emit_host_answer(from_slot, out_slot, k_ok, k_error);
+        }
+        self.slots = saved;
+        let to_dispatch = self.jump(Op::Jump);
+        [not_obj, not_from, has_peer, not_str_tag]
+            .into_iter()
+            .for_each(|j| self.land(j));
+        to_dispatch
+    }
+
+    fn emit_host_answer(&mut self, from_slot: u32, out_slot: u32, k_ok: u32, k_error: u32) {
         let emit_copy_prop = |em: &mut Self, key: u32| {
             em.emit_ops(&[Op::Load(SLOT_MSG), Op::Get(key)]);
             em.emit_single_prop_obj_to_slot(key, SLOT_ANS);
@@ -385,12 +399,6 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
 
         self.land(ok_done);
         self.land(after_strip);
-        self.slots = saved;
-        let to_dispatch = self.jump(Op::Jump);
-        [not_obj, not_from, has_peer, not_str_tag]
-            .into_iter()
-            .for_each(|j| self.land(j));
-        to_dispatch
     }
 
     fn parse_await_call(&self, aw: &'a AwaitExpression<'a>) -> Allowed<AwaitCall<'a>> {
@@ -550,6 +558,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             self.fn_ret_slot.take(),
             self.inline_ret.take(),
             self.caps_name,
+            std::mem::take(&mut self.test_async),
         );
         let caller_module = self.context.file_id as usize;
         self.context.set_module(module);
@@ -592,6 +601,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             self.fn_ret_slot,
             self.inline_ret,
             self.caps_name,
+            self.test_async,
         ) = saved;
         self.context.set_module(caller_module);
         self.inline_depth -= 1;
@@ -619,7 +629,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         self.emit_ops(&[Op::Object(inner_sh), Op::Object(outer_sh)]);
     }
 
-    pub(super) fn emit_await_suspend(&mut self, aw: &'a AwaitExpression<'a>) -> Allowed<()> {
+    pub(super) fn emit_actor_await(&mut self, aw: &'a AwaitExpression<'a>) -> Allowed<()> {
         let (cap_op, args) = match self.parse_await_call(aw)? {
             AwaitCall::Cap(cap_op, args) => (cap_op, args),
             AwaitCall::Helper(helper, args) => {
@@ -710,6 +720,17 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             self.emit_ops(&[Op::Index, Op::Store(s)]);
         }
         let after_restore_pc = self.code.len() as u32;
+        if self.context.test_mode {
+            // Throw only after restoring captured locals, at the await site inside
+            // the actor's original catch/finally regions.
+            self.emit_has_key_str(super::test_driver::MOCK_THROW, SLOT_ANS);
+            let fulfilled = self.jump(Op::JumpIfNot);
+            let key = self.intern(super::test_driver::MOCK_THROW);
+            self.emit_ops(&[Op::Load(SLOT_ANS), Op::Get(key), Op::Throw]);
+            self.land(fulfilled);
+            let value = self.intern(super::test_driver::MOCK_VALUE);
+            self.emit_get_to_slot(SLOT_ANS, value, SLOT_ANS);
+        }
         self.cps_mut().captures.push(AwaitCapture {
             save_pc,
             after_restore_pc: after_restore_pc as usize,
@@ -799,6 +820,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         argument: Option<&'a Expression<'a>>,
     ) -> Allowed<()> {
         match argument {
+            Some(value) if self.emit_consumed_test_promise(value)? => Ok(()),
             Some(Expression::AwaitExpression(awaited)) if self.allow_await => {
                 self.emit_await_suspend(awaited)?;
                 self.emit(Op::Load(SLOT_ANS));

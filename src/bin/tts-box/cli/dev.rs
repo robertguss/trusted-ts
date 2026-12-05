@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
-use tts_kernel::crypto::sha256_hex;
+use tts_engine::compiler::bundle::collect_module_paths;
+
+use super::watch::WatchSet;
 
 use super::super::json::{DEPTH, Json, quoted};
 use super::super::listen::log::LogFormat;
@@ -21,7 +23,6 @@ use super::super::pkg::{
 use super::super::sandbox::path::beside;
 use super::super::sandbox::path::real;
 
-type FpMap = BTreeMap<PathBuf, String>;
 type WatchBox = (String, PathBuf, PathBuf);
 type Plan = (BTreeSet<PathBuf>, BTreeSet<PathBuf>, Vec<WatchBox>);
 type Parsed = (PathBuf, Vec<OsString>, BTreeMap<String, PathBuf>, bool);
@@ -59,32 +60,6 @@ fn parse_args(args: &[OsString]) -> Result<Parsed, String> {
     Ok((m.ok_or("dev requires a <manifest>")?, flags, srcs, sync))
 }
 
-fn collect_ts(path: &Path, seen: &mut BTreeSet<PathBuf>) {
-    let norm = fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    if seen.len() >= 256 || !seen.insert(norm.clone()) {
-        return;
-    }
-    let (Ok(text), Some(dir)) = (fs::read_to_string(&norm), norm.parent()) else {
-        return;
-    };
-    for pat in ["\"./", "\"../", "'./", "'../"] {
-        let mut rest = text.as_str();
-        while let Some((_, after)) = rest.split_once(pat) {
-            let Some((mid, tail)) = after.split_once(&pat[..1]) else {
-                break;
-            };
-            let mut c = dir.join(format!("{}{mid}", &pat[1..]));
-            if !c.is_file() {
-                c.set_extension("ts");
-            }
-            if c.is_file() {
-                collect_ts(&c, seen);
-            }
-            rest = tail;
-        }
-    }
-}
-
 fn parse_plan(m: &Path, srcs: &BTreeMap<String, PathBuf>) -> Result<Plan, String> {
     let raw = fs::read_to_string(m).map_err(|e| ioe(m, e))?;
     let json = Json::parse(&raw, DEPTH).ok_or("manifest is not valid JSON")?;
@@ -99,7 +74,7 @@ fn parse_plan(m: &Path, srcs: &BTreeMap<String, PathBuf>) -> Result<Plan, String
     for e in procs.iter().chain(pools) {
         if let Some(p) = e.get("program").and_then(Json::text) {
             let norm = canon(base.join(p));
-            collect_ts(&norm, &mut ts);
+            ts.extend(collect_module_paths(&norm));
             progs.insert(norm);
         }
     }
@@ -126,43 +101,30 @@ fn parse_plan(m: &Path, srcs: &BTreeMap<String, PathBuf>) -> Result<Plan, String
     Ok((progs, ts, boxes))
 }
 
-fn fp(p: &Path, d: usize, out: &mut FpMap) {
-    let Ok(m) = fs::symlink_metadata(p) else {
-        out.insert(p.into(), "!".into());
-        return;
-    };
-    if m.is_dir() {
-        out.insert(p.into(), "d".into());
-        if d < 16 {
-            for e in fs::read_dir(p).into_iter().flatten().flatten() {
-                fp(&e.path(), d + 1, out);
-            }
-        }
-    } else if m.is_symlink() {
-        let t = fs::read_link(p).map_or_else(|_| String::new(), |x| x.to_string_lossy().into());
-        out.insert(p.into(), format!("l:{t}"));
-    } else {
-        out.insert(
-            p.into(),
-            fs::read(p).map_or_else(|_| String::new(), |b| sha256_hex(&b)),
-        );
+fn watch_plan(
+    manifest: &Path,
+    plan: &Plan,
+    known_good: &BTreeSet<PathBuf>,
+) -> Result<WatchSet, String> {
+    let mut paths = known_good.clone();
+    paths.extend(
+        plan.1
+            .iter()
+            .filter(|p| !p.ends_with(".tts/caps.ts"))
+            .cloned(),
+    );
+    paths.insert(manifest.to_path_buf());
+    for (_, _, source) in &plan.2 {
+        paths.extend(["package-lock.json", "adapter.mjs"].map(|name| source.join(name)));
     }
-}
-
-fn snap_fps(m: &Path, plan: &Plan) -> (FpMap, BTreeMap<String, (FpMap, FpMap)>) {
-    let (mut core, mut boxes) = (BTreeMap::new(), BTreeMap::new());
-    fp(m, 16, &mut core);
-    for f in &plan.1 {
-        fp(f, 16, &mut core);
-    }
-    for (n, _, src) in &plan.2 {
-        let (mut lm, mut cm) = (BTreeMap::new(), BTreeMap::new());
-        fp(&src.join("package-lock.json"), 16, &mut lm);
-        fp(&src.join("adapter.mjs"), 16, &mut cm);
-        fp(&src.join("app"), 0, &mut cm);
-        boxes.insert(n.clone(), (lm, cm));
-    }
-    (core, boxes)
+    WatchSet::new(
+        paths,
+        plan.2
+            .iter()
+            .map(|(_, _, source)| source.join("app"))
+            .collect(),
+    )
+    .map_err(|e| format!("watch files: {e}"))
 }
 
 fn run_cmd(bin: &Path, args: &[&OsStr]) -> Result<(), String> {
@@ -326,43 +288,59 @@ pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
     let tmp_m = manifest.parent().unwrap_or(Path::new(".")).join(tmp_name);
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut ov = BTreeMap::new();
+    let mut known_good = plan.1.clone();
+    known_good.retain(|p| !p.ends_with(".tts/caps.ts"));
+    let mut watch = watch_plan(&manifest, &plan, &known_good)?;
     let mut child = Some(spawn_serve(&exe, &flags, &manifest)?);
-    let mut prev = snap_fps(&manifest, &plan);
 
     loop {
-        for _ in 0..3 {
-            if stop_count() > 0 {
+        if stop_count() > 0 {
+            stop_child(&mut child);
+            let _ = fs::remove_file(&tmp_m);
+            return Ok(0);
+        }
+        let changed = match watch.changed() {
+            Ok(changed) => changed,
+            Err(error) => {
                 stop_child(&mut child);
                 let _ = fs::remove_file(&tmp_m);
-                return Ok(0);
+                return Err(format!("watch files: {error}"));
             }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let cur = snap_fps(&manifest, &plan);
-        let core_chg = cur.0 != prev.0;
-        if !core_chg && cur.1 == prev.1 {
+        };
+        if changed.is_empty() || stop_count() > 0 {
             continue;
         }
-        let old = std::mem::replace(&mut prev, cur);
+        let core_chg = changed.contains(&manifest)
+            || changed
+                .iter()
+                .any(|path| plan.1.contains(path) || known_good.contains(path));
         let step = (|| -> Result<(), String> {
-            #[cfg(target_os = "linux")]
-            for b in &plan.2 {
-                let (n_fp, o_fp) = (prev.1.get(&b.0), old.1.get(&b.0));
-                let is_lock = n_fp.map(|x| &x.0) != o_fp.map(|x| &x.0);
-                if is_lock || n_fp.map(|x| &x.1) != o_fp.map(|x| &x.1) {
-                    ov.insert(b.0.clone(), sync_box(&exe, b, is_lock, &mut child)?);
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = &old;
             if core_chg {
+                let new_plan = parse_plan(&manifest, &srcs)?;
+                watch = watch_plan(&manifest, &new_plan, &known_good)?;
+                plan = new_plan;
                 if should_sync() {
                     run_tts_dx_sync(&manifest)?;
                 }
-                let new_plan = parse_plan(&manifest, &srcs)?;
-                check(&new_plan.0)?;
-                plan = new_plan;
-                prev = snap_fps(&manifest, &plan);
+                check(&plan.0)?;
+                known_good = plan.1.clone();
+                known_good.retain(|p| !p.ends_with(".tts/caps.ts"));
+            } else if plan
+                .2
+                .iter()
+                .any(|(_, _, source)| changed.contains(&source.join("app")))
+            {
+                watch = watch_plan(&manifest, &plan, &known_good)?;
+            }
+            #[cfg(target_os = "linux")]
+            for b in &plan.2 {
+                let is_lock = changed.contains(&b.2.join("package-lock.json"));
+                if is_lock
+                    || changed.contains(&b.2.join("adapter.mjs"))
+                    || changed.contains(&b.2.join("app"))
+                {
+                    ov.insert(b.0.clone(), sync_box(&exe, b, is_lock, &mut child)?);
+                }
             }
             let raw = fs::read_to_string(&manifest).map_err(|e| ioe(&manifest, e))?;
             let eff = if let Some(txt) = render_dev_manifest(&raw, &ov)? {

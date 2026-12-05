@@ -358,6 +358,14 @@ impl<'a> Emitter<'a, '_, '_> {
             }
             return Ok(());
         }
+        if self.test_async
+            && constant
+            && let BindingPattern::BindingIdentifier(id) = &declarator.id
+            && let Expression::ObjectExpression(object) = init_unwrapped
+            && self.declare_test_mock(id.name.as_str(), object)?
+        {
+            return Ok(());
+        }
         self.check_annotation(&declarator.type_annotation)?;
         if self.allow_await
             && let Expression::AwaitExpression(aw) = initialiser

@@ -53,6 +53,7 @@ impl<'a> Emitter<'a, '_, '_> {
                     })
                     .collect(),
                 regexes: sc.regexes.clone(),
+                mocks: Default::default(),
                 later: sc.later.clone(),
             })
             .collect();
@@ -75,6 +76,8 @@ impl<'a> Emitter<'a, '_, '_> {
             cur_fn_id: self.context.cur_fn_id,
             loop_invs: None,
             await_sites: None,
+            test_mode: false,
+            test_handles: Default::default(),
             async_helpers: Vec::new(),
             module_functions: Vec::new(),
             module_consts: Vec::new(),

@@ -11,18 +11,26 @@ pub fn compile_test_file(
     path: &Path,
     names: &mut Names,
 ) -> Result<(Program, Vec<(String, u32)>), String> {
-    compile_path_inner(path, names, false, EntryMode::Test).map(|o| (o.program, o.test_fns))
+    compile_path_inner(path, names, false, EntryMode::Test, None).map(|o| (o.program, o.test_fns))
 }
 
 pub(super) fn validate(function: &Function<'_>) -> Allowed<()> {
-    if function.r#async {
-        return refuse(function.span, "test functions may not be async");
-    }
     if !function.params.items.is_empty() || function.params.rest.is_some() {
         return refuse(
             function.params.span,
             "test functions must take zero parameters",
         );
+    }
+    if function.r#async {
+        super::check::cps_caps::check_async_shape(function)?;
+        if let Some(annotation) = &function.return_type
+            && super::check::cps_caps::promise_inner(&annotation.type_annotation).is_none()
+        {
+            return refuse(
+                annotation.span,
+                "return type of async test must be Promise<T>",
+            );
+        }
     }
     Ok(())
 }

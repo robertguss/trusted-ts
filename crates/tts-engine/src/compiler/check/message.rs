@@ -881,23 +881,25 @@ impl<'a> Builder<'a, '_, '_> {
                 Vec::with_capacity(env.fields.len()),
                 Vec::with_capacity(env.fields.len()),
             );
-            for &(fname, optional, sfield) in &env.fields {
+            for (fname, optional, sfield) in &env.fields {
+                let (fname, optional) = (*fname, *optional);
                 let (literals, desc) = match sfield {
                     SynthField::LiteralStr(s) => (
                         (!optional).then(|| vec![Literal::Text(s.encode_utf16().collect())]),
                         format!("{fname}: {s:?}"),
                     ),
                     SynthField::AnyString => (None, format!("{fname}: string")),
+                    SynthField::AstUnion(_) => (None, format!("{fname}: peer overload union")),
                     SynthField::AstType(m, fty) => (
                         if optional {
                             None
                         } else {
-                            self.literals_of(m, fty, 1)?
+                            self.literals_of(*m, fty, 1)?
                         },
                         format!(
                             "{fname}{}: {}",
                             if optional { "?" } else { "" },
-                            describe(self.sources[m], fty.span())
+                            describe(self.sources[*m], fty.span())
                         ),
                     ),
                 };
@@ -933,23 +935,126 @@ impl<'a> Builder<'a, '_, '_> {
     fn build_synth_envelope(&mut self, env: &SynthEnvelope<'a>) -> Allowed<u32> {
         let obj_id = self.reserve();
         let mut fields = Vec::with_capacity(env.fields.len());
-        for &(fname, optional, sfield) in &env.fields {
+        let peer = matches!(
+            env.fields.first(),
+            Some(("from", _, SynthField::LiteralStr("peer")))
+        );
+        for (fname, optional, sfield) in &env.fields {
             let key = self.names.intern_str(fname);
             let fty = match sfield {
                 SynthField::LiteralStr(s) => {
                     self.push_type(Type::Literal(Literal::Text(s.encode_utf16().collect())))
                 }
                 SynthField::AnyString => self.push_type(Type::String),
-                SynthField::AstType(m, ast_ty) => self.prepare(m, ast_ty, 1)?,
+                SynthField::AstUnion(choices) => self.prepare_peer_union(choices, env.span)?,
+                SynthField::AstType(m, ast_ty) if peer => {
+                    self.prepare_peer_union(&[(*m, *ast_ty)], env.span)?
+                }
+                SynthField::AstType(m, ast_ty) => self.prepare(*m, ast_ty, 1)?,
             };
             fields.push(Field {
                 key,
-                optional,
+                optional: *optional,
                 ty: fty,
             });
         }
         self.types[obj_id as usize] = finish_object(fields, None);
         Ok(obj_id)
+    }
+
+    fn prepare_peer_union(
+        &mut self,
+        choices: &[(usize, &'a TSType<'a>)],
+        span: Span,
+    ) -> Allowed<u32> {
+        let mut candidates = Vec::new();
+        for &(module, ty) in choices {
+            for (module, node) in flatten_union_nodes(module, ty, self.aliases, false, 1)? {
+                candidates.push((module, node, self.prepare_node(module, node, 1)?));
+            }
+        }
+        if let [(_, _, id)] = candidates.as_slice() {
+            return Ok(*id);
+        }
+        // Only the wire validator is shared. The original, labelled overloads
+        // remain the source for both the TS declarations and taint extraction.
+        let classes = wire_classes(&self.types);
+        let mut seen = HashSet::new();
+        let mut members = Vec::new();
+        let mut infos = Vec::new();
+        let mut labels = Vec::new();
+        for (module, node, id) in candidates {
+            if seen.insert(classes[id as usize]) {
+                infos.push(self.member_info(module, node, 1)?);
+                labels.push(describe(self.sources[module], node.span()));
+                members.push(id);
+            }
+        }
+        check_pairwise_apart(&infos, |left, right| {
+            (span, labels[left].clone(), labels[right].clone())
+        })?;
+        let root = self.reserve();
+        Ok(self.finish_union(root, &infos, members))
+    }
+}
+
+/// Partition regular type graphs by wire structure, including recursive types.
+/// Field/union order and alias sharing are not observable on the wire.
+fn wire_classes(types: &[Type]) -> Vec<usize> {
+    #[derive(Eq, Hash, PartialEq)]
+    enum Key<'a> {
+        Leaf(std::mem::Discriminant<Type>),
+        Text(&'a [u16]),
+        Number(u64),
+        Bool(bool),
+        Children(std::mem::Discriminant<Type>, Vec<usize>),
+        Object(Vec<(u32, bool, usize)>, Option<usize>),
+    }
+    let mut classes = vec![0; types.len()];
+    loop {
+        let class = |id: u32| classes[id as usize];
+        let mut keys = HashMap::new();
+        let next = types
+            .iter()
+            .map(|ty| {
+                let tag = std::mem::discriminant(ty);
+                let key = match ty {
+                    Type::Literal(Literal::Text(s)) => Key::Text(s),
+                    Type::Literal(Literal::Number(n)) => {
+                        Key::Number(if *n == 0.0 { 0 } else { n.to_bits() })
+                    }
+                    Type::Literal(Literal::Bool(b)) => Key::Bool(*b),
+                    Type::Literal(Literal::Null) => Key::Leaf(std::mem::discriminant(&Type::Null)),
+                    Type::Array(i) | Type::Map(i) => Key::Children(tag, vec![class(*i)]),
+                    Type::Tuple(items) => {
+                        Key::Children(tag, items.iter().map(|&i| class(i)).collect())
+                    }
+                    Type::Union(items) => {
+                        let mut choices: Vec<_> = items.iter().map(|item| class(item.ty)).collect();
+                        choices.sort_unstable();
+                        choices.dedup();
+                        Key::Children(tag, choices)
+                    }
+                    Type::Object(o) => Key::Object(
+                        o.by_key
+                            .iter()
+                            .map(|&(key, index)| {
+                                let f = &o.fields[index as usize];
+                                (key, f.optional, class(f.ty))
+                            })
+                            .collect(),
+                        o.rest.map(class),
+                    ),
+                    _ => Key::Leaf(tag),
+                };
+                let id = keys.len();
+                *keys.entry(key).or_insert(id)
+            })
+            .collect();
+        if classes == next {
+            return classes;
+        }
+        classes = next;
     }
 }
 

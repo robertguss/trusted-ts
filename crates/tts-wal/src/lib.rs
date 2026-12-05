@@ -11,7 +11,7 @@ pub use group::{
     KvCodec, KvCondition, KvOperation, KvRequest, KvWrite, MemKv, PendingKvOp, PendingKvOutcome,
     PendingWalTurn, kv_now_ms,
 };
-pub use reader::{StrictIntegrity, StrictVerifyReader, WalReader};
+pub use reader::{ActorSummary, StrictIntegrity, StrictVerifyReader, TurnSummaryRow, WalReader};
 pub use store::{
     CompactPlan, CompactResult, OpenStep, PendingWorkflow, ProcessPlan, RecoveryPlan, SnapshotRow,
     TurnRow, WalCompactor, WalStore,

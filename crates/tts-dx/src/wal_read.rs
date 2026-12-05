@@ -1,8 +1,12 @@
 //! In-process `Runtime::headless` runner over shared `tts_wal::WalReader` for offline Time Machine tools.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tts_engine::compiler::loop_meta::AwaitSiteMeta;
+use tts_engine::compiler::meta::{ShapeKind, ShapeSchema};
 
 use tts_engine::compiler::compile_file_with_meta;
 use tts_engine::runtime::{Kind, Runtime};
@@ -17,16 +21,45 @@ pub struct ActorCompileInfo {
     pub has_migrate: bool,
     pub has_invariant: bool,
     pub async_handle: bool,
+    pub has_caps: bool,
+    pub typed_out: bool,
+    pub state_labels: BTreeSet<String>,
+    pub message_labels: BTreeSet<String>,
+    pub output_labels: BTreeSet<String>,
+    pub await_sites: Vec<AwaitSiteMeta>,
 }
 
-pub struct HeadlessHost {
-    pub spec: ManifestSpec,
-    actors: HashMap<String, ActorCompileInfo>,
-    rt: Runtime,
-    next_id: u64,
+fn shape_labels(schema: &ShapeSchema) -> BTreeSet<String> {
+    let mut labels = BTreeSet::new();
+    schema.reachable_labels(schema.root, &mut HashSet::new(), &mut labels);
+    labels
 }
 
-impl HeadlessHost {
+fn output_labels(schema: &ShapeSchema) -> BTreeSet<String> {
+    let roots = match &schema.nodes[schema.root as usize].kind {
+        ShapeKind::Union(items) => items.as_slice(),
+        _ => std::slice::from_ref(&schema.root),
+    };
+    let mut labels = BTreeSet::new();
+    let mut seen = HashSet::new();
+    for &id in roots {
+        if let ShapeKind::Tuple(items) = &schema.nodes[id as usize].kind
+            && let Some(&out) = items.get(1)
+        {
+            schema.reachable_labels(out, &mut seen, &mut labels);
+        }
+    }
+    labels
+}
+
+pub struct CompiledManifest {
+    spec: ManifestSpec,
+    actors: Arc<HashMap<String, ActorCompileInfo>>,
+    names: Vec<Vec<u16>>,
+    kinds: Vec<Kind>,
+}
+
+impl CompiledManifest {
     pub fn actor_info(&self, kind: &str) -> Option<&ActorCompileInfo> {
         self.actors.get(kind)
     }
@@ -37,7 +70,7 @@ impl HeadlessHost {
         kinds
     }
 
-    pub fn from_manifest(manifest_path: &Path) -> Result<Self, String> {
+    pub fn compile(manifest_path: &Path) -> Result<Self, String> {
         if !region::reserved() {
             return Err(format!(
                 "cannot reserve {RESERVE} bytes of address space for process memory"
@@ -46,13 +79,11 @@ impl HeadlessHost {
         let spec = load_manifest_spec(manifest_path)?;
         let mut names = Names::default();
         let mut kinds = Vec::new();
-        let mut seen_kinds: HashMap<String, ()> = HashMap::new();
         let mut actors = HashMap::new();
         for a in &spec.actors {
-            if seen_kinds.contains_key(&a.kind) {
+            if actors.contains_key(&a.kind) {
                 continue;
             }
-            seen_kinds.insert(a.kind.clone(), ());
             let (program, meta) = compile_file_with_meta(&a.program, &mut names)?;
             actors.insert(
                 a.kind.clone(),
@@ -61,7 +92,16 @@ impl HeadlessHost {
                     schema_hash: meta.state_schema_hash,
                     has_migrate: program.migrate.is_some(),
                     has_invariant: program.invariant.is_some(),
-                    async_handle: program.async_handle,
+                    async_handle: meta.async_handle,
+                    has_caps: program.async_handle,
+                    state_labels: shape_labels(&meta.state_schema),
+                    message_labels: shape_labels(&meta.msg_schema),
+                    output_labels: output_labels(&meta.out_schema),
+                    typed_out: !matches!(
+                        meta.out_schema.nodes[meta.out_schema.root as usize].kind,
+                        ShapeKind::Any
+                    ),
+                    await_sites: meta.await_sites,
                 },
             );
             kinds.push(Kind {
@@ -69,13 +109,58 @@ impl HeadlessHost {
                 program,
             });
         }
-        let rt = Runtime::headless(spec.config.clone(), kinds, names);
         Ok(Self {
             spec,
-            actors,
+            actors: Arc::new(actors),
+            names: (0..names.count())
+                .map(|id| names.units(id).to_vec())
+                .collect(),
+            kinds,
+        })
+    }
+}
+
+pub struct HeadlessHost {
+    pub spec: ManifestSpec,
+    actors: Arc<HashMap<String, ActorCompileInfo>>,
+    rt: Runtime,
+    next_id: u64,
+}
+
+impl HeadlessHost {
+    pub fn actor_info(&self, kind: &str) -> Option<&ActorCompileInfo> {
+        self.actors.get(kind)
+    }
+
+    pub fn from_manifest(manifest_path: &Path) -> Result<Self, String> {
+        CompiledManifest::compile(manifest_path).map(|compiled| Self::from_compiled(&compiled))
+    }
+
+    pub fn from_compiled(compiled: &CompiledManifest) -> Self {
+        let mut names = Names::default();
+        for units in &compiled.names {
+            names.intern(units);
+        }
+        let kinds = compiled
+            .kinds
+            .iter()
+            .map(|kind| Kind {
+                name: kind.name.clone(),
+                program: kind.program.clone(),
+            })
+            .collect();
+        let rt = Runtime::headless(compiled.spec.config.clone(), kinds, names);
+        Self {
+            spec: compiled.spec.clone(),
+            actors: Arc::clone(&compiled.actors),
             rt,
             next_id: 1,
-        })
+        }
+    }
+
+    pub fn inspect_cps_state(&self, name: &str) -> Option<JsonVal> {
+        let raw = self.rt.inspect_cps_state(name)?;
+        parse_json(std::str::from_utf8(&raw).ok()?).ok()
     }
 
     pub fn call(&mut self, body: &str) -> Result<String, String> {
@@ -161,44 +246,46 @@ impl HeadlessHost {
         Err(format!("spawn {name:?} from snapshot failed: {resp}"))
     }
 
-    pub fn rewind(
-        &mut self,
-        wal: &WalReader,
-        target: &TurnRow,
-    ) -> Result<(Vec<TurnRow>, String), String> {
+    pub fn rewind(&mut self, wal: &WalReader, target: &TurnRow) -> Result<String, String> {
         let seq = target.seq;
-        let snaps = wal.load_snapshots(Some(&target.process))?;
-        let proc_snaps = snaps.get(&target.process).map_or(&[][..], Vec::as_slice);
-        let turns = wal.load_turns(Some(&target.process), Some(seq))?;
-        let base_snap = proc_snaps.iter().rev().find(|s| s.snap_seq < seq);
-        let snap_seq = base_snap.map_or(0, |s| s.snap_seq);
+        let base_snap = wal.latest_snapshot_before(&target.process, seq)?;
+        let snap_seq = base_snap.as_ref().map_or(0, |s| s.snap_seq);
         self.stop(&target.process);
         let mut alive = false;
-        if let Some(s) = base_snap {
+        if let Some(s) = &base_snap {
             self.spawn_from_snap(&s.kind, &target.process, s.cap, Some(s))?;
             alive = true;
         }
-        for t in turns.iter().filter(|t| t.seq > snap_seq && t.seq < seq) {
-            if !alive {
-                self.spawn_from_snap(&t.kind, &target.process, t.cap, None)?;
-                alive = true;
-            }
-            let resp = self.replay_turn(t)?;
-            let parsed = parse_json(&resp).map_err(|e| format!("bad reply: {e}"))?;
-            if parsed.get("error").and_then(JsonVal::as_str) == Some("ended")
-                || t.effect_kind == "stop"
-            {
-                self.stop(&target.process);
-                alive = false;
-            }
-        }
+        wal.for_each_turn_chunk(
+            Some(&target.process),
+            snap_seq + 1,
+            Some(seq - 1),
+            1024,
+            |turns| {
+                for t in turns {
+                    if !alive {
+                        self.spawn_from_snap(&t.kind, &target.process, t.cap, None)?;
+                        alive = true;
+                    }
+                    let resp = self.replay_turn(t)?;
+                    let parsed = parse_json(&resp).map_err(|e| format!("bad reply: {e}"))?;
+                    if parsed.get("error").and_then(JsonVal::as_str) == Some("ended")
+                        || t.effect_kind == "stop"
+                    {
+                        self.stop(&target.process);
+                        alive = false;
+                    }
+                }
+                Ok(true)
+            },
+        )?;
         if !alive {
             self.spawn_from_snap(&target.kind, &target.process, target.cap, None)?;
         }
         let pre_state = self
             .snapshot(&target.process)?
             .ok_or_else(|| format!("state before seq {seq} is not JSON-serializable"))?;
-        Ok((turns, pre_state))
+        Ok(pre_state)
     }
 
     pub fn replay_turn(&mut self, turn: &TurnRow) -> Result<String, String> {

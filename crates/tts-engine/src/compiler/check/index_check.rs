@@ -32,6 +32,7 @@ struct Scan<'a, 's> {
     module: usize,
     aliases: &'s [HashMap<&'a str, AliasEntry<'a>>],
     errors: Vec<Refused>,
+    test_mocks: bool,
 }
 
 impl<'a> Scan<'a, '_> {
@@ -264,6 +265,13 @@ impl<'a> Scan<'a, '_> {
                         oxc_ast::ast::ObjectPropertyKind::SpreadProperty(spread) => {
                             self.expression(env, &spread.argument)
                         }
+                        oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop)
+                            if self.test_mocks
+                                && prop.method
+                                && let Expression::FunctionExpression(function) = &prop.value =>
+                        {
+                            self.function(env, function);
+                        }
                         other => match allow::key(other) {
                             Ok((_, _, value)) => self.expression(env, value),
                             Err(error) => self.errors.push(error),
@@ -444,17 +452,26 @@ pub(crate) fn scan<'a>(
     statements: &'a [Statement<'a>],
     module: usize,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    test_entry: bool,
 ) -> Vec<Refused> {
     let mut scan = Scan {
         module,
         aliases,
         errors: Vec::new(),
+        test_mocks: false,
     };
     let mut globals = Env::new();
     for (decl, _) in statements.iter().filter_map(top_var_decl) {
         scan.variables(&mut globals, decl);
     }
-    for (fun, _) in statements.iter().filter_map(top_function) {
+    for (fun, exported) in statements.iter().filter_map(top_function) {
+        scan.test_mocks = test_entry
+            && exported
+            && fun.r#async
+            && fun
+                .id
+                .as_ref()
+                .is_some_and(|id| id.name.starts_with("test_"));
         scan.function(&globals, fun);
     }
     scan.errors

@@ -6,6 +6,7 @@ mod ops;
 mod primitives;
 mod sort;
 mod statements;
+mod test_driver;
 mod try_stmt;
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,7 @@ type ScopeHit<'a> = Result<Option<Local>, &'a (Box<[u16]>, bool)>;
 pub(super) struct Scope<'a> {
     pub declared: HashMap<&'a str, Local>,
     pub regexes: HashMap<&'a str, (Box<[u16]>, bool)>,
+    pub mocks: HashMap<&'a str, &'a oxc_ast::ast::ObjectExpression<'a>>,
     pub later: HashSet<&'a str>,
 }
 
@@ -76,6 +78,7 @@ pub(crate) struct Emitter<'a, 'c, 'n> {
     inline_sites: usize,
     caps_name: Option<&'a str>,
     allow_await: bool,
+    test_async: bool,
     cps: Option<cps::CpsState<'a, 'c>>,
     slots: u32,
     most_slots: u32,
@@ -103,6 +106,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             inline_sites: 0,
             caps_name: None,
             allow_await: false,
+            test_async: false,
             cps: None,
             slots: 0,
             most_slots: 0,
@@ -174,6 +178,28 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
 }
 
 impl<'a> Emitter<'a, '_, '_> {
+    fn emit_await_suspend(
+        &mut self,
+        awaited: &'a oxc_ast::ast::AwaitExpression<'a>,
+    ) -> Allowed<()> {
+        if self.emit_test_await(awaited)? {
+            Ok(())
+        } else {
+            self.emit_actor_await(awaited)
+        }
+    }
+
+    fn emit_async_test_expression(&mut self, expression: &'a Expression<'a>) -> Allowed<bool> {
+        if self.test_async
+            && let Expression::AwaitExpression(awaited) = expression
+        {
+            self.emit_await_suspend(awaited)?;
+            self.emit(Op::Load(cps::SLOT_ANS));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn block(&mut self, statements: &'a [Statement<'a>]) -> Allowed<()> {
         let slots = self.slots;
         self.push_scope(declared_in(statements));
