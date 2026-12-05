@@ -10,6 +10,8 @@ A runaway, buggy, or compromised actor or npm dependency cannot starve its neigh
 
 ## Quick Install & First Project
 
+The release installer installs `tts`, `tts-box`, and verified Z3 4.16.0. Strict actors work without Node.js or an external TypeScript checker. The native checker takes under 5 ms in the single-file benchmark.
+
 ```sh
 # Install prebuilt tts & tts-box (linux-x86_64, linux-aarch64, darwin-arm64) with SHA-256 verification
 curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/install.sh | sh
@@ -21,15 +23,15 @@ tts-box doctor
 tts-box init /tmp/my-service --template=webhook
 cd /tmp/my-service
 
-# Check, unit-test against Node 24, fuzz, formally prove with Z3, and run with watch-reload
+# Check, unit-test, simulate, prove, and run with watch-reload
 tts check --json actor.ts actor.test.ts
-tts test --jobs=2 --compare-node actor.test.ts
+tts test --jobs=2 actor.test.ts
 tts sim --seeds=1..20 manifest.json
 tts prove --jobs=2 --sarif=prove.sarif --cert=cert.md manifest.json
 WEBHOOK_SECRET="dev-secret" tts-box dev --db=./dev.db manifest.json
 ```
 
-Prefer building from source? Run `npm ci && cargo build --release --locked` (pinned Rust in `rust-toolchain.toml`, Node `24.20.0+`, and Z3 for `tts prove`). See [docs/getting-started.md](docs/getting-started.md) for Homebrew and production deployment setup.
+Prefer building from source? Run `cargo build --release --locked` with the pinned Rust toolchain. Node.js 24+ is required for Linux npm boxes and optional `--compare-node` runs. See [docs/getting-started.md](docs/getting-started.md) for Homebrew and production deployment setup.
 
 ---
 

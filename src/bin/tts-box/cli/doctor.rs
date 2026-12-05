@@ -14,7 +14,7 @@ use super::super::pkg::lockfile;
 #[cfg(target_os = "linux")]
 use super::super::sandbox::{cgroup, lock};
 use super::mcp;
-use tts::compiler::{compile_file, find_tsc};
+use tts::compiler::compile_file;
 use tts::prove::smt::find_z3;
 use tts_kernel::names::Names;
 
@@ -127,15 +127,7 @@ fn check_node(required: bool) -> DoctorCheck {
 }
 
 fn check_tsc() -> DoctorCheck {
-    let bin = find_tsc();
-    let (ok, msg) = match run_version_cmd(&bin) {
-        Ok(ver) => (true, format!("{} ({ver})", bin.display())),
-        Err(_) => (
-            false,
-            "tsgo/tsc not found (set TTS_TSC or TTS_TOOLCHAIN_DIR, or install typescript for tts check)".into(),
-        ),
-    };
-    DoctorCheck::new("tsc", ok, false, msg)
+    DoctorCheck::new("tsc", true, false, "built-in native strict typechecker")
 }
 
 fn check_z3() -> DoctorCheck {

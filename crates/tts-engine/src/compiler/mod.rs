@@ -12,6 +12,7 @@ pub mod meta;
 mod parse;
 mod test_entry;
 mod toolchain;
+mod typecheck;
 
 pub use check::message;
 pub use hints::{print_refusal, refusal_hint};
@@ -21,4 +22,4 @@ pub use parse::{
 };
 pub use test_entry::compile_test_file;
 
-pub use toolchain::{TSC_FLAGS, find_tsc, typecheck_files};
+pub use toolchain::{TSC_FLAGS, typecheck_files};

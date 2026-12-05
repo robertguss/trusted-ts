@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runScript, readLines } from "./session.mjs";
 
-const reference = "node " + join(dirname(fileURLToPath(import.meta.url)), "node-driver.mjs");
+const reference = "node " + join(dirname(fileURLToPath(import.meta.url)), "node-driver.mjs") + " --compare-own-properties";
 
 export async function compare(folder, command, { timeoutMs, verbose = false } = {}) {
   const programs = readdirSync(folder).filter((name) => name.endsWith(".ts")).sort();

@@ -15,14 +15,14 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Async tests reuse CPS bytecode. Indexed WAL queries and event-driven dev replace full scans and polling.
-core_token_lines = 60148
-crate = { "tts-kernel" = 6648, "tts-wal" = 2898, "tts-engine" = 23387, "tts-prove" = 11508, tts = 15707 }
+# Native strict checking replaces the external TypeScript process. The measured ceilings include existing WAL and CLI code.
+core_token_lines = 64374
+crate = { "tts-kernel" = 6648, "tts-wal" = 2919, "tts-engine" = 27574, "tts-prove" = 11508, tts = 15725 }
 
 [surface]
-# The WAL reader exposes indexed pages, workflow rows, and snapshot lookups to the debugger.
+# The measured WAL surface includes the existing indexed reads for the debugger.
 "tts-kernel" = 170
-"tts-wal" = 116
+"tts-wal" = 118
 "tts-engine" = 244
 "tts-prove" = 46
 tts = 133
@@ -57,3 +57,16 @@ entry_lines = 300
 file_lines = 1200
 conventional_names = ["json", "message", "common"]
 header_uncited = { "tts-kernel" = 10, "tts-wal" = 0, "tts-engine" = 10, "tts-prove" = 5, tts = 15 }
+
+
+[[concentration.name]]
+name = "builtins"
+homes = ["tts-engine::compiler::typecheck::builtins", "tts-prove::builtins"]
+ruling = "facet"
+why = "The checker supplies source-level types. The prover supplies symbolic semantics for the same built-ins."
+
+[[concentration.name]]
+name = "expr"
+homes = ["tts-engine::compiler::emit::expr", "tts-engine::compiler::typecheck::expr"]
+ruling = "facet"
+why = "The compiler checks expression types before lowering expressions to bytecode."

@@ -7,3 +7,6 @@ field-leak tts_engine::engine::machine::Machine::region
 field-leak tts_engine::runtime::encode::Encoder::line
 shallow-module tts_kernel
 wide-directory tests/
+tangle tts_engine::compiler::typecheck::stmt::Statements::branch,tts_engine::compiler::typecheck::stmt::Statements::for_of,tts_engine::compiler::typecheck::stmt::Statements::iteration,tts_engine::compiler::typecheck::stmt::Statements::scoped,tts_engine::compiler::typecheck::stmt::Statements::sequence,tts_engine::compiler::typecheck::stmt::Statements::statement,tts_engine::compiler::typecheck::stmt::Statements::switch,tts_engine::compiler::typecheck::stmt::Statements::try_statement
+field-leak tts_engine::compiler::typecheck::env::Checker::flow
+field-leak tts_engine::compiler::typecheck::env::Checker::types

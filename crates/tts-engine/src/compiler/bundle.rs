@@ -150,6 +150,7 @@ pub fn collect_module_paths(entry: &Path) -> BTreeSet<PathBuf> {
 struct Loader<'a> {
     allocator: &'a Allocator,
     virtual_module: Option<(&'a Path, &'a str)>,
+    typecheck: bool,
     done: HashMap<PathBuf, usize>,
     visiting: Vec<PathBuf>,
     modules: Vec<Module<'a>>,
@@ -252,7 +253,7 @@ impl<'a> Loader<'a> {
             }
         }
 
-        if !is_entry {
+        if !is_entry && !self.typecheck {
             validate_imported_module(&shown, source, &program)?;
         }
 
@@ -275,12 +276,29 @@ pub(crate) fn load_graph<'a>(
     allocator: &'a Allocator,
     virtual_module: Option<(&'a Path, &'a str)>,
 ) -> Result<Vec<Module<'a>>, String> {
+    load(entry, allocator, virtual_module, false)
+}
+
+pub(super) fn load_type_graph<'a>(
+    entry: &Path,
+    allocator: &'a Allocator,
+) -> Result<Vec<Module<'a>>, String> {
+    load(entry, allocator, None, true)
+}
+
+fn load<'a>(
+    entry: &Path,
+    allocator: &'a Allocator,
+    virtual_module: Option<(&'a Path, &'a str)>,
+    typecheck: bool,
+) -> Result<Vec<Module<'a>>, String> {
     let entry_logical = lexical_normalize(entry);
     let entry_shown = entry_logical.to_string_lossy().into_owned();
     let entry_canon = fs::canonicalize(entry).map_err(|e| format!("{entry_shown}: {e}"))?;
     let mut loader = Loader {
         allocator,
         virtual_module,
+        typecheck,
         done: HashMap::new(),
         visiting: Vec::new(),
         modules: Vec::new(),

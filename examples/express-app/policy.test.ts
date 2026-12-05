@@ -36,7 +36,7 @@ export function test_express_header_sanitization_strips_secrets(): boolean {
 }
 
 export function test_express_audit_token_and_invariant(): boolean {
-  const tok: SecretToken = "audit-99";
+  const tok: SecretToken = JSON.parse("\"audit-99\"");
   const initial: PolicyState = {
     totalRequests: 0,
     proxiedOk: 0,

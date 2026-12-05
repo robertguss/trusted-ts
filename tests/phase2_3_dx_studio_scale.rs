@@ -530,7 +530,7 @@ type Secret = string & { readonly __label?: "private" };
 export const start = 0;
 /** @sanitizer */
 function redact(value: Secret): string { return value.length > 0 ? "redacted" : ""; }
-export async function handle(state: number, msg: { from: "caller"; msg: string }, caps: SenderCaps): Promise<[number, { reply: string }]> {
+export async function handle(state: number, msg: { from: "caller"; msg: Secret }, caps: SenderCaps): Promise<[number, { reply: string }]> {
   if (msg.msg === "count") {
     const count = await caps.peer("counts:one", { count: 1 });
     if ("error" in count || !("count" in count.ok)) return [state, { reply: "unavailable" }];
