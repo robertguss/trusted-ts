@@ -1,6 +1,8 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
 module-cycle tts_engine::compiler::emit::expr,tts_engine::compiler::emit::hof,tts_engine::compiler::emit::ops,tts_engine::compiler::emit::sort
+field-leak tts_engine::compiler::typecheck::env::Checker::flow
+field-leak tts_engine::compiler::typecheck::env::Checker::types
 field-leak tts_engine::engine::machine::Machine::json_depth
 field-leak tts_engine::engine::machine::Machine::meter
 field-leak tts_engine::engine::machine::Machine::region

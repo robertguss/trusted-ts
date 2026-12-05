@@ -148,7 +148,7 @@ fn doctor_checks_tts_binary_without_legacy_dx_or_studio_siblings() {
 }
 
 #[test]
-fn tts_check_uses_bundled_tsgo_without_path_or_node_modules() {
+fn tts_check_uses_native_checker_without_path_or_node_modules() {
     let temp = TempDir::outside_workspace();
     let bin_dir = temp.path("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
@@ -169,11 +169,13 @@ fn tts_check_uses_bundled_tsgo_without_path_or_node_modules() {
             .arg("check")
             .arg(&actor)
             .current_dir(&work)
+            .env_clear()
+            .env("HOME", &work)
             .env("TTS_TOOLCHAIN_DIR", temp.path("toolchain"))
             .env("PATH", ""),
     );
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    assert_eq!(fs::read_to_string(&proof).expect("proof"), "called");
+    assert!(!proof.exists());
 }
 
 fn refusal_source(kind: &str) -> (&'static str, &'static str) {
@@ -209,8 +211,6 @@ fn refusal_source(kind: &str) -> (&'static str, &'static str) {
 #[test]
 fn tts_check_prints_actionable_hints_but_tts_run_stays_single_line() {
     let temp = TempDir::new();
-    let mock_tsc = temp.write("mock-tsc", "#!/bin/sh\nexit 0\n");
-    make_executable(&mock_tsc);
     let mut paths = Vec::new();
     for kind in ["property", "as", "eq", "forin", "class", "var"] {
         let (name, source) = refusal_source(kind);
@@ -218,8 +218,7 @@ fn tts_check_prints_actionable_hints_but_tts_run_stays_single_line() {
         let (code, _, stderr) = output(
             Command::new(env!("CARGO_BIN_EXE_tts"))
                 .arg("check")
-                .arg(&file)
-                .env("TTS_TSC", &mock_tsc),
+                .arg(&file),
         );
         assert_eq!(code, 1, "{kind}: {stderr}");
         let location = format!("{}:", file.display());
@@ -323,13 +322,10 @@ fn package_release_and_installer_verify_binaries_and_toolchain() {
 
     let toolchain_dist = temp.path("toolchain-dist");
     fs::create_dir_all(&toolchain_dist).expect("mkdir toolchain dist");
-    let mut sums = String::new();
-    for tool in ["tsgo", "z3"] {
-        let artifact = format!("{tool}-{target}");
-        let body = format!("#!/bin/sh\necho {tool}-mock\n");
-        fs::write(toolchain_dist.join(&artifact), &body).expect("write toolchain artifact");
-        sums.push_str(&format!("{}  {}\n", sha256_hex(body.as_bytes()), artifact));
-    }
+    let artifact = format!("z3-{target}");
+    let body = "#!/bin/sh\necho z3-mock\n";
+    fs::write(toolchain_dist.join(&artifact), body).expect("write toolchain artifact");
+    let sums = format!("{}  {}\n", sha256_hex(body.as_bytes()), artifact);
     fs::write(toolchain_dist.join("TOOLCHAIN_SHA256SUMS"), sums).expect("write toolchain sums");
     let install_tool = temp.path("install-tool");
     let toolchain_dir = temp.path("toolchain-home/bin");
@@ -337,24 +333,19 @@ fn package_release_and_installer_verify_binaries_and_toolchain() {
         &dist,
         &install_tool,
         &[
-            "--with-toolchain".to_string(),
             format!("--toolchain-base-url=file://{}", toolchain_dist.display()),
             format!("--toolchain-dir={}", toolchain_dir.display()),
         ],
     );
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    for tool in ["tsgo", "z3"] {
-        let installed = toolchain_dir.join(tool);
-        assert!(installed.is_file(), "missing {}", installed.display());
-        let out = Command::new(&installed)
-            .output()
-            .expect("run installed tool");
-        assert!(out.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            format!("{tool}-mock")
-        );
-    }
+    let installed = toolchain_dir.join("z3");
+    assert!(installed.is_file(), "missing {}", installed.display());
+    let out = Command::new(&installed)
+        .output()
+        .expect("run installed solver");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "z3-mock");
+    assert!(!toolchain_dir.join("tsgo").exists());
 
     let tampered = temp.path("tampered");
     fs::create_dir_all(&tampered).expect("mkdir tampered");

@@ -8,7 +8,7 @@ REPO="${TTS_REPO:-robertguss/trusted-ts}"
 VERSION="${TTS_VERSION:-}"
 INSTALL_DIR="${TTS_INSTALL_DIR:-${HOME}/.local/bin}"
 BASE_URL="${TTS_RELEASE_BASE_URL:-}"
-WITH_TOOLCHAIN=0
+WITH_TOOLCHAIN=1
 TOOLCHAIN_DIR="${TTS_TOOLCHAIN_DIR:-${HOME}/.local/share/trusted-ts/toolchain/bin}"
 TOOLCHAIN_BASE_URL=""
 
@@ -17,12 +17,12 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version=<tag>              Release tag to install (e.g. v1.0.0-rc.1). Defaults to latest GitHub release.
+  --version=<tag>              Release tag to install (e.g. v0.26.0). Defaults to latest GitHub release.
   --dir=<path>                 Installation directory (default: ~/.local/bin or $TTS_INSTALL_DIR).
   --base-url=<url>             Override download base URL (supports file:///path for offline verification).
   --repo=<owner/repo>          GitHub repository (default: robertguss/trusted-ts).
-  --with-toolchain             Download and install SHA-256-verified tsgo and z3 binaries.
-  --no-toolchain               Do not download the optional tsgo/z3 toolchain (default).
+  --with-toolchain             Download and install SHA-256-verified Z3 for tts prove (default).
+  --no-toolchain               Do not download Z3.
   --toolchain-dir=<path>       Toolchain installation directory (default: ~/.local/share/trusted-ts/toolchain/bin).
   --toolchain-base-url=<url>   Override toolchain download base URL (supports file:///path).
   -h, --help                   Show this help message.
@@ -155,6 +155,16 @@ fetch "${BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS"
 EXPECTED="$(checksum_for "${TMP_DIR}/SHA256SUMS" "$ARCHIVE_NAME" "$ARCHIVE_NAME")"
 verify_file "${TMP_DIR}/${ARCHIVE_NAME}" "$EXPECTED" "$ARCHIVE_NAME"
 
+if [ "$WITH_TOOLCHAIN" -eq 1 ]; then
+  fetch "${TOOLCHAIN_BASE_URL}/TOOLCHAIN_SHA256SUMS" "${TMP_DIR}/TOOLCHAIN_SHA256SUMS"
+  for tool in z3; do
+    artifact="${tool}-${TARGET}"
+    fetch "${TOOLCHAIN_BASE_URL}/${artifact}" "${TMP_DIR}/${artifact}"
+    expected="$(checksum_for "${TMP_DIR}/TOOLCHAIN_SHA256SUMS" "$artifact" "$tool")"
+    verify_file "${TMP_DIR}/${artifact}" "$expected" "$artifact"
+  done
+fi
+
 tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
 
@@ -176,37 +186,19 @@ printf 'Installed to %s:\n' "$INSTALL_DIR"
 
 if [ "$WITH_TOOLCHAIN" -eq 1 ]; then
   mkdir -p "$TOOLCHAIN_DIR"
-  fetch "${TOOLCHAIN_BASE_URL}/TOOLCHAIN_SHA256SUMS" "${TMP_DIR}/TOOLCHAIN_SHA256SUMS"
-  for tool in tsgo z3; do
+  for tool in z3; do
     artifact="${tool}-${TARGET}"
-    fetch "${TOOLCHAIN_BASE_URL}/${artifact}" "${TMP_DIR}/${artifact}"
-    expected="$(checksum_for "${TMP_DIR}/TOOLCHAIN_SHA256SUMS" "$artifact" "$tool")"
-    verify_file "${TMP_DIR}/${artifact}" "$expected" "$artifact"
     stage="${TOOLCHAIN_DIR}/.${tool}.new.$$"
     cp "${TMP_DIR}/${artifact}" "$stage"
     chmod 0755 "$stage"
     mv -f "$stage" "${TOOLCHAIN_DIR}/${tool}"
   done
   printf 'Installed toolchain to %s:\n' "$TOOLCHAIN_DIR"
-  printf '  tsgo\n  z3\n'
-else
-  missing=""
-  if ! command -v tsgo >/dev/null 2>&1 \
-    && ! command -v tsc >/dev/null 2>&1 \
-    && [ ! -f "${TOOLCHAIN_DIR}/tsgo" ] \
-    && [ ! -f "${TOOLCHAIN_DIR}/tsc" ] \
-    && [ ! -f "${TOOLCHAIN_DIR}/bin/tsgo" ] \
-    && [ ! -f "${TOOLCHAIN_DIR}/bin/tsc" ]; then
-    missing="tsgo/tsc"
-  fi
-  if ! command -v z3 >/dev/null 2>&1 \
-    && [ ! -f "${TOOLCHAIN_DIR}/z3" ] \
-    && [ ! -f "${TOOLCHAIN_DIR}/bin/z3" ]; then
-    missing="${missing:+$missing }z3"
-  fi
-  if [ -n "$missing" ]; then
-    printf 'note: optional %s not found; rerun with --with-toolchain or install them separately\n' "$missing"
-  fi
+  printf '  z3\n'
+elif ! command -v z3 >/dev/null 2>&1 \
+  && [ ! -f "${TOOLCHAIN_DIR}/z3" ] \
+  && [ ! -f "${TOOLCHAIN_DIR}/bin/z3" ]; then
+  printf 'note: tts prove requires Z3; rerun with --with-toolchain or install Z3 separately\n'
 fi
 
 case ":${PATH}:" in

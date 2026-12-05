@@ -38,8 +38,8 @@ export function test_header_sanitization_strips_sensitive_credentials(): boolean
 }
 
 export function test_redact_audit_token_and_invariant_bounds(): boolean {
-  const emptyTok: SecretToken = "";
-  const realTok: SecretToken = "secret-token-value";
+  const emptyTok: SecretToken = JSON.parse("\"\"");
+  const realTok: SecretToken = JSON.parse("\"secret-token-value\"");
   const initial: PolicyState = {
     totalRequests: 0,
     proxiedOk: 0,

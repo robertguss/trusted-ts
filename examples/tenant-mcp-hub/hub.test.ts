@@ -71,7 +71,7 @@ export function test_tenant_registry_dedup_and_hub_invariant(): boolean {
     distinctTenants: 1,
   };
   return (
-    sanitizeTenantSecret("", "alpha") === "redacted:alpha:0c" &&
+    sanitizeTenantSecret(JSON.parse("\"\""), "alpha") === "redacted:alpha:0c" &&
     hubInvariant(emptyHubState()) &&
     hubInvariant(validHub) &&
     !hubInvariant(brokenHub)

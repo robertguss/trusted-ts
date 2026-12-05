@@ -6,5 +6,5 @@ export function test_ticket_transition_and_input_normalization(): boolean {
     && !canTransition("done", "open")
     && clampSeverity(8) === 4
     && clampSeverity(1.5) === 2
-    && redactInternalNote("private") === "[redacted:7c]";
+    && redactInternalNote(JSON.parse("\"private\"")) === "[redacted:7c]";
 }

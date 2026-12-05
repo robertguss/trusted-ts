@@ -682,11 +682,11 @@ pub fn generate_compiled_repro(
     if !producers.is_empty() {
         imports.push_str("function reproPeerAnswer(out: unknown): string {\n  const effect = JSON.parse(JSON.stringify(out));\n  if (effect.reply !== undefined) return JSON.stringify({ ok: effect.reply });\n  if (effect.stop !== undefined) return JSON.stringify({ ok: effect.stop });\n  throw \"peer did not return a reply\";\n}\n");
     }
-    if uses_inferred_state {
-        imports.push_str("function reproValue(value: unknown) {\n  const values = new Map();\n  values.set(\"state\", value);\n  return values.get(\"state\");\n}\n");
+    if uses_inferred_state || uses_collection_check {
+        imports.push_str("function reproValue(value: unknown) {\n  return Object.fromEntries([[\"state\", value]]).state;\n}\n");
     }
     if uses_collection_check {
-        imports.push_str("function reproField(value: unknown, key: string) {\n  if (value === null || value === undefined) return undefined;\n  for (const entry of Object.entries(value)) { if (entry[0] === key) return entry[1]; }\n  return undefined;\n}\n");
+        imports.push_str("function reproField(value: unknown, key: string) {\n  if (value === null || value === undefined) return undefined;\n  for (const entry of Object.entries(reproValue(value))) { if (entry[0] === key) return entry[1]; }\n  return undefined;\n}\n");
     }
     if uses_entries {
         imports.push_str(

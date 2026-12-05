@@ -385,8 +385,8 @@ fn migrate_cannot_launder_labels_or_hide_a_diverging_invariant() {
 type PciBrand = {{ readonly __label?: "pci" }};
 type Card = string & PciBrand;
 type PrevState = {{ card: Card }};
-type State = {{ note: {state_field} }};
-export const start: State = {{ note: "" }};
+type State = {{ note?: {state_field} }};
+export const start: State = {{}};
 export function migrate(old: PrevState): State {{
   return {{ note: old.card }};
 }}

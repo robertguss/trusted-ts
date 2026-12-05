@@ -22,6 +22,8 @@ class TrustedTs < Formula
     end
   end
 
+  depends_on "z3"
+
   def install
     bin.install "tts"
     bin.install "tts-box"
@@ -33,13 +35,12 @@ class TrustedTs < Formula
   def caveats
     <<~EOS
       `tts` and strict-actor `tts-box` (init, dev, doctor, audit, serve, host, mcp, wal, replay)
-      work natively on both macOS and Linux.
+      work natively on both macOS and Linux without Node.js or an external TypeScript checker.
 
       Sandboxed npm box commands (`tts-box add`, `install`, `run`, `status`, and manifests with
-      non-empty `boxes`) require Linux with Landlock ABI v6+, 64-bit seccomp-BPF, and user systemd
+      non-empty `boxes`) require Node.js 24+ and Linux with Landlock ABI v6+, 64-bit seccomp-BPF, and user systemd
       cgroup v2 delegation; they refuse cleanly with exit 2 on macOS.
 
-      Run `tts-box doctor` to check optional toolchain prerequisites (tsgo/TypeScript, Node.js 24+, and Z3).
     EOS
   end
 
@@ -47,5 +48,10 @@ class TrustedTs < Formula
     assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts --version"))
     assert_match(/\A[0-9a-f]{40}\s*\z/, shell_output("#{bin}/tts-box --version"))
     assert_match(/"platform"/, shell_output("#{bin}/tts-box doctor --json", 0))
+    system bin/"tts-box", "init", "--template=webhook", "svc"
+    system bin/"tts", "check", "svc/actor.ts", "svc/actor.test.ts"
+    system bin/"tts", "test", "svc"
+    system bin/"tts", "sim", "--seeds=1..2", "--steps=3", "svc/manifest.json"
+    system bin/"tts", "prove", "svc/manifest.json"
   end
 end

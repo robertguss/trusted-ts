@@ -63,6 +63,8 @@ jobs:
       - run: cargo llvm-cov --workspace --fail-under-lines 90
       - run: rm -rf target/llvm-cov-target
       - run: cargo build --release --locked --workspace
+      - name: Check a clean-room release install
+        run: ./scripts/check-clean-room.sh
       - run: target/release/tts --version
       - run: target/release/tts-box --version
       - run: target/release/tts --help
@@ -139,9 +141,12 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --test phase2_4_native_typecheck_and_packaging
       - run: cargo test --test phase1_async_serialization
       - run: cargo test --test phase2_3_dx_studio_scale --test async_runner_parity --test peer_schema_sync
       - run: cargo build --release --locked --workspace
+      - name: Check a clean-room release install
+        run: ./scripts/check-clean-room.sh
       - run: target/release/tts --version
       - run: target/release/tts-box --version
       - run: target/release/tts --help
