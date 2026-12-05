@@ -241,7 +241,8 @@ impl Host {
                 self.router.mark_ended(actor_id);
                 self.timers.cancel_actor(actor_id);
             }
-            self.fail_frame_detail(frame_id, &detail, peer_err);
+            let failed_envelope = (err_text == Some("invariant_violated")).then_some(envelope);
+            self.fail_frame_detail(frame_id, &detail, peer_err, failed_envelope);
             let _ = self.start_online_compact_if_due();
             return;
         }
@@ -943,12 +944,12 @@ impl Host {
             }
             match action {
                 PostCommitAction::Abort { detail, peer_err } => {
-                    self.fail_frame_detail(frame_id, &detail, peer_err);
+                    self.fail_frame_detail(frame_id, &detail, peer_err, None);
                 }
                 PostCommitAction::Ended { detail, peer_err } => {
                     self.router.mark_ended(actor_id);
                     self.timers.cancel_actor(actor_id);
-                    self.fail_frame_detail(frame_id, &detail, peer_err);
+                    self.fail_frame_detail(frame_id, &detail, peer_err, None);
                     let _ = self.start_online_compact_if_due();
                 }
                 PostCommitAction::Reply => self.complete_frame(frame_id, &turn.effect_json),

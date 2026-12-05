@@ -227,6 +227,52 @@ export function handle(s: State, msg: { from: "caller"; msg: number }): [State, 
 }
 
 #[test]
+fn bisect_validates_the_prefix_when_a_state_match_reverts() {
+    let tmp = TempDir::new("bisect-transient");
+    tmp.write("actor.ts", r#"
+export const start = { flag: false };
+export function handle(s: { flag: boolean }, m: { from: "caller"; msg: boolean }): [{ flag: boolean }, { reply: boolean }] {
+  return [{ flag: m.msg }, { reply: m.msg }];
+}"#);
+    let manifest = tmp.write("manifest.json", r#"{"processes":[{"name":"a","program":"actor.ts"},{"name":"b","program":"actor.ts"}],"boxes":[]}"#);
+    let db = tmp.0.join("transient.db");
+    let requests: Vec<_> = (1..=100)
+        .map(|i| {
+            let actor = if matches!(i, 1..=3 | 100) { "a" } else { "b" };
+            format!(
+                r#"{{"id":{i},"op":"send","to":"{actor}","msg":{}}}"#,
+                matches!(i, 1 | 2 | 100)
+            )
+        })
+        .collect();
+    let lines: Vec<_> = requests.iter().map(String::as_str).collect();
+    let replies = run_lines(
+        TTS_BOX,
+        &[
+            "host",
+            &format!("--db={}", db.display()),
+            manifest.to_str().unwrap(),
+        ],
+        &lines,
+    );
+    assert!(replies[0].contains(r#""reply":true"#), "{}", replies[0]);
+    let (code, out, err) = run(
+        Path::new(TTS_BOX),
+        &[
+            "bisect",
+            "--process=a",
+            "--state-path=flag==true",
+            "--json",
+            manifest.to_str().unwrap(),
+            db.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(r#""seq":1,"#), "{out}");
+    assert!(out.contains(r#""nonMonotonicFallback":true"#), "{out}");
+}
+
+#[test]
 fn bisect_pinpoints_culprit_and_repro_generates_passing_tts_test() {
     let box_bin = Path::new(TTS_BOX);
     let tmp = TempDir::new("bisect-repro");
@@ -268,7 +314,7 @@ export function handle(
     assert!(replies[25].contains(r#""status":200"#), "{}", replies[25]);
     assert!(replies[26].contains(r#""status":500"#), "{}", replies[26]);
 
-    // 1. O(log N) binary search on monotonic state-path predicate
+    // 1. The first match agrees with the binary-search candidate.
     let (rc, out, err) = run(
         box_bin,
         &["bisect", "--json", "--state-path=corrupt==true", mf, db_s],

@@ -221,7 +221,7 @@ impl<'a> Emitter<'a, '_, '_> {
         self.jump(Op::JumpIfNot)
     }
 
-    fn push_handler(&mut self, start: u32, end: u32, target: u32, stack_depth: u32) {
+    pub(super) fn push_handler(&mut self, start: u32, end: u32, target: u32, stack_depth: u32) {
         self.handlers.push(bytecode::Handler {
             start,
             end,

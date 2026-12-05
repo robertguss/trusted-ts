@@ -371,10 +371,18 @@ impl<'a> Emitter<'a, '_, '_> {
         }
     }
 
-    pub(super) fn emit_test_promise(&mut self, call: &'a CallExpression<'a>) -> Allowed<bool> {
-        if !self.context.test_mode
-            || !self.allow_await
-            || !matches!(&call.callee, Expression::StaticMemberExpression(member)
+    // Called only for a directly awaited or returned value; the VM has no Promise identity.
+    pub(super) fn emit_consumed_test_promise(
+        &mut self,
+        value: &'a Expression<'a>,
+    ) -> Allowed<bool> {
+        if !self.test_async || !self.allow_await {
+            return Ok(false);
+        }
+        let Expression::CallExpression(call) = value.without_parentheses() else {
+            return Ok(false);
+        };
+        if !matches!(&call.callee, Expression::StaticMemberExpression(member)
                 if member.property.name == "resolve" && !member.optional
                     && matches!(&member.object, Expression::Identifier(id) if id.name == "Promise"))
             || self.is_local_or_const("Promise", call.span)?
@@ -400,9 +408,6 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     fn call(&mut self, call: &'a CallExpression<'a>) -> Allowed<()> {
-        if self.emit_test_promise(call)? {
-            return Ok(());
-        }
         if call.optional || call.type_arguments.is_some() {
             return refuse(
                 call.span,

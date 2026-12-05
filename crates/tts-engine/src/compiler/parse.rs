@@ -46,9 +46,10 @@ pub(super) fn compile_path_inner(
     names: &mut Names,
     want_meta: bool,
     entry_mode: EntryMode,
+    virtual_module: Option<(&Path, &str)>,
 ) -> Result<TranslatedModules, String> {
     let allocator = Allocator::default();
-    let mut modules = load_graph(path, &allocator)?;
+    let mut modules = load_graph(path, &allocator, virtual_module)?;
     let specialized =
         generics::specialize(&mut modules, &allocator).map_err(|(index, refusal)| {
             format_refused(&modules[index].shown, modules[index].source, refusal)
@@ -66,7 +67,7 @@ pub(super) fn compile_path_inner(
 
 pub fn subset_refusals(path: &Path) -> Vec<String> {
     let allocator = Allocator::default();
-    let mut modules = match load_graph(path, &allocator) {
+    let mut modules = match load_graph(path, &allocator, None) {
         Ok(modules) => modules,
         Err(error) => return vec![error],
     };
@@ -103,14 +104,32 @@ pub fn subset_refusals(path: &Path) -> Vec<String> {
 }
 
 pub fn compile_file(path: &Path, names: &mut Names) -> Result<Program, String> {
-    compile_path_inner(path, names, false, EntryMode::Actor).map(|o| o.program)
+    compile_path_inner(path, names, false, EntryMode::Actor, None).map(|o| o.program)
 }
 
 pub fn compile_file_with_meta(
     path: &Path,
     names: &mut Names,
 ) -> Result<(Program, meta::ProgramMeta), String> {
-    compile_path_inner(path, names, true, EntryMode::Actor).map(|o| (o.program, o.meta.unwrap()))
+    compile_path_inner(path, names, true, EntryMode::Actor, None)
+        .map(|o| (o.program, o.meta.unwrap()))
+}
+
+/// Extract metadata with an in-memory replacement for the generated caps module.
+/// `caps_path` is the absolute path under the manifest's canonical parent directory.
+pub fn metadata_with_generated_caps(
+    path: &Path,
+    caps_path: &Path,
+    caps_source: &str,
+) -> Result<meta::ProgramMeta, String> {
+    compile_path_inner(
+        path,
+        &mut Names::default(),
+        true,
+        EntryMode::Actor,
+        Some((caps_path, caps_source)),
+    )
+    .map(|o| o.meta.unwrap())
 }
 
 fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {

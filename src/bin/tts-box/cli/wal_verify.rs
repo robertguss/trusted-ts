@@ -216,6 +216,25 @@ impl<'a> VerifyEngine<'a> {
             self.errors.push(format!("turn seq {}: {e}", t.seq));
             return true;
         }
+        // Enriched aborts carry evidence of the failed resume. Verify that
+        // evidence, then perform the same explicit rollback as legacy rows.
+        if t.effect_kind == "abort" && t.envelope_json != "null" && !recorded_before_migration {
+            let result = self.call_op(&format!(
+                r#""op":"send","to":{},"msg":{}"#,
+                quoted(&t.process),
+                t.envelope_json
+            ));
+            if !result.as_ref().is_ok_and(|raw| {
+                Json::parse(raw, self.manifest.depth).is_some_and(|reply| {
+                    reply.get("error").and_then(Json::text) == Some("invariant_violated")
+                })
+            }) {
+                self.errors.push(format!(
+                    "{ctx}: recorded resume did not violate invariant: {result:?}"
+                ));
+                return false;
+            }
+        }
         let resp = match replay_turn(&mut self.engine, t, self.manifest.depth) {
             Ok(r) => r,
             Err(e) => {
@@ -377,11 +396,19 @@ fn replay_and_verify(
         }
         match t.effect_kind.as_str() {
             "abort" => {
-                if t.envelope_json != "null"
-                    || Json::parse(&t.effect_json, m.depth)
-                        .and_then(|v| v.text().map(str::is_empty))
-                        != Some(false)
-                {
+                let reason = Json::parse(&t.effect_json, m.depth);
+                let reason = reason.as_ref().and_then(Json::text);
+                let valid_envelope = t.envelope_json == "null"
+                    || (reason == Some("invariant_violated")
+                        && Json::parse(&t.envelope_json, m.depth).is_some_and(|env| {
+                            env.get("tag").is_some()
+                                && env.get("peer").is_none()
+                                && matches!(
+                                    env.get("from").and_then(Json::text),
+                                    Some("timer" | "box" | "http" | "kv" | "crypto" | "peer")
+                                )
+                        }));
+                if !valid_envelope || reason.is_none_or(str::is_empty) {
                     errors.push(format!("{lbl}: invalid workflow abort record"));
                 }
             }

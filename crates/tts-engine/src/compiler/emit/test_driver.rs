@@ -8,6 +8,16 @@ use super::Context;
 use super::cps::SLOT_ANS;
 use super::{Emitter, InlineRetCtx, declared_in};
 
+#[derive(Clone, Copy)]
+struct Mock<'a> {
+    object: &'a ObjectExpression<'a>,
+    scope_depth: usize,
+}
+
+// Private fields of the runner's resume envelope, never fields of the mock value.
+pub(super) const MOCK_VALUE: &str = "__tts_mock_value";
+pub(super) const MOCK_THROW: &str = "__tts_mock_throw";
+
 impl<'a> Emitter<'a, '_, '_> {
     pub(crate) fn compile_async_test(
         context: &mut Context<'a, '_>,
@@ -62,15 +72,21 @@ impl<'a> Emitter<'a, '_, '_> {
         Ok(true)
     }
 
-    fn mock_object(&self, expr: &'a Expression<'a>) -> Allowed<&'a ObjectExpression<'a>> {
+    fn mock_object(&self, expr: &'a Expression<'a>) -> Allowed<Mock<'a>> {
         if let Expression::ObjectExpression(object) = expr {
-            return Ok(object);
+            return Ok(Mock {
+                object,
+                scope_depth: self.scopes.len(),
+            });
         }
         if let Expression::Identifier(id) = expr {
             let name = id.name.as_str();
-            for scope in self.scopes.iter().rev() {
+            for (idx, scope) in self.scopes.iter().enumerate().rev() {
                 if let Some(&object) = scope.mocks.get(name) {
-                    return Ok(object);
+                    return Ok(Mock {
+                        object,
+                        scope_depth: idx + 1,
+                    });
                 }
                 if scope.later.contains(name) || scope.declared.contains_key(name) {
                     break;
@@ -84,16 +100,16 @@ impl<'a> Emitter<'a, '_, '_> {
     }
 
     pub(super) fn emit_test_await(&mut self, awaited: &'a AwaitExpression<'a>) -> Allowed<bool> {
-        if !self.context.test_mode {
+        if !self.test_async || !self.allow_await {
             return Ok(false);
         }
-        let Expression::CallExpression(call) = &awaited.argument else {
-            return Ok(false);
-        };
-        if self.emit_test_promise(call)? {
+        if self.emit_consumed_test_promise(&awaited.argument)? {
             self.emit(Op::Store(SLOT_ANS));
             return Ok(true);
         }
+        let Expression::CallExpression(call) = awaited.argument.without_parentheses() else {
+            return Ok(false);
+        };
         let Expression::Identifier(id) = &call.callee else {
             return Ok(false);
         };
@@ -103,7 +119,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let Some(&(caps, invariant)) = self.context.test_handles.get(&callee) else {
             return Ok(false);
         };
-        if !self.test_async || self.is_local_or_const(id.name.as_str(), id.span)? {
+        if self.is_local_or_const(id.name.as_str(), id.span)? {
             return refuse(id.span, "async handle calls require an async test");
         }
         let expected = if caps == 0 { 2 } else { 3 };
@@ -141,7 +157,7 @@ impl<'a> Emitter<'a, '_, '_> {
         invariant: Option<u32>,
         state: u32,
         msg: u32,
-        mock: Option<&'a ObjectExpression<'a>>,
+        mock: Option<Mock<'a>>,
     ) -> Allowed<()> {
         let result = self.scratch_slot();
         let point = self.code.len() as u32;
@@ -181,22 +197,7 @@ impl<'a> Emitter<'a, '_, '_> {
                 self.emit_ops(&[Op::Load(request), Op::Undefined, Op::Ne]);
                 let other = self.jump(Op::JumpIfNot);
                 let depth = self.depth;
-                if self.emit_mock_method(op, mock, request)? {
-                    let answer = self.emit_store_scratch();
-                    let tag = self.intern("tag");
-                    let from = self.intern("from");
-                    let shape = self.intern_shape(vec![from, tag]);
-                    self.emit_text_str(op.envelope_from());
-                    self.emit_ops(&[
-                        Op::Load(request),
-                        Op::Get(tag),
-                        Op::Object(shape),
-                        Op::Load(answer),
-                        Op::Builtin(Builtin::ObjAssign, 1),
-                        Op::Store(msg),
-                        Op::Jump(point),
-                    ]);
-                } else {
+                if !self.emit_mock_completion(op, mock, request, msg, point)? {
                     self.emit_runtime_error();
                 }
                 self.depth = depth;
@@ -212,6 +213,47 @@ impl<'a> Emitter<'a, '_, '_> {
         }
         self.emit_ops(&[Op::Load(result), Op::Store(SLOT_ANS)]);
         Ok(())
+    }
+
+    fn emit_mock_completion(
+        &mut self,
+        op: CapOp,
+        mock: Mock<'a>,
+        request: u32,
+        msg: u32,
+        resume: u32,
+    ) -> Allowed<bool> {
+        let start = self.code.len() as u32;
+        let stack_depth = self.depth;
+        // Hide the caller's intervening scopes without copying any captured values.
+        let caller = self.scopes.split_off(mock.scope_depth);
+        let found = self.emit_mock_method(op, mock.object, request);
+        self.scopes.extend(caller);
+        if !found? {
+            return Ok(false);
+        }
+        let end = self.code.len() as u32;
+        let tag = self.intern("tag");
+        let from = self.intern("from");
+        let envelope = |em: &mut Self, field: &str| {
+            let key = em.intern(field);
+            let shape = em.intern_shape(vec![key, from, tag]);
+            em.emit_text_str(op.envelope_from());
+            em.emit_ops(&[
+                Op::Load(request),
+                Op::Get(tag),
+                Op::Object(shape),
+                Op::Store(msg),
+                Op::Jump(resume),
+            ]);
+        };
+        envelope(self, MOCK_VALUE);
+        // The VM pushes the caught exception exactly where the normal path
+        // left its return value. Do not catch errors from resuming the actor.
+        self.push_handler(start, end, self.code.len() as u32, stack_depth);
+        self.depth = stack_depth + 1;
+        envelope(self, MOCK_THROW);
+        Ok(true)
     }
 
     fn require_invariant(&mut self, invariant: u32, state: u32, wrapped: bool) {
@@ -293,7 +335,7 @@ impl<'a> Emitter<'a, '_, '_> {
         let old_finalizers = std::mem::take(&mut self.finalizers);
         let old_fn_ret = self.fn_ret_slot.take();
         if let Some(expr) = expr {
-            self.expression(expr)?;
+            self.emit_return_value(Some(expr))?;
         } else {
             for stmt in statements {
                 self.statement(stmt)?;

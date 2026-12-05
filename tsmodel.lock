@@ -24,7 +24,7 @@
     "src/bin/tts-box/host/mcp_rpc.rs#Host::answered": "abc511ef5ed2",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::asked": "f30768040462",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::drive_engine_once": "87940348042b",
-    "src/bin/tts-box/host/mcp_rpc.rs#Host::replied": "990eb430d179",
+    "src/bin/tts-box/host/mcp_rpc.rs#Host::replied": "4787bb352d5e",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::serve": "1010306d18f0",
     "src/bin/tts-box/host/mcp_rpc.rs#say": "50b8a5629c6f",
     "src/bin/tts-box/host/recovery.rs#Host::redrive_pending": "e436521e67be",

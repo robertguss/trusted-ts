@@ -15,7 +15,10 @@ mod toolchain;
 
 pub use check::message;
 pub use hints::{print_refusal, refusal_hint};
-pub use parse::{Refusal, compile, compile_file, compile_file_with_meta, subset_refusals};
+pub use parse::{
+    Refusal, compile, compile_file, compile_file_with_meta, metadata_with_generated_caps,
+    subset_refusals,
+};
 pub use test_entry::compile_test_file;
 
 pub use toolchain::{TSC_FLAGS, find_tsc, typecheck_files};

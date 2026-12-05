@@ -4,13 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tts_engine::compiler::{
-    compile_file_with_meta,
-    meta::{ShapeKind, ShapeSchema},
+    meta::{ProgramMeta, ShapeKind, ShapeSchema},
+    metadata_with_generated_caps,
 };
 use tts_engine::sim::manifest_spec::{ActorSpec, load_manifest_spec};
 use tts_kernel::crypto::sha256_hex;
 use tts_kernel::message::Literal;
-use tts_kernel::names::Names;
 
 fn ts_string(value: &str) -> String {
     let mut out = String::from("\"");
@@ -179,8 +178,7 @@ fn export_shape(out: &mut String, schema: &ShapeSchema, name: &str, roots: BTree
     }
 }
 
-fn peer_types(out: &mut String, actor: &ActorSpec, name: &str) -> Result<bool, String> {
-    let (_, meta) = compile_file_with_meta(&actor.program, &mut Names::default())?;
+fn peer_types(out: &mut String, meta: &ProgramMeta, name: &str) -> bool {
     let msg = &meta.msg_schema;
     let request: BTreeSet<_> = [msg.root]
         .into_iter()
@@ -203,15 +201,19 @@ fn peer_types(out: &mut String, actor: &ActorSpec, name: &str) -> Result<bool, S
             _ => None,
         })
         .flat_map(|id| [id].into_iter().chain(branches(output, id).iter().copied()))
-        .filter_map(|id| field(output, id, "reply"))
+        .flat_map(|id| {
+            ["reply", "stop"]
+                .into_iter()
+                .filter_map(move |key| field(output, id, key))
+        })
         .filter(|&id| !matches!(output.nodes[id as usize].kind, ShapeKind::Any))
         .collect();
     if request.is_empty() || reply.is_empty() {
-        return Ok(false);
+        return false;
     }
     export_shape(out, msg, &format!("{name}PeerRequest"), request);
     export_shape(out, output, &format!("{name}PeerReply"), reply);
-    Ok(true)
+    true
 }
 
 fn shared_types(hash: &str) -> String {
@@ -305,7 +307,14 @@ fn capability_lines(
 pub fn render_manifest(path: &Path) -> Result<(String, PathBuf), String> {
     let spec = load_manifest_spec(path)?;
     let hash = sha256_hex(&spec.raw_bytes);
-    let mut out = shared_types(&hash);
+    let base = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let default_out = base.join(".tts/caps.ts");
+    let caps_path = fs::canonicalize(base)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .join(".tts/caps.ts");
     let mut actors = spec.actors.iter().collect::<Vec<_>>();
     actors.sort_by(|a, b| a.name.cmp(&b.name));
     let names = pascal_names(&actors);
@@ -313,28 +322,55 @@ pub fn render_manifest(path: &Path) -> Result<(String, PathBuf), String> {
         .iter()
         .flat_map(|actor| actor.peers.iter().cloned())
         .collect();
+    let mut pending = actors
+        .iter()
+        .filter_map(|&actor| {
+            let target = if actor.is_pool {
+                format!("{}:*", actor.name)
+            } else {
+                actor.name.clone()
+            };
+            targets.contains(&target).then_some((actor, target))
+        })
+        .collect::<Vec<_>>();
+    let mut shapes = BTreeMap::<_, String>::new();
     let mut peers = BTreeMap::new();
-    for actor in &actors {
-        let target = if actor.is_pool {
-            format!("{}:*", actor.name)
-        } else {
-            actor.name.clone()
-        };
-        if targets.contains(&target) && peer_types(&mut out, actor, &names[&actor.name])? {
-            peers.insert(target, names[&actor.name].clone());
+    loop {
+        let mut out = shared_types(&hash);
+        for shape in shapes.values() {
+            out.push_str(shape);
+        }
+        for actor in &actors {
+            capability_lines(actor, &names[&actor.name], &peers, &mut out);
+        }
+        if pending.is_empty() {
+            return Ok((out, default_out));
+        }
+        // Bootstrap from manifest grants, never from a previous sync. An actor
+        // importing another target's generated types can resolve on a later pass.
+        let before = pending.len();
+        let mut failure = None;
+        pending.retain(|(actor, target)| {
+            match metadata_with_generated_caps(&actor.program, &caps_path, &out) {
+                Ok(meta) => {
+                    let name = &names[&actor.name];
+                    let mut shape = String::new();
+                    if peer_types(&mut shape, &meta, name) {
+                        shapes.insert(&actor.name, shape);
+                        peers.insert(target.clone(), name.clone());
+                    }
+                    false
+                }
+                Err(err) => {
+                    failure.get_or_insert(err);
+                    true
+                }
+            }
+        });
+        if pending.len() == before {
+            return Err(failure.unwrap());
         }
     }
-    for actor in actors {
-        let Some(name) = names.get(&actor.name) else {
-            continue;
-        };
-        capability_lines(actor, name, &peers, &mut out);
-    }
-    let default_out = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".tts/caps.ts");
-    Ok((out, default_out))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

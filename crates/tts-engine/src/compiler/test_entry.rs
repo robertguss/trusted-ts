@@ -11,7 +11,7 @@ pub fn compile_test_file(
     path: &Path,
     names: &mut Names,
 ) -> Result<(Program, Vec<(String, u32)>), String> {
-    compile_path_inner(path, names, false, EntryMode::Test).map(|o| (o.program, o.test_fns))
+    compile_path_inner(path, names, false, EntryMode::Test, None).map(|o| (o.program, o.test_fns))
 }
 
 pub(super) fn validate(function: &Function<'_>) -> Allowed<()> {

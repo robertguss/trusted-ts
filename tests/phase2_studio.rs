@@ -208,6 +208,41 @@ fn studio_replays_forks_and_reproduces_turns_without_changing_the_wal() {
 }
 
 #[test]
+fn metadata_tracks_compaction_and_workflows_have_cursor_pages() {
+    let (manifest, db) = record_vault("compaction");
+    // Group the rows into one workflow to exercise the indexed cursor.
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute("UPDATE wal_turns SET workflow_id=1", [])
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || tts_studio::serve(&listener, &manifest, &db, false));
+    let get = |target: &str| http(addr, "GET", target, "", "").1;
+    assert!(get("/api/meta").contains(r#""firstSeq":1,"lastSeq":35"#));
+    let first = get("/api/workflow?seq=1&limit=2");
+    assert!(
+        first.contains(r#""hasMore":true"#) && first.contains(r#""seq":2,"#),
+        "{first}"
+    );
+    assert!(!first.contains(r#""seq":3,"#));
+    let last = get("/api/workflow?workflow_id=1&limit=2&after_seq=33");
+    assert!(
+        last.contains(r#""hasMore":false"#) && last.contains(r#""seq":35,"#),
+        "{last}"
+    );
+    assert!(!last.contains(r#""seq":33,"#));
+    writer
+        .execute("DELETE FROM wal_turns WHERE seq <= 5", [])
+        .unwrap();
+    let meta = get("/api/meta");
+    assert!(
+        meta.contains(r#""turns":30,"firstSeq":6,"lastSeq":35"#),
+        "{meta}"
+    );
+}
+
+#[test]
 fn tts_box_studio_runs_in_process_and_refuses_a_non_loopback_address() {
     let (manifest, db) = record_vault("cli");
 

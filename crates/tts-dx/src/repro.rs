@@ -1,6 +1,6 @@
 //! One-command incident test synthesis (`tts-box repro --seq=<n>`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -260,9 +260,53 @@ fn peer_request(raw: &str) -> Result<String, String> {
     )))
 }
 
-fn scripted_mock(src: &mut String, turns: &[&TurnRow]) -> Result<bool, String> {
+// A workflow runs one effect at a time. A completed peer turn immediately precedes
+// its caller's continuation in workflow order (not necessarily in database order).
+fn peer_links(turns: &[TurnRow]) -> Result<BTreeMap<u64, u64>, String> {
+    let mut links = BTreeMap::new();
+    let mut requests = BTreeMap::new();
+    let mut previous: Option<&TurnRow> = None;
+    for turn in turns {
+        let env = parse_json(&turn.envelope_json)?;
+        if let Some(request) = requests.remove(turn.process.as_str())
+            && answer_source(&env) == Some("peer")
+            && let Some(producer) = previous
+            && request == producer.process
+            && (env.get("ok").is_some()
+                || matches!(producer.effect_kind.as_str(), "abort" | "ended"))
+            && matches!(
+                producer.effect_kind.as_str(),
+                "reply" | "stop" | "abort" | "ended"
+            )
+        {
+            links.insert(turn.seq, producer.seq);
+        }
+        if capability(&turn.effect_kind) == Some("peer")
+            && let Some(to) = parse_json(&turn.effect_json)?
+                .get("to")
+                .and_then(JsonVal::as_str)
+        {
+            requests.insert(turn.process.as_str(), to.to_owned());
+        }
+        previous = Some(turn);
+    }
+    Ok(links)
+}
+
+fn recorded_fault(turn: &TurnRow) -> bool {
+    matches!(
+        turn.effect_kind.as_str(),
+        "ended" | "abort" | "invariant_violated" | "error"
+    ) || parse_json(&turn.effect_json).is_ok_and(|effect| incident(&effect))
+}
+
+fn scripted_mock(
+    src: &mut String,
+    turns: &[&TurnRow],
+    links: &BTreeMap<u64, u64>,
+) -> Result<bool, String> {
     let mut rows = Vec::new();
-    let mut kinds = std::collections::BTreeSet::new();
+    let mut kinds = BTreeSet::new();
     for pair in turns.windows(2) {
         let request = pair[0];
         let mut env = parse_json(&pair[1].envelope_json)?;
@@ -299,7 +343,10 @@ fn scripted_mock(src: &mut String, turns: &[&TurnRow]) -> Result<bool, String> {
         if kind == "timer" && fields.is_empty() {
             fields.push(("ok".into(), JsonVal::Bool(true)));
         }
-        let answer = json_quote(&format_json_val(&JsonVal::Obj(fields)));
+        let answer = links.get(&pair[1].seq).map_or_else(
+            || json_quote(&format_json_val(&JsonVal::Obj(fields))),
+            |producer| format!("peerAnswer{producer}"),
+        );
         let expected = if kind == "peer" {
             peer_request(&request.effect_json)?
         } else {
@@ -325,6 +372,9 @@ fn scripted_mock(src: &mut String, turns: &[&TurnRow]) -> Result<bool, String> {
         "    const script: [string, string, string | null][] = [{}];",
         rows.join(", ")
     );
+    if pending.is_some() {
+        src.push_str("    let reached = false;\n");
+    }
     src.push_str("    let step = 0;\n    const mockCaps = {\n");
     for kind in ["ask", "peer", "http", "timer", "kv", "crypto"] {
         if kinds.contains(kind) {
@@ -333,14 +383,19 @@ fn scripted_mock(src: &mut String, turns: &[&TurnRow]) -> Result<bool, String> {
             } else {
                 ("", "")
             };
+            let stop = if pending == Some(kind) {
+                r#"if (answer === "repro_pending") { reached = true; throw answer; } "#
+            } else {
+                ""
+            };
             let _ = writeln!(
                 src,
-                r#"      {kind}({params}) {{ const answer = reproAnswer(script, step, "{kind}"{actual}); step += 1; if (answer === "repro_pending") throw answer; return Promise.resolve(JSON.parse(answer)); }},"#
+                r#"      {kind}({params}) {{ const answer = reproAnswer(script, step, "{kind}"{actual}); if (answer === "") {{ step = -1; throw "unexpected capability: {kind}"; }} step += 1; {stop}return Promise.resolve(JSON.parse(answer)); }},"#
             );
         } else {
             let _ = writeln!(
                 src,
-                r#"      {kind}(): Promise<never> {{ throw "unexpected capability: {kind}"; }}, "#
+                r#"      {kind}(): Promise<never> {{ step = -1; throw "unexpected capability: {kind}"; }},"#
             );
         }
     }
@@ -458,11 +513,18 @@ pub fn generate_compiled_repro(
     } else {
         vec![target.clone()]
     };
+    let turns = &turns[..turns.partition_point(|turn| turn.seq <= seq)];
+    let links = if workflow {
+        peer_links(turns)?
+    } else {
+        BTreeMap::new()
+    };
+    let producers: BTreeSet<_> = links.values().copied().collect();
+    let incident_workflow = workflow && recorded_fault(&target);
     let mut groups: Vec<Vec<&TurnRow>> = Vec::new();
     let mut active = BTreeMap::new();
     for turn in turns
         .iter()
-        .take_while(|turn| turn.seq <= seq)
         .filter(|turn| workflow || turn.process == target.process)
     {
         let env = parse_json(&turn.envelope_json)?;
@@ -480,6 +542,8 @@ pub fn generate_compiled_repro(
         }
     }
 
+    // Finish producers before constructing the consuming mock's answer script.
+    groups.sort_by_key(|group| group.last().expect("nonempty turn group").seq);
     let mut imports = String::new();
     let mut body = String::new();
     let mut imported = BTreeMap::new();
@@ -516,17 +580,30 @@ pub fn generate_compiled_repro(
         let typed_out = actor.typed_out;
         let pre_state = host.rewind(&wal, root)?;
         let pre = format_snapshot_literal(&parse_json(&pre_state)?, &mut uses_entries);
-        let trigger = format_ts_literal(&parse_json(&root.envelope_json)?);
+        let envelope = parse_json(&root.envelope_json)?;
+        let trigger = if let Some(producer) = links.get(&root.seq) {
+            let tag = envelope.get("tag").ok_or("peer answer missing tag")?;
+            format!(
+                "Object.assign({{ from: \"peer\", tag: {} }}, JSON.parse(peerAnswer{producer}))",
+                format_ts_literal(tag)
+            )
+        } else {
+            format_ts_literal(&envelope)
+        };
         let final_turn = last;
         let replay = group.as_slice();
         uses_async |= is_async;
         uses_script |= scripted;
+        let producer = producers.contains(&last.seq);
+        if producer {
+            let _ = writeln!(body, "  let peerAnswer{} = \"\";", last.seq);
+        }
         body.push_str("  {\n");
-        let pending = scripted && scripted_mock(&mut body, replay)?;
+        let pending = scripted && scripted_mock(&mut body, replay, &links)?;
         if pending {
             let _ = writeln!(
                 body,
-                "    let reached = false;\n    try {{ await handle{id}({pre}, {trigger}, mockCaps); }}\n    catch (err: unknown) {{ reached = err === \"repro_pending\" && step === script.length; }}\n    if (!reached) return false;"
+                "    try {{ await handle{id}({pre}, {trigger}, mockCaps); }} catch {{ /* The recorded prefix ends inside the mock. */ }}\n    if (!reached) return false;"
             );
         } else {
             let prefix = if is_async { "await " } else { "" };
@@ -536,7 +613,9 @@ pub fn generate_compiled_repro(
                 "    const [nextState, out] = {prefix}handle{id}({pre}, {trigger}{caps});"
             );
             if scripted {
-                body.push_str("    if (step !== script.length) return false;\n");
+                body.push_str(
+                    "    if (step !== script.length) throw \"capability script mismatch\";\n",
+                );
             }
             if invariant {
                 let state = if typed_out {
@@ -545,18 +624,27 @@ pub fn generate_compiled_repro(
                     uses_inferred_state = true;
                     "reproValue(nextState)"
                 };
-                let _ = writeln!(body, "    if (!invariant{id}({state})) return false;");
+                let _ = writeln!(
+                    body,
+                    "    if (!invariant{id}({state})) throw \"invariant_violated\";"
+                );
             }
-            let mut fault = matches!(
-                final_turn.effect_kind.as_str(),
-                "ended" | "abort" | "invariant_violated" | "error"
-            );
+            if producer {
+                let _ = writeln!(body, "    peerAnswer{} = reproPeerAnswer(out);", last.seq);
+                // On an incident path the caller decides whether a changed
+                // intermediate reply fixed the bug. Do not pin it to the WAL.
+                if incident_workflow {
+                    body.push_str("  }\n");
+                    host.stop(&root.process);
+                    continue;
+                }
+            }
+            let mut fault = recorded_fault(final_turn);
             for turn in replay {
                 let resp = parse_json(&host.replay_turn(turn)?)?;
                 fault |= resp.get("error").is_some();
             }
             let effect = parse_json(&final_turn.effect_json).unwrap_or(JsonVal::Null);
-            fault |= incident(&effect);
             if fault {
                 uses_health = true;
                 body.push_str("    if (!reproHealthy(out)) return false;\n");
@@ -591,6 +679,9 @@ pub fn generate_compiled_repro(
         body.push_str("  }\n");
         host.stop(&root.process);
     }
+    if !producers.is_empty() {
+        imports.push_str("function reproPeerAnswer(out: unknown): string {\n  const effect = JSON.parse(JSON.stringify(out));\n  if (effect.reply !== undefined) return JSON.stringify({ ok: effect.reply });\n  if (effect.stop !== undefined) return JSON.stringify({ ok: effect.stop });\n  throw \"peer did not return a reply\";\n}\n");
+    }
     if uses_inferred_state {
         imports.push_str("function reproValue(value: unknown) {\n  const values = new Map();\n  values.set(\"state\", value);\n  return values.get(\"state\");\n}\n");
     }
@@ -603,10 +694,21 @@ pub fn generate_compiled_repro(
         );
     }
     if uses_script {
-        imports.push_str("function reproAnswer(script: [string, string, string | null][], index: number, kind: string, request: string | undefined = undefined): string {\n  const entry = script[index];\n  if (entry === undefined || entry[0] !== kind || (entry[2] !== null && entry[2] !== request)) throw \"unexpected capability: \" + kind;\n  return entry[1];\n}\n");
+        imports.push_str("function reproAnswer(script: [string, string, string | null][], index: number, kind: string, request: string | undefined = undefined): string {\n  if (index < 0 || index >= script.length) return \"\";\n  const entry = script[index];\n  if (entry === undefined || entry[0] !== kind || (entry[2] !== null && entry[2] !== request)) return \"\";\n  return entry[1];\n}\n");
     }
     if uses_health {
-        imports.push_str("function reproHealthy(out: unknown): boolean {\n  if (out === undefined || out === null) return false;\n  const value = JSON.parse(JSON.stringify(out));\n  const reply = value.reply ?? value.stop ?? value;\n  if (reply === null || reply === undefined) return false;\n  if (reply.status >= 500 || reply.ok === false || (reply.error !== undefined && reply.error !== null)) return false;\n  const body = reply.json;\n  return body === undefined || body === null || (body.ok !== false && (body.error === undefined || body.error === null));\n}\n");
+        imports.push_str(r#"function reproHealthy(out: unknown): boolean {
+  if (out === undefined || out === null) return false;
+  const effect = JSON.parse(JSON.stringify(out));
+  if (!("reply" in effect) && !("stop" in effect)) return false;
+  let value = "reply" in effect ? effect.reply : effect.stop;
+  while (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    if ((typeof value.status === "number" && value.status >= 500) || value.ok === false || (value.error !== undefined && value.error !== null)) return false;
+    value = value.json;
+  }
+  return true;
+}
+"#);
     }
     let signature = if uses_async { "async " } else { "" };
     let result = if uses_async {

@@ -108,6 +108,13 @@ impl WalReader {
         )
     }
 
+    /// Change token comparable only across reads on this connection.
+    pub fn data_version(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn turns_page(
         &self,
         process: Option<&str>,
@@ -195,11 +202,28 @@ impl WalReader {
     }
 
     pub fn workflow_turns(&self, workflow_id: u64) -> Result<Vec<TurnRow>, String> {
+        self.workflow_page(workflow_id, 0, usize::MAX)
+    }
+
+    pub fn workflow_page(
+        &self,
+        workflow_id: u64,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<TurnRow>, String> {
         let sql = format!(
-            "SELECT {} FROM wal_turns WHERE workflow_id = ?1 ORDER BY seq",
+            "SELECT {} FROM wal_turns WHERE workflow_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
             self.turn_columns()
         );
-        self.query(&sql, [sqlite_seq(workflow_id)], map_turn_row)
+        self.query(
+            &sql,
+            [
+                sqlite_seq(workflow_id),
+                sqlite_seq(after),
+                sqlite_seq(limit as u64),
+            ],
+            map_turn_row,
+        )
     }
 
     pub fn for_each_turn_chunk(

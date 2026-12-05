@@ -229,6 +229,7 @@ fn find_culprit_for_process(
     to_seq: u64,
     pred: &Predicate,
 ) -> Result<Option<Culprit>, String> {
+    let mut candidate = None;
     if let Predicate::StatePath(segs, op, target) = pred
         && let Some(last) = wal.last_turn_before(proc_name, to_seq)?
         && last.seq >= from_seq
@@ -253,16 +254,9 @@ fn find_culprit_for_process(
                     lo = mid + 1;
                 }
             }
-            let (pre_state, post_state) = state_at_turn(host, wal, &found)?;
-            return Ok(Some(Culprit {
-                seq: found.seq,
-                process: found.process,
-                envelope_json: found.envelope_json,
-                effect_kind: found.effect_kind,
-                pre_state,
-                post_state,
-                non_monotonic_fallback: false,
-            }));
+            // A matching probe bounds the search, but cannot prove that an earlier
+            // match did not revert. Verify the prefix in one forward replay.
+            candidate = Some(found.seq);
         }
     }
 
@@ -274,7 +268,8 @@ fn find_culprit_for_process(
         alive = true;
     }
     let mut culprit = None;
-    wal.for_each_turn_chunk(Some(proc_name), snap_seq + 1, Some(to_seq), 1024, |turns| {
+    let end = Some(candidate.unwrap_or(to_seq));
+    wal.for_each_turn_chunk(Some(proc_name), snap_seq + 1, end, 1024, |turns| {
         for t in turns {
             if !alive {
                 host.spawn_from_snap(&t.kind, proc_name, t.cap, None)?;
@@ -344,7 +339,8 @@ fn find_culprit_for_process(
                 effect_kind: t.effect_kind,
                 pre_state,
                 post_state,
-                non_monotonic_fallback: matches!(pred, Predicate::StatePath(..)),
+                non_monotonic_fallback: matches!(pred, Predicate::StatePath(..))
+                    && candidate != Some(t.seq),
             })
         })
         .transpose()

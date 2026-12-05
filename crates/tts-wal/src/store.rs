@@ -164,7 +164,7 @@ CREATE TABLE IF NOT EXISTS wal_turns (
     prev_hash      TEXT NOT NULL DEFAULT '',
     row_hash       TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_wal_turns_actor_seq ON wal_turns(process, seq);
+CREATE INDEX IF NOT EXISTS idx_wal_turns_proc_seq ON wal_turns(process, seq);
 CREATE INDEX IF NOT EXISTS idx_wal_turns_wf_seq ON wal_turns(workflow_id, seq);
 
 CREATE TABLE IF NOT EXISTS wal_snapshots (

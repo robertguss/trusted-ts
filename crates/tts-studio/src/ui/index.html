@@ -130,9 +130,9 @@ function showRun(parent, run) {
   }
   block(parent, "Reply", run.reply, run.labels?.output);
 }
-function waterfall(parent, steps, seq) {
+function waterfall(parent, page, seq, signal) {
   const list = el("ol", undefined, "steps");
-  for (const [index, step] of steps.entries()) {
+  for (const [index, step] of page.steps.entries()) {
     const item = el("li");
     item.style.setProperty("--step", index);
     const button = el("button", formatSeq(step.seq) + " · " + step.process + " · " + step.effectKind, "numerals");
@@ -142,6 +142,23 @@ function waterfall(parent, steps, seq) {
     list.append(item);
   }
   parent.append(el("h3", "Capability waterfall"), list);
+  if (page.hasMore) {
+    const next = el("button", "Next workflow steps");
+    parent.append(next);
+    next.onclick = async () => {
+      next.disabled = true;
+      try {
+        const after = page.steps.at(-1).seq;
+        const following = await api("/api/workflow?workflow_id=" + page.workflowId + "&after_seq=" + after, { signal });
+        if (!signal.aborted) {
+          parent.replaceChildren();
+          waterfall(parent, following, seq, signal);
+        }
+      } catch (error) {
+        if (!signal.aborted) showError(parent, error);
+      }
+    };
+  }
 }
 async function select(seq) {
   selection?.abort();
@@ -164,7 +181,9 @@ async function select(seq) {
     link.href = "/api/repro?seq=" + seq;
     link.download = "repro-seq-" + seq + ".test.ts";
     detail.append(link);
-    waterfall(detail, flow.steps, seq);
+    const steps = el("div");
+    detail.append(steps);
+    waterfall(steps, flow, seq, signal);
     block(detail, "Message", run.envelope, run.labels?.message);
     block(detail, "Recorded " + run.turn.effectKind, run.turn.effect);
     showRun(detail, run);

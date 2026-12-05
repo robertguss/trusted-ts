@@ -42,6 +42,25 @@ impl Drop for Fixture {
 
 struct Running(Child);
 
+#[test]
+fn reopening_wal_reuses_the_existing_process_sequence_index() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("upgrade.db");
+    drop(WalStore::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    // An already-deployed database has the process/sequence index under this name.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_wal_turns_proc_seq ON wal_turns(process, seq)",
+    )
+    .unwrap();
+    drop(WalStore::open(&path).unwrap());
+    let indexes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_index_list('wal_turns') AS i WHERE (SELECT group_concat(name, ',') FROM pragma_index_info(i.name) ORDER BY seqno) = 'process,seq'",
+        [], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(indexes, 1);
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -204,6 +223,173 @@ export function handle(state: number, input: { from: "peer"; peer: "actor"; msg:
             .unwrap(),
         0,
     );
+}
+
+fn check_reproducer(test: &Path, expected: i32) {
+    for flags in [vec!["test"], vec!["test", "--compare-node"]] {
+        let output = Command::new(TTS).args(flags).arg(test).output().unwrap();
+        let result = format!(
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!result.contains("parity mismatch"), "{result}");
+        expect_status(output, expected);
+    }
+}
+
+#[test]
+fn workflow_repro_uses_live_nested_peer_answer_after_invariant_abort() {
+    let fixture = Fixture::new();
+    let root = r#"
+interface Caps { peer(to: "middle", msg: number): Promise<{ ok: number } | { error: string }>; }
+export const start = 0;
+export function invariant(state: number): boolean { return state >= 0; }
+export async function handle(state: number, input: { from: "caller"; msg: number }, caps: Caps): Promise<[number, { reply: number }]> {
+  try {
+    const answer = await caps.peer("middle", input.msg);
+    if ("ok" in answer) return [answer.ok, { reply: answer.ok }];
+  } catch { return [state, { reply: 0 }]; }
+  return [state, { reply: 0 }];
+}
+"#;
+    let leaf = r#"
+export const start = 0;
+export function handle(state: number, input: { from: "peer"; peer: string; msg: number }): [number, { reply: number }] {
+  return [state, { reply: -input.msg }];
+}
+"#;
+    fixture.write("actor.ts", root);
+    fixture.write("middle.ts", r#"
+interface Caps { peer(to: "leaf", msg: number): Promise<{ ok: number } | { error: string }>; }
+export const start = 0;
+export async function handle(state: number, input: { from: "peer"; peer: string; msg: number }, caps: Caps): Promise<[number, { reply: number }]> {
+  const answer = await caps.peer("leaf", input.msg);
+  if ("error" in answer) return [state, { reply: 0 }];
+  return [state + 1, { reply: answer.ok + 1 }];
+}
+"#);
+    fixture.write("leaf.ts", leaf);
+    let manifest = fixture.write("manifest.json", r#"{"processes":[{"name":"actor","program":"actor.ts","peers":["middle"]},{"name":"middle","program":"middle.ts","peers":["leaf"]},{"name":"leaf","program":"leaf.ts"}],"boxes":[]}"#);
+    let db = fixture.0.join("incident.db");
+    let mut host = Running(
+        Command::new(BOX)
+            .args(["host", &format!("--db={}", db.display())])
+            .arg(&manifest)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = BufReader::new(host.0.stdout.take().unwrap());
+    writeln!(
+        host.0.stdin.as_mut().unwrap(),
+        r#"{{"id":1,"op":"send","to":"actor","msg":7}}"#
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stdout.read_line(&mut answer).unwrap();
+    assert!(
+        answer.contains(r#""error":"invariant_violated""#),
+        "{answer}"
+    );
+    drop(host.0.stdin.take());
+    assert!(host.0.wait().unwrap().success());
+
+    let wal = tts_wal::WalReader::open(&db).unwrap();
+    let abort = wal.turn_by_seq(5).unwrap().unwrap();
+    assert_eq!(abort.effect_kind, "abort");
+    assert!(
+        abort.envelope_json.contains(r#""from":"peer""#)
+            && abort.envelope_json.contains(r#""ok":-6"#),
+        "{abort:?}"
+    );
+    expect_status(
+        Command::new(BOX)
+            .args(["wal", "verify", "--json"])
+            .arg(&manifest)
+            .arg(&db)
+            .output()
+            .unwrap(),
+        0,
+    );
+
+    // Rebuild two internally consistent hash chains. Old WALs contain no
+    // continuation; a new-style row claiming a healthy resume failed is invalid.
+    for (name, envelope, expected) in [
+        ("legacy.db", "null".to_owned(), 0),
+        ("false-abort.db", abort.envelope_json.replace("-6", "6"), 1),
+    ] {
+        let copy = fixture.0.join(name);
+        let mut store = WalStore::open(&copy).unwrap();
+        for turn in wal.workflow_turns(abort.workflow_id).unwrap() {
+            let env = if turn.seq == abort.seq {
+                &envelope
+            } else {
+                &turn.envelope_json
+            };
+            store
+                .record_turn(
+                    turn.workflow_id,
+                    &turn.process,
+                    &turn.kind,
+                    turn.cap,
+                    env,
+                    &turn.effect_kind,
+                    &turn.effect_json,
+                )
+                .unwrap();
+        }
+        drop(store);
+        let report = expect_status(
+            Command::new(BOX)
+                .args(["wal", "verify", "--json"])
+                .arg(&manifest)
+                .arg(&copy)
+                .output()
+                .unwrap(),
+            expected,
+        );
+        assert!(report.contains(r#""chain":"verified""#), "{report}");
+        if expected != 0 {
+            assert!(
+                report.contains("recorded resume did not violate invariant"),
+                "{report}"
+            );
+        }
+    }
+
+    let generate = |seq: usize, workflow: bool| {
+        let path = fixture.0.join(format!("incident-{seq}-{workflow}.test.ts"));
+        let mut cmd = Command::new(BOX);
+        cmd.args([
+            "repro",
+            &format!("--seq={seq}"),
+            &format!("--out={}", path.display()),
+        ]);
+        if workflow {
+            cmd.arg("--workflow");
+        }
+        expect_status(cmd.arg(&manifest).arg(&db).output().unwrap(), 0);
+        path
+    };
+    // The root catches the mock's prefix sentinel; the call still happened.
+    check_reproducer(&generate(1, false), 0);
+    let solo = generate(5, false);
+    let chain = generate(5, true);
+    check_reproducer(&solo, 1);
+    check_reproducer(&chain, 1);
+
+    // Do not regenerate either file. The solo mock still contains -6; the
+    // workflow must carry the leaf's changed result through *both* peer hops.
+    fixture.write("leaf.ts", &leaf.replace("-input.msg", "input.msg"));
+    check_reproducer(&chain, 0);
+    check_reproducer(&solo, 1);
+    fixture.write(
+        "actor.ts",
+        &root.replace("[answer.ok,", "[Math.abs(answer.ok),"),
+    );
+    check_reproducer(&solo, 0);
 }
 
 #[test]

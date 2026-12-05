@@ -149,6 +149,7 @@ pub fn collect_module_paths(entry: &Path) -> BTreeSet<PathBuf> {
 
 struct Loader<'a> {
     allocator: &'a Allocator,
+    virtual_module: Option<(&'a Path, &'a str)>,
     done: HashMap<PathBuf, usize>,
     visiting: Vec<PathBuf>,
     modules: Vec<Module<'a>>,
@@ -165,8 +166,12 @@ impl<'a> Loader<'a> {
         if let Some(&idx) = self.done.get(canon) {
             return Ok(idx);
         }
-        let raw_source = fs::read_to_string(canon).map_err(|e| format!("{shown}: {e}"))?;
-        let source = self.allocator.alloc_str(&raw_source);
+        let source = match self.virtual_module {
+            Some((path, source)) if canon == path => source,
+            _ => self
+                .allocator
+                .alloc_str(&fs::read_to_string(canon).map_err(|e| format!("{shown}: {e}"))?),
+        };
         let program = parse_single(&shown, source, self.allocator)?;
         let err = |at: u32, what: String| format_refused(&shown, source, Refused { at, what });
 
@@ -205,12 +210,16 @@ impl<'a> Loader<'a> {
                     "side-effect-only imports without named bindings are not allowed".into(),
                 ));
             };
-            let child_canon = fs::canonicalize(parent_dir.join(spec)).map_err(|e| {
-                err(
-                    import_decl.source.span.start,
-                    format!("cannot load imported module {spec}: {e}"),
-                )
-            })?;
+            let path = parent_dir.join(spec);
+            let child_canon = match self.virtual_module {
+                Some((file, _)) if lexical_normalize(&path) == file => file.to_owned(),
+                _ => fs::canonicalize(path).map_err(|e| {
+                    err(
+                        import_decl.source.span.start,
+                        format!("cannot load imported module {spec}: {e}"),
+                    )
+                })?,
+            };
             if self.visiting.contains(&child_canon) {
                 return Err(err(
                     import_decl.source.span.start,
@@ -264,12 +273,14 @@ impl<'a> Loader<'a> {
 pub(crate) fn load_graph<'a>(
     entry: &Path,
     allocator: &'a Allocator,
+    virtual_module: Option<(&'a Path, &'a str)>,
 ) -> Result<Vec<Module<'a>>, String> {
     let entry_logical = lexical_normalize(entry);
     let entry_shown = entry_logical.to_string_lossy().into_owned();
     let entry_canon = fs::canonicalize(entry).map_err(|e| format!("{entry_shown}: {e}"))?;
     let mut loader = Loader {
         allocator,
+        virtual_module,
         done: HashMap::new(),
         visiting: Vec::new(),
         modules: Vec::new(),

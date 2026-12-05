@@ -25,6 +25,7 @@ Serves a read-only Time-Travel Debugger for the WAL in <db>:
   GET  /api/meta              actors, processes and turn counts
   GET  /api/turns             recorded turns (process=, offset=, limit=)
   GET  /api/state?seq=<n>     state before and after turn <n>, with the diff
+  GET  /api/workflow          ordered workflow steps (seq= or workflow_id=, after_seq=, limit=)
   POST /api/fork              {\"seq\": <n>, \"msg\": <envelope>} run another message at turn <n>
   GET  /api/repro?seq=<n>     a tts test file that reproduces turn <n>
 
@@ -51,7 +52,7 @@ struct Session<'a> {
     allow_remote: bool,
     manifest: &'a Path,
     compiled: &'a CompiledManifest,
-    summaries: &'a api::Summaries,
+    summaries: &'a Mutex<api::Summaries>,
     db: &'a Path,
 }
 
@@ -200,7 +201,7 @@ fn serve_compiled(
     compiled: Arc<CompiledManifest>,
 ) {
     let summaries = match api::Summaries::open(db) {
-        Ok(summaries) => summaries,
+        Ok(summaries) => Mutex::new(summaries),
         Err(error) => {
             refuse(error);
             return;

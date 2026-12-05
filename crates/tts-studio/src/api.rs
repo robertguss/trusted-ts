@@ -1,6 +1,7 @@
 //! Read-only and counterfactual JSON API over one recorded WAL.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use tts_dx::repro::generate_compiled_repro;
 use tts_dx::wal_read::{
@@ -107,7 +108,8 @@ fn labels(info: &ActorCompileInfo) -> String {
 }
 
 pub(crate) struct Summaries {
-    latest_seq: u64,
+    wal: WalReader,
+    version: i64,
     actors: Vec<ActorSummary>,
 }
 
@@ -115,8 +117,9 @@ impl Summaries {
     pub(crate) fn open(db: &Path) -> Result<Self, String> {
         let wal = WalReader::open_fast_readonly(db)?;
         Ok(Self {
-            latest_seq: wal.max_seq()?,
+            version: wal.data_version()?,
             actors: wal.actor_summaries()?,
+            wal,
         })
     }
 }
@@ -124,17 +127,18 @@ impl Summaries {
 fn meta(
     manifest: &Path,
     compiled: &CompiledManifest,
-    summaries: &Summaries,
+    summaries: &Mutex<Summaries>,
     db: &Path,
 ) -> Result<String, Failure> {
-    let wal = WalReader::open_fast_readonly(db).map_err(failed)?;
-    let refreshed;
-    let summaries = if wal.max_seq().map_err(failed)? == summaries.latest_seq {
-        &summaries.actors
-    } else {
-        refreshed = wal.actor_summaries().map_err(failed)?;
-        &refreshed
-    };
+    let mut cache = summaries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let version = cache.wal.data_version().map_err(failed)?;
+    if version != cache.version {
+        cache.actors = cache.wal.actor_summaries().map_err(failed)?;
+        cache.version = version;
+    }
+    let summaries = &cache.actors;
     let count: u64 = summaries.iter().map(|summary| summary.count).sum();
     let actors: Vec<String> = compiled
         .actor_kinds()
@@ -155,7 +159,8 @@ fn meta(
     let processes = summaries
         .iter()
         .map(|summary| {
-            let kind = wal
+            let kind = cache
+                .wal
                 .turn_by_seq(summary.first_seq)?
                 .map_or_else(String::new, |turn| turn.kind);
             Ok(format!(
@@ -213,13 +218,17 @@ fn workflow(db: &Path, query: &str) -> Result<String, Failure> {
             .ok_or_else(|| (404, format!("turn seq {seq} not found")))?
             .workflow_id
     };
-    let rows = wal.workflow_turns(id).map_err(failed)?;
-    if rows.is_empty() {
+    let after = number(query, "after_seq", Some(0))?;
+    let limit = number(query, "limit", Some(60))?.clamp(1, MAX_PAGE as u64) as usize;
+    let mut rows = wal.workflow_page(id, after, limit + 1).map_err(failed)?;
+    if rows.is_empty() && after == 0 {
         return Err((404, format!("workflow {id} not found")));
     }
+    let more = rows.len() > limit;
+    rows.truncate(limit);
     let steps: Vec<_> = rows.iter().map(turn_json).collect();
     Ok(format!(
-        r#"{{"workflowId":{id},"steps":[{}]}}"#,
+        r#"{{"workflowId":{id},"hasMore":{more},"steps":[{}]}}"#,
         steps.join(",")
     ))
 }
@@ -393,7 +402,7 @@ fn fork(compiled: &CompiledManifest, db: &Path, body: &[u8]) -> Result<String, F
 pub(crate) fn route(
     manifest: &Path,
     compiled: &CompiledManifest,
-    summaries: &Summaries,
+    summaries: &Mutex<Summaries>,
     db: &Path,
     method: &str,
     target: &str,
