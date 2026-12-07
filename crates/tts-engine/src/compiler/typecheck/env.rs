@@ -27,12 +27,32 @@ pub(super) struct Binding {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PathKey {
     pub root: u32,
-    pub fields: Vec<String>,
+    pub fields: Vec<PathField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PathField {
+    Named(String),
+    Index(u32),
+}
+
+impl PathKey {
+    pub(super) fn invalidated_by(&self, write: &Self) -> bool {
+        if write.fields.is_empty() && self.fields.contains(&PathField::Index(write.root)) {
+            return true;
+        }
+        self.root == write.root
+            && self.fields.len() >= write.fields.len()
+            && self.fields.iter().zip(&write.fields).all(
+                |(a, b)| !matches!((a,b), (PathField::Named(x), PathField::Named(y)) if x != y),
+            )
+    }
 }
 
 pub(super) type FlowEnv = HashMap<PathKey, TyId>;
 type Substitution<'a> = HashMap<&'a str, TyId>;
 type Symbol<'a> = (usize, &'a str);
+type FunctionCheck<'a> = fn(&mut Checker<'a>, &Function<'a>, &FunctionBody<'a>) -> TyId;
 type BlockCheck<'a> = fn(&mut Checker<'a>, &FunctionBody<'a>, Option<TyId>, bool) -> TyId;
 type Assign<'a> = fn(&mut Checker<'a>, &AssignmentExpression<'a>) -> TyId;
 type Update<'a> = fn(&mut Checker<'a>, &UpdateExpression<'a>) -> TyId;
@@ -59,12 +79,18 @@ pub(super) struct Checker<'a> {
     pub module: usize,
     pub diagnostics: Vec<Diagnostic>,
     pub flow: FlowEnv,
+    pub finally_writes: Option<Vec<Option<PathKey>>>,
+    pub exceptions: Option<FlowEnv>,
     pub writes: Option<Vec<(PathKey, TyId)>>,
     pub observed: HashMap<(u32, u32), TyId>,
     pub assign: Assign<'a>,
     pub update: Update<'a>,
     pub block: BlockCheck<'a>,
+    function: FunctionCheck<'a>,
     pub bind_pattern: BindPattern<'a>,
+    deferred: HashMap<u32, (&'a str, &'a Function<'a>)>,
+    inferred_diagnostics: Vec<Diagnostic>,
+    infer_depth: usize,
     globals: Vec<HashMap<&'a str, Binding>>,
     scopes: Vec<HashMap<String, Binding>>,
     next_id: u32,
@@ -78,6 +104,7 @@ impl<'a> Checker<'a> {
     pub(super) fn new(
         modules: &'a [Module<'a>],
         block: BlockCheck<'a>,
+        function: FunctionCheck<'a>,
         bind_pattern: BindPattern<'a>,
         assign: Assign<'a>,
         update: Update<'a>,
@@ -85,6 +112,7 @@ impl<'a> Checker<'a> {
         let mut checker = Self {
             modules,
             block,
+            function,
             bind_pattern,
             assign,
             update,
@@ -93,7 +121,12 @@ impl<'a> Checker<'a> {
             diagnostics: Vec::new(),
             flow: HashMap::new(),
             observed: HashMap::new(),
+            finally_writes: None,
+            exceptions: None,
             writes: None,
+            deferred: HashMap::new(),
+            inferred_diagnostics: Vec::new(),
+            infer_depth: 0,
             globals: vec![HashMap::new(); modules.len()],
             scopes: Vec::new(),
             next_id: 0,
@@ -145,7 +178,8 @@ impl<'a> Checker<'a> {
         std::mem::replace(&mut self.flow, flow)
     }
 
-    pub(super) fn into_diagnostics(self) -> Vec<Diagnostic> {
+    pub(super) fn into_diagnostics(mut self) -> Vec<Diagnostic> {
+        self.diagnostics.append(&mut self.inferred_diagnostics);
         self.diagnostics
     }
 
@@ -189,10 +223,7 @@ impl<'a> Checker<'a> {
             for (write, value) in writes {
                 if write == key {
                     *current = types.union([*current, *value]);
-                } else if write.root == key.root
-                    && (write.fields.starts_with(&key.fields)
-                        || key.fields.starts_with(&write.fields))
-                {
+                } else if key.invalidated_by(write) || write.invalidated_by(key) {
                     return false;
                 }
             }
@@ -304,7 +335,48 @@ impl<'a> Checker<'a> {
             .copied()
     }
 
-    pub(super) fn value(&self, binding: Binding) -> TyId {
+    pub(super) fn defer_function(&mut self, name: &'a str, f: &'a Function<'a>) {
+        self.deferred
+            .insert(self.globals[self.module][name].id, (name, f));
+    }
+
+    pub(super) fn infer_global(&mut self, name: &str) {
+        let binding = self.globals[self.module][name];
+        self.value(binding);
+    }
+
+    pub(super) fn value(&mut self, binding: Binding) -> TyId {
+        if let Some((name, f)) = self.deferred.remove(&binding.id) {
+            if self.infer_depth >= 64 {
+                self.error(
+                    f.span,
+                    2589,
+                    "Return inference is excessively deep; annotate a helper.",
+                );
+                return binding.declared;
+            }
+            // Infer in declaration scope, not in a caller's narrowed or speculative environment.
+            let scopes = std::mem::take(&mut self.scopes);
+            let flow = self.take_flow();
+            let observed = std::mem::take(&mut self.observed);
+            let writes = self.writes.take();
+            let exceptions = self.exceptions.take();
+            let finally_writes = self.finally_writes.take();
+            let diagnostics = std::mem::take(&mut self.diagnostics);
+            self.infer_depth += 1;
+            let ty = (self.function)(self, f, f.body.as_ref().unwrap());
+            self.infer_depth -= 1;
+            self.inferred_diagnostics.append(&mut self.diagnostics);
+            self.diagnostics = diagnostics;
+            self.scopes = scopes;
+            self.flow = flow;
+            self.observed = observed;
+            self.writes = writes;
+            self.exceptions = exceptions;
+            self.finally_writes = finally_writes;
+            self.global(self.module, name, ty);
+            return ty;
+        }
         self.flow
             .get(&PathKey {
                 root: binding.id,
@@ -329,13 +401,30 @@ impl<'a> Checker<'a> {
                 fields: Vec::new(),
             });
         }
-        self.member_path(expr.as_member_expression()?)
+        self.member_path(Self::flow_member(expr)?)
+    }
+
+    pub(super) fn flow_member<'b>(expr: &'b Expression<'a>) -> Option<&'b MemberExpression<'a>> {
+        match expr.without_parentheses() {
+            Expression::ChainExpression(chain) => chain.expression.as_member_expression(),
+            member => member.as_member_expression(),
+        }
     }
 
     pub(super) fn member_path(&self, member: &MemberExpression<'a>) -> Option<PathKey> {
         let mut key = self.path(member.object())?;
-        key.fields
-            .push(member.static_property_name()?.as_str()?.to_owned());
+        let field = if let Some(name) = member.static_property_name() {
+            PathField::Named(name.as_str()?.to_owned())
+        } else if let MemberExpression::ComputedMemberExpression(node) = member {
+            match node.expression.without_parentheses() {
+                Expression::NumericLiteral(n) => PathField::Named(n.value.to_string()),
+                Expression::Identifier(id) => PathField::Index(self.lookup(id.name.as_str())?.id),
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        key.fields.push(field);
         Some(key)
     }
 

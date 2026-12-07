@@ -147,7 +147,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Expression::ArrowFunctionExpression(node) => {
-                let signature = self.arrow(node, expected);
+                let (signature, _) = self.arrow(node, expected, false);
                 self.types.add(Ty::Func(signature))
             }
             Expression::TSAsExpression(node) => {
@@ -335,13 +335,36 @@ impl<'a> Checker<'a> {
             .filter(|context| matches!(context, Ty::Tuple(..)) == prefer_tuple)
             .collect::<Vec<_>>();
         let mut fields = Vec::new();
+        let mut fixed_length = true;
         for element in &node.elements {
             match element {
                 ArrayExpressionElement::SpreadElement(spread) => {
                     let ty = self.infer(&spread.argument);
-                    if let Ty::Tuple(elems, _) = self.types.get(ty) {
+                    if prefer_tuple
+                        && node.elements.len() == 1
+                        && matches!(self.types.get(ty), Ty::Union(_))
+                    {
+                        let alternatives = self
+                            .types
+                            .members(ty)
+                            .into_iter()
+                            .map(|id| match self.types.get(self.types.base(id)) {
+                                Ty::Tuple(fields, _) => Some(Ty::Tuple(fields.clone(), false)),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(tuples) = alternatives {
+                            let ids = tuples
+                                .into_iter()
+                                .map(|tuple| self.types.add(tuple))
+                                .collect::<Vec<_>>();
+                            return self.types.union(ids);
+                        }
+                    }
+                    if let Ty::Tuple(elems, _) = self.types.get(self.types.base(ty)) {
                         fields.extend(elems.iter().copied());
                     } else {
+                        fixed_length = false;
                         fields.push(Field::required(self.iterable(ty, spread.span)));
                     }
                 }
@@ -371,7 +394,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if prefer_tuple {
+        if prefer_tuple && fixed_length {
             self.types.add(Ty::Tuple(fields, false))
         } else {
             let elements = self.types.union(fields.into_iter().map(|field| field.ty));
@@ -696,7 +719,12 @@ impl<'a> Checker<'a> {
             .collect()
     }
 
-    fn arrow(&mut self, node: &ArrowFunctionExpression<'a>, expected: Option<TyId>) -> FuncSig {
+    fn arrow(
+        &mut self,
+        node: &ArrowFunctionExpression<'a>,
+        expected: Option<TyId>,
+        predicate: bool,
+    ) -> (FuncSig, Option<TyId>) {
         let initial = self.flow.clone();
         self.push_scope();
         let expected = self.function_context(expected);
@@ -734,12 +762,82 @@ impl<'a> Checker<'a> {
         } else {
             ret
         };
+        let narrowed = if predicate && ret == BOOLEAN && node.return_type.is_none() && !node.r#async
+        {
+            self.inferred_predicate(node)
+        } else {
+            None
+        };
         self.pop_scope();
         self.flow = initial;
-        FuncSig {
-            params,
-            rest: None,
-            ret,
+        (
+            FuncSig {
+                params,
+                rest: None,
+                ret,
+            },
+            narrowed,
+        )
+    }
+
+    fn inferred_predicate(&mut self, node: &ArrowFunctionExpression<'a>) -> Option<TyId> {
+        let param = node.params.items.first()?;
+        let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+            return None;
+        };
+        let binding = self.lookup(id.name.as_str())?;
+        let expr = match &node.body {
+            ArrowFunctionBody::FunctionBody(body) => {
+                let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
+                    return None;
+                };
+                ret.argument.as_ref()?
+            }
+            body => body.to_expression(),
+        };
+        if !predicate_expression(expr) || param.initializer.is_some() {
+            return None;
+        }
+        // TS infers an iff predicate: after assuming the narrowed type,
+        // evaluating the same condition to false must be impossible.
+        let initial = self.flow.clone();
+        self.refine_predicate(expr, true);
+        let yes = self.value(binding);
+        self.flow = initial.clone();
+        self.refine_predicate(expr, false);
+        let no = self.value(binding);
+        if yes != NEVER && (no == NEVER || !self.types.overlap(yes, no)) {
+            return Some(yes);
+        }
+        self.flow = initial;
+        self.set_value(
+            super::env::PathKey {
+                root: binding.id,
+                fields: vec![],
+            },
+            yes,
+        );
+        self.refine_predicate(expr, false);
+        (yes != NEVER && self.value(binding) == NEVER).then_some(yes)
+    }
+
+    fn refine_predicate(&mut self, expr: &Expression<'a>, yes: bool) {
+        if let Expression::BinaryExpression(node) = expr.without_parentheses()
+            && matches!(
+                node.operator,
+                BinaryOperator::Equality | BinaryOperator::Inequality
+            )
+        {
+            let other = if matches!(node.left.without_parentheses(), Expression::NullLiteral(_)) {
+                &node.right
+            } else if matches!(node.right.without_parentheses(), Expression::NullLiteral(_)) {
+                &node.left
+            } else {
+                return;
+            };
+            self.refine_nullish(other, yes == (node.operator == BinaryOperator::Equality));
+        } else {
+            self.refine(expr, yes);
         }
     }
 
@@ -861,6 +959,9 @@ impl<'a> Checker<'a> {
             self.error(node.span, 2349, "This expression is not callable.");
             return INVALID;
         };
+        if matches!(&namespace, Some(("Object", name)) if name == "fromEntries") {
+            return self.check_from_entries(node);
+        }
         let actuals = self.arguments(&node.arguments, &sig, node.span);
         if let Some((root, name)) = namespace {
             return self.special_call(root, &name, &actuals, node.span, sig.ret);
@@ -944,6 +1045,51 @@ impl<'a> Checker<'a> {
             .collect()
     }
 
+    fn check_from_entries(&mut self, call: &CallExpression<'a>) -> TyId {
+        let args = self.type_args(call.type_arguments.as_deref());
+        let (row, result) = match args.as_slice() {
+            // The fallback accepts arbitrary readonly arrays, including
+            // the unknown[][] produced by the repro generator.
+            [] => (self.types.add(Ty::Array(UNKNOWN, true)), ANY),
+            [value] => {
+                let key = self.types.union([STRING, NUMBER]);
+                let pair = self.types.add(Ty::Tuple(
+                    vec![Field::required(key), Field::required(*value)],
+                    true,
+                ));
+                let object = Object {
+                    rest: Some(Field::required(*value)),
+                    ..Object::default()
+                };
+                (pair, self.types.add(Ty::Object(object)))
+            }
+            _ => {
+                self.error(call.span, 2558, "Expected at most one type argument.");
+                return INVALID;
+            }
+        };
+        let [arg] = call.arguments.as_slice() else {
+            self.error(call.span, 2554, "Expected one entries argument.");
+            return INVALID;
+        };
+        let Some(expr) = arg.as_expression() else {
+            self.error(
+                call.span,
+                2556,
+                "Expected one entries argument, not a spread.",
+            );
+            return INVALID;
+        };
+        let context = self.types.add(Ty::Array(row, true));
+        let input = self.expression(expr, (!args.is_empty()).then_some(context));
+        if !builtins::element(&mut self.types, input)
+            .is_some_and(|elem| self.types.is_assignable(elem, row))
+        {
+            self.error(call.span, 2769, "No overload matches this call.");
+        }
+        result
+    }
+
     fn special_call(
         &mut self,
         root: &str,
@@ -966,7 +1112,7 @@ impl<'a> Checker<'a> {
                 let element = self.types.union(args.iter().copied());
                 self.types.add(Ty::Array(element, false))
             }
-            ("Object", "keys" | "hasOwn" | "values" | "entries" | "assign" | "fromEntries") => {
+            ("Object", "keys" | "hasOwn" | "values" | "entries" | "assign") => {
                 if !builtins::is_object(&self.types, first)
                     && !(name == "keys" && self.types.is_assignable(first, STRING))
                 {
@@ -1021,16 +1167,30 @@ impl<'a> Checker<'a> {
         };
         let mut params = vec![elem, NUMBER, receiver];
         let result_hint = if matches!(name, "reduce" | "reduceRight") {
+            let explicit = self.type_args(call.type_arguments.as_deref());
+            if explicit.len() > 1 {
+                self.error(call.span, 2558, "Expected one accumulator type argument.");
+            }
             let initial = call
                 .arguments
                 .get(1)
                 .and_then(Argument::as_expression)
                 .map_or(elem, |init| {
+                    if let Some(&acc) = explicit.first() {
+                        self.check(init, acc);
+                        return acc;
+                    }
                     let ty = self.expression(init, expected);
-                    self.types.widen(ty)
+                    if self.types.is_assignable(ty, elem) {
+                        elem
+                    } else {
+                        self.types.widen(ty)
+                    }
                 });
             params.insert(0, initial);
-            params.pop();
+            if !explicit.is_empty() && call.arguments.len() < 2 {
+                self.error(call.span, 2554, "Expected an initial accumulator.");
+            }
             initial
         } else {
             UNKNOWN
@@ -1038,7 +1198,20 @@ impl<'a> Checker<'a> {
         let signature = self
             .types
             .add(Ty::Func(FuncSig::fixed(params, result_hint)));
-        let callback_ty = self.check(callback, signature);
+        let (callback_ty, narrowed) = if matches!(name, "filter" | "find" | "findLast")
+            && let Expression::ArrowFunctionExpression(arrow) = callback.without_parentheses()
+        {
+            let (sig, narrowed) = self.arrow(arrow, Some(signature), true);
+            let ty = self.types.add(Ty::Func(sig));
+            self.record(callback.span(), ty);
+            self.expect(ty, signature, callback.span(), false);
+            (ty, narrowed)
+        } else {
+            (self.check(callback, signature), None)
+        };
+        let elem = narrowed
+            .filter(|&ty| self.types.is_assignable(ty, elem))
+            .unwrap_or(elem);
         let ret = if let Ty::Func(sig) = self.types.get(callback_ty) {
             sig.ret
         } else {
@@ -1068,7 +1241,7 @@ impl<'a> Checker<'a> {
             "some" | "every" => BOOLEAN,
             "find" | "findLast" => self.types.union([elem, UNDEFINED]),
             "findIndex" | "findLastIndex" => NUMBER,
-            "reduce" | "reduceRight" => ret,
+            "reduce" | "reduceRight" => result_hint,
             _ => VOID,
         }
     }
@@ -1165,6 +1338,48 @@ impl<'a> Checker<'a> {
             let elem = contextual_element.or(inferred).unwrap_or(UNKNOWN);
             self.types.add(Ty::Set(elem, false))
         }
+    }
+}
+
+// Only replay side-effect-free guards. In particular a reassigned parameter
+// or an arbitrary boolean-returning call is not an inferred type predicate.
+fn predicate_expression(expr: &Expression<'_>) -> bool {
+    match expr.without_parentheses() {
+        Expression::Identifier(_)
+        | Expression::NullLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_) => true,
+        Expression::StaticMemberExpression(node) => predicate_expression(&node.object),
+        Expression::UnaryExpression(node) => {
+            matches!(
+                node.operator,
+                UnaryOperator::Typeof | UnaryOperator::LogicalNot
+            ) && predicate_expression(&node.argument)
+        }
+        Expression::BinaryExpression(node) => {
+            matches!(
+                node.operator,
+                BinaryOperator::StrictEquality
+                    | BinaryOperator::StrictInequality
+                    | BinaryOperator::In
+                    | BinaryOperator::Equality
+                    | BinaryOperator::Inequality
+            ) && predicate_expression(&node.left)
+                && predicate_expression(&node.right)
+        }
+        Expression::LogicalExpression(node) => {
+            predicate_expression(&node.left) && predicate_expression(&node.right)
+        }
+        Expression::CallExpression(node) => {
+            node.callee.as_member_expression().is_some_and(|member| {
+                matches!(member.object(), Expression::Identifier(root) if root.name == "Array")
+                    && member
+                        .static_property_name()
+                        .is_some_and(|name| name.as_str() == Some("isArray"))
+            }) && matches!(node.arguments.as_slice(), [arg] if arg.as_expression().is_some_and(predicate_expression))
+        }
+        _ => false,
     }
 }
 

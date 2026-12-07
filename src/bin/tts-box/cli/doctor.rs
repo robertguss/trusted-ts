@@ -127,7 +127,28 @@ fn check_node(required: bool) -> DoctorCheck {
 }
 
 fn check_tsc() -> DoctorCheck {
-    DoctorCheck::new("tsc", true, false, "built-in native strict typechecker")
+    // This is an optional comparison tool, not a dependency of native `tts check`.
+    let bin = env::var_os("TTS_TSC")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let dir = PathBuf::from(env::var_os("TTS_TOOLCHAIN_DIR").filter(|v| !v.is_empty())?);
+            [dir.join("bin/tsc"), dir.join("tsc")]
+                .into_iter()
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("tsc"));
+    match run_version_cmd(&bin) {
+        Ok(version) => {
+            DoctorCheck::new("tsc", true, false, format!("{} ({version})", bin.display()))
+        }
+        Err(error) => DoctorCheck::new(
+            "tsc",
+            false,
+            false,
+            format!("{error} (optional; tts check is native)"),
+        ),
+    }
 }
 
 fn check_z3() -> DoctorCheck {

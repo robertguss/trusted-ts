@@ -683,10 +683,12 @@ pub fn generate_compiled_repro(
         imports.push_str("function reproPeerAnswer(out: unknown): string {\n  const effect = JSON.parse(JSON.stringify(out));\n  if (effect.reply !== undefined) return JSON.stringify({ ok: effect.reply });\n  if (effect.stop !== undefined) return JSON.stringify({ ok: effect.stop });\n  throw \"peer did not return a reply\";\n}\n");
     }
     if uses_inferred_state || uses_collection_check {
-        imports.push_str("function reproValue(value: unknown) {\n  return Object.fromEntries([[\"state\", value]]).state;\n}\n");
+        // Widen the entries array so the dynamic fromEntries overload preserves
+        // the original collection (JSON round-tripping a Map or Set loses it).
+        imports.push_str("function reproValue(value: unknown) {\n  const entries: unknown[][] = [[\"state\", value]];\n  return Object.fromEntries(entries).state;\n}\n");
     }
     if uses_collection_check {
-        imports.push_str("function reproField(value: unknown, key: string) {\n  if (value === null || value === undefined) return undefined;\n  for (const entry of Object.entries(reproValue(value))) { if (entry[0] === key) return entry[1]; }\n  return undefined;\n}\n");
+        imports.push_str("function reproField(value: unknown, key: string) {\n  if (value === null || value === undefined) return undefined;\n  for (const entry of Object.entries(reproValue(value))) { if (entry[0] === key) return reproValue(entry[1]); }\n  return undefined;\n}\n");
     }
     if uses_entries {
         imports.push_str(

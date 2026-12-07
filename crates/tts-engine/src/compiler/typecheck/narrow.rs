@@ -2,7 +2,7 @@ use oxc_ast::ast::{Argument, Expression};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
-use super::env::{Checker, FlowEnv, PathKey};
+use super::env::{Checker, FlowEnv, PathField, PathKey};
 use super::ty::*;
 
 #[derive(Clone)]
@@ -162,6 +162,24 @@ impl<'a> Checker<'a> {
     fn refine_path(&mut self, expr: &Expression<'a>, test: &Test, yes: bool) -> TyId {
         let ty = self.observed_ty(expr);
         let narrowed = self.filter(ty, test, yes);
+        if matches!(expr.without_parentheses(), Expression::ChainExpression(_)) {
+            // If short-circuiting satisfies this test, the guard says nothing about an
+            // ordinary (non-optional) access to the same property.
+            if self.filter(UNDEFINED, test, yes) != NEVER {
+                return narrowed;
+            }
+            let mut receiver = expr;
+            while let Some(member) = Self::flow_member(receiver) {
+                receiver = member.object();
+                if member.optional()
+                    && let Some(key) = self.path(receiver)
+                {
+                    let ty = self.observed_ty(receiver);
+                    let nonnull = self.types.without(ty, Types::nullish);
+                    self.flow.insert(key, nonnull);
+                }
+            }
+        }
         if let Some(path) = self.path(expr) {
             if yes && let Test::Has(name) = test {
                 let present = self
@@ -184,14 +202,14 @@ impl<'a> Checker<'a> {
                 if !present.is_empty() {
                     let ty = self.types.union(present);
                     let mut property = path.clone();
-                    property.fields.push(name.clone());
+                    property.fields.push(PathField::Named(name.clone()));
                     self.flow.insert(property, ty);
                 }
             }
             self.flow.insert(path, narrowed);
             let mut parent = expr.without_parentheses();
             let mut fields = Vec::new();
-            while let Some(member) = parent.as_member_expression() {
+            while let Some(member) = Self::flow_member(parent) {
                 let Some(name) = member.static_property_name() else {
                     break;
                 };
@@ -231,6 +249,14 @@ impl<'a> Checker<'a> {
                 .members(ty)
                 .into_iter()
                 .any(|part| self.field_can_match(part, parent, test, yes));
+        }
+        // Arrays, strings and other built-ins also have properties (e.g. length);
+        // not finding an object field is no evidence against these union members.
+        if !matches!(
+            self.types.get(self.types.base(id)),
+            Ty::Object(_) | Ty::Null | Ty::Undefined | Ty::Void
+        ) {
+            return true;
         }
         self.field_can_match(UNDEFINED, parent, test, yes)
     }
@@ -345,11 +371,22 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn write_path(&mut self, path: Option<PathKey>, ty: TyId) {
+        if let Some(changes) = &mut self.finally_writes {
+            changes.push(path.clone());
+        }
         if let Some(path) = path {
             if let Some(writes) = &mut self.writes {
                 writes.push((path.clone(), ty));
             }
+            self.flow.retain(|key, _| !key.invalidated_by(&path));
             self.set_value(path, ty);
+        } else {
+            // An untracked computed write may alias any tracked property.
+            self.flow.retain(|key, _| key.fields.is_empty());
+        }
+        if let Some(before) = self.exceptions.take() {
+            let now = self.flow_snapshot();
+            self.exceptions = Some(self.merge(before, &now));
         }
     }
 }

@@ -66,34 +66,8 @@ fn normalize_diag_file(raw: &str) -> String {
 }
 
 fn parse_tts_refusal(err: &str, fallback_path: &Path) -> CheckDiagnostic {
-    let bytes = err.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] != b':' {
-            continue;
-        }
-        let after_first = &err[i + 1..];
-        let l_len = after_first.bytes().take_while(u8::is_ascii_digit).count();
-        if l_len == 0 || after_first.as_bytes().get(l_len) != Some(&b':') {
-            continue;
-        }
-        let after_second = &after_first[l_len + 1..];
-        let c_len = after_second.bytes().take_while(u8::is_ascii_digit).count();
-        if c_len == 0 || !after_second[c_len..].starts_with(": ") {
-            continue;
-        }
-        if let (Ok(line), Ok(col)) = (
-            after_first[..l_len].parse::<u32>(),
-            after_second[..c_len].parse::<u32>(),
-        ) {
-            return CheckDiagnostic::new(
-                normalize_diag_file(&err[..i]),
-                line,
-                col,
-                "tts",
-                "refused",
-                &after_second[c_len + 2..],
-            );
-        }
+    if let Some((file, line, col, body)) = super::hints::split_location(err) {
+        return CheckDiagnostic::new(normalize_diag_file(file), line, col, "tts", "refused", body);
     }
     CheckDiagnostic::new(
         display_path_from(fallback_path, None).replace('\\', "/"),

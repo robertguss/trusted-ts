@@ -440,20 +440,42 @@ fn release_formula_and_untrusted_zip_verification() {
 }
 
 #[test]
-fn clean_room_release_install() {
-    let bin_dir = Path::new(TTS)
-        .parent()
-        .expect("directory containing both binaries");
-    let output = run(Command::new("sh")
-        .arg("scripts/check-clean-room.sh")
-        .arg(bin_dir)
-        .current_dir(ROOT));
-    assert_code(
-        &output,
-        0,
-        "release install and strict workflow without prerequisites",
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Z3 version 4.16.0"));
+fn default_install_without_solver_manifest_only_accepts_legacy_tags() {
+    let host = run(Command::new("rustc").arg("-vV"));
+    let host = std::str::from_utf8(&host.stdout).unwrap();
+    let target = host.lines().find_map(|s| s.strip_prefix("host: ")).unwrap();
+    for (tag, expected) in [("v0.26.0", 0), ("v0.26.1", 1)] {
+        let fixture = Fixture::new();
+        let pkg = format!("trusted-ts-{tag}-{target}");
+        fs::create_dir(fixture.0.join(&pkg)).unwrap();
+        for bin in ["tts", "tts-box"] {
+            fixture.write(&format!("{pkg}/{bin}"), "#!/bin/sh\necho test-version\n");
+        }
+        let archive = format!("{pkg}.tar.gz");
+        assert_code(
+            &run(Command::new("tar")
+                .current_dir(&fixture.0)
+                .args(["-czf", &archive, &pkg])),
+            0,
+            tag,
+        );
+        let digest = sha256_hex(&fs::read(fixture.0.join(&archive)).unwrap());
+        fixture.write("SHA256SUMS", &format!("{digest}  {archive}\n"));
+        let output = run(Command::new("sh")
+            .arg(Path::new(ROOT).join("scripts/install.sh"))
+            .args([
+                format!("--version={tag}"),
+                format!("--base-url=file://{}", fixture.0.display()),
+                format!("--dir={}/bin", fixture.0.display()),
+                format!("--toolchain-dir={}/toolchain", fixture.0.display()),
+            ]));
+        assert_code(&output, expected, tag);
+        assert_eq!(fixture.0.join("bin/tts").exists(), expected == 0);
+        assert!(!fixture.0.join("toolchain").exists());
+        if expected != 0 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("TOOLCHAIN_SHA256SUMS"));
+        }
+    }
 }
 
 #[test]

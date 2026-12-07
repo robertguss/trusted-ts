@@ -8,7 +8,7 @@ REPO="${TTS_REPO:-robertguss/trusted-ts}"
 VERSION="${TTS_VERSION:-}"
 INSTALL_DIR="${TTS_INSTALL_DIR:-${HOME}/.local/bin}"
 BASE_URL="${TTS_RELEASE_BASE_URL:-}"
-WITH_TOOLCHAIN=1
+WITH_TOOLCHAIN=auto
 TOOLCHAIN_DIR="${TTS_TOOLCHAIN_DIR:-${HOME}/.local/share/trusted-ts/toolchain/bin}"
 TOOLCHAIN_BASE_URL=""
 
@@ -21,7 +21,7 @@ Options:
   --dir=<path>                 Installation directory (default: ~/.local/bin or $TTS_INSTALL_DIR).
   --base-url=<url>             Override download base URL (supports file:///path for offline verification).
   --repo=<owner/repo>          GitHub repository (default: robertguss/trusted-ts).
-  --with-toolchain             Download and install SHA-256-verified Z3 for tts prove (default).
+  --with-toolchain             Install SHA-256-verified Z3 (default except for legacy releases through v0.26.0).
   --no-toolchain               Do not download Z3.
   --toolchain-dir=<path>       Toolchain installation directory (default: ~/.local/share/trusted-ts/toolchain/bin).
   --toolchain-base-url=<url>   Override toolchain download base URL (supports file:///path).
@@ -135,6 +135,14 @@ fi
 if [ -z "$BASE_URL" ]; then
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
+if [ "$WITH_TOOLCHAIN" = auto ]; then
+  # Only these published tags predate the solver assets. Never interpret a
+  # missing manifest or digest on a new release as an optional toolchain.
+  case "$VERSION:$TOOLCHAIN_BASE_URL" in
+    v0.[4-9].0:|v0.1[0-9].0:|v0.2[0-6].0:) WITH_TOOLCHAIN=0 ;;
+    *) WITH_TOOLCHAIN=1 ;;
+  esac
+fi
 BASE_URL="${BASE_URL%/}"
 if [ -z "$TOOLCHAIN_BASE_URL" ]; then
   TOOLCHAIN_BASE_URL="$BASE_URL"
@@ -166,6 +174,10 @@ if [ "$WITH_TOOLCHAIN" -eq 1 ]; then
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "$TMP_DIR"
+if [ "$WITH_TOOLCHAIN" -eq 1 ] && [ ! -s "${TMP_DIR}/${PKG_NAME}/LICENSE-Z3.txt" ]; then
+  printf 'install.sh: archive missing Z3 license\n' >&2
+  exit 1
+fi
 mkdir -p "$INSTALL_DIR"
 
 for bin in tts tts-box; do
@@ -186,6 +198,9 @@ printf 'Installed to %s:\n' "$INSTALL_DIR"
 
 if [ "$WITH_TOOLCHAIN" -eq 1 ]; then
   mkdir -p "$TOOLCHAIN_DIR"
+  stage="${TOOLCHAIN_DIR}/.LICENSE-Z3.txt.new.$$"
+  cp "${TMP_DIR}/${PKG_NAME}/LICENSE-Z3.txt" "$stage"
+  mv -f "$stage" "${TOOLCHAIN_DIR}/LICENSE-Z3.txt"
   for tool in z3; do
     artifact="${tool}-${TARGET}"
     stage="${TOOLCHAIN_DIR}/.${tool}.new.$$"
@@ -198,7 +213,7 @@ if [ "$WITH_TOOLCHAIN" -eq 1 ]; then
 elif ! command -v z3 >/dev/null 2>&1 \
   && [ ! -f "${TOOLCHAIN_DIR}/z3" ] \
   && [ ! -f "${TOOLCHAIN_DIR}/bin/z3" ]; then
-  printf 'note: tts prove requires Z3; rerun with --with-toolchain or install Z3 separately\n'
+  printf 'note: tts prove requires Z3; install Z3 separately when using an archive without a bundled toolchain\n'
 fi
 
 case ":${PATH}:" in

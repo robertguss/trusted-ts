@@ -10,7 +10,7 @@ A runaway, buggy, or compromised actor or npm dependency cannot starve its neigh
 
 ## Quick Install & First Project
 
-The release installer installs `tts`, `tts-box`, and verified Z3 4.16.0. Strict actors work without Node.js or an external TypeScript checker. The native checker takes under 5 ms in the single-file benchmark.
+The release installer installs `tts`, `tts-box`, and verified Z3 4.16.0. Legacy tags through `v0.26.0` have no bundled solver; see [Getting Started](docs/getting-started.md) for legacy pins. With the native checker, strict actors work without Node.js or an external TypeScript checker. The native checker takes under 5 ms in the single-file benchmark.
 
 ```sh
 # Install prebuilt tts & tts-box (linux-x86_64, linux-aarch64, darwin-arm64) with SHA-256 verification

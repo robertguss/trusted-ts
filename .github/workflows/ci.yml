@@ -110,6 +110,8 @@ jobs:
       - run: node sim/run.mjs --seeds=1..100 "target/debug/tts run"
       - run: node sim/run.mjs --host --seeds=1..30 target/debug/tts-box
       - run: npm test
+        env:
+          TTS_NATIVE_CHECK_ENGINE: ${{ github.workspace }}/target/release/tts
       - run: cargo atlas policy --policy .config/architecture.toml
       - run: cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
       - run: ./specs/node_modules/.bin/tsmodel check

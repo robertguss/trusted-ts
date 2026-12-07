@@ -14,7 +14,7 @@ Downloads the official archive and `SHA256SUMS`, verifies the SHA-256 digest bef
 curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/install.sh | sh
 ```
 
-To pin a specific release tag (e.g., `v0.26.0`):
+To pin a legacy release such as `v0.26.0`, use the command below. Published tags through `v0.26.0` have no bundled solver; the installer skips Z3 for those tags. Install Z3 separately for `tts prove` and follow the pinned release's TypeScript setup instructions. New releases install `LICENSE-Z3.txt` beside the verified solver.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/install.sh | sh -s -- --version=v0.26.0

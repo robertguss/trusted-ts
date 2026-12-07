@@ -14,6 +14,7 @@ pub(super) fn check_modules<'a>(modules: &'a [Module<'a>]) -> Vec<Diagnostic> {
     let mut checker = Checker::new(
         modules,
         function_body,
+        check_function,
         bind_pattern,
         Checker::assignment,
         Checker::update,
@@ -53,6 +54,9 @@ pub(super) fn check_modules<'a>(modules: &'a [Module<'a>]) -> Vec<Diagnostic> {
                 );
                 let ty = checker.types().add(Ty::Func(signature));
                 checker.global(index, id.name.as_str(), ty);
+                if function.return_type.is_none() && function.body.is_some() {
+                    checker.defer_function(id.name.as_str(), function);
+                }
                 if export {
                     exported[index].insert(id.name.as_str());
                 }
@@ -76,48 +80,60 @@ pub(super) fn check_modules<'a>(modules: &'a [Module<'a>]) -> Vec<Diagnostic> {
             if let Some((function, _)) = top_function(stmt)
                 && let (Some(id), Some(body)) = (&function.id, &function.body)
             {
-                checker.reset_flow();
-                checker.push_scope();
-                let params = checker.parameters(&function.params, None);
-                let declared = function
-                    .return_type
-                    .as_ref()
-                    .map(|ann| checker.annotation(ann));
-                let expected = if function.r#async {
-                    declared.map(|ty| {
-                        if !matches!(checker.types().get(ty), Ty::Promise(_)) {
-                            checker.error(
-                                function.span,
-                                1064,
-                                "An async function must return a Promise.",
-                            );
-                        }
-                        checker.types().await_ty(ty)
-                    })
+                if function.return_type.is_none() {
+                    checker.infer_global(id.name.as_str());
                 } else {
-                    declared
-                };
-                let ret = function_body(&mut checker, body, expected, function.r#async);
-                checker.pop_scope();
-                let result = declared.unwrap_or_else(|| {
-                    let widened = checker.types().widen(ret);
-                    if function.r#async {
-                        checker.types().add(Ty::Promise(widened))
-                    } else {
-                        widened
-                    }
-                });
-                let ty = checker.types().add(Ty::Func(FuncSig {
-                    params,
-                    ret: result,
-                    rest: None,
-                }));
-                checker.global(index, id.name.as_str(), ty);
+                    let ty = check_function(&mut checker, function, body);
+                    checker.global(index, id.name.as_str(), ty);
+                }
             }
         }
         check_actor(&mut checker, module, &exported[index]);
     }
     checker.into_diagnostics()
+}
+
+fn check_function<'a>(
+    checker: &mut Checker<'a>,
+    function: &Function<'a>,
+    body: &FunctionBody<'a>,
+) -> TyId {
+    checker.reset_flow();
+    checker.push_scope();
+    let params = checker.parameters(&function.params, None);
+    let declared = function
+        .return_type
+        .as_ref()
+        .map(|ann| checker.annotation(ann));
+    let expected = if function.r#async {
+        declared.map(|ty| {
+            if !matches!(checker.types().get(ty), Ty::Promise(_)) {
+                checker.error(
+                    function.span,
+                    1064,
+                    "An async function must return a Promise.",
+                );
+            }
+            checker.types().await_ty(ty)
+        })
+    } else {
+        declared
+    };
+    let ret = function_body(checker, body, expected, function.r#async);
+    checker.pop_scope();
+    let result = declared.unwrap_or_else(|| {
+        let widened = checker.types().widen(ret);
+        if function.r#async {
+            checker.types().add(Ty::Promise(widened))
+        } else {
+            widened
+        }
+    });
+    checker.types().add(Ty::Func(FuncSig {
+        params,
+        ret: result,
+        rest: None,
+    }))
 }
 
 fn check_actor(checker: &mut Checker<'_>, module: &Module<'_>, exports: &HashSet<&str>) {
@@ -183,22 +199,25 @@ fn check_actor(checker: &mut Checker<'_>, module: &Module<'_>, exports: &HashSet
     }
 }
 
-#[derive(Default)]
-struct ExitTargets {
-    breaks: Vec<FlowEnv>,
-    continues: Vec<FlowEnv>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Break(usize),
+    Continue(usize),
+    Return(TyId),
+    Throw,
 }
 
 struct Returns {
     expected: Option<TyId>,
     asynchronous: bool,
-    values: Vec<TyId>,
 }
 
 struct Statements<'c, 'a> {
     checker: &'c mut Checker<'a>,
     returns: Returns,
-    targets: Vec<ExitTargets>,
+    targets: Vec<bool>, // true for a loop, false for a switch
+    labels: Vec<(&'a str, usize)>,
+    exits: Vec<(Exit, FlowEnv)>,
 }
 
 fn function_body<'a>(
@@ -212,11 +231,20 @@ fn function_body<'a>(
         returns: Returns {
             expected,
             asynchronous,
-            values: Vec::new(),
         },
         targets: Vec::new(),
+        labels: Vec::new(),
+        exits: Vec::new(),
     };
     let falls = scope.sequence(&body.statements);
+    let mut values: Vec<_> = scope
+        .exits
+        .into_iter()
+        .filter_map(|(exit, _)| match exit {
+            Exit::Return(ty) => Some(ty),
+            _ => None,
+        })
+        .collect();
     if falls {
         if let Some(expected) = expected
             && !scope.checker.types().is_assignable(UNDEFINED, expected)
@@ -227,16 +255,9 @@ fn function_body<'a>(
                 "A function with this return type must return a value on every reachable path.",
             );
         }
-        scope
-            .returns
-            .values
-            .push(if scope.returns.values.is_empty() {
-                VOID
-            } else {
-                UNDEFINED
-            });
+        values.push(if values.is_empty() { VOID } else { UNDEFINED });
     }
-    scope.checker.types().union(scope.returns.values)
+    scope.checker.types().union(values)
 }
 
 fn binding_type<'a>(
@@ -316,8 +337,24 @@ fn bind_pattern<'a>(
 
 impl<'a> Statements<'_, 'a> {
     fn sequence(&mut self, statements: &[Statement<'a>]) -> bool {
-        for stmt in statements {
+        for (idx, stmt) in statements.iter().enumerate() {
             if !self.statement(stmt) {
+                // Continue checking lexical bindings and diagnostics, but discard dead effects.
+                let flow = self.checker.flow_snapshot();
+                let count = self.exits.len();
+                let writes = self.checker.writes.as_ref().map(Vec::len);
+                let exceptions = self.checker.exceptions.take();
+                let changes = self.checker.finally_writes.take();
+                for dead in &statements[idx + 1..] {
+                    self.statement(dead);
+                }
+                self.checker.finally_writes = changes;
+                self.checker.exceptions = exceptions;
+                if let (Some(writes), Some(n)) = (&mut self.checker.writes, writes) {
+                    writes.truncate(n);
+                }
+                self.checker.restore_flow(flow);
+                self.exits.truncate(count);
                 return false;
             }
         }
@@ -372,11 +409,13 @@ impl<'a> Statements<'_, 'a> {
                     });
                     self.checker.expect(actual, expected, node.span, fresh);
                 }
-                self.returns.values.push(actual);
+                self.exits
+                    .push((Exit::Return(actual), self.checker.flow_snapshot()));
                 false
             }
             Statement::ThrowStatement(node) => {
                 self.checker.infer(&node.argument);
+                self.exits.push((Exit::Throw, self.checker.flow_snapshot()));
                 false
             }
             Statement::IfStatement(node) => self.branch(node),
@@ -402,22 +441,58 @@ impl<'a> Statements<'_, 'a> {
                 falls
             }
             Statement::ForOfStatement(node) => self.for_of(node),
-            Statement::LabeledStatement(node) => self.statement(&node.body),
-            Statement::BreakStatement(_) => {
-                if let Some(target) = self.targets.last_mut() {
-                    target.breaks.push(self.checker.flow_snapshot());
-                }
-                false
+            Statement::LabeledStatement(node) => {
+                self.labels
+                    .push((node.label.name.as_str(), self.targets.len()));
+                let falls = self.statement(&node.body);
+                self.labels.pop();
+                falls
             }
-            Statement::ContinueStatement(_) => {
-                if let Some(target) = self.targets.last_mut() {
-                    target.continues.push(self.checker.flow_snapshot());
-                }
-                false
-            }
+            Statement::BreakStatement(node) => self.jump(node.label.as_ref(), false),
+            Statement::ContinueStatement(node) => self.jump(node.label.as_ref(), true),
             Statement::TryStatement(node) => self.try_statement(node),
             _ => true,
         }
+    }
+
+    fn jump(&mut self, label: Option<&LabelIdentifier<'a>>, continuing: bool) -> bool {
+        let index = match label {
+            Some(label) => self
+                .labels
+                .iter()
+                .rev()
+                .find(|(name, _)| *name == label.name.as_str())
+                .map(|(_, index)| *index),
+            None => self
+                .targets
+                .iter()
+                .rposition(|is_loop| !continuing || *is_loop),
+        };
+        if let Some(index) = index {
+            let exit = if continuing {
+                Exit::Continue(index)
+            } else {
+                Exit::Break(index)
+            };
+            self.exits.push((exit, self.checker.flow_snapshot()));
+        }
+        false
+    }
+
+    fn pop_target(&mut self) -> (Vec<FlowEnv>, Vec<FlowEnv>) {
+        self.targets.pop();
+        let index = self.targets.len();
+        let (mut breaks, mut continues) = (Vec::new(), Vec::new());
+        let mut pending = Vec::new();
+        for (exit, flow) in self.exits.drain(..) {
+            match exit {
+                Exit::Break(i) if i == index => breaks.push(flow),
+                Exit::Continue(i) if i == index => continues.push(flow),
+                _ => pending.push((exit, flow)),
+            }
+        }
+        self.exits = pending;
+        (breaks, continues)
     }
 
     fn branch(&mut self, node: &IfStatement<'a>) -> bool {
@@ -461,7 +536,7 @@ impl<'a> Statements<'_, 'a> {
             case_types.push(case_type);
         }
         let has_default = case_types.iter().any(Option::is_none);
-        self.targets.push(ExitTargets::default());
+        self.targets.push(false);
         self.checker.push_scope();
         let mut fallthrough = None;
         for (case, ty) in node.cases.iter().zip(case_types) {
@@ -480,19 +555,12 @@ impl<'a> Statements<'_, 'a> {
                 fallthrough = Some(self.checker.take_flow());
             }
         }
-        let target = self.targets.pop().unwrap_or_default();
+        let (breaks, _) = self.pop_target();
         let remaining = (!has_default && !exhaustive).then_some(residual);
-        let paths = target
-            .breaks
-            .into_iter()
-            .chain(fallthrough)
-            .chain(remaining);
+        let paths = breaks.into_iter().chain(fallthrough).chain(remaining);
         let joined = self.join(paths);
         self.checker.restore_flow(joined.clone().unwrap_or(entry));
         self.checker.pop_scope();
-        if let Some(outer) = self.targets.last_mut() {
-            outer.continues.extend(target.continues);
-        }
         joined.is_some()
     }
 
@@ -503,38 +571,91 @@ impl<'a> Statements<'_, 'a> {
     }
 
     fn try_statement(&mut self, node: &TryStatement<'a>) -> bool {
+        let base = self.exits.len();
         let initial = self.checker.flow_snapshot();
+        let outer = self.checker.exceptions.replace(initial);
         let try_falls = self.scoped(&node.block.body);
+        let mut normal = try_falls.then(|| self.checker.flow_snapshot());
+        // An operation may also fault between assignments, before reaching an explicit throw.
+        let implicit = self.checker.exceptions.take().unwrap_or_default();
+        self.exits.push((Exit::Throw, implicit));
         if let Some(catch) = &node.handler {
-            let try_flow = self.checker.flow_snapshot();
-            let flow = self.checker.merge(initial, &try_flow);
-            self.checker.restore_flow(flow);
+            let mut thrown = Vec::new();
+            for (exit, flow) in self.exits.split_off(base) {
+                if exit == Exit::Throw {
+                    thrown.push(flow);
+                } else {
+                    self.exits.push((exit, flow));
+                }
+            }
+            let caught = self.join(thrown).unwrap_or_default();
+            self.checker.restore_flow(caught.clone());
+            self.checker.exceptions = Some(caught);
             self.checker.push_scope();
             if let Some(param) = &catch.param {
                 bind_pattern(self.checker, &param.pattern, UNKNOWN, true, UNKNOWN);
             }
-            let catch_falls = self.sequence(&catch.body.body);
+            let falls = self.sequence(&catch.body.body);
             self.checker.pop_scope();
-            if try_falls {
-                let flow = if catch_falls {
-                    let flow = self.checker.take_flow();
-                    self.checker.merge(try_flow, &flow)
-                } else {
-                    try_flow
-                };
-                self.checker.restore_flow(flow);
+            if falls {
+                let path = self.checker.flow_snapshot();
+                normal =
+                    Some(normal.map_or_else(|| path.clone(), |n| self.checker.merge(n, &path)));
             }
-            let finally_falls = node
-                .finalizer
-                .as_ref()
-                .is_none_or(|body| self.scoped(&body.body));
-            return finally_falls && (try_falls || catch_falls);
+            self.exits.push((
+                Exit::Throw,
+                self.checker.exceptions.take().unwrap_or_default(),
+            ));
         }
-        let finally_falls = node
-            .finalizer
-            .as_ref()
-            .is_none_or(|body| self.scoped(&body.body));
-        finally_falls && try_falls
+        self.checker.exceptions = outer;
+        if let Some(body) = &node.finalizer {
+            let pending = self.exits.split_off(base);
+            let entry = self
+                .join(
+                    normal
+                        .iter()
+                        .cloned()
+                        .chain(pending.iter().map(|(_, f)| f.clone())),
+                )
+                .unwrap_or_default();
+            self.checker.restore_flow(entry);
+            let outer_writes = self.checker.finally_writes.replace(Vec::new());
+            let falls = self.scoped(&body.body);
+            let changes = self.checker.finally_writes.take().unwrap_or_default();
+            self.checker.finally_writes = outer_writes;
+            if let Some(outer) = &mut self.checker.finally_writes {
+                outer.extend_from_slice(&changes);
+            }
+            if !falls {
+                return false;
+            }
+            // Keep the correlation between a completion and the facts untouched by finally.
+            let after = self.checker.flow_snapshot();
+            let transfer = |mut f: FlowEnv| {
+                let touched = |key: &PathKey| {
+                    changes.iter().any(|w| match w {
+                        Some(w) => key.invalidated_by(w) || w.invalidated_by(key),
+                        None => !key.fields.is_empty(),
+                    })
+                };
+                f.retain(|key, _| !touched(key));
+                f.extend(
+                    after
+                        .iter()
+                        .filter(|(k, _)| touched(k))
+                        .map(|(k, v)| (k.clone(), *v)),
+                );
+                f
+            };
+            self.exits
+                .extend(pending.into_iter().map(|(e, f)| (e, transfer(f))));
+            normal = normal.map(transfer);
+        }
+        let falls = normal.is_some();
+        if let Some(flow) = normal {
+            self.checker.restore_flow(flow);
+        }
+        falls
     }
 
     fn widen_loop(&mut self, visit: impl FnOnce(&mut Self)) {
@@ -546,11 +667,15 @@ impl<'a> Statements<'_, 'a> {
 
     fn collect_loop_writes(&mut self, visit: impl FnOnce(&mut Self)) {
         let before = self.checker.start_loop_pass();
-        let return_count = self.returns.values.len();
-        self.targets.push(ExitTargets::default());
+        let exit_count = self.exits.len();
+        let exceptions = self.checker.exceptions.take();
+        let changes = self.checker.finally_writes.take();
+        self.targets.push(true);
         visit(self);
         self.targets.pop();
-        self.returns.values.truncate(return_count);
+        self.exits.truncate(exit_count);
+        self.checker.exceptions = exceptions;
+        self.checker.finally_writes = changes;
         self.checker.finish_loop_pass(before);
     }
 
@@ -585,11 +710,11 @@ impl<'a> Statements<'_, 'a> {
             self.checker.restore_flow(entry.clone());
             self.checker.refine(guard, true);
         }
-        self.targets.push(ExitTargets::default());
+        self.targets.push(true);
         let falls = self.statement(body);
-        let target = self.targets.pop().unwrap_or_default();
+        let (breaks, continues) = self.pop_target();
         let back = falls.then(|| self.checker.take_flow());
-        if let Some(back) = self.join(back.into_iter().chain(target.continues)) {
+        if let Some(back) = self.join(back.into_iter().chain(continues)) {
             self.checker.restore_flow(back);
             if let Some(update) = update {
                 self.checker.infer(update);
@@ -604,7 +729,7 @@ impl<'a> Statements<'_, 'a> {
                 exits.push(self.checker.take_flow());
             }
         }
-        exits.extend(target.breaks);
+        exits.extend(breaks);
         let joined = self.join(exits);
         let falls = joined.is_some();
         self.checker.restore_flow(joined.unwrap_or(entry));
@@ -638,20 +763,20 @@ impl<'a> Statements<'_, 'a> {
             scope.statement(&node.body);
         });
         let entry = self.checker.flow_snapshot();
-        self.targets.push(ExitTargets::default());
+        self.targets.push(true);
         if let Some(target) = node.left.as_assignment_target() {
             self.checker.assign_pattern(target, element);
         }
         let falls = self.statement(&node.body);
-        let target = self.targets.pop().unwrap_or_default();
+        let (breaks, continues) = self.pop_target();
         let body = falls.then(|| self.checker.take_flow());
         let flow = self
             .join(
                 [entry]
                     .into_iter()
                     .chain(body)
-                    .chain(target.breaks)
-                    .chain(target.continues),
+                    .chain(breaks)
+                    .chain(continues),
             )
             .unwrap_or_default();
         self.checker.restore_flow(flow);
@@ -696,11 +821,8 @@ impl<'a> Checker<'a> {
                 .and_then(|path| self.flow.get(path))
                 .copied()
                 .unwrap_or_else(|| {
-                    if optional {
-                        self.types.union([target_ty, UNDEFINED])
-                    } else {
-                        target_ty
-                    }
+                    self.access(receiver, name.as_deref(), index, target.span(), false)
+                        .0
                 });
             return Place {
                 current,

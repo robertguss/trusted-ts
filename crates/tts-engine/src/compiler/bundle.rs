@@ -38,16 +38,75 @@ fn err_at<T>(shown: &str, source: &str, at: u32, what: impl Into<String>) -> Res
     ))
 }
 
-pub(crate) fn parse_single<'a>(
+pub(super) enum LoadError {
+    Subset(String),
+    Type {
+        file: String,
+        line: u32,
+        col: u32,
+        code: u16,
+        message: String,
+    },
+}
+
+impl LoadError {
+    fn located(file: &str, source: &str, at: u32, code: u16, message: String) -> Self {
+        let (line, col) = diag::line_col(source, at);
+        Self::Type {
+            file: file.to_owned(),
+            line,
+            col,
+            code,
+            message,
+        }
+    }
+
+    fn io(file: &str, error: std::io::Error) -> Self {
+        Self::Type {
+            file: file.to_owned(),
+            line: 0,
+            col: 0,
+            code: 5012,
+            message: error.to_string(),
+        }
+    }
+
+    fn render(self) -> String {
+        match self {
+            Self::Subset(reason) => reason,
+            Self::Type {
+                file,
+                line: 0,
+                message,
+                ..
+            } => format!("{file}: {message}"),
+            Self::Type {
+                file,
+                line,
+                col,
+                message,
+                ..
+            } => format!("{file}:{line}:{col}: {message}"),
+        }
+    }
+}
+
+fn parse_single<'a>(
     shown: &str,
     source: &'a str,
     allocator: &'a Allocator,
-) -> Result<ast::Program<'a>, String> {
-    diag::nesting(source).map_err(|r| format_refused(shown, source, r))?;
+) -> Result<ast::Program<'a>, LoadError> {
+    diag::nesting(source).map_err(|r| LoadError::Subset(format_refused(shown, source, r)))?;
     let parsed = Parser::new(allocator, source, SourceType::ts().with_module(true)).parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
         let at = error.labels.first().map_or(0, |label| label.offset());
-        return err_at(shown, source, at, error.message.to_string());
+        return Err(LoadError::located(
+            shown,
+            source,
+            at,
+            1005,
+            error.message.to_string(),
+        ));
     }
     Ok(parsed.program)
 }
@@ -163,7 +222,7 @@ impl<'a> Loader<'a> {
         logical: &Path,
         shown: String,
         is_entry: bool,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, LoadError> {
         if let Some(&idx) = self.done.get(canon) {
             return Ok(idx);
         }
@@ -171,10 +230,12 @@ impl<'a> Loader<'a> {
             Some((path, source)) if canon == path => source,
             _ => self
                 .allocator
-                .alloc_str(&fs::read_to_string(canon).map_err(|e| format!("{shown}: {e}"))?),
+                .alloc_str(&fs::read_to_string(canon).map_err(|e| LoadError::io(&shown, e))?),
         };
         let program = parse_single(&shown, source, self.allocator)?;
-        let err = |at: u32, what: String| format_refused(&shown, source, Refused { at, what });
+        let err = |at: u32, what: String| {
+            LoadError::Subset(format_refused(&shown, source, Refused { at, what }))
+        };
 
         self.visiting.push(canon.to_path_buf());
         let parent_dir = canon.parent().unwrap_or_else(|| Path::new("."));
@@ -205,18 +266,25 @@ impl<'a> Loader<'a> {
                     "import attributes are not allowed".into(),
                 ));
             }
-            let Some(specifiers) = &import_decl.specifiers else {
+            if !self.typecheck && import_decl.specifiers.is_none() {
                 return Err(err(
                     import_decl.span.start,
                     "side-effect-only imports without named bindings are not allowed".into(),
                 ));
-            };
+            }
             let path = parent_dir.join(spec);
             let child_canon = match self.virtual_module {
                 Some((file, _)) if lexical_normalize(&path) == file => file.to_owned(),
                 _ => fs::canonicalize(path).map_err(|e| {
-                    err(
+                    LoadError::located(
+                        &shown,
+                        source,
                         import_decl.source.span.start,
+                        if import_decl.specifiers.is_none() {
+                            2882
+                        } else {
+                            2307
+                        },
                         format!("cannot load imported module {spec}: {e}"),
                     )
                 })?,
@@ -230,7 +298,7 @@ impl<'a> Loader<'a> {
             let child_logical = lexical_normalize(&logical_dir.join(spec));
             let child_shown = child_logical.to_string_lossy().into_owned();
             let target_module = self.load(&child_canon, &child_logical, child_shown, false)?;
-            for item in specifiers {
+            for item in import_decl.specifiers.iter().flatten() {
                 let ImportDeclarationSpecifier::ImportSpecifier(named) = item else {
                     return Err(err(
                         item.span().start,
@@ -254,7 +322,7 @@ impl<'a> Loader<'a> {
         }
 
         if !is_entry && !self.typecheck {
-            validate_imported_module(&shown, source, &program)?;
+            validate_imported_module(&shown, source, &program).map_err(LoadError::Subset)?;
         }
 
         self.visiting.pop();
@@ -276,13 +344,13 @@ pub(crate) fn load_graph<'a>(
     allocator: &'a Allocator,
     virtual_module: Option<(&'a Path, &'a str)>,
 ) -> Result<Vec<Module<'a>>, String> {
-    load(entry, allocator, virtual_module, false)
+    load(entry, allocator, virtual_module, false).map_err(LoadError::render)
 }
 
 pub(super) fn load_type_graph<'a>(
     entry: &Path,
     allocator: &'a Allocator,
-) -> Result<Vec<Module<'a>>, String> {
+) -> Result<Vec<Module<'a>>, LoadError> {
     load(entry, allocator, None, true)
 }
 
@@ -291,10 +359,10 @@ fn load<'a>(
     allocator: &'a Allocator,
     virtual_module: Option<(&'a Path, &'a str)>,
     typecheck: bool,
-) -> Result<Vec<Module<'a>>, String> {
+) -> Result<Vec<Module<'a>>, LoadError> {
     let entry_logical = lexical_normalize(entry);
     let entry_shown = entry_logical.to_string_lossy().into_owned();
-    let entry_canon = fs::canonicalize(entry).map_err(|e| format!("{entry_shown}: {e}"))?;
+    let entry_canon = fs::canonicalize(entry).map_err(|e| LoadError::io(&entry_shown, e))?;
     let mut loader = Loader {
         allocator,
         virtual_module,
