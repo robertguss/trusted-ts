@@ -388,7 +388,17 @@ scope="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
 test "${scope##*/}" = "$TTS_TEST_DELEGATED_SCOPE"
 mkdir "$scope/manager"
 echo $$ > "$scope/manager/cgroup.procs"
-echo '+memory +pids' > "$scope/cgroup.subtree_control"
+# A transient scope can still contain a setup process. The kernel accepts
+# domain controllers only once the scope itself has no tasks.
+attempt=0
+until echo '+memory +pids' > "$scope/cgroup.subtree_control"; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -ge 50 ]; then
+    cat "$scope/cgroup.procs" "$scope/cgroup.controllers" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
 exec "$1" --exact direct_cgroup_is_removed_after_host_sigkill --nocapture
 "#,
                 "delegated-scope",
