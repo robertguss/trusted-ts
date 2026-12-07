@@ -546,6 +546,7 @@ for await (const line of createInterface({input: process.stdin})) {
 
 #[test]
 fn container_mode_guards_live_manager_paths_and_refuses_bad_replies() {
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixListener;
     let project = Project::new();
     let runtime = project.0.join("runtime");
@@ -554,7 +555,9 @@ fn container_mode_guards_live_manager_paths_and_refuses_bad_replies() {
     for dir in [runtime.join("systemd"), bin.clone(), units.clone()] {
         fs::create_dir_all(dir).unwrap();
     }
-    let _socket = UnixListener::bind(runtime.join("systemd/private")).unwrap();
+    // Coverage builds can put the fixture beyond sockaddr_un's path limit.
+    let dir = fs::File::open(runtime.join("systemd")).unwrap();
+    let _socket = UnixListener::bind(format!("/proc/self/fd/{}/private", dir.as_raw_fd())).unwrap();
     let ctl = bin.join("systemctl");
     let grant = format!(
         r#"{{"write":["{}"],"read":[],"env":[],"net":false}}"#,
