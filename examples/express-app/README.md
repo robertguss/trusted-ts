@@ -14,9 +14,9 @@ Client HTTP/1.1 ──▶ tts-box edge listener (parse: "text" | "base64")
                  • Z3-proved counter invariants & __label taint isolation
                         │  caps.ask("web", "handleHttp", [req])
                         ▼
-               web box (Landlock v6 + seccomp-bpf + cgroup v2, net: false)
+               web box (Landlock + seccomp-BPF, net: false)
                  • box/adapter.mjs   — zero-socket IncomingMessage / ServerResponse bridge
-                 • box/app/server.ts — native Node 24+ TypeScript Express middleware
+                 • box/app/server.ts — native Node 22.18+ TypeScript Express middleware
                  • node_modules/     — pinned npm dependencies (up to 64)
 ```
 

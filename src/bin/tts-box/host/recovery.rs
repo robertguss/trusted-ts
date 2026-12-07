@@ -4,14 +4,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, stdin};
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::super::cli::mcp;
-#[cfg(target_os = "linux")]
-use super::super::config::Bound;
 use super::super::config::{self, Manifest};
 use super::super::json::{Json, quoted};
 use super::super::listen::log::LogFormat;
@@ -20,12 +18,12 @@ use super::super::net::http;
 use super::super::net::http_cb::CircuitBreaker;
 use super::super::net::http_pool::HttpPool;
 use super::super::peer::Lines;
-#[cfg(target_os = "linux")]
-use super::super::pkg::lockfile::node;
 use super::super::replay::{
     engine_ok, format_spawn_body, replay_turn, start_in_process_engine, sync_call,
 };
 use super::super::router::{FrameId, Router};
+#[cfg(target_os = "linux")]
+use super::super::sandbox::lock;
 #[cfg(target_os = "linux")]
 use super::core::trial;
 use super::core::{ConformLog, DurabilityConformLog, Host, Mode, StartMode, boxed, wake_pipe};
@@ -385,14 +383,15 @@ pub(super) fn build_host(
             http_tls.insert(idx, Arc::clone(&loaded.config));
         }
     }
+    let node = manifest.resolved_node.clone();
     #[cfg(target_os = "linux")]
-    let node: Option<PathBuf> = if manifest.boxes.is_empty() {
-        None
-    } else {
-        Some(node()?)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let node: Option<PathBuf> = None;
+    if node.is_some() {
+        lock::require_abi(
+            lock::effective_abi(lock::abi()),
+            manifest.min_landlock_abi,
+            manifest.has_scoped_tcp(),
+        )?;
+    }
     let own = env::current_exe().map_err(failed)?;
     let tools_json = if matches!(start_mode, StartMode::Mcp) || manifest.has_mcp_listen() {
         Some(mcp::build_tools_json(&manifest)?)
@@ -411,7 +410,7 @@ pub(super) fn build_host(
         log_format,
     )?;
     #[cfg(target_os = "linux")]
-    if matches!(manifest.bound, Bound::Group { .. })
+    if matches!(manifest.bound, config::Bound::Group { .. })
         && let Some(node_path) = node.as_deref()
     {
         trial(&own, node_path, &manifest)?;
@@ -428,15 +427,6 @@ pub(super) fn build_host(
     let mut router = Router::new(&manifest);
     let (engine, schema_hashes, pending, had_prior_history) =
         engine_with_recovery(&manifest, &mut router, wal.as_mut())?;
-    let mut boxes = Vec::new();
-    if !manifest.boxes.is_empty() {
-        let node_path = node
-            .as_deref()
-            .ok_or_else(|| super::super::pkg::lockfile::linux_only_refusal("boxes"))?;
-        for index in 0..manifest.boxes.len() {
-            boxes.push(boxed(&own, node_path, &manifest, index).map_err(failed)?);
-        }
-    }
     let (http_rx, http_tx) = wake_pipe()?;
     let http_counts = vec![0; manifest.http.len()];
     let http_breakers = manifest
@@ -475,6 +465,21 @@ pub(super) fn build_host(
         Some(w) => w.kv_total_bytes()?,
         None => 0,
     };
+    let mut boxes: Vec<super::core::Held> = Vec::new();
+    if let Some(node_path) = node.as_deref() {
+        for index in 0..manifest.boxes.len() {
+            match boxed(&own, node_path, &manifest, index) {
+                Ok(held) => boxes.push(held),
+                Err(error) => {
+                    for child in boxes.iter_mut().filter_map(|held| held.child.as_mut()) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Err(failed(error));
+                }
+            }
+        }
+    }
     let mut host = Host {
         manifest_path,
         manifest,

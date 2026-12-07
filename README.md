@@ -31,7 +31,7 @@ tts prove --jobs=2 --sarif=prove.sarif --cert=cert.md manifest.json
 WEBHOOK_SECRET="dev-secret" tts-box dev --db=./dev.db manifest.json
 ```
 
-Prefer building from source? Run `cargo build --release --locked` with the pinned Rust toolchain. Node.js 24+ is required for Linux npm boxes and optional `--compare-node` runs. See [docs/getting-started.md](docs/getting-started.md) for Homebrew and production deployment setup.
+Prefer building from source? Run `cargo build --release --locked` with the pinned Rust toolchain. Linux boxes require Node.js 22.18 or newer. Installing dependencies with `tts-box add` or `install` also requires npm 11.10 or newer. See [docs/getting-started.md](docs/getting-started.md) for Homebrew and production deployment setup.
 
 ---
 
@@ -39,13 +39,13 @@ Prefer building from source? Run `cargo build --release --locked` with the pinne
 
 `trusted-ts` splits execution across a strict capability boundary in a 7-crate Rust workspace (`tts-kernel`, `tts-wal`, `tts-engine`, `tts-prove`, and `tts` as the 5 core crates, plus library-only companion crates `tts-dx` and `tts-studio`) shipping **2 binaries (`tts` and `tts-box`)**:
 
-1. **`tts` — Strict TypeScript Engine, Test Runner & Z3 Verifier ([Engine Contract v23](contract/contract.md))**:
+1. **`tts` — Strict TypeScript Engine, Test Runner & Z3 Verifier ([Engine Contract v24](contract/contract.md))**:
    - Compiles a deterministic, prototype-free subset of standard TypeScript (`async`/`await` CPS & helper functions, schema `migrate`, `Caps.kv` & `Caps.crypto`, linear-time ReDoS-proof `RegExp` literals, `Map`/`Set`, `interface extends`, structured `try`/`catch`/`finally`, inline array HOFs, and pure stdlib built-ins) to a **`41`-opcode** bytecode VM with zero runtime I/O or syscalls.
    - Multiplexes thousands of isolated actors on one OS thread (`8.44 KiB` total `VmRSS` / `4.78 KiB` marginal per actor at 1,000 actors) with buddy-allocated virtual-memory regions, fuel preemption, structural message validation, and transactional `export function invariant(state)` rollback.
    - Ships native tooling: `tts check --json`, isolated-region `tts test --jobs=<n> --compare-node`, adversarial `tts sim`, and push-button Z3 `tts prove` (`--jobs`, `VERIFIED`-only `--cache`, SARIF 2.1.0 `--sarif` `TTS001`–`TTS006`, Floyd-Hoare `/** @invariant ... */` loop proofs, heap-aware `__label` crossing taint checks with explicit `/** @sanitizer */` declarations, and `--cert` Markdown Proof & Capability Certificates).
-2. **`tts-box` — Cross-Platform Actor Host, Time-Travel CLI/Studio & Linux Sandboxed npm Boxes ([Box Contract v28](contract/boxes.md))**:
+2. **`tts-box` — Cross-Platform Actor Host, Time-Travel CLI/Studio & Linux Sandboxed npm Boxes ([Box Contract v31](contract/boxes.md))**:
    - **Cross-platform (Linux & macOS)**: embeds `tts-engine` in-process (zero child `tts run` pipes) and provides `init` (`basic`, `webhook`, `mcp`, `hono`, `express`), `dev` checked watch-reload supervisor, `doctor`, OSV supply-chain `audit`, `sync`, `shadow`, `bisect`, `repro`, `studio` (loopback time-travel debugger), strict-actor `serve` / `host` / `mcp` (`boxes: []`, zero runtime `node` requirement), durable SQLite WAL (`--db`, online `limits.compactEvery`, `wal status`/`backup`/`compact`/`verify`, offline `replay`), durable `kv[]` stores, edge-isolated `crypto[]` HMAC rotation (`env`/`prevEnv`, scrubbed from engine and boxes), declarative `sse` streaming, single-flight `schedule[]`, native TLS 1.2/1.3 + mTLS, fail-closed `SIGHUP` TLS + CIDR reload, `routes` with per-route `auth` & `rateLimit`, spoof-proof `trustedProxies`, `allowCidrs`, `cors`, `hsts`, outbound `http[]` pooling/retry/circuit-breaker/SSRF defense, Streamable HTTP MCP `2025-03-26`, and **28-family** Prometheus `/metrics`.
-   - **Linux-only npm boxes (`add`, `install`, `run`, `status`, non-empty `boxes`)**: Runs unmodified npm packages and full **Hono** / **Express** apps (`1..=64` lockfile-pinned deps + `<source>/app/**` TypeScript trees, live `streamBox` SSE, binary `parse: "base64"` / `bodyBase64`) under **Landlock ABI v6+**, 64-bit `x86_64`/`aarch64` **seccomp-BPF**, `--ignore-scripts`, 7-day release-age cooldown, canonical `.stamp` digests, and per-box `systemd` **cgroup v2** memory/task/CPU bounds — refusing cleanly with `exit 2` off Linux rather than ever running an unsandboxed box.
+   - **Linux-only npm boxes (`add`, `install`, `run`, `status`, non-empty `boxes`)**: Runs unmodified npm packages and full **Hono** / **Express** apps (`1..=64` lockfile-pinned deps + `<source>/app/**` TypeScript trees, live `streamBox` SSE, binary `parse: "base64"` / `bodyBase64`) under **Landlock ABI 1+**, 64-bit `x86_64`/`aarch64` **seccomp-BPF**, `--ignore-scripts`, 7-day release-age cooldown, canonical `.stamp` digests, and per-box **cgroup v2** bounds or container resource limits — refusing cleanly with `exit 2` off Linux rather than ever running an unsandboxed box.
 
 ---
 
@@ -57,8 +57,8 @@ Prefer building from source? Run `cargo build --release --locked` with the pinne
 | **CPU fairness & ReDoS immunity** | Preemptive fuel metering across loops, copies & checks; linear-time Thompson NFA / PikeVM regexes (`<= 256` states) | `0.159 ms` p99 beside dual hostile neighbours · **`75,945×` faster** than Node V8 on `/^(a+)+$/` (`0.157 ms` vs `11,911 ms`) |
 | **Invariants & taint non-interference** | Transactional `invariant(state)` rollback + Z3 inductive/loop/migrate proofs + explicit-flow static `__label` crossing taint (excluding implicit control-flow channels) | **Lean 4 `Verify.lean` (`7` abstract-model meta-theorems)** · `tts prove` (`--sarif`, `--cert`, `VERIFIED`-only cache) |
 | **Host & WAL protocol correctness** | Write-before-effect SQLite WAL (`synchronous = FULL`), single-flight schedules, bounded box supervision | **`@tsmodel` `6 / 6`** model-checked specs (`0` stale anchors) · `SIGKILL` recovery & `schedule`/`wal_kv`/`migrate` tests |
-| **Supply-chain & kernel confinement** | Landlock v6+, 64-bit seccomp-BPF, cgroup v2, OSV `audit`, `--ignore-scripts`, `.stamp` verification | **Kani seccomp proofs (`3/3`)** · Shai-Hulud worm red-team suites (`tests/mcp_and_shai_hulud.rs`, `slice22`, `slice23`) |
-| **Conformance & architecture discipline** | Engine Contract v23 and Box Contract v28, authored size caps, `>= 90%` coverage gate | `trusted-ts-checks` conformance · `cargo llvm-cov` · `deslop-please` · `cargo atlas` |
+| **Supply-chain & kernel confinement** | Landlock ABI 1+ (4+ for port-scoped TCP), 64-bit seccomp-BPF, cgroup v2 or container resource limits, OSV `audit`, `--ignore-scripts`, `.stamp` verification | **Kani seccomp proofs (`3/3`)** · Shai-Hulud worm red-team suites (`tests/mcp_and_shai_hulud.rs`, `slice22`, `slice23`) |
+| **Conformance & architecture discipline** | Engine Contract v24 and Box Contract v31, authored size caps, `>= 90%` coverage gate | `trusted-ts-checks` conformance · `cargo llvm-cov` · `deslop-please` · `cargo atlas` |
 
 ---
 
@@ -98,8 +98,8 @@ Reproducible methodology and hardware details are published in [docs/benchmarks-
 - [docs/security-model.md](docs/security-model.md) — Defense-in-depth architecture, audited `unsafe` inventory, and formal proof mapping
 - [docs/benchmarks-and-verification.md](docs/benchmarks-and-verification.md) — 4-pillar fuzzing, simulation, endurance, and benchmark campaign report
 - [docs/hands-on-testing.md](docs/hands-on-testing.md) — 15-minute copy-paste evaluation playbook & verification checklist
-- [contract/contract.md](contract/contract.md) — Normative Engine Contract v23 specification
-- [contract/boxes.md](contract/boxes.md) — Normative Box Contract v28 specification
+- [contract/contract.md](contract/contract.md) — Normative Engine Contract v24 specification
+- [contract/boxes.md](contract/boxes.md) — Normative Box Contract v31 specification
 - [SECURITY.md](SECURITY.md) — Supported versions, coordinated vulnerability disclosure policy, and threat-model boundaries
 - [CHANGELOG.md](CHANGELOG.md) — Chronological release history (`v0.1.0` through `v0.26.0`)
 - [CLAUDE.md](CLAUDE.md) — Contributor architecture layout and complete local CI verification commands

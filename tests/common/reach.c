@@ -83,16 +83,19 @@ static long child_ends(long result) {
   return result;
 }
 
-static void without_landlock(char **command) {
+static void without_syscall(unsigned syscall_nr, char **command) {
   struct sock_filter code[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_landlock_create_ruleset, 1, 0),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, syscall_nr, 1, 0),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
   };
   struct sock_fprog filter = {sizeof code / sizeof code[0], code};
-  prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-  syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter);
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+      syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter)) {
+    perror("test syscall filter");
+    exit(1);
+  }
   execv(command[0], command);
   perror(command[0]);
   exit(1);
@@ -103,7 +106,9 @@ int main(int count, char **arguments) {
   long parent = getppid();
   long result;
   if (!strcmp(reach, "without-landlock")) {
-    without_landlock(arguments + 2);
+    without_syscall(SYS_landlock_create_ruleset, arguments + 2);
+  } else if (!strcmp(reach, "without-seccomp")) {
+    without_syscall(SYS_seccomp, arguments + 2);
   } else if (!strcmp(reach, "raw")) {
     for (int at = 2; at < count; at++) say(arguments[at], modern(atol(arguments[at]), 0, 0, 0));
     return 0;

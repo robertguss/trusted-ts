@@ -63,3 +63,26 @@ pub fn flag(name: &str, path: &Path) -> OsString {
     flag.push(path);
     flag
 }
+
+fn is_node(program: &Path) -> bool {
+    matches!(
+        program.file_name().and_then(|name| name.to_str()),
+        Some("node" | "nodejs")
+    )
+}
+
+pub(crate) fn node_lib(program: &Path) -> Option<PathBuf> {
+    if !is_node(program) {
+        return None;
+    }
+    let bin = program.parent()?;
+    let prefix = bin.parent()?;
+    if bin.file_name()? != "bin"
+        || ["/", "/usr", "/usr/local"]
+            .iter()
+            .any(|p| prefix == Path::new(p))
+    {
+        return None;
+    }
+    Some(prefix.join("lib"))
+}

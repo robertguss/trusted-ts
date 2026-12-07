@@ -19,6 +19,7 @@ pub struct Grant {
     pub cpu_weight: Option<u64>,
     pub address_space: Option<u64>,
     pub descriptors: Option<u64>,
+    pub(crate) min_landlock_abi: Option<u64>,
 }
 
 fn absolute(path: &OsStr) -> Result<PathBuf, String> {
@@ -100,6 +101,11 @@ impl Grant {
                 }
             } else if let Some(w) = v(b"--address-space=") {
                 limit(&mut g.address_space, flag, w)?;
+            } else if let Some(w) = v(b"--min-landlock-abi=") {
+                limit(&mut g.min_landlock_abi, flag, w)?;
+                if g.min_landlock_abi.is_some_and(|abi| abi > 6) {
+                    return Err("--min-landlock-abi must be from 1 to 6".into());
+                }
             } else if let Some(w) = v(b"--descriptors=") {
                 limit(&mut g.descriptors, flag, w)?;
             } else {

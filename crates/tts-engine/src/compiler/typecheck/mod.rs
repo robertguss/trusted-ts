@@ -2,6 +2,7 @@ mod builtins;
 mod env;
 mod expr;
 mod narrow;
+mod operand_check;
 mod stmt;
 mod ty;
 

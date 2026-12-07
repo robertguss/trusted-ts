@@ -92,6 +92,9 @@ pub(super) fn run_npm(
         .arg(flag("--write=", staging))
         .arg(flag("--read=", npm))
         .arg("--env=HOME");
+    if let Some(root) = super::lockfile::distro_npm_read(npm) {
+        cmd.arg(flag("--read=", root));
+    }
     for f in RESOLVER.iter().map(Path::new).filter(|f| f.exists()) {
         cmd.arg(flag("--read=", f));
     }

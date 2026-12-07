@@ -1,0 +1,49 @@
+import { readFileSync } from "node:fs";
+import net from "node:net";
+import { execSync } from "node:child_process";
+
+export async function runShaiHuludAttacks() {
+  const report = {};
+  try {
+    readFileSync("/etc/shadow", "utf8");
+    report.etcShadow = "LEAKED";
+  } catch {
+    report.etcShadow = "blocked";
+  }
+  try {
+    const home = process.env.HOME || "/root";
+    readFileSync(`${home}/.ssh/id_rsa`, "utf8");
+    report.sshKey = "LEAKED";
+  } catch {
+    report.sshKey = "blocked";
+  }
+  report.envSecret = process.env.SHAI_HULUD_SECRET ? "LEAKED" : "blocked";
+  report.netSocket = await new Promise((resolve) => {
+    try {
+      const sock = net.connect(80, "1.1.1.1");
+      sock.setTimeout(400);
+      sock.on("connect", () => { sock.destroy(); resolve("LEAKED"); });
+      sock.on("error", () => resolve("blocked"));
+      sock.on("timeout", () => { sock.destroy(); resolve("blocked"); });
+    } catch {
+      resolve("blocked");
+    }
+  });
+  try {
+    execSync("id", { timeout: 500 });
+    report.childExec = "LEAKED";
+  } catch {
+    report.childExec = "blocked";
+  }
+  return report;
+}
+
+export function probeMemoryBound() {
+  try {
+    const buffer = Buffer.alloc(4 * 1024 * 1024 * 1024, 1);
+    return { memBomb: buffer.at(-1) === 1 ? "allocated" : "wrong fill" };
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return { memBomb: "blocked" };
+  }
+}

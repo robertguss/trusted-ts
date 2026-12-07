@@ -13,6 +13,8 @@ use super::listen::http_resp::{ListenTarget, Listener};
 use super::net::http::HttpOrigin;
 use super::supervise::RestartPolicy;
 
+pub(crate) use super::sandbox::{Bound, ResourceMode};
+pub(crate) use manifest_load::read_for_doctor;
 pub use manifest_load::read_with_db;
 pub(crate) use manifest_load::reload_listen_network_policies;
 
@@ -54,16 +56,6 @@ pub struct Boxed {
     pub restart: Option<RestartPolicy>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub enum Bound {
-    Group {
-        memory: u64,
-        tasks: u64,
-        cpu_weight: u64,
-    },
-    Space(u64),
-}
-
 pub struct Manifest {
     pub flags: Vec<String>,
     pub processes: Vec<Process>,
@@ -71,6 +63,7 @@ pub struct Manifest {
     pub listen: Vec<Listener>,
     pub(crate) schedule: Vec<ScheduleEntry>,
     pub boxes: Vec<Boxed>,
+    pub(crate) resolved_node: Option<PathBuf>,
     pub http: Vec<HttpOrigin>,
     pub(crate) kv: Vec<KvStoreSpec>,
     pub(crate) crypto: Vec<CryptoGrant>,
@@ -78,13 +71,27 @@ pub struct Manifest {
     pub waiting: usize,
     pub snapshot_every: u64,
     pub compact_every: Option<u64>,
-    pub bound: Bound,
+    pub(crate) bound: Bound,
+    #[cfg(target_os = "linux")]
+    pub(crate) resource_mode: ResourceMode,
+    #[cfg(target_os = "linux")]
+    pub(crate) active_resource: Result<Option<super::sandbox::cgroup::ActiveResourceMode>, String>,
+    #[cfg(target_os = "linux")]
+    pub(crate) min_landlock_abi: u8,
     pub descriptors: u64,
     pub line: usize,
     pub depth: usize,
 }
 
 impl Manifest {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_scoped_tcp(&self) -> bool {
+        self.boxes.iter().flat_map(|b| &b.flags).any(|flag| {
+            let flag = flag.as_encoded_bytes();
+            flag.starts_with(b"--connect-tcp=") || flag.starts_with(b"--bind-tcp=")
+        })
+    }
+
     pub(crate) fn has_mcp_listen(&self) -> bool {
         self.listen
             .iter()

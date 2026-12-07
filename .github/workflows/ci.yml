@@ -63,6 +63,8 @@ jobs:
       - run: cargo llvm-cov --workspace --fail-under-lines 90
       - run: rm -rf target/llvm-cov-target
       - run: cargo build --release --locked --workspace
+      - name: Check Linux box confinement in unprivileged Docker
+        run: ./scripts/check-linux-container.sh
       - name: Check a clean-room release install
         run: ./scripts/check-clean-room.sh
       - run: target/release/tts --version

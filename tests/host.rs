@@ -533,7 +533,8 @@ fn a_box_that_takes_all_its_memory_is_ended_alone() {
             ("asker", ASKER, r#"["bad"]"#),
             ("second", ASKER, r#"["other"]"#),
         ];
-        let limits = format!(r#","limits":{{"memory":{memory},"deadline":10000}}"#);
+        let limits =
+            format!(r#","limits":{{"resourceMode":"systemd","memory":{memory},"deadline":10000}}"#);
         let manifest = world(&processes, &boxes, &limits);
         let mut command = hosting(Command::new(BOX), &manifest);
         command.env("PATH", format!("{}:{path}", shim.display()));
@@ -556,7 +557,11 @@ fn a_box_that_takes_all_its_memory_is_ended_alone() {
 #[test]
 fn the_host_starts_nothing_where_no_box_can_start_in_a_memory_group() {
     let boxes = [held("bad", &bad(), EMPTY)];
-    let manifest = world(&[("asker", ASKER, r#"["bad"]"#)], &boxes, "");
+    let manifest = world(
+        &[("asker", ASKER, r#"["bad"]"#)],
+        &boxes,
+        r#","limits":{"resourceMode":"systemd"}"#,
+    );
     let silent = "does not report its unit folders";
     assert_eq!(refusing(without_systemd(&manifest), silent), 1);
     let mut session = Session::run(without_systemd(&crowd(1, "")));
@@ -799,8 +804,15 @@ fn nothing_outlives_the_host_or_the_engine() {
     sleep(Duration::from_millis(100));
     let children = format!("/proc/{0}/task/{0}/children", session.child.id());
     let children = fs::read_to_string(children).unwrap();
-    let child_list: Vec<_> = children.split_whitespace().collect();
-    assert_eq!(child_list, vec![pid.as_str()]);
+    let children: Vec<_> = children.split_whitespace().collect();
+    assert!(children.contains(&pid.as_str()));
+    for helper in children.into_iter().filter(|child| *child != pid) {
+        let args = fs::read(format!("/proc/{helper}/cmdline")).unwrap();
+        assert_eq!(
+            args.split(|&b| b == 0).nth(1),
+            Some(b"--own-cgroup-leaf".as_slice())
+        );
+    }
     session.child.kill().unwrap();
     assert!(gone_within_a_second(&pid));
     assert!(removed_within_a_second(&group));
@@ -826,9 +838,10 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
     let asker = [("asker", ASKER, r#"["bad"]"#)];
     let granted =
         |write: &Path, rest: &str| world(&asker, &[held("bad", &folder, &writing(write))], rest);
+    let systemd = r#","limits":{"resourceMode":"systemd"}"#;
     let tree = Path::new("/sys/fs/cgroup");
     for write in [tree, &tree.join("user.slice"), Path::new(&runtime())] {
-        refused(&granted(write, ""), "the write path");
+        refused(&granted(write, systemd), "the write path");
     }
     let space = r#","limits":{"addressSpace":2147483648}"#;
     let mut session = Session::run(without_systemd(&granted(tree, space)));
@@ -845,7 +858,7 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
     symlink("hanging/", home.join("slashed")).unwrap();
     symlink("loop", home.join("loop")).unwrap();
     let path = std::env::var("PATH").unwrap();
-    let manifest = granted(&home.join("real/systemd"), "");
+    let manifest = granted(&home.join("real/systemd"), systemd);
     for linked in ["link/systemd/user", "hanging/user", "slashed/user"] {
         let reported = format!("echo /usr/lib/systemd/user {}/{linked}", home.display());
         refusing(standing_in(&manifest, &reported, &path), "the write path");
@@ -864,7 +877,7 @@ fn a_write_path_that_reaches_a_memory_group_or_a_unit_folder_is_refused() {
     ];
     for (write, linked) in held {
         let reported = format!("echo {}/systemd/user", linked.display());
-        let manifest = granted(write, "");
+        let manifest = granted(write, systemd);
         refusing(standing_in(&manifest, &reported, &path), "the write path");
     }
     let elsewhere = format!("echo /nowhere/systemd/user {}/loop/user", home.display());

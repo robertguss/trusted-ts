@@ -73,15 +73,22 @@ impl<'a> Definition<'a> {
     }
 }
 
+pub(super) struct ExceptionPath(Option<FlowEnv>);
+
+pub(super) struct BranchEffects {
+    exceptions: Option<FlowEnv>,
+    finally_writes: Option<Vec<Option<PathKey>>>,
+}
+
 pub(super) struct Checker<'a> {
     pub types: Types,
     pub modules: &'a [Module<'a>],
     pub module: usize,
     pub diagnostics: Vec<Diagnostic>,
     pub flow: FlowEnv,
-    pub finally_writes: Option<Vec<Option<PathKey>>>,
-    pub exceptions: Option<FlowEnv>,
-    pub writes: Option<Vec<(PathKey, TyId)>>,
+    finally_writes: Option<Vec<Option<PathKey>>>,
+    exceptions: Option<FlowEnv>,
+    writes: Option<Vec<(PathKey, TyId)>>,
     pub observed: HashMap<(u32, u32), TyId>,
     pub assign: Assign<'a>,
     pub update: Update<'a>,
@@ -185,6 +192,87 @@ impl<'a> Checker<'a> {
 
     pub(super) fn is_collecting_writes(&self) -> bool {
         self.writes.is_some()
+    }
+
+    pub(super) fn pause_branch_effects(&mut self) -> BranchEffects {
+        BranchEffects {
+            exceptions: self.exceptions.take(),
+            finally_writes: self.finally_writes.take(),
+        }
+    }
+
+    pub(super) fn resume_branch_effects(&mut self, effects: BranchEffects) {
+        self.exceptions = effects.exceptions;
+        self.finally_writes = effects.finally_writes;
+    }
+
+    pub(super) fn write_checkpoint(&self) -> Option<usize> {
+        self.writes.as_ref().map(Vec::len)
+    }
+
+    pub(super) fn rewind_writes(&mut self, checkpoint: Option<usize>) {
+        if let (Some(writes), Some(count)) = (&mut self.writes, checkpoint) {
+            writes.truncate(count);
+        }
+    }
+
+    pub(super) fn watch_exceptions(&mut self, flow: FlowEnv) -> ExceptionPath {
+        ExceptionPath(self.exceptions.replace(flow))
+    }
+
+    pub(super) fn collected_exceptions(&mut self) -> FlowEnv {
+        self.exceptions.take().unwrap_or_default()
+    }
+
+    pub(super) fn resume_exceptions(&mut self, path: ExceptionPath) {
+        self.exceptions = path.0;
+    }
+
+    pub(super) fn start_finally(&mut self) -> Option<Vec<Option<PathKey>>> {
+        self.finally_writes.replace(Vec::new())
+    }
+
+    pub(super) fn finish_finally(
+        &mut self,
+        outer: Option<Vec<Option<PathKey>>>,
+    ) -> Vec<Option<PathKey>> {
+        let changes = self.finally_writes.take().unwrap_or_default();
+        self.finally_writes = outer;
+        if let Some(outer) = &mut self.finally_writes {
+            outer.extend_from_slice(&changes);
+        }
+        changes
+    }
+
+    pub(super) fn merge(&mut self, mut a: FlowEnv, b: &FlowEnv) -> FlowEnv {
+        a.retain(|key, ty| {
+            if let Some(other) = b.get(key) {
+                *ty = self.types.union([*ty, *other]);
+                true
+            } else {
+                false
+            }
+        });
+        a
+    }
+
+    pub(super) fn write_path(&mut self, path: Option<PathKey>, ty: TyId) {
+        if let Some(changes) = &mut self.finally_writes {
+            changes.push(path.clone());
+        }
+        if let Some(path) = path {
+            if let Some(writes) = &mut self.writes {
+                writes.push((path.clone(), ty));
+            }
+            self.flow.retain(|key, _| !key.invalidated_by(&path));
+            self.set_value(path, ty);
+        } else {
+            self.flow.retain(|key, _| key.fields.is_empty());
+        }
+        if let Some(before) = self.exceptions.take() {
+            let now = self.flow_snapshot();
+            self.exceptions = Some(self.merge(before, &now));
+        }
     }
 
     pub(super) fn start_loop_pass(&mut self) -> (FlowEnv, usize) {
