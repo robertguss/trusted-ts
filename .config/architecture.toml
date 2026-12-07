@@ -16,8 +16,8 @@ core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
 # Measured ceilings include native strict checking and delegated cgroup, container, Landlock and runtime discovery code.
-core_token_lines = 65555
-crate = { "tts-kernel" = 6648, "tts-wal" = 2919, "tts-engine" = 28102, "tts-prove" = 11508, tts = 16378 }
+core_token_lines = 65559
+crate = { "tts-kernel" = 6648, "tts-wal" = 2919, "tts-engine" = 28102, "tts-prove" = 11508, tts = 16382 }
 
 [surface]
 # The measured WAL surface includes the existing indexed reads for the debugger.

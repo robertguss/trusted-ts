@@ -128,21 +128,25 @@ fn bundled_npm(node: &Path) -> [PathBuf; 2] {
     ["lib/node_modules/npm", "libexec/lib/node_modules/npm"].map(|path| prefix.join(path))
 }
 
-fn npm_layout(node: &Path, installed: impl Fn(&Path) -> bool) -> PathBuf {
+fn npm_layout(node: &Path, is_file: impl Fn(&Path) -> bool) -> PathBuf {
     let [default, alternate] = bundled_npm(node);
-    [default.clone(), alternate]
+    let has_cli = |path: &Path| is_file(&path.join("bin/npm-cli.js"));
+    if let Some(path) = [&default, &alternate]
         .into_iter()
-        .chain(
-            [
-                "/usr/share/nodejs/npm",
-                "/usr/share/npm",
-                "/usr/lib/node_modules/npm",
-                "/usr/local/lib/node_modules/npm",
-            ]
-            .map(PathBuf::from),
-        )
-        .find(|path| installed(path))
-        .unwrap_or(default)
+        .find(|path| is_file(&path.join("package.json")) || has_cli(path))
+    {
+        return path.clone();
+    }
+    [
+        "/usr/share/nodejs/npm",
+        "/usr/share/npm",
+        "/usr/lib/node_modules/npm",
+        "/usr/local/lib/node_modules/npm",
+    ]
+    .into_iter()
+    .find(|path| has_cli(Path::new(path)))
+    .map(PathBuf::from)
+    .unwrap_or(default)
 }
 
 fn resolve_node(named: &Path) -> Result<PathBuf, String> {
@@ -173,7 +177,7 @@ pub(crate) fn node() -> Result<PathBuf, String> {
 }
 
 pub(super) fn shipped(node: &Path) -> PathBuf {
-    npm_layout(node, |path| path.join("bin/npm-cli.js").is_file())
+    npm_layout(node, Path::is_file)
 }
 
 pub(crate) fn programs() -> Result<Vec<PathBuf>, String> {
@@ -499,8 +503,10 @@ mod tests {
                 "/usr/local/lib/node_modules/npm",
             ),
         ] {
+            let cli = Path::new(path).join("bin/npm-cli.js");
+            let alternate_cli = Path::new(alternate).join("bin/npm-cli.js");
             assert_eq!(
-                npm_layout(node, |p| p == Path::new(path) || p == Path::new(alternate)),
+                npm_layout(node, |p| p == cli || p == alternate_cli),
                 Path::new(path)
             );
         }
@@ -508,6 +514,23 @@ mod tests {
             npm_layout(node, |_| false),
             Path::new("/opt/runtime/lib/node_modules/npm")
         );
+    }
+
+    #[test]
+    fn bundled_npm_manifest_precedes_distro_cli() {
+        let node = Path::new("/opt/runtime/bin/node");
+        let distro_cli = Path::new("/usr/local/lib/node_modules/npm/bin/npm-cli.js");
+        for bundled in [
+            "/opt/runtime/lib/node_modules/npm",
+            "/opt/runtime/libexec/lib/node_modules/npm",
+        ] {
+            let bundle = Path::new(bundled);
+            let manifest = bundle.join("package.json");
+            assert_eq!(
+                npm_layout(node, |p| p == manifest || p == distro_cli),
+                bundle
+            );
+        }
     }
 
     #[test]
