@@ -14,7 +14,7 @@ Client HTTP/1.1 ──▶ tts-box edge listener (parse: "text" | "base64")
                  • Z3-proved counter invariants & __label taint isolation
                         │  caps.ask("web", "handleHttp", [req])
                         ▼
-               web box (Landlock + seccomp-BPF, net: false)
+               web box (Linux or macOS sandbox, net: false)
                  • box/adapter.mjs  — zero-socket WinterCG Fetch bridge
                  • box/app/routes.ts — native Node 22.18+ TypeScript routes
                  • node_modules/    — pinned npm dependencies (up to 64)
@@ -28,7 +28,7 @@ Client HTTP/1.1 ──▶ tts-box edge listener (parse: "text" | "base64")
 
 - **Zero host filesystem access (`read: []`, `write: []`)**: compromised middleware or transitive dependencies cannot read `/etc/shadow`, `~/.ssh`, or host secrets.
 - **Zero host environment leakage (`env: []`)**: host-only environment variables are never exposed inside the box.
-- **Zero network exfiltration (`net: false`)**: outbound TCP/UDP sockets and `child_process` spawning are blocked at the Linux kernel level by seccomp-bpf and Landlock.
+- **Network and process isolation (`net: false`)**. The kernel blocks outbound connections and child processes through Landlock and seccomp-BPF on Linux or the local `macos-seatbelt` sandbox on macOS.
 - **Canonical `.stamp` pinning**: `tts-box` pins `package-lock.json`, `adapter.mjs`, and every file under `box/app/**` into a single SHA-256 stamp verified at startup.
 
 ## Verify Policy & Run with Real npm (`hono` + `zod`)

@@ -12,6 +12,8 @@ use super::super::listen::{
 use super::super::net::http::HttpOutcome;
 use super::super::peer::{Lines, Writer, empty_poll_fd, poll_fd_opt, read};
 use super::super::router::Origin;
+#[cfg(target_os = "macos")]
+use super::super::sandbox::seatbelt_darwin::FootprintWake;
 use super::core::{
     EngineOp, Host, Mode, PendingWalEffect, PostCommitAction, PostKvAction, PreparedKv,
 };
@@ -639,6 +641,10 @@ impl Host {
     }
 
     fn check_stop(&mut self, drain_until: &mut Option<Instant>) {
+        #[cfg(target_os = "macos")]
+        if self.footprint_wake.as_ref().is_some_and(FootprintWake::due) {
+            self.check_box_footprints();
+        }
         let stops = listen::stop_count();
         if stops == 0 {
             return;

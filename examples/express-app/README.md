@@ -14,7 +14,7 @@ Client HTTP/1.1 ──▶ tts-box edge listener (parse: "text" | "base64")
                  • Z3-proved counter invariants & __label taint isolation
                         │  caps.ask("web", "handleHttp", [req])
                         ▼
-               web box (Landlock + seccomp-BPF, net: false)
+               web box (Linux or macOS sandbox, net: false)
                  • box/adapter.mjs   — zero-socket IncomingMessage / ServerResponse bridge
                  • box/app/server.ts — native Node 22.18+ TypeScript Express middleware
                  • node_modules/     — pinned npm dependencies (up to 64)
@@ -28,7 +28,7 @@ Client HTTP/1.1 ──▶ tts-box edge listener (parse: "text" | "base64")
 
 - **Zero host filesystem access (`read: []`, `write: []`)**: compromised Express middleware or npm packages cannot read `/etc/shadow`, `~/.ssh`, or host files.
 - **Zero host environment leakage (`env: []`)**: host-only secrets in `process.env` are completely stripped from the box.
-- **Zero network / subprocess escape (`net: false`)**: outbound sockets and `child_process` calls are denied at the Linux kernel boundary via seccomp-bpf and Landlock.
+- **Network and process isolation (`net: false`)**. The kernel blocks outbound connections and child processes through Landlock and seccomp-BPF on Linux or the local `macos-seatbelt` sandbox on macOS.
 - **Canonical `.stamp` pinning**: `tts-box` pins `package-lock.json`, `adapter.mjs`, and every file under `box/app/**` into a single SHA-256 stamp verified at startup.
 
 ## Verify Policy & Run with Real npm (`express` + `marked`)

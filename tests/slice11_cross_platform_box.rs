@@ -412,9 +412,9 @@ export function handle(state: State, msg: In) {
     );
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
-fn non_linux_refuses_sandbox_subcommands_and_non_empty_boxes_with_exit_2() {
+fn unsupported_os_refuses_sandbox_subcommands_and_non_empty_boxes_with_exit_2() {
     let tmp = TempDir::new("non-linux-refusal");
     for args in [
         &["status"][..],

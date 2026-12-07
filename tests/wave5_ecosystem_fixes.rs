@@ -76,7 +76,7 @@ console.log(JSON.stringify({
     );
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn non_linux_tts_box_run_still_refuses_fail_closed() {
     let tts_box = env!("CARGO_BIN_EXE_tts-box");

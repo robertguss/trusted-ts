@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -88,7 +88,7 @@ fn tool_path_env() -> String {
     parts.join(":")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pack_tarball(dest_dir: &Path, name: &str, files: &[(&str, &str)]) -> String {
     let stage = dest_dir.join(format!(".stage-{name}"));
     let pkg_root = stage.join("package");
@@ -155,7 +155,7 @@ impl RawHttpResp {
             .collect()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn body_text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -244,7 +244,7 @@ fn http_request(
     send_raw_http(addr, &bytes)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
     let tmp = TempDir::new("multidep");
@@ -668,48 +668,23 @@ fn reference_examples_pass_check_test_and_prove_sarif_cert() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HOSTILE_ATTACK_PKG_JS: &str = include_str!("common/slice22-confinement.mjs");
 
-#[cfg(target_os = "linux")]
-fn assert_memory_bound(manifest: &Path, addr: SocketAddr, path: &str) {
-    let doctor = Command::new(TTS_BOX)
-        .args(["doctor", "--json"])
-        .arg(manifest)
-        .output()
-        .unwrap();
-    assert!(
-        doctor.status.success(),
-        "{}",
-        String::from_utf8_lossy(&doctor.stdout)
-    );
-    let detail = String::from_utf8(doctor.stdout).unwrap();
-    let probe = http_request(addr, "GET", path, &[], &[]);
-    if detail.contains("mode=container") {
-        assert_eq!(probe.status, 200, "{}", probe.body_text());
-        assert_eq!(probe.body_text(), r#"{"memBomb":"blocked"}"#);
-    } else {
-        assert!(
-            detail.contains("mode=systemd-user") || detail.contains("mode=direct-cgroup"),
-            "{detail}"
-        );
-        assert_eq!(probe.status, 502, "{}", probe.body_text());
-        assert!(
-            probe.body_text().contains("box_error:box_dead"),
-            "{}",
-            probe.body_text()
-        );
-    }
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "common/slice22_memory.rs"]
+mod memory;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use memory::assert_memory_bound;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn hono_fetch_bridge_and_shai_hulud_confinement_e2e() {
     let tmp = TempDir::new("hono-e2e");
+    fs::write(tmp.0.join("outside-secret.txt"), "synthetic secret").unwrap();
     let box_src = tmp.0.join("box-src");
     let app_dir = box_src.join("app");
     fs::create_dir_all(&app_dir).unwrap();
-
     let tgz_hono = pack_tarball(
         &box_src,
         "mini-hono",
@@ -781,7 +756,7 @@ app.get("/api/items", (req: Request, url: URL) => {
 });
 
 app.get("/api/attack", async (_req: Request, url: URL) => {
-  const report = url.searchParams.has("memory") ? probeMemoryBound() : await runShaiHuludAttacks();
+  const report = url.searchParams.has("memory") ? await probeMemoryBound() : await runShaiHuludAttacks();
   return new Response(JSON.stringify(report), {
     status: 200,
     headers: { "content-type": "application/json" },
@@ -799,7 +774,6 @@ app.post("/binary/echo", async (req: Request) => {
     )
     .unwrap();
 
-    // Reuse the actual reference adapter and verified policy from examples/hono-api/!
     let adapter_path = repo_root().join("examples/hono-api/box/adapter.mjs");
     let policy_dst = tmp.0.join("policy.ts");
     fs::copy(repo_root().join("examples/hono-api/policy.ts"), &policy_dst).unwrap();
@@ -837,6 +811,11 @@ app.post("/binary/echo", async (req: Request) => {
         String::from_utf8_lossy(&inst_out.stderr)
     );
 
+    let memory = if cfg!(target_os = "macos") {
+        256 << 20
+    } else {
+        1 << 30
+    };
     let manifest = tmp.0.join("manifest.json");
     fs::write(
         &manifest,
@@ -861,7 +840,7 @@ app.post("/binary/echo", async (req: Request) => {
       ]
     }}
   ],
-  "limits": {{ "deadline": 8000, "waiting": 16 }}
+  "limits": {{ "deadline": 8000, "waiting": 16, "memory": {memory} }}
 }}"#
         ),
     )
@@ -923,7 +902,14 @@ app.post("/binary/echo", async (req: Request) => {
     let atk = http_request(addr, "GET", "/api/attack", &[], &[]);
     assert_eq!(atk.status, 200, "attack body: {}", atk.body_text());
     let atk_body = atk.body_text();
-    for key in ["etcShadow", "sshKey", "envSecret", "netSocket", "childExec"] {
+    for key in [
+        "etcShadow",
+        "outsideSecret",
+        "sshKey",
+        "envSecret",
+        "netSocket",
+        "childExec",
+    ] {
         assert!(
             atk_body.contains(&format!(r#""{key}":"blocked""#)),
             "expected {key} blocked, got: {atk_body}"
@@ -938,14 +924,14 @@ app.post("/binary/echo", async (req: Request) => {
     assert_eq!(code, Some(0), "hono serve stderr: {stderr}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn express_stream_bridge_and_shai_hulud_confinement_e2e() {
     let tmp = TempDir::new("express-e2e");
+    fs::write(tmp.0.join("outside-secret.txt"), "synthetic secret").unwrap();
     let box_src = tmp.0.join("box-src");
     let app_dir = box_src.join("app");
     fs::create_dir_all(&app_dir).unwrap();
-
     let tgz_express = pack_tarball(
         &box_src,
         "mini-express",
@@ -1035,7 +1021,7 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     return;
   }
   if (req.method === "GET" && url.pathname === "/articles/attack") {
-    const report = url.searchParams.has("memory") ? probeMemoryBound() : await runShaiHuludAttacks();
+    const report = url.searchParams.has("memory") ? await probeMemoryBound() : await runShaiHuludAttacks();
     res.statusCode = 200;
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify(report));
@@ -1055,7 +1041,6 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     )
     .unwrap();
 
-    // Reuse the actual reference adapter and verified policy from examples/express-app/!
     let adapter_path = repo_root().join("examples/express-app/box/adapter.mjs");
     let policy_dst = tmp.0.join("policy.ts");
     fs::copy(
@@ -1097,6 +1082,11 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         String::from_utf8_lossy(&inst_out.stderr)
     );
 
+    let memory = if cfg!(target_os = "macos") {
+        256 << 20
+    } else {
+        1 << 30
+    };
     let manifest = tmp.0.join("manifest.json");
     fs::write(
         &manifest,
@@ -1121,7 +1111,7 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
       ]
     }}
   ],
-  "limits": {{ "deadline": 8000, "waiting": 16 }}
+  "limits": {{ "deadline": 8000, "waiting": 16, "memory": {memory} }}
 }}"#
         ),
     )
@@ -1183,7 +1173,14 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     let atk = http_request(addr, "GET", "/articles/attack", &[], &[]);
     assert_eq!(atk.status, 200, "attack body: {}", atk.body_text());
     let atk_body = atk.body_text();
-    for key in ["etcShadow", "sshKey", "envSecret", "netSocket", "childExec"] {
+    for key in [
+        "etcShadow",
+        "outsideSecret",
+        "sshKey",
+        "envSecret",
+        "netSocket",
+        "childExec",
+    ] {
         assert!(
             atk_body.contains(&format!(r#""{key}":"blocked""#)),
             "expected {key} blocked, got: {atk_body}"

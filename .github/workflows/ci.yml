@@ -157,7 +157,12 @@ jobs:
       - run: target/release/tts-box --help
       - run: |
           target/release/tts-box doctor --json | node -e 'const d=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!d.ok) process.exit(1);'
-      - name: Verify macOS init, check --json, tts test --jobs, prove cache/SARIF, wal verify, audit, and Linux-only sandbox refusals
+      - name: Verify macOS Seatbelt reporting and confinement
+        run: |
+          target/release/tts-box status | grep -Fx 'sandbox macos-seatbelt'
+          TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-macos.test.mjs
+          cargo test --test phase3_2_macos_seatbelt
+      - name: Verify macOS init, check --json, tts test --jobs, prove cache/SARIF, wal verify, and audit
         shell: bash
         run: |
           set -euo pipefail
@@ -176,17 +181,7 @@ jobs:
           target/release/tts-box wal verify --json /tmp/macos-basic/manifest.json /tmp/macos-basic/wal.db | node -e 'const r=JSON.parse(require("node:fs").readFileSync(0,"utf8")); if(!r.ok || r.integrity!=="ok" || r.turns!==2) process.exit(1);'
           rm -rf /tmp/macos-prove-cache /tmp/macos-prove.sarif /tmp/macos-basic
           target/release/tts-box audit --offline examples/webhook-relay/boxes/formatter/box
-          for sub in status "run 1 /tmp -- node"; do
-            set +e
-            # shellcheck disable=SC2086
-            ERR=$(target/release/tts-box $sub 2>&1 1>/tmp/macos-refusal.out)
-            RC=$?
-            set -e
-            test "$RC" -eq 2
-            test ! -s /tmp/macos-refusal.out
-            printf '%s\n' "$ERR" | grep -Fq "requires Linux (Landlock + seccomp)"
-          done
-          rm -rf /tmp/macos-init /tmp/macos-refusal.out
+          rm -rf /tmp/macos-init
       - run: cargo test --workspace --lib
       - run: cargo test --bin tts-box
       - run: cargo test --test slice8_daily_driver
@@ -217,7 +212,8 @@ jobs:
       - run: cargo test --test slice21_route_policy_and_reload
       - run: cargo test --test slice21_schedule
       - run: cargo test --test slice22_engine_v19
-      - run: cargo test --test slice22_frameworks_and_box_v22
+      - name: Exercise Hono and Express install, routing, and Seatbelt confinement
+        run: cargo test --test slice22_frameworks_and_box_v22
       - run: cargo test --test slice23_v022_fuzz_and_redteam
       - run: cargo test --test slice24_engine_v20
       - run: cargo test --test slice24_box_v23_kv_crypto

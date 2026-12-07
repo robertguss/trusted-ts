@@ -1,14 +1,16 @@
-//! Linux Landlock + seccomp + cgroup box sandbox and path canonicalization helpers.
+//! Linux Landlock and macOS Seatbelt box sandboxes and path canonicalization helpers.
 
 #[cfg(target_os = "linux")]
 pub(crate) mod cgroup;
 #[cfg(target_os = "linux")]
 pub(crate) mod filter;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod grant;
 #[cfg(target_os = "linux")]
 pub(crate) mod lock;
 pub(crate) mod path;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod seatbelt;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ResourceMode {
@@ -45,3 +47,6 @@ impl Default for Bound {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) mod seatbelt_darwin;

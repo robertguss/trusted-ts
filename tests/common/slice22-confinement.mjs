@@ -17,6 +17,12 @@ export async function runShaiHuludAttacks() {
   } catch {
     report.sshKey = "blocked";
   }
+  try {
+    readFileSync("../outside-secret.txt", "utf8");
+    report.outsideSecret = "LEAKED";
+  } catch (error) {
+    report.outsideSecret = ["EACCES", "EPERM"].includes(error.code) ? "blocked" : error.code;
+  }
   report.envSecret = process.env.SHAI_HULUD_SECRET ? "LEAKED" : "blocked";
   report.netSocket = await new Promise((resolve) => {
     try {
@@ -38,7 +44,12 @@ export async function runShaiHuludAttacks() {
   return report;
 }
 
-export function probeMemoryBound() {
+export async function probeMemoryBound() {
+  if (process.platform === "darwin") {
+    const buffer = Buffer.alloc(384 * 1024 * 1024, 1);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    return { memBomb: buffer.at(-1) === 1 ? "allocated" : "wrong fill" };
+  }
   try {
     const buffer = Buffer.alloc(4 * 1024 * 1024 * 1024, 1);
     return { memBomb: buffer.at(-1) === 1 ? "allocated" : "wrong fill" };

@@ -39,7 +39,7 @@ impl std::fmt::Debug for InboundAuth {
 }
 
 impl InboundAuth {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn env_name(&self) -> &str {
         &self.env_name
     }

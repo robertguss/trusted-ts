@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::{BufRead, BufReader};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -416,7 +416,7 @@ export function handle(state: State, req: ListenIn): [State, { readonly reply: u
     assert_eq!(code, Some(0), "unexpected exit: {stderr}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pack_tiny_tarball(dest: &Path) -> String {
     let stage = dest.join(".pkg-stage");
     let pkg = stage.join("package");
@@ -444,7 +444,7 @@ fn pack_tiny_tarball(dest: &Path) -> String {
     name.to_string()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn live_sandboxed_box_stream_box_async_iter_web_response_disconnect_and_crash() {
     let dir = TempDir::new("live");

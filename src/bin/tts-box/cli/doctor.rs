@@ -213,16 +213,27 @@ fn check_sandbox(manifest: Option<&Manifest>) -> DoctorCheck {
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn check_sandbox(manifest: Option<&Manifest>) -> DoctorCheck {
+    let has_boxes = manifest.is_some_and(|m| !m.boxes.is_empty());
+    let probe = super::super::sandbox::seatbelt_darwin::probe();
+    let ok = probe.is_ok();
+    let detail = probe.err().unwrap_or_else(|| {
+        "macos-seatbelt (local sandbox: FS/net/no-fork enforced; no Linux cgroup v2 or seccomp-BPF)".into()
+    });
+    DoctorCheck::new("sandbox", ok, has_boxes, detail)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn check_sandbox(manifest: Option<&Manifest>) -> DoctorCheck {
     let has_boxes = manifest.is_some_and(|m| !m.boxes.is_empty());
     if has_boxes {
-        DoctorCheck::req("sandbox", false, lockfile::linux_only_refusal("boxes"))
+        DoctorCheck::req("sandbox", false, lockfile::unsupported_sandbox("boxes"))
     } else {
         DoctorCheck::req(
             "sandbox",
             true,
-            "POSIX strict-actor-only mode (boxes require Linux Landlock + seccomp)",
+            "POSIX strict-actor-only mode (boxes require Linux or macOS)",
         )
     }
 }

@@ -491,7 +491,10 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
     let listed = json
         .get("boxes")
         .map_or(Ok(&[][..]), |v| list(v, "boxes"))?;
-    check_boxes_supported(!listed.is_empty(), cfg!(target_os = "linux"))?;
+    check_boxes_supported(
+        !listed.is_empty(),
+        cfg!(any(target_os = "linux", target_os = "macos")),
+    )?;
     #[cfg(target_os = "linux")]
     let active_resource = if listed.is_empty() {
         Ok(None)

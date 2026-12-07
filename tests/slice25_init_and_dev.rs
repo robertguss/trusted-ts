@@ -41,7 +41,7 @@ impl ChildGuard {
         Self(Some(child))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn id(&self) -> u32 {
         self.0.as_ref().expect("active child").id()
     }
@@ -441,9 +441,9 @@ export function handle(state: State, _req: ListenIn): [State, { readonly reply: 
     assert!(stdout.is_empty(), "expected empty stdout; got {stdout:?}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn dev_linux_box_fast_sync_and_symlink_refusal() {
+fn dev_box_fast_sync_and_symlink_refusal() {
     let dir = TempDir::new("dev-box-sync");
     let root = &dir.0;
 
