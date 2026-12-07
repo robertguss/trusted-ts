@@ -479,12 +479,20 @@ for await (const line of createInterface({input: process.stdin})) {
     assert!(!leaf.exists(), "orphaned cgroup {}", leaf.display());
 
     assert_eq!(group_for(id()), manager);
-    assert_eq!(
-        fs::read_to_string(manager.join("cgroup.procs"))
-            .unwrap()
-            .trim(),
-        id().to_string()
-    );
+    // The owner removes the leaf before it exits its own manager cgroup.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let own_pid = id().to_string();
+    loop {
+        let members = fs::read_to_string(manager.join("cgroup.procs")).unwrap();
+        if members.trim() == own_pid {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "manager still contains {members}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     fs::write(manager.join("pids.max"), "256").unwrap();
     let refused = Command::new(BOX)
         .arg("host")
