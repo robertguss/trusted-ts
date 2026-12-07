@@ -90,6 +90,19 @@ export function handle(s: State, msg: { from: "caller"; msg: number }) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let reference = Command::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/node_modules/.bin/tsc"
+    ))
+    .args(tts::compiler::TSC_FLAGS)
+    .arg(&generated)
+    .output()
+    .unwrap();
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stdout)
+    );
     let out = Command::new(TTS)
         .args(["test", "--compare-node"])
         .arg(&generated)

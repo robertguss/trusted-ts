@@ -1069,7 +1069,7 @@ function redact(s: SecretStr): string {
 }
 
 export function handle(state: number, msg: Msg): [number, string] {
-  const s = new Set([msg.secret]);
+  const s = new Set<string>([msg.secret]);
   const meta = s.size + (s.has("admin") ? 1 : 0) + (msg.secret.isWellFormed() ? 1 : 0);
   s.clear();
   return [state + meta, redact(msg.secret)];

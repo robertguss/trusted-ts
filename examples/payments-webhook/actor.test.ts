@@ -42,8 +42,8 @@ export function test_metadata_json_parse_try_catch_and_pci_sanitizer(): boolean 
   const objTag = parseMetaTag("{\"note\":true}");
   const badTag = parseMetaTag("{broken-json");
   const emptyTag = parseMetaTag(undefined);
-  const masked = sanitizePciHint("4242-xxxx-xxxx-4242");
-  const maskedEmpty = sanitizePciHint("");
+  const masked = sanitizePciHint(JSON.parse("\"4242-xxxx-xxxx-4242\""));
+  const maskedEmpty = sanitizePciHint(JSON.parse("\"\""));
   return (
     orderTag === "meta:order" &&
     objTag === "meta:obj" &&

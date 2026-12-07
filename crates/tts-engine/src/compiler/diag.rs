@@ -79,7 +79,9 @@ pub(crate) fn nesting(source: &str) -> Allowed<()> {
             b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => i += 1,
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len()
+                    && !source[i..].starts_with(['\r', '\n', '\u{2028}', '\u{2029}'])
+                {
                     i = next_char(bytes, i);
                 }
             }
@@ -162,10 +164,20 @@ pub(crate) fn line_col(source: &str, byte_offset: u32) -> (u32, u32) {
     while end > 0 && !source.is_char_boundary(end) {
         end -= 1;
     }
-    let before = &source[..end];
-    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
-    let line = before.matches('\n').count() as u32 + 1;
-    let col = before[line_start..].encode_utf16().count() as u32 + 1;
+    let (mut line, mut col) = (1, 1);
+    let mut chars = source[..end].chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                line += 1;
+                col = 1;
+            }
+            _ => col += ch.len_utf16() as u32,
+        }
+    }
     (line, col)
 }
 

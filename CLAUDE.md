@@ -9,7 +9,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
 - `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
-`contract/` and `slices/1/pass-line.md` are based on the checks repository `trusted-ts-checks` at commit `d7d8c500b909a970d6703facd89703052a32ec14`. Engine Contract v25 adds the ambiguous-checkpoint refusal and corrects the comparison reference in this repository.
+`contract/` and `slices/1/pass-line.md` are based on the checks repository `trusted-ts-checks` at commit `78f5b602834549e7765f8224aeb886220b828edc`. Engine Contract v25 adds the ambiguous-checkpoint refusal and corrects the comparison reference in this repository.
 
 ## Rules for any session working here
 
@@ -44,7 +44,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 
 ## Build and test
 
-Rust is pinned in `rust-toolchain.toml` and `typescript` in `package.json`. Run `npm ci` once, since `tts check` and the tests use `node_modules/.bin/tsc`.
+Rust is pinned in `rust-toolchain.toml` and `typescript` in `package.json`. Run `npm ci` for the differential tests against `node_modules/.bin/tsc`. The `tts` CLI checks strict types natively in-process. The release installer installs `tts`, `tts-box`, and verified Z3 4.16.0.
 
 Every gate must pass before a pull request, and `.github/workflows/ci.yml` runs the same gates on each push:
 

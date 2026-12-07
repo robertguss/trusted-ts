@@ -8,26 +8,25 @@ Go from zero to a verified, durable TypeScript service (or sandboxed Hono/Expres
 
 ### Option A — Release Installer (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`)
 
-Downloads the official archive and `SHA256SUMS`, verifies the SHA-256 digest before extracting, and installs `tts` and `tts-box` to `~/.local/bin` (override with `TTS_INSTALL_DIR`):
+Downloads the official archive and `SHA256SUMS`, verifies the SHA-256 digest before extracting, and installs `tts` and `tts-box` to `~/.local/bin` (override with `TTS_INSTALL_DIR`). It also installs verified Z3 4.16.0 for `tts prove`. Use `--no-toolchain` to skip Z3.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/install.sh | sh
 ```
 
-To pin a specific release tag (e.g., `v1.0.0-rc.1`):
+To pin a legacy release such as `v0.26.0`, use the command below. Published tags through `v0.26.0` have no bundled solver; the installer skips Z3 for those tags. Install Z3 separately for `tts prove` and follow the pinned release's TypeScript setup instructions. New releases install `LICENSE-Z3.txt` beside the verified solver.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/install.sh | sh -s -- --version=v1.0.0-rc.1
+curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/install.sh | sh -s -- --version=v0.26.0
 ```
 
 ### Option B — Build from Source
 
-Requires Rust (pinned in `rust-toolchain.toml`), Node.js `24.20.0+` (for `tts check` via `tsc` and Linux npm boxes), and Z3 (`z3` on `PATH` or `TTS_Z3`, for `tts prove`):
+Requires Rust (pinned in `rust-toolchain.toml`). Install Z3 to use `tts prove`. Node.js 24+ is required for Linux npm boxes and optional `--compare-node` runs.
 
 ```sh
 git clone https://github.com/robertguss/trusted-ts.git
 cd trusted-ts
-npm ci
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 ```
@@ -67,7 +66,7 @@ cd /tmp/my-hook
 
 ## 3. Check, Unit-Test, Fuzz & Formally Prove
 
-Every strict TypeScript actor can be statically checked, differential-tested against Node 24, fuzzed with adversarial schedules, and proved with Z3:
+The strict typechecker runs in-process for `tts check`, `tts test`, `tts sim`, and `tts prove`. The single-file benchmark measures under 5 ms of in-process checking time. You can also compare your test results with the Node.js 24 reference using `--compare-node`.
 
 ```sh
 # 1. Strict TypeScript + allow-list check (human or --json)

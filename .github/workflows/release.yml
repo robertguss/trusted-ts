@@ -41,18 +41,21 @@ jobs:
             --tag="${GITHUB_REF_NAME}" \
             --target="${{ matrix.target }}" \
             --out=dist
+          ./scripts/package-toolchain.sh --target="${{ matrix.target }}" --out=dist
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.sbom.cdx.json
+            dist/z3-${{ matrix.target }}
       - uses: actions/upload-artifact@v6
         with:
           name: archive-${{ matrix.target }}
           path: |
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.sbom.cdx.json
+            dist/z3-${{ matrix.target }}
           if-no-files-found: error
 
   publish:
@@ -77,15 +80,19 @@ jobs:
           ls -la
           sha256sum trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json | LC_ALL=C sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
+          cp ../packaging/LICENSE-Z3.txt .
+          sha256sum z3-* LICENSE-Z3.txt | LC_ALL=C sort -k2 > TOOLCHAIN_SHA256SUMS
+          sha256sum -c TOOLCHAIN_SHA256SUMS
+          ../scripts/render-release-formula.sh "$TAG" .
           PRERELEASE_FLAG=""
           case "${TAG}" in
             v0.*|*-*) PRERELEASE_FLAG="--prerelease" ;;
           esac
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS --clobber
+            gh release upload "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS z3-* LICENSE-Z3.txt TOOLCHAIN_SHA256SUMS trusted-ts.rb --clobber
           else
             # shellcheck disable=SC2086
-            gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS \
+            gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS z3-* LICENSE-Z3.txt TOOLCHAIN_SHA256SUMS trusted-ts.rb \
               ${PRERELEASE_FLAG} \
               --title "trusted-ts ${TAG}" \
               --notes "Platform note: Linux and macOS archives ship \`tts\` and \`tts-box\` (including built-in \`sync\`, \`shadow\`, \`bisect\`, \`repro\`, \`studio\`, strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`dev\`, \`doctor\`, \`audit\`, \`wal\`, and \`replay\`); sandboxed npm box execution (\`tts-box run\`, \`add\`, \`install\`, \`status\`, and manifests with non-empty \`boxes\`) requires Linux Landlock v6+ and 64-bit seccomp-BPF. Verify integrity with \`sha256sum -c SHA256SUMS\` or install via \`scripts/install.sh\`." \

@@ -46,21 +46,18 @@ pub fn refusal_hint(what: &str) -> Option<&'static str> {
 }
 
 pub fn refusal_line_hint(message: &str) -> Option<&'static str> {
-    let (location, body) = message.split_once(": ")?;
-    let mut parts = location.rsplit(':');
-    let column = parts.next()?;
-    let line = parts.next()?;
-    if !line.is_empty()
-        && !column.is_empty()
-        && line.bytes().all(|b| b.is_ascii_digit())
-        && column.bytes().all(|b| b.is_ascii_digit())
-    {
-        refusal_hint(body)
-    } else {
-        None
-    }
+    let (_, _, _, body) = split_location(message)?;
+    refusal_hint(body)
 }
 
+pub(super) fn split_location(message: &str) -> Option<(&str, u32, u32, &str)> {
+    message.match_indices(": ").find_map(|(at, _)| {
+        let mut parts = message[..at].rsplitn(3, ':');
+        let col = parts.next()?.parse().ok()?;
+        let line = parts.next()?.parse().ok()?;
+        Some((parts.next()?, line, col, &message[at + 2..]))
+    })
+}
 pub fn print_refusal(message: &str) {
     eprintln!("{message}");
     if let Some(hint) = refusal_line_hint(message) {

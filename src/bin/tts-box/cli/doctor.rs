@@ -14,7 +14,7 @@ use super::super::pkg::lockfile;
 #[cfg(target_os = "linux")]
 use super::super::sandbox::{cgroup, lock};
 use super::mcp;
-use tts::compiler::{compile_file, find_tsc};
+use tts::compiler::compile_file;
 use tts::prove::smt::find_z3;
 use tts_kernel::names::Names;
 
@@ -127,15 +127,28 @@ fn check_node(required: bool) -> DoctorCheck {
 }
 
 fn check_tsc() -> DoctorCheck {
-    let bin = find_tsc();
-    let (ok, msg) = match run_version_cmd(&bin) {
-        Ok(ver) => (true, format!("{} ({ver})", bin.display())),
-        Err(_) => (
+    // This is an optional comparison tool, not a dependency of native `tts check`.
+    let bin = env::var_os("TTS_TSC")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let dir = PathBuf::from(env::var_os("TTS_TOOLCHAIN_DIR").filter(|v| !v.is_empty())?);
+            [dir.join("bin/tsc"), dir.join("tsc")]
+                .into_iter()
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("tsc"));
+    match run_version_cmd(&bin) {
+        Ok(version) => {
+            DoctorCheck::new("tsc", true, false, format!("{} ({version})", bin.display()))
+        }
+        Err(error) => DoctorCheck::new(
+            "tsc",
             false,
-            "tsgo/tsc not found (set TTS_TSC or TTS_TOOLCHAIN_DIR, or install typescript for tts check)".into(),
+            false,
+            format!("{error} (optional; tts check is native)"),
         ),
-    };
-    DoctorCheck::new("tsc", ok, false, msg)
+    }
 }
 
 fn check_z3() -> DoctorCheck {

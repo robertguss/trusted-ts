@@ -63,6 +63,8 @@ jobs:
       - run: cargo llvm-cov --workspace --fail-under-lines 90
       - run: rm -rf target/llvm-cov-target
       - run: cargo build --release --locked --workspace
+      - name: Check a clean-room release install
+        run: ./scripts/check-clean-room.sh
       - run: target/release/tts --version
       - run: target/release/tts-box --version
       - run: target/release/tts --help
@@ -108,6 +110,8 @@ jobs:
       - run: node sim/run.mjs --seeds=1..100 "target/debug/tts run"
       - run: node sim/run.mjs --host --seeds=1..30 target/debug/tts-box
       - run: npm test
+        env:
+          TTS_NATIVE_CHECK_ENGINE: ${{ github.workspace }}/target/release/tts
       - run: cargo atlas policy --policy .config/architecture.toml
       - run: cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
       - run: ./specs/node_modules/.bin/tsmodel check
@@ -139,9 +143,12 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --test phase2_4_native_typecheck_and_packaging
       - run: cargo test --test phase1_async_serialization
       - run: cargo test --test phase2_3_dx_studio_scale --test async_runner_parity --test peer_schema_sync
       - run: cargo build --release --locked --workspace
+      - name: Check a clean-room release install
+        run: ./scripts/check-clean-room.sh
       - run: target/release/tts --version
       - run: target/release/tts-box --version
       - run: target/release/tts --help

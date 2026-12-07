@@ -4,12 +4,11 @@ use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use super::bundle::display_path_from;
 use super::hints::refusal_hint;
 use super::parse::subset_refusals;
-use super::toolchain::{TSC_FLAGS, find_tsc};
+use super::typecheck;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CheckDiagnostic {
@@ -66,65 +65,9 @@ fn normalize_diag_file(raw: &str) -> String {
     }
 }
 
-fn parse_tsc_line(line: &str) -> Option<CheckDiagnostic> {
-    let trimmed = line.trim_end_matches('\r');
-    if trimmed.is_empty() || trimmed.starts_with(' ') || trimmed.starts_with('\t') {
-        return None;
-    }
-    if let Some((loc_part, rest)) = trimmed.split_once("): error ")
-        && let Some((raw_file, coords)) = loc_part.rsplit_once('(')
-        && let Some((l_str, c_str)) = coords.split_once(',')
-        && let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u32>())
-        && let Some((code, msg)) = rest.split_once(": ")
-        && code.starts_with("TS")
-    {
-        return Some(CheckDiagnostic::new(
-            normalize_diag_file(raw_file),
-            l,
-            c,
-            "tsc",
-            code,
-            msg,
-        ));
-    }
-    if let Some(rest) = trimmed.strip_prefix("error ")
-        && let Some((code, msg)) = rest.split_once(": ")
-        && code.starts_with("TS")
-    {
-        return Some(CheckDiagnostic::new(String::new(), 0, 0, "tsc", code, msg));
-    }
-    None
-}
-
 fn parse_tts_refusal(err: &str, fallback_path: &Path) -> CheckDiagnostic {
-    let bytes = err.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] != b':' {
-            continue;
-        }
-        let after_first = &err[i + 1..];
-        let l_len = after_first.bytes().take_while(u8::is_ascii_digit).count();
-        if l_len == 0 || after_first.as_bytes().get(l_len) != Some(&b':') {
-            continue;
-        }
-        let after_second = &after_first[l_len + 1..];
-        let c_len = after_second.bytes().take_while(u8::is_ascii_digit).count();
-        if c_len == 0 || !after_second[c_len..].starts_with(": ") {
-            continue;
-        }
-        if let (Ok(line), Ok(col)) = (
-            after_first[..l_len].parse::<u32>(),
-            after_second[..c_len].parse::<u32>(),
-        ) {
-            return CheckDiagnostic::new(
-                normalize_diag_file(&err[..i]),
-                line,
-                col,
-                "tts",
-                "refused",
-                &after_second[c_len + 2..],
-            );
-        }
+    if let Some((file, line, col, body)) = super::hints::split_location(err) {
+        return CheckDiagnostic::new(normalize_diag_file(file), line, col, "tts", "refused", body);
     }
     CheckDiagnostic::new(
         display_path_from(fallback_path, None).replace('\\', "/"),
@@ -176,43 +119,19 @@ pub fn check_files_json(files: &[OsString]) -> Result<(bool, String), String> {
         }
     }
 
-    let tsc_out = Command::new(find_tsc())
-        .args(TSC_FLAGS)
-        .arg("--pretty")
-        .arg("false")
-        .args(files)
-        .output()
-        .map_err(|e| format!("tsc could not be run: {e}"))?;
-
-    let mut diagnostics: Vec<CheckDiagnostic> = Vec::new();
-    let combined_tsc = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&tsc_out.stdout),
-        String::from_utf8_lossy(&tsc_out.stderr)
-    );
-    for line in combined_tsc.lines() {
-        if let Some(diag) = parse_tsc_line(line) {
-            diagnostics.push(diag);
-        } else if (line.starts_with(' ') || line.starts_with('\t'))
-            && let Some(previous) = diagnostics.last_mut()
-        {
-            previous.message.push('\n');
-            previous.message.push_str(line);
-        }
-    }
-    if !tsc_out.status.success() && diagnostics.is_empty() {
-        let fallback_file = files
-            .first()
-            .map_or_else(String::new, |f| display_path_from(Path::new(f), None));
-        diagnostics.push(CheckDiagnostic::new(
-            fallback_file.replace('\\', "/"),
-            0,
-            0,
-            "tsc",
-            "TS0000",
-            &combined_tsc,
-        ));
-    }
+    let mut diagnostics = typecheck::diagnostics(files)
+        .into_iter()
+        .map(|d| {
+            CheckDiagnostic::new(
+                d.file,
+                d.line,
+                d.col,
+                "tsc",
+                &format!("TS{}", d.code),
+                &d.message,
+            )
+        })
+        .collect::<Vec<_>>();
 
     for file in files {
         let path = Path::new(file);
