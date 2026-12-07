@@ -72,7 +72,7 @@ Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
 - **Internal Rust crate APIs (`tts-kernel`, `tts-wal`, `tts-engine`, `tts-prove`, `tts-dx`, `tts-studio`, `tts` library re-exports)**: `publish = false` workspace crates are internal implementation boundaries (`tts` and `tts-box` binaries are the public interface).
 - **Human-readable stderr prose**: Exact diagnostic wording in plain text (outside documented machine-readable error codes and `--json`/`--sarif` fields) may be improved for clarity.
 - **Performance tuning & internal bytecode layout**: VM bytecode representation is in-memory only (not a serialized format); the `<= 45` VM opcode verification ceiling (currently `41`) is maintained as an engineering invariant.
-- **Supported host OS / kernel minimums**: Linux sandbox features require Landlock ABI v6+, 64-bit `x86_64`/`aarch64` `seccomp-BPF`, and cgroup v2 (`systemd-run --user`) for memory-group bounds; macOS supports `tts` and strict-actor-only `tts-box` (`boxes: []`).
+- **Supported host OS / kernel minimums**: Linux sandbox features require Landlock ABI 1+ (ABI 4+ for npm installation and TCP port grants) and 64-bit `x86_64`/`aarch64` `seccomp-BPF`. Box hosts support delegated cgroup v2, user systemd, and container resource modes. macOS supports `tts` and strict-actor-only `tts-box` (`boxes: []`).
 
 ---
 

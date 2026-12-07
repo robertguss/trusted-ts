@@ -64,7 +64,7 @@ pub fn flag(name: &str, path: &Path) -> OsString {
     flag
 }
 
-pub(crate) fn is_node(program: &Path) -> bool {
+fn is_node(program: &Path) -> bool {
     matches!(
         program.file_name().and_then(|name| name.to_str()),
         Some("node" | "nodejs")
@@ -84,6 +84,5 @@ pub(crate) fn node_lib(program: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let lib = prefix.join("lib");
-    lib.is_dir().then_some(lib)
+    Some(prefix.join("lib"))
 }

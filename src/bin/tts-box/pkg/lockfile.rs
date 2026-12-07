@@ -3,12 +3,12 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::super::json::{DEPTH, Json, Kind};
-use super::super::sandbox::path::{guard_settled, is_node, node_lib, real};
+use super::super::sandbox::path::{guard_settled, node_lib, real};
 
 const UNWANTED: [&str; 4] = [
     "devDependencies",
@@ -114,9 +114,12 @@ fn here() -> Result<PathBuf, String> {
 }
 
 fn named(here: &Path, program: &str) -> Option<PathBuf> {
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+    env::split_paths(&env::var_os("PATH")?)
         .map(|folder| here.join(folder).join(program))
-        .find(|file| file.is_file())
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 fn node_path(here: &Path) -> Result<PathBuf, String> {
@@ -150,12 +153,9 @@ fn npm_layout(node: &Path, is_file: impl Fn(&Path) -> bool) -> PathBuf {
 }
 
 fn resolve_node(named: &Path) -> Result<PathBuf, String> {
-    let path = real(named)?;
-    if is_node(&path) && bundled_npm(&path).iter().any(|dir| dir.is_dir()) {
-        return Ok(path);
-    }
     let probed = Command::new(named)
         .args(["-p", "process.execPath"])
+        .env_remove("NODE_OPTIONS")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("{}: {e}", named.display()))?;
@@ -180,7 +180,7 @@ pub(super) fn shipped(node: &Path) -> PathBuf {
     npm_layout(node, Path::is_file)
 }
 
-pub(crate) fn programs() -> Result<Vec<PathBuf>, String> {
+pub(crate) fn guard_programs(guarded: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
     let here = here()?;
     let named_node = node_path(&here)?;
     let node = resolve_node(&named_node)?;
@@ -188,7 +188,7 @@ pub(crate) fn programs() -> Result<Vec<PathBuf>, String> {
     let mut found = vec![named_node, node.clone(), npm.clone()];
     found.extend(node_lib(&node));
     found.extend(named(&here, "npm"));
-    if let Some(distro) = distro_npm_read(&npm) {
+    if let Some(distro) = npm.canonicalize().ok().as_deref().and_then(distro_npm_read) {
         found.push(distro.to_path_buf());
     }
     for name in ["PATH", "LD_LIBRARY_PATH"] {
@@ -196,9 +196,8 @@ pub(crate) fn programs() -> Result<Vec<PathBuf>, String> {
             found.extend(env::split_paths(&val).map(|f| here.join(f)));
         }
     }
-    let mut kept = Vec::new();
-    found.iter().for_each(|p| guard_settled(p, &mut kept));
-    Ok(kept)
+    found.iter().for_each(|p| guard_settled(p, guarded));
+    Ok(node)
 }
 
 pub(super) fn distro_npm_read(npm: &Path) -> Option<&'static Path> {

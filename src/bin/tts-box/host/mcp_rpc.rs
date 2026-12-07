@@ -14,7 +14,6 @@ use super::super::peer::{Lines, Writer, empty_poll_fd, poll_fd_opt, read};
 use super::super::router::Origin;
 use super::core::{
     EngineOp, Host, Mode, PendingWalEffect, PostCommitAction, PostKvAction, PreparedKv,
-    write_stdout_line,
 };
 
 const CALLER: usize = 0;
@@ -24,14 +23,6 @@ const ERROR: usize = 3;
 const EACH: usize = 3;
 const REAP: i32 = 5;
 const WAL_BATCH_MAX: usize = 64;
-
-fn say(line: &str) {
-    write_stdout_line(line);
-}
-
-fn mcp_error(rpc_id: &str, code: i32, message: &str) {
-    say(&mcp_error_json(rpc_id, code, message));
-}
 
 fn body(json: &Json) -> Option<String> {
     let text = |key: &str| json.get(key).map(|part| part.text().map(|_| part.raw));
@@ -51,6 +42,10 @@ fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
 }
 
 impl Host {
+    fn mcp_error(&mut self, rpc_id: &str, code: i32, message: &str) {
+        self.write_stdout_line(&mcp_error_json(rpc_id, code, message));
+    }
+
     fn fatal_desync(&mut self) -> ! {
         for caller in self.router.caller_ids() {
             self.fail(caller, "internal_error");
@@ -556,12 +551,12 @@ impl Host {
             return self.mcp_asked(line);
         }
         if line.is_none() {
-            return say(r#"{"id":null,"error":"too_large"}"#);
+            return self.write_stdout_line(r#"{"id":null,"error":"too_large"}"#);
         }
         let json = parsed(&line, self.manifest.depth);
         let id = json.as_ref().and_then(|json| json.get("id")?.whole());
         let (Some(json), Some(caller)) = (json, id) else {
-            return say(r#"{"id":null,"error":"bad_request"}"#);
+            return self.write_stdout_line(r#"{"id":null,"error":"bad_request"}"#);
         };
         let Some(op) = json.get("op").and_then(Json::text) else {
             return self.fail(caller, "bad_request");
@@ -578,11 +573,11 @@ impl Host {
 
     fn mcp_asked(&mut self, line: Option<Vec<u8>>) {
         let Some(json) = parsed(&line, self.manifest.depth) else {
-            return mcp_error("null", -32700, "Parse error");
+            return self.mcp_error("null", -32700, "Parse error");
         };
         let (rpc_id, method) = match parse_mcp_envelope(&json) {
             Ok(parts) => parts,
-            Err((id, code, msg)) => return mcp_error(id, code, msg),
+            Err((id, code, msg)) => return self.mcp_error(id, code, msg),
         };
         let Some(rpc_id) = rpc_id else {
             return;
@@ -596,30 +591,30 @@ impl Host {
                 let version = wanted
                     .filter(|&v| matches!(v, "2024-11-05" | "2025-03-26"))
                     .unwrap_or("2024-11-05");
-                say(&mcp_init_json(rpc_id, version));
+                self.write_stdout_line(&mcp_init_json(rpc_id, version));
             }
-            "ping" => say(&format!(
+            "ping" => self.write_stdout_line(&format!(
                 r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{}}}}"#
             )),
             "tools/list" => {
                 let Mode::Mcp { tools_json, .. } = &self.mode else {
                     return;
                 };
-                say(&format!(
+                self.write_stdout_line(&format!(
                     r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":{{"tools":{tools_json}}}}}"#
                 ));
             }
             "tools/call" => {
                 self.mcp_calls_total += 1;
                 let Some((name, args_raw)) = parse_mcp_tool_call(&json) else {
-                    return mcp_error(rpc_id, -32602, "Invalid params");
+                    return self.mcp_error(rpc_id, -32602, "Invalid params");
                 };
                 if self
                     .router
                     .lookup_static(name)
                     .is_some_and(|actor| !self.admit_actor_trigger(actor))
                 {
-                    return mcp_error(rpc_id, -32000, "Too many waiting requests");
+                    return self.mcp_error(rpc_id, -32000, "Too many waiting requests");
                 }
                 let Mode::Mcp {
                     calls, next_caller, ..
@@ -634,12 +629,12 @@ impl Host {
                     format!(r#""tool":{},"requestId":{}"#, quoted(name), quoted(&req_id))
                 });
                 if self.router.lookup_static(name).is_none() {
-                    return mcp_error(rpc_id, -32602, "Unknown tool");
+                    return self.mcp_error(rpc_id, -32602, "Unknown tool");
                 }
                 calls.insert(caller, rpc_id.to_string());
                 self.dispatch_caller(caller, name, args_raw);
             }
-            _ => mcp_error(rpc_id, -32601, "Method not found"),
+            _ => self.mcp_error(rpc_id, -32601, "Method not found"),
         }
     }
 

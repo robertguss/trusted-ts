@@ -745,26 +745,31 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
     }
     let mut max_line_opt = None;
     root.check_opt("limits", |limits| {
-        limits.check_spec(
-            LIMIT_KEYS,
-            "limits",
-            &[
-                ("compactEvery", false, 10..=1_000_000),
-                ("maxLine", false, 1024..=16_777_216),
-            ],
-            &[],
-            || "limits.compactEvery or limits.maxLine out of range".to_string(),
-        )?;
-        let mode = limits.get("resourceMode").map(JsonVal::as_str);
-        if !matches!(mode, None | Some(Some("auto" | "cgroup" | "systemd" | "container"))) {
+        limits.check_keys(LIMIT_KEYS, "limits")?;
+        let max_whole = tts_kernel::MAX_ID as u64;
+        for (key, range) in [
+            ("deadline", 1..=max_whole),
+            ("waiting", 1..=max_whole),
+            ("snapshotEvery", 1..=1_000_000),
+            ("compactEvery", 10..=1_000_000),
+            ("maxLine", 1024..=16_777_216),
+            ("minLandlockAbi", 1..=6),
+            ("cpuWeight", 1..=10_000),
+            ("memory", 1..=max_whole),
+            ("tasks", 1..=max_whole),
+            ("descriptors", 1..=max_whole),
+            ("addressSpace", 1..=max_whole),
+        ] {
+            if !limits.u64_ok(key, false, range) {
+                return Err(format!("limits.{key} out of range"));
+            }
+        }
+        if !limits.opt_str_ok("resourceMode", |s| matches!(s, "auto" | "cgroup" | "systemd" | "container")) {
             return Err("limits.resourceMode must be auto, cgroup, systemd or container".into());
         }
-        limits.check_opt("minLandlockAbi", |abi| match abi.as_u64() {
-            Some(1..=6) => Ok(()),
-            _ => Err("limits.minLandlockAbi must be from 1 to 6".into()),
-        })?;
+        let mode = limits.get("resourceMode").and_then(JsonVal::as_str);
         if limits.get("addressSpace").is_some()
-            && (limits.has_any("memory tasks cpuWeight") || matches!(mode, Some(Some("cgroup" | "systemd"))))
+            && (limits.has_any("memory tasks cpuWeight") || matches!(mode, Some("cgroup" | "systemd")))
         {
             return Err("limits.addressSpace cannot be combined with memory, tasks, cpuWeight, or cgroup or systemd resourceMode".into());
         }

@@ -4,7 +4,7 @@ This copy-paste walkthrough lets a human maintainer personally verify every `tru
 
 ## Prerequisites (1 min)
 
-Run from the repository root with Rust (`rust-toolchain.toml`), Node `24.20.0`, Z3 (`z3` on `PATH`), `curl`, `jq`, and (for Steps 3–5) Linux Landlock v6+ with user `systemd` cgroup v2 delegation:
+Run from the repository root with Rust (`rust-toolchain.toml`), Node `24.20.0`, Z3 (`z3` on `PATH`), `curl`, `jq`, and (for Steps 3–5) Linux Landlock ABI 4+ with 64-bit seccomp and a resource mode reported as available by `tts-box doctor --json`:
 
 ```sh
 npm ci

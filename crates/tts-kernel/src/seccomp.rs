@@ -244,6 +244,45 @@ pub fn program(mode: SocketMode, listen: bool) -> Vec<sock_filter> {
     program_for(Arch::native(), mode, listen)
 }
 
+/// Extra restrictions for operations older Landlock kernels cannot mediate.
+/// Stack with the normal allowlist. A thread group ID stays fixed through exec,
+/// and the normal filter permits only thread creation.
+pub fn landlock_fallback(abi: u8, pid: u32) -> Vec<sock_filter> {
+    let mut buf = [step(0, 0); MAX_INSNS];
+    let mut c = Cursor {
+        out: &mut buf,
+        len: 0,
+    };
+    c.push_all(&[
+        load(4),
+        equal(Arch::native().audit_arch(), 1, 0),
+        give(refuse(ENOSYS)),
+        load(0),
+    ]);
+    if abi < 6 {
+        for call in [SYS_kill, SYS_tkill, SYS_tgkill] {
+            c.call_block(call as i32, &[one_of(0, &[pid])]);
+        }
+    }
+    if abi < 3 {
+        c.push_all(&[equal(SYS_truncate as u32, 0, 1), give(refuse(EPERM))]);
+        // Truncating opens need a write-capable mode so Landlock checks WRITE_FILE.
+        let modes = u32s([
+            O_RDONLY,
+            O_WRONLY,
+            O_RDWR,
+            O_TRUNC | O_WRONLY,
+            O_TRUNC | O_RDWR,
+        ]);
+        let flags = |arg| Test(arg, (O_TRUNC | O_ACCMODE) as u32, &modes);
+        #[cfg(target_arch = "x86_64")]
+        c.call_block(SYS_open as i32, &[flags(1)]);
+        c.call_block(SYS_openat as i32, &[flags(2)]);
+    }
+    c.push(give(ALLOW));
+    c.out[..c.len].to_vec()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SeccompData {
@@ -455,6 +494,50 @@ mod tests {
                 assert_eq!(
                     check(sys.listen, arch_id, [0; 6]),
                     if listen { ALLOW } else { refuse(libc::ENOSYS) }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_covers_operations_missing_from_older_landlock_abis() {
+        const PID: u32 = 42;
+        for abi in 1..=6 {
+            let code = super::landlock_fallback(abi, PID);
+            let allowed = |nr, args| {
+                evaluate(
+                    &code,
+                    &SeccompData {
+                        arch: Arch::native().audit_arch(),
+                        nr: nr as i32,
+                        instruction_pointer: 0,
+                        args,
+                    },
+                ) == ALLOW
+            };
+            for signal in [libc::SYS_kill, libc::SYS_tkill, libc::SYS_tgkill] {
+                assert!(allowed(signal, [PID.into(), 0, 0, 0, 0, 0]));
+                for other in [0, 99, u64::MAX] {
+                    assert_eq!(allowed(signal, [other, 0, 0, 0, 0, 0]), abi >= 6);
+                }
+            }
+            assert_eq!(allowed(libc::SYS_truncate, [0; 6]), abi >= 3);
+            for (flags, legacy_allowed) in [
+                (libc::O_RDONLY, true),
+                (libc::O_RDONLY | libc::O_TRUNC, false),
+                (libc::O_WRONLY | libc::O_TRUNC | libc::O_CREAT, true),
+                (libc::O_RDWR | libc::O_TRUNC, true),
+                (libc::O_ACCMODE | libc::O_TRUNC, false),
+            ] {
+                let expected = abi >= 3 || legacy_allowed;
+                assert_eq!(
+                    allowed(libc::SYS_openat, [0, 0, flags as u64, 0, 0, 0]),
+                    expected
+                );
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(
+                    allowed(libc::SYS_open, [0, flags as u64, 0, 0, 0, 0]),
+                    expected
                 );
             }
         }

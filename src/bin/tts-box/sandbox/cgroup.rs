@@ -1,10 +1,9 @@
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use super::path::guard_settled;
 use super::{Bound, ResourceMode};
@@ -46,16 +45,37 @@ fn select(mode: ResourceMode, direct: bool, systemd: bool, container: bool) -> S
     }
 }
 
+fn container_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn runtime_path(path: &str) -> bool {
-    path.split('/').any(|part| {
-        matches!(
-            part,
-            "docker" | "kubepods" | "containerd" | "libpod" | "lxc"
-        ) || part.starts_with("kubepods-")
-            || ["docker-", "libpod-", "cri-containerd-", "crio-", "lxc-"]
-                .iter()
-                .any(|prefix| part.starts_with(prefix) && part.ends_with(".scope"))
-    })
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if matches!(part, "docker" | "containerd" | "libpod" | "kubepods")
+            && parts.peek().is_some_and(|id| container_id(id))
+        {
+            return true;
+        }
+        if part == "kubepods.slice" || part == "kubepods" {
+            // The hierarchy also contains kubelet infrastructure outside a container.
+            return parts.any(|next| container_id(next) || runtime_scope(next));
+        }
+        if runtime_scope(part) || (part == "lxc" && parts.peek().is_some_and(|p| !p.is_empty())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn runtime_scope(part: &str) -> bool {
+    let Some(unit) = part.strip_suffix(".scope") else {
+        return false;
+    };
+    ["docker-", "libpod-", "cri-containerd-", "crio-"]
+        .into_iter()
+        .filter_map(|prefix| unit.strip_prefix(prefix))
+        .any(container_id)
 }
 
 fn container_markers(docker: bool, podman: bool, groups: &str, init_env: &[u8]) -> bool {
@@ -89,12 +109,71 @@ fn in_container() -> bool {
     )
 }
 
+// Guard user-manager inputs without requiring a running systemd or a bus.
+// An explicit legacy addressSpace manifest keeps its original grant rules.
+fn local_resource_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut guard = |path: PathBuf| guard_settled(&path, &mut paths);
+    guard(PathBuf::from(TREE));
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let home = absolute("HOME");
+    let config = absolute("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|p| p.join(".config")));
+    let data = absolute("XDG_DATA_HOME").or_else(|| home.as_ref().map(|p| p.join(".local/share")));
+    if let Some(folder) = config {
+        guard(folder.join("systemd/user"));
+        guard(folder.join("systemd/user.control"));
+    }
+    if let Some(folder) = data {
+        guard(folder.join("systemd/user"));
+    }
+    // SAFETY: getuid reads this process's real user ID without pointers.
+    let runtime = absolute("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    for name in [
+        "user",
+        "user.control",
+        "transient",
+        "generator",
+        "generator.early",
+        "generator.late",
+    ] {
+        guard(runtime.join("systemd").join(name));
+    }
+    for (name, fallback) in [
+        ("XDG_CONFIG_DIRS", "/etc/xdg"),
+        ("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+    ] {
+        let values = std::env::var_os(name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.into());
+        for folder in std::env::split_paths(&values).filter(|p| p.is_absolute()) {
+            guard(folder.join("systemd/user"));
+        }
+    }
+    for prefix in ["/etc", "/run", "/usr/local/lib", "/usr/lib"] {
+        guard(Path::new(prefix).join("systemd/user"));
+    }
+    if let Some(value) = std::env::var_os("SYSTEMD_UNIT_PATH") {
+        for folder in std::env::split_paths(&value).filter(|p| p.is_absolute()) {
+            guard(folder);
+        }
+    }
+    paths
+}
+
 pub(crate) fn resolve(
     mode: ResourceMode,
     bound: Bound,
 ) -> Result<(ActiveResourceMode, Vec<PathBuf>), String> {
-    if matches!(bound, Bound::Space(_)) || mode == ResourceMode::Container {
+    if matches!(bound, Bound::Space(_)) {
         return Ok((ActiveResourceMode::Container, Vec::new()));
+    }
+    if mode == ResourceMode::Container {
+        return Ok((ActiveResourceMode::Container, local_resource_paths()));
     }
     let direct = matches!(mode, ResourceMode::Auto | ResourceMode::Cgroup)
         .then(probe_direct)
@@ -115,15 +194,16 @@ pub(crate) fn resolve(
             let parent = direct
                 .map_err(|e| e.to_string())?
                 .ok_or("no delegated cgroup v2 subtree")?;
-            let mut guarded = Vec::new();
-            guard_settled(Path::new(TREE), &mut guarded);
-            Ok((ActiveResourceMode::DirectCgroup(parent), guarded))
+            Ok((
+                ActiveResourceMode::DirectCgroup(parent),
+                local_resource_paths(),
+            ))
         }
         Selection::Systemd => Ok((
             ActiveResourceMode::SystemdUser,
             systemd.transpose()?.unwrap_or_default(),
         )),
-        Selection::Container => Ok((ActiveResourceMode::Container, Vec::new())),
+        Selection::Container => Ok((ActiveResourceMode::Container, local_resource_paths())),
         Selection::Unavailable => {
             let cause = direct
                 .err()
@@ -165,11 +245,63 @@ fn group_path(groups: &str, mountinfo: &str) -> Option<PathBuf> {
 }
 
 fn own_group() -> io::Result<PathBuf> {
-    group_path(
+    let group = group_path(
         &fs::read_to_string(OWN)?,
         &fs::read_to_string("/proc/self/mountinfo")?,
     )
-    .ok_or_else(|| io::Error::other("this process is in no accessible control group of version 2"))
+    .ok_or_else(|| {
+        io::Error::other("this process is in no accessible control group of version 2")
+    })?;
+    // A subtree mount and a cgroup namespace can use different path origins.
+    // Verify membership before relying on limits read from the candidate directory.
+    let procs = io::BufReader::new(fs::File::open(group.join("cgroup.procs"))?);
+    let pid = std::process::id().to_string();
+    for line in procs.lines() {
+        if line? == pid {
+            return Ok(group);
+        }
+    }
+    Err(io::Error::other(
+        "mapped cgroup does not contain the current process",
+    ))
+}
+
+// A sibling is useful when the host occupies a manager leaf in a delegated
+// subtree. Only leave that leaf if doing so preserves its resource policy.
+fn unrestricted_manager(group: &Path, parent: &Path) -> bool {
+    let Ok(controllers) = fs::read_to_string(parent.join("cgroup.subtree_control")) else {
+        return false;
+    };
+    if controllers
+        .split_whitespace()
+        .any(|c| !matches!(c, "cpu" | "memory" | "pids"))
+    {
+        return false;
+    }
+    [
+        ("cpu.max", "max"),
+        ("cpu.weight", "100"),
+        ("cpu.idle", "0"),
+        ("cpu.uclamp.min", "0.00"),
+        ("cpu.uclamp.max", "max"),
+        ("memory.max", "max"),
+        ("memory.high", "max"),
+        ("memory.min", "0"),
+        ("memory.low", "0"),
+        ("memory.swap.max", "max"),
+        ("memory.swap.high", "max"),
+        ("memory.zswap.max", "max"),
+        ("memory.zswap.writeback", "1"),
+        ("memory.oom.group", "0"),
+        ("pids.max", "max"),
+    ]
+    .iter()
+    .all(
+        |(file, expected)| match fs::read_to_string(group.join(file)) {
+            Ok(value) => value.split_whitespace().next() == Some(*expected),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        },
+    )
 }
 
 fn probe_direct() -> io::Result<PathBuf> {
@@ -177,15 +309,22 @@ fn probe_direct() -> io::Result<PathBuf> {
     let mut failure = io::Error::other("no writable delegated cgroup v2 subtree");
     let parent = current.parent().filter(|parent| {
         parent.starts_with(TREE)
+            && unrestricted_manager(&current, parent)
             && parent
                 .extension()
                 .is_none_or(|extension| extension != "slice")
     });
     for parent in std::iter::once(current.as_path()).chain(parent) {
-        let probe = OpenOptions::new()
-            .write(true)
-            .open(parent.join("cgroup.procs"))
-            .and_then(|_| Leaf::new(parent, 1 << 30, 64, 100));
+        let probe = (|| {
+            let (leaf, _) = Leaf::new(parent, 1 << 30, 64, 100)?;
+            let mut child = Command::new("/bin/true");
+            leaf.attach(&mut child)?;
+            if child.status()?.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other("delegated cgroup migration probe failed"))
+            }
+        })();
         match probe {
             Ok(_) => return Ok(parent.to_path_buf()),
             Err(err) => failure = err,
@@ -194,7 +333,43 @@ fn probe_direct() -> io::Result<PathBuf> {
     Err(failure)
 }
 
-pub(crate) struct Leaf(PathBuf);
+pub(crate) struct Leaf {
+    path: PathBuf,
+    owner: Child,
+}
+
+// The directory must have a live owner even if the host dies during setup.
+// Its owner runs outside the leaf, watches the host's close-on-exec pipe,
+// and survives signals sent to the host's process group.
+pub(crate) fn own_leaf(parent: &Path) -> io::Result<()> {
+    let parent = parent.canonicalize()?;
+    if !parent.starts_with(TREE) {
+        return Err(io::Error::other("expected a cgroup v2 parent"));
+    }
+    let mut serial = 0u64;
+    let path = loop {
+        let path = parent.join(format!("tts-box-{}-{serial}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => serial += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let ready = writeln!(io::stdout().lock(), "{serial}");
+    if ready.is_ok() {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    }
+    // Parent death kills the launcher concurrently with closing the pipe.
+    // The cgroup may still be populated for a moment.
+    loop {
+        match fs::remove_dir(&path) {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
 
 impl Leaf {
     pub(crate) fn new(
@@ -203,21 +378,35 @@ impl Leaf {
         tasks: u64,
         cpu: u64,
     ) -> io::Result<(Self, bool)> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let leaf = loop {
-            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!("tts-box-{}-{serial}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => break Self(path),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        fs::write(leaf.0.join("memory.max"), memory.to_string())?;
-        fs::write(leaf.0.join("pids.max"), tasks.to_string())?;
+        let mut owner = Command::new("/proc/self/exe")
+            .arg("--own-cgroup-leaf")
+            .arg(parent)
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut message = String::new();
+        let stdout = owner.stdout.take().expect("owner stdout is piped");
+        let ready = io::BufReader::new(stdout).read_line(&mut message);
+        let path =
+            match ready.and_then(|_| message.trim_end().parse::<u64>().map_err(io::Error::other)) {
+                Ok(serial) => parent.join(format!("tts-box-{}-{serial}", owner.id())),
+                Err(error) => {
+                    let _ = owner.wait();
+                    return Err(io::Error::other(format!(
+                        "cannot create cgroup leaf in {}: {message} ({error})",
+                        parent.display()
+                    )));
+                }
+            };
+        let leaf = Self { path, owner };
+        fs::write(leaf.path.join("memory.max"), memory.to_string())?;
+        fs::write(leaf.path.join("pids.max"), tasks.to_string())?;
         match OpenOptions::new()
             .write(true)
-            .open(leaf.0.join("memory.swap.max"))
+            .open(leaf.path.join("memory.swap.max"))
         {
             Ok(mut file) => io::Write::write_all(&mut file, b"0")?,
             Err(e) if swapless(&e, &fs::read_to_string("/proc/swaps")) => (),
@@ -225,7 +414,7 @@ impl Leaf {
         }
         let cpu_enabled = match OpenOptions::new()
             .write(true)
-            .open(leaf.0.join("cpu.weight"))
+            .open(leaf.path.join("cpu.weight"))
         {
             Ok(mut file) => {
                 io::Write::write_all(&mut file, cpu.to_string().as_bytes())?;
@@ -240,7 +429,7 @@ impl Leaf {
     pub(crate) fn attach(&self, command: &mut Command) -> io::Result<()> {
         let procs = OpenOptions::new()
             .write(true)
-            .open(self.0.join("cgroup.procs"))?;
+            .open(self.path.join("cgroup.procs"))?;
         // SAFETY: The child writes the fixed buffer to an already open cgroup descriptor using an async-signal-safe syscall.
         unsafe {
             command.pre_exec(move || {
@@ -257,7 +446,8 @@ impl Leaf {
 
 impl Drop for Leaf {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        // Child::wait closes stdin first, releasing the owner.
+        let _ = self.owner.wait();
     }
 }
 
@@ -448,13 +638,13 @@ mod tests {
         assert!(container_markers(
             false,
             false,
-            "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-a.scope",
+            "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.scope",
             b""
         ));
         assert!(container_markers(
             false,
             false,
-            "0::/machine.slice/libpod-a.scope",
+            "0::/machine.slice/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.scope",
             b""
         ));
         assert!(container_markers(
@@ -463,6 +653,14 @@ mod tests {
             "0::/",
             b"HOME=/\0container=systemd-nspawn\0"
         ));
+        for path in [
+            "/user.slice/docker-backup.scope",
+            "/system.slice/kubepods-monitor.service",
+            "/docker/build-agent",
+            "/kubepods.slice/kubelet.service",
+        ] {
+            assert!(!runtime_path(path), "{path}");
+        }
         assert!(!container_markers(
             false,
             false,

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, stdin};
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -18,8 +18,6 @@ use super::super::net::http;
 use super::super::net::http_cb::CircuitBreaker;
 use super::super::net::http_pool::HttpPool;
 use super::super::peer::Lines;
-#[cfg(target_os = "linux")]
-use super::super::pkg::lockfile::node;
 use super::super::replay::{
     engine_ok, format_spawn_body, replay_turn, start_in_process_engine, sync_call,
 };
@@ -385,19 +383,15 @@ pub(super) fn build_host(
             http_tls.insert(idx, Arc::clone(&loaded.config));
         }
     }
+    let node = manifest.resolved_node.clone();
     #[cfg(target_os = "linux")]
-    let node: Option<PathBuf> = if manifest.boxes.is_empty() {
-        None
-    } else {
+    if node.is_some() {
         lock::require_abi(
             lock::effective_abi(lock::abi()),
             manifest.min_landlock_abi,
             manifest.has_scoped_tcp(),
         )?;
-        Some(node()?)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let node: Option<PathBuf> = None;
+    }
     let own = env::current_exe().map_err(failed)?;
     let tools_json = if matches!(start_mode, StartMode::Mcp) || manifest.has_mcp_listen() {
         Some(mcp::build_tools_json(&manifest)?)

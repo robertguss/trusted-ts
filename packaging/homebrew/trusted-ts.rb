@@ -37,9 +37,10 @@ class TrustedTs < Formula
       `tts` and strict-actor `tts-box` (init, dev, doctor, audit, serve, host, mcp, wal, replay)
       work natively on both macOS and Linux without Node.js or an external TypeScript checker.
 
-      Sandboxed npm box commands (`tts-box add`, `install`, `run`, `status`, and manifests with
-      non-empty `boxes`) require Node.js 24+ and Linux with Landlock ABI v6+, 64-bit seccomp-BPF, and user systemd
-      cgroup v2 delegation; they refuse cleanly with exit 2 on macOS.
+      Sandboxed npm boxes require Linux with Landlock ABI 1+, 64-bit seccomp-BPF, and Node.js 22.18+.
+      Installing dependencies requires npm 11.10+ and Landlock ABI 4+. Run `tts-box doctor --json`
+      on the Linux host to see the active resource mode (delegated cgroup v2, user systemd, or container).
+      Box commands refuse with exit 2 on macOS.
 
     EOS
   end

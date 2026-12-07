@@ -125,6 +125,26 @@ fn main() {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let status = match arguments.first().and_then(|command| command.to_str()) {
         #[cfg(target_os = "linux")]
+        Some("--own-cgroup-leaf") if arguments.len() == 2 => {
+            sandbox::cgroup::own_leaf(Path::new(&arguments[1])).map_or_else(
+                |err| {
+                    let _ = writeln!(std::io::stdout(), "{err}");
+                    2
+                },
+                |()| 0,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        Some("--probe-seccomp") if arguments.len() == 1 => lock::no_new_privileges()
+            .and_then(|()| {
+                sandbox::filter::install(
+                    tts_kernel::seccomp::SocketMode::Off,
+                    false,
+                    lock::effective_abi(lock::abi()),
+                )
+            })
+            .map_or_else(err_exit, |()| 0),
+        #[cfg(target_os = "linux")]
         Some("run") => {
             let Err(message) = run(&arguments[1..]);
             err_exit(message)

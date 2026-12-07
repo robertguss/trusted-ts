@@ -267,13 +267,6 @@ pub(super) struct Host {
     pub(super) next: u64,
 }
 
-pub(super) fn write_stdout_line(line: &str) {
-    let mut out = stdout().lock();
-    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
-        exit(1);
-    }
-}
-
 struct StagedReload {
     listen: Vec<(usize, Arc<rustls::ServerConfig>)>,
     http: Vec<(usize, Arc<rustls::ClientConfig>)>,
@@ -281,13 +274,20 @@ struct StagedReload {
 }
 
 impl Host {
+    pub(super) fn write_stdout_line(&mut self, line: &str) {
+        let mut out = stdout().lock();
+        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+            self.finish(1);
+        }
+    }
+
     fn emit_mode(&mut self, caller: u64, line_body: &str, mcp_body: &str, is_err: bool) {
         match &mut self.mode {
-            Mode::Line => write_stdout_line(&format!(r#"{{"id":{caller},{line_body}}}"#)),
+            Mode::Line => self.write_stdout_line(&format!(r#"{{"id":{caller},{line_body}}}"#)),
             Mode::Serve => {}
             Mode::Mcp { calls, .. } => {
                 if let Some(rpc_id) = calls.remove(&caller) {
-                    write_stdout_line(&mcp_tool_result_json(&rpc_id, mcp_body, is_err));
+                    self.write_stdout_line(&mcp_tool_result_json(&rpc_id, mcp_body, is_err));
                 }
             }
         }

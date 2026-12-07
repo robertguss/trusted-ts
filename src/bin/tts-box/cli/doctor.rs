@@ -166,9 +166,12 @@ fn check_z3() -> DoctorCheck {
 #[cfg(target_os = "linux")]
 fn check_sandbox(manifest: Option<&Manifest>) -> DoctorCheck {
     let abi = lock::effective_abi(lock::abi());
-    // SAFETY: `PR_GET_SECCOMP` queries kernel seccomp availability with scalar arguments.
-    let seccomp_ok = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } >= 0
-        && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+    // The outer container can allow seccomp queries while denying filter installation.
+    let seccomp_ok = Command::new("/proc/self/exe")
+        .arg("--probe-seccomp")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success());
     let (mode, failure) = match manifest.map(|m| &m.active_resource) {
         Some(Ok(Some(active))) => (active.name(), None),
         Some(Err(reason)) => ("unavailable", Some(reason.clone())),

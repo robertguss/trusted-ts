@@ -4,7 +4,7 @@
 
 - **Zero-opcode `async/await` CPS workflow (`export async function handle`)** orchestrating multi-step box formatting and outbound HTTP dispatch with frame-isolated suspension and transactional `invariant(state)` rollback.
 - **Z3 Floyd-Hoare loop induction (`/** @invariant ... */`)** proving priority-label counting inductively without `--unwind` unrolling bloat, paired with phantom `__label` crossing taint declassification (`sanitizePayload`).
-- **Offline supply-chain lockfile audit (`tts-box audit --offline`) & zero-network `file:formatter-1.0.0.tgz` box install (`tts-box install`)** running `adapter.mjs` inside Landlock v6+ + seccomp-BPF + `systemd` cgroup v2 bounds.
+- **Offline supply-chain lockfile audit (`tts-box audit --offline`) & zero-network `file:formatter-1.0.0.tgz` box install (`tts-box install`)** running `adapter.mjs` under Landlock and seccomp-BPF with the resource mode selected by `tts-box host`.
 - **Host-edge authentication**:
   - `listen[0]` (`mode: "http"`, `parse: "json"`): constant-time `hmac-sha256` verification over raw request bytes (`WEBHOOK_SECRET`) with `stripHeader: true` before JSON parsing or `tts` delivery.
   - `listen[1]` (`mode: "mcp"`, `path: "/mcp"`): constant-time `bearer` authentication (`MCP_TOKEN`) over **Streamable HTTP MCP (`2025-03-26`)** with persistent HTTP/1.1 `keep-alive` and `Mcp-Session-Id` lifecycle.

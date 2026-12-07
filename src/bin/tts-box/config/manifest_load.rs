@@ -18,7 +18,7 @@ use super::super::json::{
 };
 use super::super::listen::http_resp::ListenerNetPolicy;
 use super::super::net::http::HttpOrigin;
-use super::super::pkg::lockfile::{check_boxes_supported, programs};
+use super::super::pkg::lockfile::{check_boxes_supported, guard_programs};
 #[cfg(target_os = "linux")]
 use super::super::sandbox::cgroup;
 use super::super::sandbox::path::{beside, flag, guard_settled, real, settled};
@@ -501,10 +501,12 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
             Some(mode)
         })
     };
-    if !listed.is_empty() {
-        guarded.extend(programs()?);
+    let resolved_node = if listed.is_empty() {
+        None
+    } else {
         guarded.extend(home_and_workspace(&file)?);
-    }
+        Some(guard_programs(&mut guarded)?)
+    };
     let (mut boxes, mut paths) = (Vec::new(), Vec::new());
     for found in listed {
         let found = object(
@@ -676,6 +678,7 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
         listen,
         schedule,
         boxes,
+        resolved_node,
         http,
         kv,
         crypto,

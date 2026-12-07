@@ -63,6 +63,7 @@ pub struct Manifest {
     pub listen: Vec<Listener>,
     pub(crate) schedule: Vec<ScheduleEntry>,
     pub boxes: Vec<Boxed>,
+    pub(crate) resolved_node: Option<PathBuf>,
     pub http: Vec<HttpOrigin>,
     pub(crate) kv: Vec<KvStoreSpec>,
     pub(crate) crypto: Vec<CryptoGrant>,

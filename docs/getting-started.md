@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/
 
 ### Option B — Build from Source
 
-Requires Rust (pinned in `rust-toolchain.toml`). Install Z3 to use `tts prove`. Node.js 24+ is required for Linux npm boxes and optional `--compare-node` runs.
+Requires Rust (pinned in `rust-toolchain.toml`). Install Z3 to use `tts prove`. Linux npm boxes require Node.js 22.18 or newer. Package installation also requires npm 11.10 or newer. Use Node.js 24 for optional `--compare-node` runs.
 
 ```sh
 git clone https://github.com/robertguss/trusted-ts.git
@@ -39,7 +39,7 @@ tts-box --version
 tts-box doctor
 ```
 
-> **Platform note**: `tts` and strict-actor `tts-box` (`boxes: []`: `init`, `dev`, `doctor`, `audit`, `serve`, `host`, `mcp`, `wal`, `replay`) run natively on **Linux and macOS**. Sandboxed npm boxes (`tts-box add`, `install`, `run`, `status`, and manifests with non-empty `boxes`) require **Linux** with Landlock ABI v6+, 64-bit `seccomp-BPF`, and user `systemd` cgroup v2 delegation (`tts-box status` confirms `landlock 6+`). Off Linux, box commands refuse cleanly with `exit 2`.
+> **Platform note**: `tts` and strict-actor `tts-box` (`boxes: []`: `init`, `dev`, `doctor`, `audit`, `serve`, `host`, `mcp`, `wal`, `replay`) run natively on **Linux and macOS**. Sandboxed npm boxes (`tts-box add`, `install`, `run`, `status`, and manifests with non-empty `boxes`) require **Linux** with Landlock ABI 1+ and 64-bit `seccomp-BPF`. Package installation and port-scoped TCP grants require ABI 4+. Run `tts-box doctor --json` to see the selected resource mode (delegated cgroup v2, user systemd, or container bounds). Off Linux, box commands refuse cleanly with `exit 2`.
 
 ---
 
@@ -135,4 +135,4 @@ WEBHOOK_SECRET="$PROD_WEBHOOK_SECRET" \
 - [docs/security-model.md](security-model.md) — Defense-in-depth architecture, `unsafe` inventory, and Verus/Lean/Kani/Z3 proof map.
 - [docs/security-audit-v1.0.md](security-audit-v1.0.md) — Full pre-1.0 security audit across every trust boundary.
 - [docs/hands-on-testing.md](hands-on-testing.md) — 15-minute copy-paste evaluation playbook (including intentional bug & taint-leak controls).
-- [contract/contract.md](../contract/contract.md) & [contract/boxes.md](../contract/boxes.md) — Normative Engine Contract v23 and Box Contract v28 specifications.
+- [contract/contract.md](../contract/contract.md) & [contract/boxes.md](../contract/boxes.md) — Normative Engine Contract v24 and Box Contract v30 specifications.

@@ -155,6 +155,13 @@ fn disabled_landlock_and_invalid_minimum_refuse_before_execution() {
             .unwrap()
             .success()
     );
+    let doctor = Command::new(&probe)
+        .args(["without-seccomp", BOX, "doctor", "--json"])
+        .arg(project.manifest("container", GRANT))
+        .output()
+        .unwrap();
+    assert_eq!(doctor.status.code(), Some(1), "{}", stderr(&doctor));
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("seccomp=unavailable"));
     let parent = id().to_string();
     let launch = ["run", &parent, project.0.to_str().unwrap()];
     let without = Command::new(&probe)
@@ -245,6 +252,40 @@ fn node_shim_resolves_and_guards_the_real_program() {
 }
 
 #[test]
+fn host_uses_the_node_selected_during_guard_validation() {
+    let project = Project::new();
+    let bin = project.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir_all(project.0.join("lib/node_modules/npm")).unwrap();
+    let shim = bin.join("node");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+test -z "${NODE_OPTIONS:-}" || exit 10
+test ! -e "$TTS_TEST_MARK" || exit 11
+: > "$TTS_TEST_MARK"
+exec "$TTS_TEST_NODE" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let mark = project.0.join("probed");
+    let path = project.manifest("container", GRANT);
+    let out = no_systemd(BOX, &path)
+        .env(
+            "PATH",
+            std::env::join_paths([bin, PathBuf::from("/usr/bin")]).unwrap(),
+        )
+        .env("TTS_TEST_MARK", &mark)
+        .env("TTS_TEST_NODE", node())
+        .env("NODE_OPTIONS", "--invalid-for-node")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(mark.is_file());
+}
+
+#[test]
 fn launcher_clears_inherited_effective_permitted_and_ambient_capabilities() {
     let project = Project::new();
     // SAFETY: getuid and getgid read this process's credentials without pointers.
@@ -277,5 +318,213 @@ test "$(awk '/^CapAmb:/ { print $2 }' /proc/$$/status)" = 0000000000000400
                 .is_some_and(|v| v.trim() == "0000000000000000")),
             "{field}"
         );
+    }
+}
+
+#[test]
+fn simulator_rejects_invalid_resource_bounds_like_the_host() {
+    let project = Project::new();
+    let manifest = project.0.join("manifest.json");
+    fs::write(
+        project.0.join("strict.ts"),
+        "export const start = 0; export function handle(s: number, msg: { from: \"caller\"; msg: number }) { return [s, { reply: msg.msg }]; }",
+    ).unwrap();
+    for limit in [
+        r#""memory":0"#,
+        r#""tasks":-1"#,
+        r#""cpuWeight":10001"#,
+        r#""descriptors":"64""#,
+        r#""addressSpace":false"#,
+    ] {
+        fs::write(
+            &manifest,
+            format!(r#"{{"processes":[{{"name":"actor","program":"strict.ts"}}],"limits":{{"resourceMode":"container",{limit}}}}}"#),
+        )
+        .unwrap();
+        for (program, args) in [
+            (BOX, &["host"][..]),
+            (env!("CARGO_BIN_EXE_tts"), &["sim", "--seeds=1..1"][..]),
+        ] {
+            let out = Command::new(program)
+                .args(args)
+                .arg(&manifest)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{limit}: {}", stderr(&out));
+            assert!(stderr(&out).contains("limit"), "{limit}: {}", stderr(&out));
+        }
+    }
+}
+
+#[test]
+fn direct_cgroup_is_removed_after_host_sigkill() {
+    const NESTED: &str = "TTS_TEST_DELEGATED_SCOPE";
+    if std::env::var_os(NESTED).is_none() {
+        if !Command::new("systemctl")
+            .args(["--user", "show", "-p", "Version", "--value"])
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            eprintln!("delegated scope fixture requires a user systemd manager");
+            return;
+        }
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let unit = format!("tts-cgroup-test-{}.scope", uuid.trim());
+        let result = Command::new("timeout")
+            .args(["--kill-after=5s", "30s", "systemd-run"])
+            .arg(format!("--unit={unit}"))
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "-p",
+                "Delegate=yes",
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
+scope="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+test "${scope##*/}" = "$TTS_TEST_DELEGATED_SCOPE"
+mkdir "$scope/manager"
+echo $$ > "$scope/manager/cgroup.procs"
+echo '+memory +pids' > "$scope/cgroup.subtree_control"
+exec "$1" --exact direct_cgroup_is_removed_after_host_sigkill --nocapture
+"#,
+                "delegated-scope",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env(NESTED, &unit)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            stderr(&result)
+        );
+        return;
+    }
+
+    let group_for = |pid| {
+        let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let group = text
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .unwrap();
+        Path::new("/sys/fs/cgroup").join(group)
+    };
+    let manager = group_for(id());
+    let unit = std::env::var(NESTED).unwrap();
+    assert!(unit.starts_with("tts-cgroup-test-") && unit.ends_with(".scope"));
+    assert_eq!(manager.file_name().unwrap(), "manager");
+    assert_eq!(
+        manager.parent().unwrap().file_name().unwrap().to_str(),
+        Some(unit.as_str())
+    );
+    let project = Project::new();
+    let path = project.manifest("cgroup", GRANT);
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#""tasks":2"#, r#""tasks":64"#);
+    fs::write(&path, text).unwrap();
+    fs::write(
+        project.0.join("box/entry.mjs"),
+        r#"
+import { createInterface } from "node:readline";
+for await (const line of createInterface({input: process.stdin})) {
+  console.log(JSON.stringify({id: JSON.parse(line).id, reply: String(process.pid)}));
+}
+"#,
+    )
+    .unwrap();
+
+    let mut host = Command::new(BOX)
+        .arg("host")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        host.stdin.as_mut().unwrap(),
+        r#"{{"id":1,"op":"send","to":"actor","msg":{{"probe":"pid"}}}}"#
+    )
+    .unwrap();
+    let mut answer = String::new();
+    BufReader::new(host.stdout.take().unwrap())
+        .read_line(&mut answer)
+        .unwrap();
+    let pid = answer
+        .split_once(r#""ok":""#)
+        .and_then(|(_, tail)| tail.split('"').next())
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let leaf = group_for(pid);
+    assert_eq!(
+        fs::read_to_string(leaf.join("pids.max")).unwrap().trim(),
+        "64"
+    );
+    assert_eq!(
+        fs::read_to_string(leaf.join("memory.max")).unwrap().trim(),
+        "1073741824"
+    );
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while leaf.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!leaf.exists(), "orphaned cgroup {}", leaf.display());
+
+    assert_eq!(group_for(id()), manager);
+    assert_eq!(
+        fs::read_to_string(manager.join("cgroup.procs"))
+            .unwrap()
+            .trim(),
+        id().to_string()
+    );
+    fs::write(manager.join("pids.max"), "256").unwrap();
+    let refused = Command::new(BOX)
+        .arg("host")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("no Linux resource mode"),
+        "{}",
+        stderr(&refused)
+    );
+}
+
+#[test]
+fn container_mode_guards_outer_cgroup_and_user_units_without_a_bus() {
+    let project = Project::new();
+    let config = project.0.join("config");
+    let data = project.0.join("data");
+    let runtime = project.0.join("runtime");
+    for guarded in [
+        PathBuf::from("/sys/fs/cgroup"),
+        config.join("systemd/user"),
+        data.join("systemd/user"),
+        runtime.join("systemd/transient"),
+    ] {
+        fs::create_dir_all(&guarded).unwrap();
+        let grant = format!(
+            r#"{{"read":[],"write":["{}"],"env":[],"net":false}}"#,
+            guarded.display()
+        );
+        let path = project.manifest("container", &grant);
+        let out = no_systemd(BOX, &path)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr(&out).contains("the write path"), "{}", stderr(&out));
     }
 }

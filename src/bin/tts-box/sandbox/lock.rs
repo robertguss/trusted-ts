@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,7 +32,7 @@ const SYSTEM: [&str; 10] = [
     "/etc/ssl/openssl.cnf",
     "/etc/ssl/certs",
     "/usr/share/ca-certificates",
-    "/etc/pki",
+    "/etc/pki/tls/certs/ca-bundle.crt",
     "/proc/self/stat",
 ];
 
@@ -176,6 +177,10 @@ fn detach(grant: &Grant) -> Result<(), String> {
         .map_err(|e| format!("the out-of-memory mark cannot be set: {e}"))?;
     fs::write("/proc/self/coredump_filter", "0")
         .map_err(|e| format!("the core-dump filter cannot be set: {e}"))?;
+    no_new_privileges()
+}
+
+pub(crate) fn no_new_privileges() -> Result<(), String> {
     // SAFETY: `PR_SET_NO_NEW_PRIVS` takes scalar integer arguments (`1, 0, 0, 0`).
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     checked(rc, "new privileges cannot be turned off")
@@ -208,7 +213,27 @@ fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, 
     ))
 }
 
-fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Result<(), String> {
+// Pin the implicit grant to a real directory in the installation prefix.
+fn open_node_lib(lib: &Path) -> Result<Option<fs::File>, String> {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(lib)
+    {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!("{}: {e}", lib.display())),
+    }
+}
+
+fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Result<u8, String> {
     let minimum = grant.min_landlock_abi.unwrap_or(1) as u8;
     let scoped_tcp = grant.install || !grant.connect_tcp.is_empty() || !grant.bind_tcp.is_empty();
     require_abi(effective_abi(abi()), minimum, scoped_tcp)?;
@@ -247,8 +272,14 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
             created = created.add_rule(NetPort::new(p, access)).map_err(failed)?;
         }
     }
-    let mut fixed = always();
-    fixed.extend(node_lib(program));
+    if let Some(lib) = node_lib(program)
+        && let Some(dir) = open_node_lib(&lib)?
+    {
+        created = created
+            .add_rule(PathBeneath::new(dir, read))
+            .map_err(failed)?;
+    }
+    let fixed = always();
     let readable = fixed
         .iter()
         .map(PathBuf::as_path)
@@ -275,7 +306,8 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
         } => effective_abi(active as i64),
         LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => 0,
     };
-    require_abi(active, minimum, scoped_tcp)
+    require_abi(active, minimum, scoped_tcp)?;
+    Ok(active)
 }
 
 pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<Infallible, String> {
@@ -294,7 +326,7 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         .map(|m| cgroup::held(m, grant.tasks, grant.cpu_weight))
         .transpose()?;
     detach(grant)?;
-    confine(grant, &program, &group)?;
+    let abi = confine(grant, &program, &group)?;
     let mode = if grant.net || grant.install {
         SocketMode::Full
     } else if !grant.connect_tcp.is_empty() || !grant.bind_tcp.is_empty() {
@@ -302,7 +334,7 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
     } else {
         SocketMode::Off
     };
-    filter::install(mode, grant.listen || !grant.bind_tcp.is_empty())?;
+    filter::install(mode, grant.listen || !grant.bind_tcp.is_empty(), abi)?;
     let mut command = Command::new(&program);
     command.args(arguments).env_clear().envs(kept);
     limit(
@@ -359,11 +391,30 @@ mod tests {
     }
 
     #[test]
+    fn implicit_runtime_library_grant_requires_a_real_directory() {
+        let root = std::env::temp_dir().join(format!("tts-node-lib-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let lib = root.join("lib");
+        assert!(open_node_lib(&lib).unwrap().is_none());
+        std::os::unix::fs::symlink(&root, &lib).unwrap();
+        assert!(open_node_lib(&lib).unwrap().is_none());
+        fs::remove_file(&lib).unwrap();
+        fs::create_dir(&lib).unwrap();
+        assert!(open_node_lib(&lib).unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn existing_tls_roots_are_included() {
         let roots = existing_paths(SYSTEM, |path| path.starts_with("/etc"));
-        for path in ["/etc/ssl/certs", "/etc/pki"] {
+        for path in ["/etc/ssl/certs", "/etc/pki/tls/certs/ca-bundle.crt"] {
             assert!(roots.contains(&PathBuf::from(path)));
         }
+        assert!(
+            !roots
+                .iter()
+                .any(|root| Path::new("/etc/pki/tls/private").starts_with(root))
+        );
         let roots = existing_paths(SYSTEM, |path| path.starts_with("/usr"));
         assert!(roots.contains(&PathBuf::from("/usr/share/ca-certificates")));
         assert!(!roots.contains(&PathBuf::from("/etc/ssl/certs")));
