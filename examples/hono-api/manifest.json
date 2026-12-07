@@ -34,7 +34,6 @@
   ],
   "limits": {
     "deadline": 8000,
-    "waiting": 32,
-    "addressSpace": 2147483648
+    "waiting": 32
   }
 }

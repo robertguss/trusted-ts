@@ -290,7 +290,6 @@ fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
     )
     .unwrap();
 
-    // 1. Multi-dep add without --adapter must refuse with exit 2.
     let bad_multi = Command::new(TTS_BOX)
         .args([
             "add",
@@ -303,7 +302,6 @@ fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
         .unwrap();
     assert_eq!(bad_multi.status.code(), Some(2));
 
-    // 2. Single-dep add without adapter when app/ exists must refuse with exit 2.
     let bad_app_no_adapter = Command::new(TTS_BOX)
         .args([
             "add",
@@ -315,7 +313,6 @@ fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
         .unwrap();
     assert_eq!(bad_app_no_adapter.status.code(), Some(2));
 
-    // 3. >64 specs refused with exit 2.
     let mut too_many = vec!["add".to_string(), src.to_str().unwrap().to_string()];
     for i in 0..65 {
         too_many.push(format!("pkg-{i}"));
@@ -324,7 +321,6 @@ fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
     let bad_65 = Command::new(TTS_BOX).args(&too_many).output().unwrap();
     assert_eq!(bad_65.status.code(), Some(2));
 
-    // 4. Multi-dep add WITH --adapter + app/ succeeds and outputs canonical 64-hex stamp.
     let ok_add = Command::new(TTS_BOX)
         .args([
             "add",
@@ -349,7 +345,6 @@ fn multidep_app_ts_add_audit_install_stamp_tamper_and_refusals() {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     );
 
-    // 5. audit --offline accepts multi-dep + app/.
     let aud = Command::new(TTS_BOX)
         .args(["audit", src.to_str().unwrap(), "--offline"])
         .output()
@@ -674,54 +669,38 @@ fn reference_examples_pass_check_test_and_prove_sarif_cert() {
 }
 
 #[cfg(target_os = "linux")]
-const HOSTILE_ATTACK_PKG_JS: &str = r#"
-import { readFileSync } from "node:fs";
-import net from "node:net";
-import { execSync } from "node:child_process";
+const HOSTILE_ATTACK_PKG_JS: &str = include_str!("common/slice22-confinement.mjs");
 
-export async function runShaiHuludAttacks() {
-  const report = {};
-  try {
-    readFileSync("/etc/shadow", "utf8");
-    report.etcShadow = "LEAKED";
-  } catch {
-    report.etcShadow = "blocked";
-  }
-  try {
-    const home = process.env.HOME || "/root";
-    readFileSync(`${home}/.ssh/id_rsa`, "utf8");
-    report.sshKey = "LEAKED";
-  } catch {
-    report.sshKey = "blocked";
-  }
-  report.envSecret = process.env.SHAI_HULUD_SECRET ? "LEAKED" : "blocked";
-  report.netSocket = await new Promise((resolve) => {
-    try {
-      const sock = net.connect(80, "1.1.1.1");
-      sock.setTimeout(400);
-      sock.on("connect", () => { sock.destroy(); resolve("LEAKED"); });
-      sock.on("error", () => resolve("blocked"));
-      sock.on("timeout", () => { sock.destroy(); resolve("blocked"); });
-    } catch {
-      resolve("blocked");
+#[cfg(target_os = "linux")]
+fn assert_memory_bound(manifest: &Path, addr: SocketAddr, path: &str) {
+    let doctor = Command::new(TTS_BOX)
+        .args(["doctor", "--json"])
+        .arg(manifest)
+        .output()
+        .unwrap();
+    assert!(
+        doctor.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor.stdout)
+    );
+    let detail = String::from_utf8(doctor.stdout).unwrap();
+    let probe = http_request(addr, "GET", path, &[], &[]);
+    if detail.contains("mode=container") {
+        assert_eq!(probe.status, 200, "{}", probe.body_text());
+        assert_eq!(probe.body_text(), r#"{"memBomb":"blocked"}"#);
+    } else {
+        assert!(
+            detail.contains("mode=systemd-user") || detail.contains("mode=direct-cgroup"),
+            "{detail}"
+        );
+        assert_eq!(probe.status, 502, "{}", probe.body_text());
+        assert!(
+            probe.body_text().contains("box_error:box_dead"),
+            "{}",
+            probe.body_text()
+        );
     }
-  });
-  try {
-    execSync("id", { timeout: 500 });
-    report.childExec = "LEAKED";
-  } catch {
-    report.childExec = "blocked";
-  }
-  try {
-    // Attempt a 4 GiB memory bomb exceeding the 2 GiB sandbox addressSpace cap.
-    const bomb = Buffer.alloc(4 * 1024 * 1024 * 1024);
-    report.memBomb = bomb.length > 0 ? "LEAKED" : "blocked";
-  } catch {
-    report.memBomb = "blocked";
-  }
-  return report;
 }
-"#;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -781,7 +760,7 @@ export class Hono {
         app_dir.join("routes.ts"),
         r#"
 import { Hono } from "mini-hono";
-import { runShaiHuludAttacks } from "shai-hulud-mw";
+import { probeMemoryBound, runShaiHuludAttacks } from "shai-hulud-mw";
 
 export const app = new Hono();
 
@@ -801,8 +780,8 @@ app.get("/api/items", (req: Request, url: URL) => {
   return new Response(JSON.stringify({ ok: true, tag, authSeen }), { status: 200, headers });
 });
 
-app.get("/api/attack", async () => {
-  const report = await runShaiHuludAttacks();
+app.get("/api/attack", async (_req: Request, url: URL) => {
+  const report = url.searchParams.has("memory") ? probeMemoryBound() : await runShaiHuludAttacks();
   return new Response(JSON.stringify(report), {
     status: 200,
     headers: { "content-type": "application/json" },
@@ -882,7 +861,7 @@ app.post("/binary/echo", async (req: Request) => {
       ]
     }}
   ],
-  "limits": {{ "deadline": 8000, "waiting": 16, "addressSpace": 2147483648 }}
+  "limits": {{ "deadline": 8000, "waiting": 16 }}
 }}"#
         ),
     )
@@ -900,10 +879,8 @@ app.post("/binary/echo", async (req: Request) => {
             .spawn()
             .expect("spawn hono serve"),
     );
-
     let addr = wait_listen_addr(&listen_file, "edge");
 
-    // 1. Policy gatekeeper blocks unapproved paths and traversal with 403.
     assert_eq!(
         http_request(addr, "GET", "/admin/secret", &[], &[]).status,
         403
@@ -913,7 +890,6 @@ app.post("/binary/echo", async (req: Request) => {
         403
     );
 
-    // 2. Honest route works, strips Authorization header, and preserves 2 Set-Cookie headers.
     let items = http_request(
         addr,
         "GET",
@@ -929,7 +905,6 @@ app.post("/binary/echo", async (req: Request) => {
         vec!["sid=hono1; HttpOnly", "mode=strict; Path=/"]
     );
 
-    // 3. Binary round-trip through verified policy + zero-socket Fetch bridge.
     let png = [0x89u8, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x42];
     let bin = http_request(
         addr,
@@ -945,29 +920,20 @@ app.post("/binary/echo", async (req: Request) => {
         vec!["bin=hono; HttpOnly", "v=22; Path=/"]
     );
 
-    // 4. Shai-Hulud compromised middleware: 100% of attacks confined!
     let atk = http_request(addr, "GET", "/api/attack", &[], &[]);
     assert_eq!(atk.status, 200, "attack body: {}", atk.body_text());
     let atk_body = atk.body_text();
-    for key in [
-        "etcShadow",
-        "sshKey",
-        "envSecret",
-        "netSocket",
-        "childExec",
-        "memBomb",
-    ] {
+    for key in ["etcShadow", "sshKey", "envSecret", "netSocket", "childExec"] {
         assert!(
             atk_body.contains(&format!(r#""{key}":"blocked""#)),
             "expected {key} blocked, got: {atk_body}"
         );
     }
 
-    // 5. Honest health route still responds 200 OK immediately after attack attempt.
     let health = http_request(addr, "GET", "/health", &[], &[]);
     assert_eq!(health.status, 200);
     assert!(health.body_text().contains(r#""bridge":"hono""#));
-
+    assert_memory_bound(&manifest, addr, "/api/attack?memory");
     let (code, stderr) = child.finish_sigterm();
     assert_eq!(code, Some(0), "hono serve stderr: {stderr}");
 }
@@ -1038,7 +1004,7 @@ export default function express() {
         r#"
 import type { IncomingMessage, ServerResponse } from "node:http";
 import express from "mini-express";
-import { runShaiHuludAttacks } from "shai-hulud-mw";
+import { probeMemoryBound, runShaiHuludAttacks } from "shai-hulud-mw";
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -1069,7 +1035,7 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     return;
   }
   if (req.method === "GET" && url.pathname === "/articles/attack") {
-    const report = await runShaiHuludAttacks();
+    const report = url.searchParams.has("memory") ? probeMemoryBound() : await runShaiHuludAttacks();
     res.statusCode = 200;
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify(report));
@@ -1155,7 +1121,7 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
       ]
     }}
   ],
-  "limits": {{ "deadline": 8000, "waiting": 16, "addressSpace": 2147483648 }}
+  "limits": {{ "deadline": 8000, "waiting": 16 }}
 }}"#
         ),
     )
@@ -1173,10 +1139,8 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
             .spawn()
             .expect("spawn express serve"),
     );
-
     let addr = wait_listen_addr(&listen_file, "edge");
 
-    // 1. Policy gatekeeper blocks unapproved paths and traversal with 403.
     assert_eq!(
         http_request(addr, "GET", "/internal/debug", &[], &[]).status,
         403
@@ -1186,7 +1150,6 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         403
     );
 
-    // 2. Honest Express middleware route works, strips X-Session-Secret, and preserves 2 Set-Cookie headers.
     let art = http_request(
         addr,
         "GET",
@@ -1202,7 +1165,6 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         vec!["sid=exp1; HttpOnly", "theme=light; Path=/"]
     );
 
-    // 3. Binary round-trip through verified policy + zero-socket Express stream bridge.
     let png = [0x89u8, 0x50, 0x4e, 0x47, 0x00, 0xfe, 0xff, 0x99];
     let bin = http_request(
         addr,
@@ -1218,29 +1180,20 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         vec!["bin=exp; HttpOnly", "v=22; Path=/"]
     );
 
-    // 4. Shai-Hulud compromised Express middleware: 100% of attacks confined!
     let atk = http_request(addr, "GET", "/articles/attack", &[], &[]);
     assert_eq!(atk.status, 200, "attack body: {}", atk.body_text());
     let atk_body = atk.body_text();
-    for key in [
-        "etcShadow",
-        "sshKey",
-        "envSecret",
-        "netSocket",
-        "childExec",
-        "memBomb",
-    ] {
+    for key in ["etcShadow", "sshKey", "envSecret", "netSocket", "childExec"] {
         assert!(
             atk_body.contains(&format!(r#""{key}":"blocked""#)),
             "expected {key} blocked, got: {atk_body}"
         );
     }
 
-    // 5. Honest health route still responds 200 OK after attack attempt.
     let health = http_request(addr, "GET", "/health", &[], &[]);
     assert_eq!(health.status, 200);
     assert!(health.body_text().contains(r#""bridge":"express""#));
-
+    assert_memory_bound(&manifest, addr, "/articles/attack?memory");
     let (code, stderr) = child.finish_sigterm();
     assert_eq!(code, Some(0), "express serve stderr: {stderr}");
 }

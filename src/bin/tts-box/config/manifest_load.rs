@@ -24,7 +24,7 @@ use super::super::sandbox::cgroup;
 use super::super::sandbox::path::{beside, flag, guard_settled, real, settled};
 use super::super::supervise::RestartPolicy;
 
-use super::{Bound, Boxed, Manifest, PeerGrant, Pool, Process};
+use super::{Bound, Boxed, Manifest, PeerGrant, Pool, Process, ResourceMode};
 
 const FORBIDDEN_COMPONENTS: &str = ".git .github .ssh .npmrc CLAUDE.md";
 const HOME_GUARDED: &str = ".ssh .npmrc .gnupg .aws .kube .docker .netrc .git-credentials .gitconfig .bashrc .bash_profile .profile .zshrc";
@@ -333,6 +333,19 @@ pub(crate) fn reload_listen_network_policies(
 }
 
 pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
+    let manifest = read_manifest(file, db_file)?;
+    #[cfg(target_os = "linux")]
+    if let Err(reason) = &manifest.active_resource {
+        return Err(reason.clone());
+    }
+    Ok(manifest)
+}
+
+pub(crate) fn read_for_doctor(file: &Path) -> Result<Manifest, String> {
+    read_manifest(file, None)
+}
+
+fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
     let file = real(file)?;
     let base = file.parent().unwrap();
     let content = load_manifest_json(&file)?;
@@ -364,6 +377,8 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
                     "tasks",
                     "cpuWeight",
                     "addressSpace",
+                    "resourceMode",
+                    "minLandlockAbi",
                     "descriptors",
                 ],
             )
@@ -405,8 +420,27 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
     let compact_every = opt_whole_range(of("compactEvery"), 10..=1_000_000, || {
         "limits.compactEvery must be from 10 to 1000000".into()
     })?;
+    let resource_mode = match of("resourceMode").map(Json::text) {
+        None | Some(Some("auto")) => ResourceMode::Auto,
+        Some(Some("cgroup")) => ResourceMode::Cgroup,
+        Some(Some("systemd")) => ResourceMode::Systemd,
+        Some(Some("container")) => ResourceMode::Container,
+        Some(_) => {
+            return Err("limits.resourceMode must be auto, cgroup, systemd or container".into());
+        }
+    };
+    let _min_landlock_abi = opt_whole_range(of("minLandlockAbi"), 1..=6, || {
+        "limits.minLandlockAbi must be from 1 to 6".into()
+    })?
+    .unwrap_or(1) as u8;
     let bound = match of("addressSpace") {
         Some(space) => {
+            if matches!(resource_mode, ResourceMode::Cgroup | ResourceMode::Systemd) {
+                return Err(
+                    "limits.addressSpace cannot be combined with cgroup or systemd resourceMode"
+                        .into(),
+                );
+            }
             if let Some(c) = ["memory", "tasks", "cpuWeight"]
                 .into_iter()
                 .find(|k| of(k).is_some())
@@ -417,9 +451,13 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         }
         None => {
             let (memory, tasks, cpu_weight) = (
-                count(of("memory"), "limits.memory", 1_073_741_824)?,
-                count(of("tasks"), "limits.tasks", 64)?,
-                count(of("cpuWeight"), "limits.cpuWeight", 100)?,
+                count(of("memory"), "limits.memory", Bound::DEFAULT_MEMORY)?,
+                count(of("tasks"), "limits.tasks", Bound::DEFAULT_TASKS)?,
+                count(
+                    of("cpuWeight"),
+                    "limits.cpuWeight",
+                    Bound::DEFAULT_CPU_WEIGHT,
+                )?,
             );
             if cpu_weight > 10_000 {
                 return Err("limits.cpuWeight must be at most 10000".into());
@@ -454,13 +492,18 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         .get("boxes")
         .map_or(Ok(&[][..]), |v| list(v, "boxes"))?;
     check_boxes_supported(!listed.is_empty(), cfg!(target_os = "linux"))?;
+    #[cfg(target_os = "linux")]
+    let active_resource = if listed.is_empty() {
+        Ok(None)
+    } else {
+        cgroup::resolve(resource_mode, bound).map(|(mode, paths)| {
+            guarded.extend(paths);
+            Some(mode)
+        })
+    };
     if !listed.is_empty() {
         guarded.extend(programs()?);
         guarded.extend(home_and_workspace(&file)?);
-        #[cfg(target_os = "linux")]
-        if matches!(bound, Bound::Group { .. }) {
-            guarded.extend(cgroup::guarded()?);
-        }
     }
     let (mut boxes, mut paths) = (Vec::new(), Vec::new());
     for found in listed {
@@ -641,6 +684,12 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
         snapshot_every,
         compact_every,
         bound,
+        #[cfg(target_os = "linux")]
+        resource_mode,
+        #[cfg(target_os = "linux")]
+        active_resource,
+        #[cfg(target_os = "linux")]
+        min_landlock_abi: _min_landlock_abi,
         descriptors,
     })
 }

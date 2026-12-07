@@ -5,9 +5,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use super::super::json::{DEPTH, Json, Kind};
-use super::super::sandbox::path::{guard_settled, real};
+use super::super::sandbox::path::{guard_settled, is_node, node_lib, real};
 
 const UNWANTED: [&str; 4] = [
     "devDependencies",
@@ -112,28 +113,80 @@ fn here() -> Result<PathBuf, String> {
     env::current_dir().map_err(|e| e.to_string())
 }
 
-fn named() -> Result<PathBuf, String> {
-    let here = here()?;
+fn named(here: &Path, program: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .map(|f| here.join(f).join("node"))
-        .find(|f| f.is_file())
-        .ok_or_else(|| "no node on PATH".into())
+        .map(|folder| here.join(folder).join(program))
+        .find(|file| file.is_file())
 }
 
-pub fn node() -> Result<PathBuf, String> {
-    real(&named()?)
+fn node_path(here: &Path) -> Result<PathBuf, String> {
+    named(here, "node").ok_or_else(|| "no node on PATH".into())
+}
+
+fn bundled_npm(node: &Path) -> [PathBuf; 2] {
+    let prefix = node.ancestors().nth(2).unwrap_or(node);
+    ["lib/node_modules/npm", "libexec/lib/node_modules/npm"].map(|path| prefix.join(path))
+}
+
+fn npm_layout(node: &Path, installed: impl Fn(&Path) -> bool) -> PathBuf {
+    let [default, alternate] = bundled_npm(node);
+    [default.clone(), alternate]
+        .into_iter()
+        .chain(
+            [
+                "/usr/share/nodejs/npm",
+                "/usr/share/npm",
+                "/usr/lib/node_modules/npm",
+                "/usr/local/lib/node_modules/npm",
+            ]
+            .map(PathBuf::from),
+        )
+        .find(|path| installed(path))
+        .unwrap_or(default)
+}
+
+fn resolve_node(named: &Path) -> Result<PathBuf, String> {
+    let path = real(named)?;
+    if is_node(&path) && bundled_npm(&path).iter().any(|dir| dir.is_dir()) {
+        return Ok(path);
+    }
+    let probed = Command::new(named)
+        .args(["-p", "process.execPath"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", named.display()))?;
+    let reported = std::str::from_utf8(&probed.stdout)
+        .unwrap_or_default()
+        .trim_end_matches(['\r', '\n']);
+    let executable = Path::new(reported);
+    if !probed.status.success() || !executable.is_absolute() || !executable.is_file() {
+        return Err(format!(
+            "{}: node did not report an absolute executable path",
+            named.display()
+        ));
+    }
+    real(executable)
+}
+
+pub(crate) fn node() -> Result<PathBuf, String> {
+    resolve_node(&node_path(&here()?)?)
 }
 
 pub(super) fn shipped(node: &Path) -> PathBuf {
-    node.ancestors()
-        .nth(2)
-        .unwrap_or(node)
-        .join("lib/node_modules/npm")
+    npm_layout(node, |path| path.join("bin/npm-cli.js").is_file())
 }
 
-pub fn programs() -> Result<Vec<PathBuf>, String> {
+pub(crate) fn programs() -> Result<Vec<PathBuf>, String> {
     let here = here()?;
-    let mut found = vec![named()?, shipped(&node()?)];
+    let named_node = node_path(&here)?;
+    let node = resolve_node(&named_node)?;
+    let npm = shipped(&node);
+    let mut found = vec![named_node, node.clone(), npm.clone()];
+    found.extend(node_lib(&node));
+    found.extend(named(&here, "npm"));
+    if let Some(distro) = distro_npm_read(&npm) {
+        found.push(distro.to_path_buf());
+    }
     for name in ["PATH", "LD_LIBRARY_PATH"] {
         if let Some(val) = env::var_os(name) {
             found.extend(env::split_paths(&val).map(|f| here.join(f)));
@@ -142,6 +195,11 @@ pub fn programs() -> Result<Vec<PathBuf>, String> {
     let mut kept = Vec::new();
     found.iter().for_each(|p| guard_settled(p, &mut kept));
     Ok(kept)
+}
+
+pub(super) fn distro_npm_read(npm: &Path) -> Option<&'static Path> {
+    let root = Path::new("/usr/share/nodejs");
+    npm.starts_with(root).then_some(root)
 }
 
 pub(super) fn regular_tarball_name(tarball: &str) -> bool {
@@ -345,7 +403,10 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::super::super::json::{DEPTH, Json};
-    use super::{check, check_boxes_supported, linux_only_refusal, optional_app};
+    use super::{
+        Path, check, check_boxes_supported, distro_npm_read, linux_only_refusal, npm_layout,
+        optional_app,
+    };
 
     #[test]
     fn linux_only_refusal_and_boxes_gate_format_cleanly() {
@@ -417,5 +478,47 @@ mod tests {
         assert!(optional_app(&dir, true).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_npm_precedes_distro_layouts() {
+        let node = Path::new("/opt/runtime/bin/node");
+        for (path, alternate) in [
+            (
+                "/opt/runtime/lib/node_modules/npm",
+                "/opt/runtime/libexec/lib/node_modules/npm",
+            ),
+            (
+                "/opt/runtime/libexec/lib/node_modules/npm",
+                "/usr/share/nodejs/npm",
+            ),
+            ("/usr/share/nodejs/npm", "/usr/share/npm"),
+            ("/usr/share/npm", "/usr/lib/node_modules/npm"),
+            (
+                "/usr/lib/node_modules/npm",
+                "/usr/local/lib/node_modules/npm",
+            ),
+        ] {
+            assert_eq!(
+                npm_layout(node, |p| p == Path::new(path) || p == Path::new(alternate)),
+                Path::new(path)
+            );
+        }
+        assert_eq!(
+            npm_layout(node, |_| false),
+            Path::new("/opt/runtime/lib/node_modules/npm")
+        );
+    }
+
+    #[test]
+    fn distro_npm_can_read_its_shared_modules() {
+        assert_eq!(
+            distro_npm_read(Path::new("/usr/share/nodejs/npm")),
+            Some(Path::new("/usr/share/nodejs"))
+        );
+        assert_eq!(
+            distro_npm_read(Path::new("/opt/node/lib/node_modules/npm")),
+            None
+        );
     }
 }

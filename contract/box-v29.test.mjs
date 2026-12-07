@@ -14,7 +14,7 @@ const config = { skip: box === null, timeout: 10_000 };
 
 test("Box Contract v29 documents KV, binary HTTP, and open MCP schemas", () => {
   const text = readFileSync(new URL("boxes.md", import.meta.url), "utf8");
-  assert.match(text, /^Box contract version: 29$/m);
+  assert.ok(Number(/^Box contract version: (\d+)$/m.exec(text)?.[1]) >= 29);
   assert.match(text, /at contract version 24\./);
   for (const term of ["putIfAbsent", "ttlMs", "includeValues", "kv_tail", "bodyBase64", "additionalProperties"]) {
     assert.ok(text.includes(term), term);

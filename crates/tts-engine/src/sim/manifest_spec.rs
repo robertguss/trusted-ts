@@ -720,7 +720,7 @@ fn parse_listen_grant(
 }
 
 pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
-    const LIMIT_KEYS: &str = "deadline waiting maxLine snapshotEvery compactEvery memory tasks cpuWeight addressSpace descriptors";
+    const LIMIT_KEYS: &str = "deadline waiting maxLine snapshotEvery compactEvery memory tasks cpuWeight addressSpace descriptors resourceMode minLandlockAbi";
     let raw_bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let content = std::str::from_utf8(&raw_bytes)
         .map_err(|_| format!("{}: manifest is not valid UTF-8", path.display()))?;
@@ -755,6 +755,19 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
             &[],
             || "limits.compactEvery or limits.maxLine out of range".to_string(),
         )?;
+        let mode = limits.get("resourceMode").map(JsonVal::as_str);
+        if !matches!(mode, None | Some(Some("auto" | "cgroup" | "systemd" | "container"))) {
+            return Err("limits.resourceMode must be auto, cgroup, systemd or container".into());
+        }
+        limits.check_opt("minLandlockAbi", |abi| match abi.as_u64() {
+            Some(1..=6) => Ok(()),
+            _ => Err("limits.minLandlockAbi must be from 1 to 6".into()),
+        })?;
+        if limits.get("addressSpace").is_some()
+            && (limits.has_any("memory tasks cpuWeight") || matches!(mode, Some(Some("cgroup" | "systemd"))))
+        {
+            return Err("limits.addressSpace cannot be combined with memory, tasks, cpuWeight, or cgroup or systemd resourceMode".into());
+        }
         max_line_opt = limits.get("maxLine").and_then(JsonVal::as_u64);
         Ok(())
     })?;

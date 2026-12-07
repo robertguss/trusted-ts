@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
-    PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, make_bitflags,
+    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus, NetPort,
+    PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
+    make_bitflags,
 };
 use tts_kernel::seccomp::SocketMode;
 
@@ -18,14 +19,19 @@ use super::cgroup;
 use super::filter;
 use super::grant::Grant;
 
-const REQUIRED: ABI = ABI::V6;
-const SYSTEM: [&str; 7] = [
+use super::path::node_lib;
+
+const POLICY_ABI: ABI = ABI::V6;
+const SYSTEM: [&str; 10] = [
     "/lib",
     "/lib64",
     "/usr/lib",
     "/usr/lib64",
     "/etc/ld.so.cache",
     "/etc/ssl/openssl.cnf",
+    "/etc/ssl/certs",
+    "/usr/share/ca-certificates",
+    "/etc/pki",
     "/proc/self/stat",
 ];
 
@@ -36,10 +42,17 @@ pub fn abi() -> i64 {
 }
 
 pub fn always() -> Vec<PathBuf> {
-    SYSTEM
-        .iter()
+    existing_paths(SYSTEM, Path::exists)
+}
+
+fn existing_paths(
+    paths: impl IntoIterator<Item = &'static str>,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    paths
+        .into_iter()
         .map(PathBuf::from)
-        .filter(|p| p.exists())
+        .filter(|p| exists(p))
         .collect()
 }
 
@@ -64,12 +77,74 @@ fn refuse_privilege() -> Result<(), String> {
     if unsafe { libc::getuid() == 0 || libc::geteuid() == 0 } {
         return Err("refusing to run as root".to_string());
     }
-    if capabilities()? != [0; 6] {
-        return Err("refusing to run with a capability".to_string());
-    }
     // SAFETY: `isatty` safely probes standard descriptors `0..=2` and returns `0` on non-TTYs.
     if (0..3).any(|d| unsafe { libc::isatty(d) == 1 }) {
         return Err("refusing to run with a terminal on a standard descriptor".to_string());
+    }
+    Ok(())
+}
+
+fn empty_capabilities(capabilities: [u32; 6]) -> Result<(), String> {
+    if capabilities != [0; 6] {
+        return Err("refusing to run with a capability after clearing capability sets".into());
+    }
+    Ok(())
+}
+
+fn drop_capabilities() -> Result<(), String> {
+    // SAFETY: Clearing the calling thread's ambient set takes scalar arguments and no pointers.
+    let ambient = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    if ambient < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(format!("ambient capabilities cannot be cleared: {error}"));
+        }
+    }
+    let last = fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(63)
+        .min(63);
+    for cap in 0..=last {
+        // SAFETY: The bounding set operation takes a scalar capability index on the calling thread.
+        unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+    }
+    let (header, zero) = ([0x2008_0522u32, 0], [0u32; 6]);
+    // SAFETY: The v3 header targets the calling thread and both buffers match the capset ABI.
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &header, &zero) } as i32;
+    checked(rc, "capabilities cannot be cleared")?;
+    empty_capabilities(capabilities()?)
+}
+
+pub(crate) fn effective_abi(raw: i64) -> u8 {
+    raw.clamp(0, POLICY_ABI as i64) as u8
+}
+
+pub(crate) fn require_abi(active: u8, minimum: u8, scoped_tcp: bool) -> Result<(), String> {
+    if active < minimum {
+        return Err(format!(
+            "Landlock ABI {active} is below required ABI {minimum}"
+        ));
+    }
+    if scoped_tcp && active < ABI::V4 as u8 {
+        return Err(
+            "port-scoped TCP grants require Linux Landlock ABI >= 4 (kernel >= 6.7)".into(),
+        );
+    }
+    Ok(())
+}
+
+fn enforced(status: RulesetStatus) -> Result<(), String> {
+    if status == RulesetStatus::NotEnforced {
+        return Err("Landlock: the kernel did not enforce the ruleset".into());
     }
     Ok(())
 }
@@ -128,26 +203,29 @@ fn rule(path: &Path, access: BitFlags<AccessFs>) -> Result<PathBeneath<PathFd>, 
         if path.is_dir() {
             access
         } else {
-            access & AccessFs::from_file(REQUIRED)
+            access & AccessFs::from_file(POLICY_ABI)
         },
     ))
 }
 
 fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Result<(), String> {
+    let minimum = grant.min_landlock_abi.unwrap_or(1) as u8;
+    let scoped_tcp = grant.install || !grant.connect_tcp.is_empty() || !grant.bind_tcp.is_empty();
+    require_abi(effective_abi(abi()), minimum, scoped_tcp)?;
     let failed = |e: landlock::RulesetError| format!("Landlock: {e}");
-    let read = AccessFs::from_read(REQUIRED);
+    let read = AccessFs::from_read(POLICY_ABI);
     let write = read
         | make_bitflags!(AccessFs::{
             WriteFile | RemoveDir | RemoveFile | MakeDir | MakeReg | MakeSym | Refer | Truncate
         });
     let mut ruleset = Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::from_all(REQUIRED))
-        .and_then(|r| r.scope(Scope::from_all(REQUIRED)))
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::from_all(POLICY_ABI))
+        .and_then(|r| r.scope(Scope::from_all(POLICY_ABI)))
         .map_err(failed)?;
     if !grant.net {
         ruleset = ruleset
-            .handle_access(AccessNet::from_all(REQUIRED))
+            .handle_access(AccessNet::from_all(POLICY_ABI))
             .map_err(failed)?;
     }
     let mut created = ruleset.create().map_err(failed)?;
@@ -169,7 +247,8 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
             created = created.add_rule(NetPort::new(p, access)).map_err(failed)?;
         }
     }
-    let fixed = always();
+    let mut fixed = always();
+    fixed.extend(node_lib(program));
     let readable = fixed
         .iter()
         .map(PathBuf::as_path)
@@ -187,14 +266,21 @@ fn confine(grant: &Grant, program: &Path, group: &Option<[PathBuf; 2]>) -> Resul
     {
         created = created.add_rule(rule(path, access)?).map_err(failed)?;
     }
-    if created.restrict_self().map_err(failed)?.ruleset != RulesetStatus::FullyEnforced {
-        return Err("Landlock: the kernel did not enforce every rule".to_string());
-    }
-    Ok(())
+    let status = created.restrict_self().map_err(failed)?;
+    enforced(status.ruleset)?;
+    let active = match status.landlock {
+        LandlockStatus::Available {
+            effective_abi: active,
+            ..
+        } => effective_abi(active as i64),
+        LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => 0,
+    };
+    require_abi(active, minimum, scoped_tcp)
 }
 
 pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<Infallible, String> {
     refuse_privilege()?;
+    drop_capabilities()?;
     let program = program
         .canonicalize()
         .map_err(|e| format!("{}: {e}", program.display()))?;
@@ -235,4 +321,51 @@ pub fn enter(grant: &Grant, program: &Path, arguments: &[OsString]) -> Result<In
         libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0);
     }
     Err(format!("{}: {}", program.display(), command.exec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landlock_enforcement_is_required_at_every_abi() {
+        assert!(enforced(RulesetStatus::NotEnforced).is_err());
+        assert!(enforced(RulesetStatus::PartiallyEnforced).is_ok());
+        assert!(enforced(RulesetStatus::FullyEnforced).is_ok());
+        for active in 1..=6 {
+            assert!(require_abi(active, 1, false).is_ok());
+            assert_eq!(require_abi(active, 1, true).is_ok(), active >= 4);
+            for minimum in 1..=6 {
+                assert_eq!(
+                    require_abi(active, minimum, false).is_ok(),
+                    active >= minimum
+                );
+            }
+        }
+        assert!(require_abi(0, 1, false).is_err());
+        assert_eq!(effective_abi(-1), 0);
+        assert_eq!(effective_abi(1), 1);
+        assert_eq!(effective_abi(12), 6);
+    }
+
+    #[test]
+    fn every_capability_word_must_be_zero() {
+        assert!(empty_capabilities([0; 6]).is_ok());
+        for index in 0..6 {
+            let mut leftover = [0; 6];
+            leftover[index] = 1;
+            assert!(empty_capabilities(leftover).is_err(), "{index}");
+        }
+    }
+
+    #[test]
+    fn existing_tls_roots_are_included() {
+        let roots = existing_paths(SYSTEM, |path| path.starts_with("/etc"));
+        for path in ["/etc/ssl/certs", "/etc/pki"] {
+            assert!(roots.contains(&PathBuf::from(path)));
+        }
+        let roots = existing_paths(SYSTEM, |path| path.starts_with("/usr"));
+        assert!(roots.contains(&PathBuf::from("/usr/share/ca-certificates")));
+        assert!(!roots.contains(&PathBuf::from("/etc/ssl/certs")));
+    }
 }

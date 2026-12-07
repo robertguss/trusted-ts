@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::id;
-use std::process::{Child, exit};
+use std::process::{Child, ExitStatus, exit};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
@@ -82,7 +82,7 @@ pub(super) struct PendingHttp {
 }
 
 pub(super) struct Held {
-    pub(super) child: Option<Child>,
+    pub(super) child: Option<BoxChild>,
     pub(super) input: Option<Writer>,
     pub(super) output: Option<Lines>,
     pub(super) error: Option<OwnedFd>,
@@ -474,33 +474,90 @@ impl Host {
     }
 }
 
+pub(super) struct BoxChild {
+    process: Child,
+    #[cfg(target_os = "linux")]
+    leaf: Option<cgroup::Leaf>,
+}
+
+impl BoxChild {
+    pub(super) fn kill(&mut self) -> io::Result<()> {
+        self.process.kill()
+    }
+
+    pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.process.wait()?;
+        #[cfg(target_os = "linux")]
+        self.leaf.take();
+        Ok(status)
+    }
+
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.process.try_wait()?;
+        #[cfg(target_os = "linux")]
+        if status.is_some() {
+            self.leaf.take();
+        }
+        Ok(status)
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
-    let mut cmd = match m.bound {
-        Bound::Group {
-            memory,
-            tasks,
-            cpu_weight,
-        } => {
-            let mut c = cgroup::scope(memory, tasks, cpu_weight, own);
-            c.args(["run", &id().to_string()])
-                .arg(&m.boxes[index].folder);
-            c.args([
+fn launcher(own: &Path, m: &Manifest, index: usize) -> io::Result<(Command, Option<cgroup::Leaf>)> {
+    use cgroup::ActiveResourceMode::{Container, DirectCgroup, SystemdUser};
+
+    let mut limits = Vec::new();
+    let mut leaf = None;
+    let mut cmd = match (&m.active_resource, m.bound) {
+        (
+            Ok(Some(SystemdUser)),
+            Bound::Group {
+                memory,
+                tasks,
+                cpu_weight,
+            },
+        ) => {
+            limits.extend([
                 format!("--memory={memory}"),
                 format!("--tasks={tasks}"),
                 format!("--cpu-weight={cpu_weight}"),
             ]);
-            c
+            cgroup::scope(memory, tasks, cpu_weight, own)
         }
-        Bound::Space(space) => {
-            let mut c = Command::new(own);
-            c.args(["run", &id().to_string()])
-                .arg(&m.boxes[index].folder)
-                .arg(format!("--address-space={space}"));
-            c
+        (
+            Ok(Some(DirectCgroup(parent))),
+            Bound::Group {
+                memory,
+                tasks,
+                cpu_weight,
+            },
+        ) => {
+            let (group, cpu_enabled) = cgroup::Leaf::new(parent, memory, tasks, cpu_weight)?;
+            let mut command = Command::new(own);
+            group.attach(&mut command)?;
+            leaf = Some(group);
+            limits.extend([format!("--memory={memory}"), format!("--tasks={tasks}")]);
+            if cpu_enabled {
+                limits.push(format!("--cpu-weight={cpu_weight}"));
+            }
+            command
         }
+        (Ok(Some(Container)), Bound::Group { memory, tasks, .. }) => {
+            let (_, space, _) = cgroup::container_bounds(memory, tasks);
+            limits.push(format!("--address-space={space}"));
+            Command::new(own)
+        }
+        (Ok(Some(Container)), Bound::Space(space)) => {
+            limits.push(format!("--address-space={space}"));
+            Command::new(own)
+        }
+        _ => return Err(io::Error::other("box resource mode is unavailable")),
     };
-    cmd.arg(format!("--descriptors={}", m.descriptors));
+    cmd.args(["run", &id().to_string()])
+        .arg(&m.boxes[index].folder)
+        .args(limits)
+        .arg(format!("--min-landlock-abi={}", m.min_landlock_abi))
+        .arg(format!("--descriptors={}", m.descriptors));
     for c in &m.crypto {
         cmd.env_remove(&c.env_name);
         if let Some(p) = c.prev_env_name.as_deref() {
@@ -525,23 +582,49 @@ fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
             cmd.env_remove(env_name);
         }
     }
-    cmd
+    Ok((cmd, leaf))
+}
+
+#[cfg(target_os = "linux")]
+fn node_command(cmd: &mut Command, node: &Path, m: &Manifest) {
+    if matches!(
+        m.active_resource,
+        Ok(Some(cgroup::ActiveResourceMode::Container))
+    ) && let Bound::Group { memory, tasks, .. } = m.bound
+    {
+        let (heap, _, pool) = cgroup::container_bounds(memory, tasks);
+        cmd.env("UV_THREADPOOL_SIZE", pool.to_string())
+            .arg("--env=UV_THREADPOOL_SIZE")
+            .arg("--")
+            .arg(node)
+            .arg(format!("--max-old-space-size={heap}"))
+            .arg(format!("--v8-pool-size={pool}"));
+    } else {
+        cmd.arg("--").arg(node);
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
-    let tried = launcher(own, manifest, 0)
-        .arg("--")
-        .arg(node)
+    let (mut cmd, _leaf) = launcher(own, manifest, 0).map_err(|e| e.to_string())?;
+    node_command(&mut cmd, node, manifest);
+    let bound = match manifest.active_resource {
+        Ok(Some(cgroup::ActiveResourceMode::SystemdUser)) => "a memory group (systemd-run)",
+        Ok(Some(cgroup::ActiveResourceMode::DirectCgroup(_))) => {
+            "a memory group (delegated cgroup v2)"
+        }
+        _ => "container resource bounds",
+    };
+    let tried = cmd
         .args(["-e", "0"])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("systemd-run: {e}"))?;
+        .map_err(|e| format!("no box starts in {bound}: {e}"))?;
     if tried.status.success() {
         return Ok(());
     }
     Err(format!(
-        "no box starts in a memory group: {}",
+        "no box starts in {bound}: {}",
         cgroup::said(tried.status, &[&tried.stderr])
     ))
 }
@@ -552,12 +635,12 @@ pub(super) fn spawn_box(
     node: &Path,
     m: &Manifest,
     i: usize,
-) -> io::Result<(Child, Writer, Lines, OwnedFd)> {
+) -> io::Result<(BoxChild, Writer, Lines, OwnedFd)> {
     let held = &m.boxes[i];
-    let mut child = launcher(own, m, i)
-        .args(&held.flags)
-        .arg("--")
-        .arg(node)
+    let (mut cmd, leaf) = launcher(own, m, i)?;
+    cmd.args(&held.flags);
+    node_command(&mut cmd, node, m);
+    let mut child = cmd
         .arg(held.folder.join("entry.mjs"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -579,7 +662,15 @@ pub(super) fn spawn_box(
         .ok_or_else(|| io::Error::other("missing box stderr pipe"))?
         .into();
     [&input, &output, &error].into_iter().for_each(unblock);
-    Ok((child, Writer::new(input), Lines::new(output, m.line), error))
+    Ok((
+        BoxChild {
+            process: child,
+            leaf,
+        },
+        Writer::new(input),
+        Lines::new(output, m.line),
+        error,
+    ))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -588,7 +679,7 @@ pub(super) fn spawn_box(
     _node: &Path,
     manifest: &Manifest,
     index: usize,
-) -> io::Result<(Child, Writer, Lines, OwnedFd)> {
+) -> io::Result<(BoxChild, Writer, Lines, OwnedFd)> {
     let _ = (
         &manifest.bound,
         manifest.descriptors,

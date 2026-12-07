@@ -5,9 +5,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[cfg(target_os = "linux")]
-use super::super::config::Bound;
 use super::super::config::{self, Manifest};
+#[cfg(target_os = "linux")]
+use super::super::config::{Bound, ResourceMode};
 use super::super::json::quoted;
 use super::super::listen::http_resp::{ListenTarget, Listener};
 use super::super::pkg::lockfile;
@@ -100,24 +100,29 @@ fn check_sibling_binary(name: &'static str, bin: &str, optional: bool) -> Doctor
     DoctorCheck::new(name, ok, !optional || !ok, msg)
 }
 
+fn supported_node(version: &str) -> bool {
+    let mut parts = version.trim_start_matches('v').split('.');
+    matches!(
+        (
+            parts.next().and_then(|n| n.parse::<u32>().ok()),
+            parts.next().and_then(|n| n.parse::<u32>().ok())
+        ),
+        (Some(22), Some(18..)) | (Some(23..), Some(_))
+    )
+}
+
 fn check_node(required: bool) -> DoctorCheck {
     let Ok(p) = lockfile::node() else {
         return DoctorCheck::new("node", false, required, "node not found on PATH");
     };
     let (ok, msg) = match run_version_cmd(&p) {
         Ok(ver) => {
-            let major: u32 = ver
-                .trim_start_matches('v')
-                .split('.')
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if major >= 24 {
+            if supported_node(&ver) {
                 (true, format!("{} ({ver})", p.display()))
             } else {
                 (
                     false,
-                    format!("{} is {ver} (Node 24+ required)", p.display()),
+                    format!("{} is {ver} (Node 22.18+ required)", p.display()),
                 )
             }
         }
@@ -159,35 +164,55 @@ fn check_z3() -> DoctorCheck {
 }
 
 #[cfg(target_os = "linux")]
-fn check_sandbox(has_boxes: bool, needs_cgroup: bool) -> DoctorCheck {
-    let abi = lock::abi();
-    // SAFETY: `PR_GET_SECCOMP` with scalar zero arguments queries kernel seccomp availability.
+fn check_sandbox(manifest: Option<&Manifest>) -> DoctorCheck {
+    let abi = lock::effective_abi(lock::abi());
+    // SAFETY: `PR_GET_SECCOMP` queries kernel seccomp availability with scalar arguments.
     let seccomp_ok = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } >= 0
         && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-    let systemd_ok =
-        Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() && cgroup::guarded().is_ok();
-    let (ok, req, msg) = match (abi >= 6 && seccomp_ok, systemd_ok) {
-        (true, true) => (
-            true,
-            true,
-            format!("landlock v{abi}, seccomp-bpf ok, cgroup v2 + user systemd ready"),
-        ),
-        (true, false) => (
-            !needs_cgroup,
-            needs_cgroup,
-            format!("landlock v{abi}, seccomp-bpf ok (cgroup v2 / user systemd unavailable)"),
-        ),
-        (false, _) => (
-            false,
-            has_boxes,
-            format!("landlock abi={abi} (need >= 6), seccomp={seccomp_ok}"),
-        ),
+    let (mode, failure) = match manifest.map(|m| &m.active_resource) {
+        Some(Ok(Some(active))) => (active.name(), None),
+        Some(Err(reason)) => ("unavailable", Some(reason.clone())),
+        Some(Ok(None)) | None => {
+            let (requested, bound) = manifest.map_or((ResourceMode::Auto, Bound::default()), |m| {
+                (m.resource_mode, m.bound)
+            });
+            match cgroup::resolve(requested, bound) {
+                Ok((active, _)) => (active.name(), None),
+                Err(reason) => ("unavailable", Some(reason)),
+            }
+        }
     };
-    DoctorCheck::new("sandbox", ok, req, msg)
+    let minimum = manifest.map_or(1, |m| m.min_landlock_abi);
+    let scoped = manifest.is_some_and(Manifest::has_scoped_tcp);
+    let abi_refusal = lock::require_abi(abi, minimum, scoped).err();
+    let seccomp = if seccomp_ok { "ok" } else { "unavailable" };
+    let mut detail = format!("landlock abi={abi}, seccomp={seccomp}, mode={mode}");
+    for reason in [abi_refusal.as_ref(), failure.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        detail.push_str(", ");
+        detail.push_str(reason);
+    }
+    if mode == "container" {
+        if let Some(Bound::Space(space)) = manifest.map(|m| m.bound) {
+            detail.push_str(&format!(", explicit RLIMIT_AS={space}"));
+        } else {
+            detail.push_str(", V8 heap and address-space bounds, advisory thread pools");
+        }
+    }
+    let required = manifest.is_some_and(|m| !m.boxes.is_empty());
+    DoctorCheck::new(
+        "sandbox",
+        abi_refusal.is_none() && seccomp_ok && failure.is_none(),
+        required,
+        detail,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_sandbox(has_boxes: bool, _needs_cgroup: bool) -> DoctorCheck {
+fn check_sandbox(manifest: Option<&Manifest>) -> DoctorCheck {
+    let has_boxes = manifest.is_some_and(|m| !m.boxes.is_empty());
     if has_boxes {
         DoctorCheck::req("sandbox", false, lockfile::linux_only_refusal("boxes"))
     } else {
@@ -315,19 +340,10 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
             return 2;
         }
     };
-    let manifest_res = manifest_path
-        .as_deref()
-        .map(|p| config::read_with_db(p, None));
+    let manifest_res = manifest_path.as_deref().map(config::read_for_doctor);
     let has_boxes = manifest_res
         .as_ref()
         .is_some_and(|r| r.as_ref().is_ok_and(|m| !m.boxes.is_empty()));
-    #[cfg(target_os = "linux")]
-    let needs_cgroup = manifest_res.as_ref().is_some_and(|r| {
-        r.as_ref()
-            .is_ok_and(|m| !m.boxes.is_empty() && matches!(m.bound, Bound::Group { .. }))
-    });
-    #[cfg(not(target_os = "linux"))]
-    let needs_cgroup = false;
     let platform = format!("{}/{}", env::consts::OS, env::consts::ARCH);
     let supported = (cfg!(target_os = "linux") || cfg!(target_os = "macos"))
         && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
@@ -337,7 +353,7 @@ pub(crate) fn cli(args: &[OsString]) -> i32 {
         check_node(has_boxes),
         check_tsc(),
         check_z3(),
-        check_sandbox(has_boxes, needs_cgroup),
+        check_sandbox(manifest_res.as_ref().and_then(|r| r.as_ref().ok())),
     ];
     if let (Some(mpath), Some(res)) = (manifest_path.as_deref(), manifest_res) {
         match res {
@@ -385,7 +401,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::parse_doctor_args;
+    use super::{parse_doctor_args, supported_node};
 
     #[test]
     fn parses_doctor_cli_flags_and_rejects_bad_usage() {
@@ -405,5 +421,15 @@ mod tests {
         assert!(parse_doctor_args(&[OsString::from("--json"), OsString::from("--json")]).is_err());
         assert!(parse_doctor_args(&[OsString::from("--bogus")]).is_err());
         assert!(parse_doctor_args(&[OsString::from("a.json"), OsString::from("b.json")]).is_err());
+    }
+
+    #[test]
+    fn runtime_floor_is_node_22_18() {
+        for version in ["v22.18.0", "v22.21.1", "v24.20.0", "v26.13.1"] {
+            assert!(supported_node(version), "{version}");
+        }
+        for version in ["v22.17.9", "v20.18.0", "v24", "", "v22.invalid.0"] {
+            assert!(!supported_node(version), "{version}");
+        }
     }
 }
