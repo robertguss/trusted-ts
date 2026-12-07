@@ -569,14 +569,11 @@ impl<'a> Statements<'_, 'a> {
     fn try_statement(&mut self, node: &TryStatement<'a>) -> bool {
         let base = self.exits.len();
         let initial = self.checker.flow_snapshot();
-        let outer = self.checker.replace_exception_path(Some(initial));
+        let outer = self.checker.watch_exceptions(initial);
         let try_falls = self.scoped(&node.block.body);
         let mut normal = try_falls.then(|| self.checker.flow_snapshot());
         // An operation may also fault between assignments, before reaching an explicit throw.
-        let implicit = self
-            .checker
-            .replace_exception_path(None)
-            .unwrap_or_default();
+        let implicit = self.checker.collected_exceptions();
         self.exits.push((Exit::Throw, implicit));
         if let Some(catch) = &node.handler {
             let mut thrown = Vec::new();
@@ -589,7 +586,7 @@ impl<'a> Statements<'_, 'a> {
             }
             let caught = self.join(thrown).unwrap_or_default();
             self.checker.restore_flow(caught.clone());
-            self.checker.replace_exception_path(Some(caught));
+            self.checker.watch_exceptions(caught);
             self.checker.push_scope();
             if let Some(param) = &catch.param {
                 bind_pattern(self.checker, &param.pattern, UNKNOWN, true, UNKNOWN);
@@ -601,14 +598,10 @@ impl<'a> Statements<'_, 'a> {
                 normal =
                     Some(normal.map_or_else(|| path.clone(), |n| self.checker.merge(n, &path)));
             }
-            self.exits.push((
-                Exit::Throw,
-                self.checker
-                    .replace_exception_path(None)
-                    .unwrap_or_default(),
-            ));
+            self.exits
+                .push((Exit::Throw, self.checker.collected_exceptions()));
         }
-        self.checker.replace_exception_path(outer);
+        self.checker.resume_exceptions(outer);
         if let Some(body) = &node.finalizer {
             let pending = self.exits.split_off(base);
             let entry = self

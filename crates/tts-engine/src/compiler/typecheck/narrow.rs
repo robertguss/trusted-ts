@@ -2,7 +2,7 @@ use oxc_ast::ast::{Argument, Expression};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
-use super::env::{Checker, FlowEnv, PathField};
+use super::env::{Checker, PathField};
 use super::ty::*;
 
 #[derive(Clone)]
@@ -13,20 +13,6 @@ enum Test {
     Array,
     Truthy,
     Nullish,
-}
-
-impl Checker<'_> {
-    pub(super) fn merge(&mut self, mut a: FlowEnv, b: &FlowEnv) -> FlowEnv {
-        a.retain(|key, ty| {
-            if let Some(other) = b.get(key) {
-                *ty = self.types.union([*ty, *other]);
-                true
-            } else {
-                false
-            }
-        });
-        a
-    }
 }
 
 impl<'a> Checker<'a> {

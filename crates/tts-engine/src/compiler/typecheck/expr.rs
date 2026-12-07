@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 use super::builtins;
 use super::env::Checker;
+use super::operand_check::is_array_method;
 use super::ty::*;
 
 impl<'a> Checker<'a> {
@@ -184,138 +187,219 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn iterable(&mut self, id: TyId, span: Span) -> TyId {
-        builtins::element(&mut self.types, id).unwrap_or_else(|| {
-            self.error(span, 2488, "Type must have an iterator.");
-            INVALID
-        })
-    }
-
-    pub(super) fn read_key(&mut self, id: TyId, key: &str, span: Span) -> TyId {
-        self.access(id, Some(key), STRING, span, false).0
-    }
-
-    pub(super) fn read_index(&mut self, id: TyId, index: usize, span: Span) -> TyId {
-        self.access(id, Some(&index.to_string()), NUMBER, span, false)
-            .0
-    }
-
-    pub(super) fn access(
-        &mut self,
-        receiver: TyId,
-        name: Option<&str>,
-        index: TyId,
-        span: Span,
-        write: bool,
-    ) -> (TyId, bool) {
-        let fields = self
-            .types
-            .members(receiver)
+    fn object_literal(&mut self, node: &ObjectExpression<'a>, expected: Option<TyId>) -> TyId {
+        let object_targets = expected
             .into_iter()
-            .map(|id| self.index_field(id, name, index, span, write))
-            .collect::<Vec<_>>();
-        if write && fields.iter().any(|field| field.readonly) {
-            let (code, msg) =
-                if name.is_none() || name.is_some_and(|key| key.parse::<usize>().is_ok()) {
-                    (2542, "Index signature only permits reading.")
+            .flat_map(|id| self.types.members(id))
+            .filter_map(|id| {
+                if let Ty::Object(object) = self.types.get(self.types.base(id)) {
+                    Some(object.clone())
                 } else {
-                    (2540, "Cannot assign to a readonly property.")
-                };
-            self.error(span, code, msg);
-        }
-        let optional = fields.iter().any(|field| field.optional);
-        let ty = if write {
-            let mut candidates = fields.iter().map(|field| field.ty);
-            let first = candidates.next().unwrap_or(NEVER);
-            candidates.fold(first, |a, b| {
-                if self.types.is_assignable(a, b) {
-                    a
-                } else if self.types.is_assignable(b, a) {
-                    b
-                } else {
-                    NEVER
+                    None
                 }
             })
-        } else {
-            let members = fields
-                .into_iter()
-                .map(|field| self.types.optional(field))
-                .collect::<Vec<_>>();
-            self.types.union(members)
-        };
-        (ty, optional)
+            .collect::<Vec<_>>();
+        let targets = object_targets
+            .iter()
+            .filter(|object| {
+                node.properties.iter().all(|member| {
+                    let ObjectPropertyKind::ObjectProperty(prop) = member else {
+                        return true;
+                    };
+                    let Some(name) = prop.key.static_name() else {
+                        return true;
+                    };
+                    let Some(field) = name.as_str().and_then(|name| object.fields.get(name)) else {
+                        return true;
+                    };
+                    match (self.types.get(field.ty), &prop.value) {
+                        (Ty::StringLit(want), Expression::StringLiteral(got)) => {
+                            got.value.as_str() == Some(want)
+                        }
+                        (Ty::BoolLit(want), Expression::BooleanLiteral(got)) => got.value == *want,
+                        (Ty::NumberLit(want), Expression::NumericLiteral(got)) => {
+                            got.value == *want
+                        }
+                        _ => true,
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut result = Object::default();
+        for member in &node.properties {
+            match member {
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    let ty = self.infer(&spread.argument);
+                    self.spread_object(&mut result, ty, spread.span);
+                }
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    let Some(name) = prop.key.static_name().and_then(|name| name.into_cow_str())
+                    else {
+                        self.infer(&prop.value);
+                        continue;
+                    };
+                    let context_types = targets
+                        .iter()
+                        .filter_map(|object| {
+                            object
+                                .fields
+                                .get(name.as_ref())
+                                .copied()
+                                .or(object.rest)
+                                .map(|field| field.ty)
+                        })
+                        .collect::<Vec<_>>();
+                    let context =
+                        (!context_types.is_empty()).then(|| self.types.union(context_types));
+                    let ty = if let Expression::FunctionExpression(function) = &prop.value {
+                        let ctx = self.function_context(context);
+                        let sig = self.function_value(function, ctx.as_ref());
+                        self.types.add(Ty::Func(sig))
+                    } else {
+                        self.expression(&prop.value, context)
+                    };
+                    let ty = if context.is_none() {
+                        self.types.widen(ty)
+                    } else {
+                        ty
+                    };
+                    if let Some(context) = context
+                        && matches!(
+                            prop.value.without_parentheses(),
+                            Expression::ObjectExpression(_)
+                        )
+                    {
+                        self.expect(ty, context, prop.value.span(), true);
+                    }
+                    result.fields.insert(name.into_owned(), Field::required(ty));
+                }
+            }
+        }
+        self.types.add(Ty::Object(result))
     }
 
-    fn index_field(
-        &mut self,
-        id: TyId,
-        name: Option<&str>,
-        index: TyId,
-        span: Span,
-        write: bool,
-    ) -> Field {
-        if matches!(id, ANY | INVALID | NEVER) {
-            return Field::required(id);
-        }
-        if name.is_some()
-            && let Some(field) = name.and_then(|name| builtins::property(&mut self.types, id, name))
-        {
-            return field;
-        }
-        let numeric = name.map_or_else(
-            || self.types.is_assignable(index, NUMBER),
-            |name| name.parse::<f64>().is_ok(),
-        );
-        let (ty, readonly, optional) = match self.types.get(self.types.base(id)) {
-            Ty::Array(elem, ro) if numeric => (*elem, *ro, true),
-            Ty::Tuple(elems, ro) if numeric => {
-                let readonly = *ro;
-                if let Some(name) = name {
-                    let field = name.parse::<usize>().ok().and_then(|i| elems.get(i));
-                    if let Some(field) = field {
-                        return Field { readonly, ..*field };
+    pub(super) fn spread_object(&mut self, into: &mut Object, ty: TyId, span: Span) {
+        let members = self.types.members(ty);
+        let mut fields = HashMap::<String, Vec<Field>>::new();
+        for member in &members {
+            match self.types.get(self.types.base(*member)) {
+                Ty::Object(obj) => {
+                    into.rest = obj.rest.or(into.rest);
+                    for (name, field) in &obj.fields {
+                        fields.entry(name.clone()).or_default().push(*field);
                     }
-                    self.error(span, 2493, "Tuple has no element at this index.");
-                    return Field::required(INVALID);
                 }
-                let elems = elems.iter().map(|field| field.ty).collect::<Vec<_>>();
-                (self.types.union(elems), readonly, true)
-            }
-            Ty::String | Ty::StringLit(_) | Ty::Template(_) if numeric => (STRING, true, true),
-            Ty::RegExpMatchArray if numeric => (STRING, false, name != Some("0")),
-            Ty::Object(object) if object.rest.is_some() => {
-                let field = object.rest.unwrap_or_else(|| Field::required(INVALID));
-                if !self.types.is_assignable(index, STRING)
-                    && !self.types.is_assignable(index, NUMBER)
-                {
-                    self.error(span, 2538, "Type cannot be used as an index type.");
-                }
-                (field.ty, field.readonly, true)
-            }
-            Ty::Null | Ty::Undefined | Ty::Void => {
-                self.error(span, 18048, "Object is possibly null or undefined.");
-                return Field::required(INVALID);
-            }
-            Ty::Unknown | Ty::NonNullUnknown => {
-                self.error(span, 18046, "Object is of type unknown.");
-                return Field::required(INVALID);
-            }
-            _ => {
-                self.error(
+                Ty::Any => into.rest = Some(Field::required(ANY)),
+                Ty::Null | Ty::Undefined | Ty::Never | Ty::Invalid => {}
+                _ => self.error(
                     span,
-                    if name.is_some() { 2339 } else { 7053 },
-                    name.map_or_else(
-                        || "Element implicitly has no index signature.".into(),
-                        |name| format!("Property '{name}' does not exist on this type."),
-                    ),
-                );
-                return Field::required(INVALID);
+                    2698,
+                    "Spread types may only be created from object types.",
+                ),
             }
-        };
-        Field {
-            ty,
-            readonly,
-            optional: optional && !write,
+        }
+        for (name, alternatives) in fields {
+            let ty = self.types.union(alternatives.iter().map(|item| item.ty));
+            let optional = alternatives.len() < members.len()
+                || alternatives.iter().any(|field| field.optional);
+            if optional && let Some(previous) = into.fields.get_mut(&name) {
+                previous.ty = self.types.union([previous.ty, ty]);
+            } else {
+                into.fields.insert(
+                    name,
+                    Field {
+                        ty,
+                        optional,
+                        readonly: false,
+                    },
+                );
+            }
+        }
+    }
+
+    fn array_literal(&mut self, node: &ArrayExpression<'a>, expected: Option<TyId>) -> TyId {
+        let contexts = expected
+            .into_iter()
+            .flat_map(|id| self.types.members(id))
+            .filter_map(|id| match self.types.get(self.types.base(id)) {
+                ty @ (Ty::Array(..) | Ty::Tuple(..)) => Some(ty.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let has_spread = node
+            .elements
+            .iter()
+            .any(|element| matches!(element, ArrayExpressionElement::SpreadElement(_)));
+        let prefer_tuple = contexts.iter().any(|context| matches!(context, Ty::Tuple(fields, _) if has_spread || fields.len() == node.elements.len()));
+        let contexts = contexts
+            .into_iter()
+            .filter(|context| matches!(context, Ty::Tuple(..)) == prefer_tuple)
+            .collect::<Vec<_>>();
+        let mut fields = Vec::new();
+        let mut fixed_length = true;
+        for element in &node.elements {
+            match element {
+                ArrayExpressionElement::SpreadElement(spread) => {
+                    let ty = self.infer(&spread.argument);
+                    if prefer_tuple
+                        && node.elements.len() == 1
+                        && matches!(self.types.get(ty), Ty::Union(_))
+                    {
+                        let alternatives = self
+                            .types
+                            .members(ty)
+                            .into_iter()
+                            .map(|id| match self.types.get(self.types.base(id)) {
+                                Ty::Tuple(fields, _) => Some(Ty::Tuple(fields.clone(), false)),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(tuples) = alternatives {
+                            let ids = tuples
+                                .into_iter()
+                                .map(|tuple| self.types.add(tuple))
+                                .collect::<Vec<_>>();
+                            return self.types.union(ids);
+                        }
+                    }
+                    if let Ty::Tuple(elems, _) = self.types.get(self.types.base(ty)) {
+                        fields.extend(elems.iter().copied());
+                    } else {
+                        fixed_length = false;
+                        fields.push(Field::required(self.iterable(ty, spread.span)));
+                    }
+                }
+                ArrayExpressionElement::Elision(_) => fields.push(Field::required(UNDEFINED)),
+                element => {
+                    let Some(expr) = element.as_expression() else {
+                        continue;
+                    };
+                    let targets = contexts
+                        .iter()
+                        .filter_map(|context| match context {
+                            Ty::Array(elem, _) => Some(*elem),
+                            Ty::Tuple(fields_expected, _) => {
+                                fields_expected.get(fields.len()).map(|field| field.ty)
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let target = (!targets.is_empty()).then(|| self.types.union(targets));
+                    let ty = if let Some(target) = target {
+                        self.check(expr, target)
+                    } else {
+                        let inferred = self.infer(expr);
+                        self.types.widen(inferred)
+                    };
+                    fields.push(Field::required(ty));
+                }
+            }
+        }
+        if prefer_tuple && fixed_length {
+            self.types.add(Ty::Tuple(fields, false))
+        } else {
+            let elements = self.types.union(fields.into_iter().map(|field| field.ty));
+            self.types.add(Ty::Array(elements, false))
         }
     }
 
@@ -377,79 +461,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn binary(&mut self, op: BinaryOperator, left: TyId, right: TyId, span: Span) -> TyId {
-        match op {
-            BinaryOperator::StrictEquality
-            | BinaryOperator::StrictInequality
-            | BinaryOperator::Equality
-            | BinaryOperator::Inequality => {
-                if !self.types.nullish(left)
-                    && !self.types.nullish(right)
-                    && !self.types.overlap(left, right)
-                {
-                    self.error(span, 2367, "This comparison appears to be unintentional because the types have no overlap.");
-                }
-                BOOLEAN
-            }
-            BinaryOperator::In => {
-                if !builtins::is_object(&self.types, right) {
-                    self.error(
-                        span,
-                        2322,
-                        "The right-hand side of 'in' must be a non-primitive object.",
-                    );
-                }
-                let key = self.types.union([STRING, NUMBER]);
-                self.expect(left, key, span, false);
-                BOOLEAN
-            }
-            BinaryOperator::Instanceof => BOOLEAN,
-            BinaryOperator::Addition => self.addition(left, right, span),
-            BinaryOperator::LessThan
-            | BinaryOperator::LessEqualThan
-            | BinaryOperator::GreaterThan
-            | BinaryOperator::GreaterEqualThan => {
-                let numeric = self.types.is_assignable(left, NUMBER)
-                    && self.types.is_assignable(right, NUMBER);
-                let textual = self.types.is_assignable(left, STRING)
-                    && self.types.is_assignable(right, STRING);
-                if !numeric && !textual {
-                    self.error(
-                        span,
-                        2365,
-                        "Relational operands must both be numbers or both be strings.",
-                    );
-                }
-                BOOLEAN
-            }
-            _ => {
-                self.expect(left, NUMBER, span, false);
-                self.expect(right, NUMBER, span, false);
-                NUMBER
-            }
-        }
-    }
-
-    pub(super) fn addition(&mut self, left: TyId, right: TyId, span: Span) -> TyId {
-        if matches!(left, ANY | INVALID) {
-            return left;
-        }
-        if matches!(right, ANY | INVALID) {
-            return right;
-        }
-        if self.types.is_assignable(left, STRING) || self.types.is_assignable(right, STRING) {
-            let primitive = self.types.union([NUMBER, STRING, BOOLEAN, NULL, UNDEFINED]);
-            self.expect(left, primitive, span, false);
-            self.expect(right, primitive, span, false);
-            STRING
-        } else {
-            self.expect(left, NUMBER, span, false);
-            self.expect(right, NUMBER, span, false);
-            NUMBER
-        }
-    }
-
-    pub(super) fn function_context(&self, expected: Option<TyId>) -> Option<FuncSig> {
+    fn function_context(&self, expected: Option<TyId>) -> Option<FuncSig> {
         expected
             .into_iter()
             .flat_map(|id| self.types.members(id))
@@ -623,11 +635,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn function_value(
-        &mut self,
-        node: &Function<'a>,
-        expected: Option<&FuncSig>,
-    ) -> FuncSig {
+    fn function_value(&mut self, node: &Function<'a>, expected: Option<&FuncSig>) -> FuncSig {
         let initial = self.flow.clone();
         self.push_scope();
         let params = self.parameters(&node.params, expected);
@@ -1167,27 +1175,4 @@ fn predicate_expression(expr: &Expression<'_>) -> bool {
         }
         _ => false,
     }
-}
-
-fn is_array_method(types: &Types, receiver: TyId, name: &str) -> bool {
-    matches!(
-        name,
-        "map"
-            | "flatMap"
-            | "filter"
-            | "forEach"
-            | "some"
-            | "every"
-            | "find"
-            | "findLast"
-            | "findIndex"
-            | "findLastIndex"
-            | "reduce"
-            | "reduceRight"
-    ) && types.members(receiver).into_iter().all(|member| {
-        matches!(
-            types.get(types.base(member)),
-            Ty::Array(..) | Ty::Tuple(..) | Ty::RegExpMatchArray
-        )
-    })
 }

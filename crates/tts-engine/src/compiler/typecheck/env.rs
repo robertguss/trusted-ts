@@ -73,6 +73,8 @@ impl<'a> Definition<'a> {
     }
 }
 
+pub(super) struct ExceptionPath(Option<FlowEnv>);
+
 pub(super) struct BranchEffects {
     exceptions: Option<FlowEnv>,
     finally_writes: Option<Vec<Option<PathKey>>>,
@@ -214,8 +216,16 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn replace_exception_path(&mut self, path: Option<FlowEnv>) -> Option<FlowEnv> {
-        std::mem::replace(&mut self.exceptions, path)
+    pub(super) fn watch_exceptions(&mut self, flow: FlowEnv) -> ExceptionPath {
+        ExceptionPath(self.exceptions.replace(flow))
+    }
+
+    pub(super) fn collected_exceptions(&mut self) -> FlowEnv {
+        self.exceptions.take().unwrap_or_default()
+    }
+
+    pub(super) fn resume_exceptions(&mut self, path: ExceptionPath) {
+        self.exceptions = path.0;
     }
 
     pub(super) fn start_finally(&mut self) -> Option<Vec<Option<PathKey>>> {
@@ -232,6 +242,18 @@ impl<'a> Checker<'a> {
             outer.extend_from_slice(&changes);
         }
         changes
+    }
+
+    pub(super) fn merge(&mut self, mut a: FlowEnv, b: &FlowEnv) -> FlowEnv {
+        a.retain(|key, ty| {
+            if let Some(other) = b.get(key) {
+                *ty = self.types.union([*ty, *other]);
+                true
+            } else {
+                false
+            }
+        });
+        a
     }
 
     pub(super) fn write_path(&mut self, path: Option<PathKey>, ty: TyId) {
