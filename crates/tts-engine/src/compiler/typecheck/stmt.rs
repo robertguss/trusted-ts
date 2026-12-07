@@ -342,17 +342,13 @@ impl<'a> Statements<'_, 'a> {
                 // Continue checking lexical bindings and diagnostics, but discard dead effects.
                 let flow = self.checker.flow_snapshot();
                 let count = self.exits.len();
-                let writes = self.checker.writes.as_ref().map(Vec::len);
-                let exceptions = self.checker.exceptions.take();
-                let changes = self.checker.finally_writes.take();
+                let writes = self.checker.write_checkpoint();
+                let effects = self.checker.pause_branch_effects();
                 for dead in &statements[idx + 1..] {
                     self.statement(dead);
                 }
-                self.checker.finally_writes = changes;
-                self.checker.exceptions = exceptions;
-                if let (Some(writes), Some(n)) = (&mut self.checker.writes, writes) {
-                    writes.truncate(n);
-                }
+                self.checker.resume_branch_effects(effects);
+                self.checker.rewind_writes(writes);
                 self.checker.restore_flow(flow);
                 self.exits.truncate(count);
                 return false;
@@ -573,11 +569,14 @@ impl<'a> Statements<'_, 'a> {
     fn try_statement(&mut self, node: &TryStatement<'a>) -> bool {
         let base = self.exits.len();
         let initial = self.checker.flow_snapshot();
-        let outer = self.checker.exceptions.replace(initial);
+        let outer = self.checker.replace_exception_path(Some(initial));
         let try_falls = self.scoped(&node.block.body);
         let mut normal = try_falls.then(|| self.checker.flow_snapshot());
         // An operation may also fault between assignments, before reaching an explicit throw.
-        let implicit = self.checker.exceptions.take().unwrap_or_default();
+        let implicit = self
+            .checker
+            .replace_exception_path(None)
+            .unwrap_or_default();
         self.exits.push((Exit::Throw, implicit));
         if let Some(catch) = &node.handler {
             let mut thrown = Vec::new();
@@ -590,7 +589,7 @@ impl<'a> Statements<'_, 'a> {
             }
             let caught = self.join(thrown).unwrap_or_default();
             self.checker.restore_flow(caught.clone());
-            self.checker.exceptions = Some(caught);
+            self.checker.replace_exception_path(Some(caught));
             self.checker.push_scope();
             if let Some(param) = &catch.param {
                 bind_pattern(self.checker, &param.pattern, UNKNOWN, true, UNKNOWN);
@@ -604,10 +603,12 @@ impl<'a> Statements<'_, 'a> {
             }
             self.exits.push((
                 Exit::Throw,
-                self.checker.exceptions.take().unwrap_or_default(),
+                self.checker
+                    .replace_exception_path(None)
+                    .unwrap_or_default(),
             ));
         }
-        self.checker.exceptions = outer;
+        self.checker.replace_exception_path(outer);
         if let Some(body) = &node.finalizer {
             let pending = self.exits.split_off(base);
             let entry = self
@@ -619,13 +620,9 @@ impl<'a> Statements<'_, 'a> {
                 )
                 .unwrap_or_default();
             self.checker.restore_flow(entry);
-            let outer_writes = self.checker.finally_writes.replace(Vec::new());
+            let outer_writes = self.checker.start_finally();
             let falls = self.scoped(&body.body);
-            let changes = self.checker.finally_writes.take().unwrap_or_default();
-            self.checker.finally_writes = outer_writes;
-            if let Some(outer) = &mut self.checker.finally_writes {
-                outer.extend_from_slice(&changes);
-            }
+            let changes = self.checker.finish_finally(outer_writes);
             if !falls {
                 return false;
             }
@@ -668,14 +665,12 @@ impl<'a> Statements<'_, 'a> {
     fn collect_loop_writes(&mut self, visit: impl FnOnce(&mut Self)) {
         let before = self.checker.start_loop_pass();
         let exit_count = self.exits.len();
-        let exceptions = self.checker.exceptions.take();
-        let changes = self.checker.finally_writes.take();
+        let effects = self.checker.pause_branch_effects();
         self.targets.push(true);
         visit(self);
         self.targets.pop();
         self.exits.truncate(exit_count);
-        self.checker.exceptions = exceptions;
-        self.checker.finally_writes = changes;
+        self.checker.resume_branch_effects(effects);
         self.checker.finish_loop_pass(before);
     }
 

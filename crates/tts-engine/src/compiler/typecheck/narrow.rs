@@ -2,7 +2,7 @@ use oxc_ast::ast::{Argument, Expression};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
-use super::env::{Checker, FlowEnv, PathField, PathKey};
+use super::env::{Checker, FlowEnv, PathField};
 use super::ty::*;
 
 #[derive(Clone)]
@@ -367,26 +367,6 @@ impl<'a> Checker<'a> {
                 let known = truth(&self.types, id);
                 known.is_none_or(|value| yes == value).then_some(id)
             }
-        }
-    }
-
-    pub(super) fn write_path(&mut self, path: Option<PathKey>, ty: TyId) {
-        if let Some(changes) = &mut self.finally_writes {
-            changes.push(path.clone());
-        }
-        if let Some(path) = path {
-            if let Some(writes) = &mut self.writes {
-                writes.push((path.clone(), ty));
-            }
-            self.flow.retain(|key, _| !key.invalidated_by(&path));
-            self.set_value(path, ty);
-        } else {
-            // An untracked computed write may alias any tracked property.
-            self.flow.retain(|key, _| key.fields.is_empty());
-        }
-        if let Some(before) = self.exceptions.take() {
-            let now = self.flow_snapshot();
-            self.exceptions = Some(self.merge(before, &now));
         }
     }
 }
