@@ -12,7 +12,10 @@ const exec = promisify(execFile);
 
 test("Box Contract v30 documents Linux resource modes and confinement requirements", () => {
   const text = readFileSync(new URL("boxes.md", import.meta.url), "utf8");
-  assert.match(text, /^Box contract version: 30$/m);
+  assert.match(text, /^Box contract version: 31$/m);
+  assert.ok(text.includes("`/etc/pki/tls/certs/ca-bundle.crt`"));
+  assert.ok(!text.includes("`/etc/pki`"));
+  assert.ok(text.includes("does not retry under a weaker bound"));
   for (const term of [
     "limits.resourceMode", "limits.minLandlockAbi", "bare-metal", "RLIMIT_AS", "RLIMIT_NOFILE",
     "--v8-pool-size", "UV_THREADPOOL_SIZE", "memory.swap.max", "BestEffort", "NotEnforced",

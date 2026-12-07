@@ -1,6 +1,6 @@
 # The box contract
 
-Box contract version: 30
+Box contract version: 31
 
 This file is the whole agreement between `tts-box` and its checks. `tts-box` is built from this file, the slice 2 pass line, the memory pass line in `slices/2/memory/`, the guard pass line in `slices/2/guard/`, the slice 4 pass line in `slices/4/pass-line.md`, the slice 5a pass line in `slices/5a/pass-line.md`, the slice 5b pass line in `slices/5b/pass-line.md`, the slice 6 pass line in `slices/6/pass-line.md`, the slice 7 pass line in `slices/7/pass-line.md`, the slice 8 pass line in `slices/8/pass-line.md`, the slice 9 pass line in `slices/9/pass-line.md`, the slice 10 pass line in `slices/10/pass-line.md`, the slice 11 pass line in `slices/11/pass-line.md`, the slice 12 pass line in `slices/12/pass-line.md`, the slice 13 pass line in `slices/13/pass-line.md`, the slice 14 pass line in `slices/14/pass-line.md`, the slice 15 pass line in `slices/15/pass-line.md`, the slice 16 pass line in `slices/16/pass-line.md`, the slice 17 pass line in `slices/17/pass-line.md`, the slice 18 pass line in `slices/18/pass-line.md`, the slice 19 pass line in `slices/19/pass-line.md`, the slice 20 pass line in `slices/20/pass-line.md`, the slice 21 pass line in `slices/21/pass-line.md`, the slice 22 pass line in `slices/22/pass-line.md`, the slice 24 pass line in `slices/24/pass-line.md` and the slice 25 pass line in `slices/25/pass-line.md`. The checks are written from this file alone. Where this file and any other document differ about `tts-box`, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -129,7 +129,7 @@ Beside its grant, a box may read:
 
 - its own folder, `<folder>`, and everything under it;
 - the one file `<program>`;
-- each of these that exists: `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache`, `/etc/ssl/openssl.cnf`, `/etc/ssl/certs`, `/usr/share/ca-certificates`, `/etc/pki` and `/proc/self/stat`;
+- each of these that exists: `/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache`, `/etc/ssl/openssl.cnf`, `/etc/ssl/certs`, `/usr/share/ca-certificates`, `/etc/pki/tls/certs/ca-bundle.crt` and `/proc/self/stat`;
 - the existing `lib` folder under a non-system Node installation prefix, such as one used by mise, Volta, nvm, /opt or Nix;
 - with `--memory`: the one file `/proc/self/cgroup`, and the folder of the box's own control group under `/sys/fs/cgroup` with the files in it.
 
@@ -522,7 +522,7 @@ The optional `limits.resourceMode` is one of `"auto"`, `"cgroup"`, `"systemd"` o
 
 For compatibility, an explicit `addressSpace` gives the specified hard address-space limit. It can be combined with `auto` or `container`, and is refused with `cgroup`, `systemd`, `memory`, `tasks` or `cpuWeight`.
 
-The host never changes from one bound to the other by itself. Where it cannot start a box in a memory group it refuses to start, as section 6.1 says.
+The host selects the bound at startup as specified above. If a box fails to start under the selected bound, the host does not retry under a weaker bound.
 
 A relative path is taken from the manifest's folder. Two processes may share one program file.
 

@@ -111,7 +111,7 @@ fn in_container() -> bool {
 
 // Guard user-manager inputs without requiring a running systemd or a bus.
 // An explicit legacy addressSpace manifest keeps its original grant rules.
-fn local_resource_paths() -> Vec<PathBuf> {
+fn local_resource_paths() -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
     let mut guard = |path: PathBuf| guard_settled(&path, &mut paths);
     guard(PathBuf::from(TREE));
@@ -162,7 +162,26 @@ fn local_resource_paths() -> Vec<PathBuf> {
             guard(folder);
         }
     }
-    paths
+    // A running manager may have different XDG and SYSTEMD_UNIT_PATH settings.
+    // SAFETY: getuid only reads this process's real user ID.
+    let standard = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    let mut runtimes = vec![standard];
+    if !runtimes.contains(&runtime) {
+        runtimes.push(runtime);
+    }
+    for dir in runtimes {
+        let socket = dir.join("systemd/private");
+        if socket
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", socket.display()))?
+        {
+            let mut cmd = user("systemctl");
+            cmd.env("XDG_RUNTIME_DIR", dir)
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
+            paths.extend(manager_paths(cmd)?);
+        }
+    }
+    Ok(paths)
 }
 
 pub(crate) fn resolve(
@@ -173,7 +192,7 @@ pub(crate) fn resolve(
         return Ok((ActiveResourceMode::Container, Vec::new()));
     }
     if mode == ResourceMode::Container {
-        return Ok((ActiveResourceMode::Container, local_resource_paths()));
+        return Ok((ActiveResourceMode::Container, local_resource_paths()?));
     }
     let direct = matches!(mode, ResourceMode::Auto | ResourceMode::Cgroup)
         .then(probe_direct)
@@ -196,14 +215,14 @@ pub(crate) fn resolve(
                 .ok_or("no delegated cgroup v2 subtree")?;
             Ok((
                 ActiveResourceMode::DirectCgroup(parent),
-                local_resource_paths(),
+                local_resource_paths()?,
             ))
         }
         Selection::Systemd => Ok((
             ActiveResourceMode::SystemdUser,
             systemd.transpose()?.unwrap_or_default(),
         )),
-        Selection::Container => Ok((ActiveResourceMode::Container, local_resource_paths())),
+        Selection::Container => Ok((ActiveResourceMode::Container, local_resource_paths()?)),
         Selection::Unavailable => {
             let cause = direct
                 .err()
@@ -266,9 +285,26 @@ fn own_group() -> io::Result<PathBuf> {
     ))
 }
 
-// A sibling is useful when the host occupies a manager leaf in a delegated
-// subtree. Only leave that leaf if doing so preserves its resource policy.
-fn unrestricted_manager(group: &Path, parent: &Path) -> bool {
+// For sibling placement, the administrator must provision a dedicated domain,
+// attach ALL inherited policy (including cgroup BPF) there or above, enable
+// the delegated controllers, and put the host in its policy-free "manager"
+// child. Set TTS_DELEGATED_CGROUP_ROOT in the trusted host environment to
+// that domain's absolute cgroupfs path. The layout and policy must remain
+// stable while the host runs. Controller defaults alone cannot attest this.
+const DELEGATED_ROOT: &str = "TTS_DELEGATED_CGROUP_ROOT";
+
+fn delegated_parent<'a>(group: &'a Path, selected: Option<&Path>) -> Option<&'a Path> {
+    let parent = group.parent()?;
+    (selected == Some(parent)
+        && parent.starts_with(TREE)
+        && parent != Path::new(TREE)
+        && group.file_name()? == "manager"
+        && parent.extension().is_none_or(|ext| ext != "slice")
+        && manager_limits_default(group, parent))
+    .then_some(parent)
+}
+
+fn manager_limits_default(group: &Path, parent: &Path) -> bool {
     let Ok(controllers) = fs::read_to_string(parent.join("cgroup.subtree_control")) else {
         return false;
     };
@@ -279,7 +315,8 @@ fn unrestricted_manager(group: &Path, parent: &Path) -> bool {
         return false;
     }
     [
-        ("cpu.max", "max"),
+        ("cpu.max", "max 100000"),
+        ("cpu.max.burst", "0"),
         ("cpu.weight", "100"),
         ("cpu.idle", "0"),
         ("cpu.uclamp.min", "0.00"),
@@ -298,7 +335,7 @@ fn unrestricted_manager(group: &Path, parent: &Path) -> bool {
     .iter()
     .all(
         |(file, expected)| match fs::read_to_string(group.join(file)) {
-            Ok(value) => value.split_whitespace().next() == Some(*expected),
+            Ok(value) => value.trim() == *expected,
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         },
     )
@@ -307,13 +344,8 @@ fn unrestricted_manager(group: &Path, parent: &Path) -> bool {
 fn probe_direct() -> io::Result<PathBuf> {
     let current = own_group()?;
     let mut failure = io::Error::other("no writable delegated cgroup v2 subtree");
-    let parent = current.parent().filter(|parent| {
-        parent.starts_with(TREE)
-            && unrestricted_manager(&current, parent)
-            && parent
-                .extension()
-                .is_none_or(|extension| extension != "slice")
-    });
+    let selected = std::env::var_os(DELEGATED_ROOT).map(PathBuf::from);
+    let parent = delegated_parent(&current, selected.as_deref());
     for parent in std::iter::once(current.as_path()).chain(parent) {
         let probe = (|| {
             let (leaf, _) = Leaf::new(parent, 1 << 30, 64, 100)?;
@@ -409,7 +441,7 @@ impl Leaf {
             .open(leaf.path.join("memory.swap.max"))
         {
             Ok(mut file) => io::Write::write_all(&mut file, b"0")?,
-            Err(e) if swapless(&e, &fs::read_to_string("/proc/swaps")) => (),
+            Err(e) if swap_limit_absent(&leaf.path, &e) => (),
             Err(e) => return Err(e),
         }
         let cpu_enabled = match OpenOptions::new()
@@ -449,6 +481,14 @@ impl Drop for Leaf {
         // Child::wait closes stdin first, releasing the owner.
         let _ = self.owner.wait();
     }
+}
+
+fn swap_limit_absent(group: &Path, error: &io::Error) -> bool {
+    // memory.max has already been verified. A kernel without memcg swap
+    // accounting exposes neither swap control, even when the host uses swap.
+    error.kind() == io::ErrorKind::NotFound
+        && (matches!(group.join("memory.swap.current").try_exists(), Ok(false))
+            || swapless(error, &fs::read_to_string("/proc/swaps")))
 }
 
 fn swapless(error: &io::Error, swaps: &io::Result<String>) -> bool {
@@ -500,9 +540,7 @@ pub fn held(
         let path = folder.join(file);
         let value = fs::read_to_string(&path);
         let unaccounted = file == "memory.swap.max"
-            && value
-                .as_ref()
-                .is_err_and(|e| swapless(e, &fs::read_to_string("/proc/swaps")));
+            && value.as_ref().is_err_and(|e| swap_limit_absent(&folder, e));
         check_limit(&path, value, needed, unaccounted)?;
     }
     Ok([PathBuf::from(OWN), folder])
@@ -549,8 +587,12 @@ fn systemd_paths() -> Result<Vec<PathBuf>, String> {
 }
 
 fn guarded() -> Result<Vec<PathBuf>, String> {
+    manager_paths(user("systemctl"))
+}
+
+fn manager_paths(mut cmd: Command) -> Result<Vec<PathBuf>, String> {
     let failed = |r: String| format!("the user's systemd does not report its unit folders: {r}");
-    let out = user("systemctl")
+    let out = cmd
         .args(["show", "-p", "UnitPath", "--value"])
         .stdin(Stdio::null())
         .output()

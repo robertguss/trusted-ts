@@ -359,6 +359,7 @@ fn simulator_rejects_invalid_resource_bounds_like_the_host() {
 #[test]
 fn direct_cgroup_is_removed_after_host_sigkill() {
     const NESTED: &str = "TTS_TEST_DELEGATED_SCOPE";
+    const ROOT: &str = "TTS_DELEGATED_CGROUP_ROOT";
     if std::env::var_os(NESTED).is_none() {
         if !Command::new("systemctl")
             .args(["--user", "show", "-p", "Version", "--value"])
@@ -449,7 +450,30 @@ for await (const line of createInterface({input: process.stdin})) {
     )
     .unwrap();
 
+    let policy_root = manager.parent().unwrap();
+    // A fresh manager with default resource knobs is not an attestation
+    // that sibling placement preserves policy. Only the exact root opts in.
+    for selected in [None, Some(manager.as_path()), policy_root.parent()] {
+        let mut launch = Command::new(BOX);
+        launch.env_remove(ROOT);
+        if let Some(selected) = selected {
+            launch.env(ROOT, selected);
+        }
+        let refused = launch
+            .arg("host")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+        assert!(
+            stderr(&refused).contains("no Linux resource mode"),
+            "{}",
+            stderr(&refused)
+        );
+    }
     let mut host = Command::new(BOX)
+        .env(ROOT, policy_root)
         .arg("host")
         .arg(&path)
         .stdin(Stdio::piped())
@@ -472,6 +496,7 @@ for await (const line of createInterface({input: process.stdin})) {
         .parse::<u32>()
         .unwrap();
     let leaf = group_for(pid);
+    assert_eq!(leaf.parent(), Some(policy_root));
     assert_eq!(
         fs::read_to_string(leaf.join("pids.max")).unwrap().trim(),
         "64"
@@ -505,6 +530,7 @@ for await (const line of createInterface({input: process.stdin})) {
     }
     fs::write(manager.join("pids.max"), "256").unwrap();
     let refused = Command::new(BOX)
+        .env(ROOT, policy_root)
         .arg("host")
         .arg(path)
         .stdin(Stdio::null())
@@ -516,6 +542,42 @@ for await (const line of createInterface({input: process.stdin})) {
         "{}",
         stderr(&refused)
     );
+}
+
+#[test]
+fn container_mode_guards_live_manager_paths_and_refuses_bad_replies() {
+    use std::os::unix::net::UnixListener;
+    let project = Project::new();
+    let runtime = project.0.join("runtime");
+    let bin = project.0.join("bin");
+    let units = project.0.join("custom-units");
+    for dir in [runtime.join("systemd"), bin.clone(), units.clone()] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let _socket = UnixListener::bind(runtime.join("systemd/private")).unwrap();
+    let ctl = bin.join("systemctl");
+    let grant = format!(
+        r#"{{"write":["{}"],"read":[],"env":[],"net":false}}"#,
+        units.display()
+    );
+    let path = project.manifest("container", &grant);
+    for (response, expected) in [
+        (units.to_str().unwrap(), "the write path"),
+        ("relative", "does not report its unit folders"),
+    ] {
+        fs::write(&ctl, format!("#!/bin/sh\nprintf '%s\\n' '{response}'\n")).unwrap();
+        fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = no_systemd(BOX, &path)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+    }
 }
 
 #[test]
