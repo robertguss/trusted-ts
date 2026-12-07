@@ -130,8 +130,8 @@ fn local_resource_paths() -> Vec<PathBuf> {
     if let Some(folder) = data {
         guard(folder.join("systemd/user"));
     }
-    // SAFETY: getuid reads this process's real user ID without pointers.
     let runtime = absolute("XDG_RUNTIME_DIR")
+        // SAFETY: getuid reads this process's real user ID without pointers.
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
     for name in [
         "user",
