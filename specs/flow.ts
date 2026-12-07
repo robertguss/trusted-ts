@@ -96,7 +96,7 @@ const Machine = defineActor({
     },
     hostSays: {
       description: "The caller's pipe has room again, and the host's write of a reply returns.",
-      sources: ["src/bin/tts-box/host/mcp_rpc.rs#say"],
+      sources: ["src/bin/tts-box/host/core.rs#Host::write_stdout_line"],
       when: (s) => s.saying && s.replies < PIPE,
       run(state): void {
         state.saying = false;
