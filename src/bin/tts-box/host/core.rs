@@ -686,10 +686,8 @@ impl Host {
             let held = &self.boxes[index];
             if held.alive
                 && held.child.as_ref().is_some_and(|child| {
-                    match seatbelt_darwin::footprint(child.process.id()) {
-                        Ok(usage) => seatbelt::exceeds_footprint(limit, usage),
-                        Err(_) => true,
-                    }
+                    seatbelt_darwin::footprint(child.process.id())
+                        .is_ok_and(|usage| seatbelt::exceeds_footprint(limit, usage))
                 })
             {
                 self.kill(index);

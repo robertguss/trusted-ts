@@ -58,7 +58,9 @@ mod live {
     fn success(out: Output, expected: &str) {
         assert!(
             out.status.success(),
-            "{}",
+            "status {}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(

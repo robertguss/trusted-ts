@@ -13,6 +13,7 @@ const SYSTEM: &[(&str, bool)] = &[
     ("/System/Library/Frameworks", true),
     ("/System/Library/PrivateFrameworks", true),
     ("/System/Library/CoreServices", true),
+    ("/System/Library/OpenSSL", true),
     ("/private/var/db/dyld", true),
     ("/private/var/db/timezone", true),
     ("/usr/share/zoneinfo", true),
@@ -84,6 +85,8 @@ pub(crate) fn exceeds_footprint(limit: u64, usage: u64) -> bool {
 pub(crate) fn build_profile(spec: &SeatbeltSpec<'_>) -> (String, Vec<(String, String)>) {
     let mut profile = String::from(
         "(version 1)\n(deny default)\n(allow file-read-metadata)\n\
+         (allow file-read-data (literal \"/\"))\n\
+         (allow process-info* (target self))\n\
          (allow signal (target self))\n(allow sysctl-read)\n\
          (allow sysctl-write (sysctl-name \"kern.tcsm_enable\"))\n\
          (allow mach-priv-task-port (target self))\n\
@@ -184,6 +187,9 @@ mod tests {
         });
         assert!(profile.starts_with("(version 1)\n(deny default)\n"));
         assert!(profile.contains("(allow file-read-metadata)"));
+        assert!(profile.contains("(allow file-read-data (literal \"/\"))"));
+        assert!(profile.contains("(allow process-info* (target self))"));
+        assert!(!profile.contains("(subpath \"/\")"));
         assert!(profile.contains("(allow process-exec (literal (param \"PROG\")))"));
         assert!(profile.contains("(allow signal (target self))"));
         assert!(!profile.contains("process-fork"));
@@ -202,7 +208,13 @@ mod tests {
         assert!(profile.contains(
             "(deny file-write-create (require-not (vnode-type REGULAR-FILE DIRECTORY SYMLINK)))"
         ));
-        for forbidden in ["file-write-mode", "file-write-owner", "file-write-xattr"] {
+        for forbidden in [
+            "file-write-mode",
+            "file-write-owner",
+            "file-write-xattr",
+            "file-write-times",
+            "file-write*",
+        ] {
             assert!(!profile.contains(forbidden));
         }
         let expected = [
@@ -276,6 +288,7 @@ mod tests {
         assert!(system.contains(&("/usr/lib".into(), true)));
         assert!(system.contains(&("/private/etc/localtime".into(), false)));
         assert!(system.contains(&("/System/Cryptexes/OS".into(), true)));
+        assert!(system.contains(&("/System/Library/OpenSSL".into(), true)));
         assert!(
             !system
                 .iter()
