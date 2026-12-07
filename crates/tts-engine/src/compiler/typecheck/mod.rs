@@ -1,6 +1,7 @@
 mod builtins;
 mod env;
 mod expr;
+mod literal;
 mod narrow;
 mod stmt;
 mod ty;
