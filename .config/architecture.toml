@@ -15,9 +15,9 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Native strict checking replaces the external TypeScript process. The measured ceilings include existing WAL and CLI code.
-core_token_lines = 64374
-crate = { "tts-kernel" = 6648, "tts-wal" = 2919, "tts-engine" = 27574, "tts-prove" = 11508, tts = 15725 }
+# Measured ceilings include native strict checking and delegated cgroup, container, Landlock and runtime discovery code.
+core_token_lines = 65561
+crate = { "tts-kernel" = 6648, "tts-wal" = 2919, "tts-engine" = 28108, "tts-prove" = 11508, tts = 16378 }
 
 [surface]
 # The measured WAL surface includes the existing indexed reads for the debugger.
