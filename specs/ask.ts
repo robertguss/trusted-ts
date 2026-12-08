@@ -1,32 +1,42 @@
 import { atMost, defineActor, defineMessage, defineProperty, defineRule, defineScenario, defineSpec, defineZone, oneOf } from "@tsmodel/tsmodel";
 
 const WAITING = 2;
+const MAX_ORPHANS = 8;
+const MAX_TIMEOUTS = 3;
 
 const Ask = defineMessage("Ask", { tag: String }, { name: "an ask for the box", ordered: true });
-const Answer = defineMessage("Answer", { tag: String, body: oneOf("ok", "timeout", "box_dead", "box_busy") }, { name: "the answer to an ask", tone: "reply", ordered: true });
+const Answer = defineMessage("Answer", { tag: String, body: oneOf("ok", "too_large", "timeout", "box_dead", "box_busy") }, { name: "the answer to an ask", tone: "reply", ordered: true });
 const Call = defineMessage("Call", { id: Number }, { name: "a call", ordered: true });
-const Result = defineMessage("Result", { id: Number }, { name: "a result", tone: "reply", ordered: true });
-const BadResult = defineMessage("BadResult", { id: Number }, { name: "a line with a call's number and no result", ordered: true });
-const Garbage = defineMessage("Garbage", {}, { name: "a line that is not an answer", ordered: true });
+const Result = defineMessage("Result", { id: Number, body: oneOf("ok", "too_large") }, { name: "a result", tone: "reply", ordered: true });
+const BadResult = defineMessage("BadResult", { id: Number }, { name: "a malformed frame with a known call ID", ordered: true });
+const Garbage = defineMessage("Garbage", {}, { name: "an invalid frame", ordered: true });
 const Closed = defineMessage("Closed", {}, { name: "the end of the box's output", ordered: true });
 
 const machine = defineZone({ name: "One machine" });
 
 const deadlines = defineRule("deadlines", {
-  description: "The host answers an ask that passed its deadline with timeout and ends the box.",
+  description: "The host settles an expired ask with timeout and probes the box.",
 });
 const keepsTheAsk = defineRule("keepsTheAsk", {
-  description: "The host keeps an ask whose line names it and holds no result, so that ending the box answers it.",
+  description: "The host keeps an ask whose frame is malformed, so ending the box settles it.",
 });
 const forgetsTheAnswered = defineRule("forgetsTheAnswered", {
   description: "The host forgets an ask once it has passed its result on.",
 });
 
-type Open = { open: Record<string, string>; alive: boolean };
-type Said = (tag: string, body: "ok" | "timeout" | "box_dead" | "box_busy") => void;
+type Open = {
+  open: Record<string, string>;
+  alive: boolean;
+  cancelled: number[];
+  consecutiveTimeouts: number;
+  probing: boolean;
+};
+type Said = (tag: string, body: "ok" | "too_large" | "timeout" | "box_dead" | "box_busy") => void;
 
 function end(state: Open, say: Said): void {
   state.alive = false;
+  state.cancelled = [];
+  state.probing = false;
   for (const id of Object.keys(state.open)) say(state.open[id]!, "box_dead");
   state.open = {};
 }
@@ -36,7 +46,14 @@ const Host = defineActor({
   description: "Passes each ask of a strict process to its box and each answer back.",
   zone: machine,
   singleton: true,
-  initialState: () => ({ open: {} as Record<string, string>, alive: true, next: 1 }),
+  initialState: () => ({
+    open: {} as Record<string, string>,
+    alive: true,
+    next: 1,
+    cancelled: [] as number[],
+    consecutiveTimeouts: 0,
+    probing: false,
+  }),
   transitions: {
     ask: {
       on: Ask,
@@ -53,22 +70,28 @@ const Host = defineActor({
     },
     result: {
       on: Result,
-      description: "Passes a result to its asker, or ends a box that answers a call nobody made.",
-      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered"],
+      description: "Settles only the matching ask, drops a cancelled result, and ends the box on an unknown ID.",
+      sources: ["src/bin/tts-box/host/calls.rs#Host::answered"],
       sends: [Answer],
       run(state, msg, ctx): void {
         if (!state.alive) return;
         const say: Said = (tag, body) => ctx.send(ctx.the(Engine), Answer, { tag, body });
+        const cancelled = state.cancelled.indexOf(msg.id);
+        if (cancelled >= 0) {
+          state.cancelled.splice(cancelled, 1);
+          return;
+        }
         const tag = state.open[String(msg.id)];
         if (tag === undefined) return end(state, say);
         if (forgetsTheAnswered.on) delete state.open[String(msg.id)];
-        say(tag, "ok");
+        if (msg.body === "ok") state.consecutiveTimeouts = 0;
+        say(tag, msg.body);
       },
     },
     badResult: {
       on: BadResult,
-      description: "Ends a box whose line names a call and holds no result.",
-      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::kill"],
+      description: "Ends a box that writes a malformed result frame.",
+      sources: ["src/bin/tts-box/host/calls.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::kill"],
       sends: [Answer],
       run(state, msg, ctx): void {
         if (!state.alive) return;
@@ -78,8 +101,8 @@ const Host = defineActor({
     },
     garbage: {
       on: Garbage,
-      description: "Ends a box that writes a line that is not an answer.",
-      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::kill"],
+      description: "Ends a box that writes an invalid frame.",
+      sources: ["src/bin/tts-box/host/calls.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::kill"],
       sends: [Answer],
       run(state, _msg, ctx): void {
         if (state.alive) end(state, (tag, body) => ctx.send(ctx.the(Engine), Answer, { tag, body }));
@@ -94,9 +117,26 @@ const Host = defineActor({
         if (state.alive) end(state, (tag, body) => ctx.send(ctx.the(Engine), Answer, { tag, body }));
       },
     },
+    pong: {
+      description: "Clears the outstanding probe when the matching Pong arrives.",
+      sources: ["src/bin/tts-box/host/calls.rs#Host::answered"],
+      when: (s) => s.probing,
+      run(state): void {
+        state.probing = false;
+      },
+    },
+    pingExpired: {
+      description: "Ends the box when its liveness probe expires.",
+      sources: ["src/bin/tts-box/host/calls.rs#Host::expire_boxes"],
+      when: (s) => s.alive && s.probing,
+      sends: [Answer],
+      run(state, _, ctx): void {
+        end(state, (tag, body) => ctx.send(ctx.the(Engine), Answer, { tag, body }));
+      },
+    },
     expire: {
-      description: "The oldest ask passed its deadline: answers it with timeout and ends the box.",
-      sources: ["src/bin/tts-box/host/calls.rs#Host::expire_boxes", "src/bin/tts-box/host/calls.rs#Host::kill"],
+      description: "Settles the oldest expired ask, records cancellation, and probes unless the box exceeded its budget.",
+      sources: ["src/bin/tts-box/host/calls.rs#Host::expire_boxes", "src/bin/tts-box/host/calls.rs#Host::cancel_box_call"],
       when: (s) => deadlines.on && s.alive && Object.keys(s.open).length > 0,
       sends: [Answer],
       run(state, _, ctx): void {
@@ -104,7 +144,13 @@ const Host = defineActor({
         const oldest = String(Math.min(...Object.keys(state.open).map(Number)));
         say(state.open[oldest]!, "timeout");
         delete state.open[oldest];
-        end(state, say);
+        const id = Number(oldest);
+        state.cancelled.push(id);
+        state.consecutiveTimeouts += 1;
+        if (state.consecutiveTimeouts >= MAX_TIMEOUTS || state.cancelled.length > MAX_ORPHANS) {
+          return end(state, say);
+        }
+        state.probing = true;
       },
     },
   },
@@ -130,8 +176,8 @@ const Box = defineActor({
     },
     flood: {
       with: [atMost(1)],
-      label: "Write a line that is not an answer",
-      description: "The box writes a line that is not an answer.",
+      label: "Write an invalid frame",
+      description: "The box writes an invalid frame.",
       when: (s) => !s.dead,
       sends: [Garbage],
       run(_state, _inputs, ctx): void {
@@ -145,17 +191,7 @@ const Box = defineActor({
       when: (s) => !s.dead && s.last !== 0,
       sends: [Result],
       run(state, _inputs, ctx): void {
-        ctx.send(ctx.the(Host), Result, { id: state.last });
-      },
-    },
-    forge: {
-      with: [atMost(1)],
-      label: "Answer a call nobody made",
-      description: "The box answers the call that the host would make next.",
-      when: (s) => !s.dead,
-      sends: [Result],
-      run(state, _inputs, ctx): void {
-        ctx.send(ctx.the(Host), Result, { id: state.last + 1 });
+        ctx.send(ctx.the(Host), Result, { id: state.last, body: "ok" });
       },
     },
   },
@@ -167,7 +203,16 @@ const Box = defineActor({
       run(state, msg, ctx): void {
         if (state.dead) return;
         state.last = msg.id;
-        ctx.reply(Result, { id: msg.id });
+        ctx.reply(Result, { id: msg.id, body: "ok" });
+      },
+    },
+    oversized: {
+      on: Call,
+      fair: false,
+      description: "Reports an oversized result without ending the box.",
+      sends: [Result],
+      run(state, msg, ctx): void {
+        if (!state.dead) ctx.reply(Result, { id: msg.id, body: "too_large" });
       },
     },
     hang: {
@@ -179,7 +224,7 @@ const Box = defineActor({
     spoil: {
       on: Call,
       fair: false,
-      description: "Answers the call with a line that holds no result.",
+      description: "Answers the call with a malformed result frame.",
       sends: [BadResult],
       run(state, msg, ctx): void {
         if (!state.dead) ctx.reply(BadResult, { id: msg.id });
@@ -239,6 +284,7 @@ const everyAskAnswered = defineProperty("everyAskAnswered", {
 
 const said = (body: string) => (w: Parameters<typeof answersOf>[0]) => answersOf(w).some((got) => got.includes(body));
 const aResultArrives = defineProperty("aResultArrives", { description: "An ask can get its result.", reachable: said("ok") });
+const anAnswerIsTooLarge = defineProperty("anAnswerIsTooLarge", { description: "An ask can receive too_large while the box is alive.", reachable: (w) => w.the(Host).state.alive && said("too_large")(w) });
 const anAskTimesOut = defineProperty("anAskTimesOut", { description: "An ask can time out.", reachable: said("timeout") });
 const aBoxDies = defineProperty("aBoxDies", { description: "An ask can learn that its box is dead.", reachable: said("box_dead") });
 const aBoxIsBusy = defineProperty("aBoxIsBusy", { description: "An ask can learn that its box is busy.", reachable: said("box_busy") });
@@ -255,7 +301,7 @@ export default defineSpec({
   name: "Ask",
   description: "How the host passes an ask to a box and gives the asker exactly one answer, with a box that may hang, die or write what it likes.",
   actors: [Host, Box, Engine],
-  properties: [oneAnswerEach, everyAskAnswered, aResultArrives, anAskTimesOut, aBoxDies, aBoxIsBusy],
+  properties: [oneAnswerEach, everyAskAnswered, aResultArrives, anAnswerIsTooLarge, anAskTimesOut, aBoxDies, aBoxIsBusy],
   scenarios: [answered],
   finalState: { description: "Every ask has its answer.", when: (w) => answersOf(w).every((got) => got.length === 1) },
 });

@@ -105,7 +105,7 @@ const Machine = defineActor({
     },
     boxAnswers: {
       description: "An open ask ends: the box answered, or its deadline passed, or the box ended.",
-      sources: ["src/bin/tts-box/host/mcp_rpc.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::expire_boxes"],
+      sources: ["src/bin/tts-box/host/calls.rs#Host::answered", "src/bin/tts-box/host/calls.rs#Host::expire_boxes"],
       when: (s) => free(s) && s.open > 0,
       run(state): void {
         state.open -= 1;

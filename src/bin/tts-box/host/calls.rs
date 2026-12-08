@@ -3,16 +3,121 @@
 use std::env;
 use std::time::{Duration, Instant};
 
-use super::super::json::{Json, Kind, fits, quoted};
+use super::super::json::{Json, Kind, clipped, fits, quoted, valid_nested};
 use super::super::listen;
-use super::super::listen::sse::{ParsedReply, StreamBoxSpec, parse_actor_reply, parse_sse_event};
+use super::super::listen::sse::{
+    ParsedReply, SseEvent, StreamBoxSpec, parse_actor_reply, parse_sse_event,
+};
 use super::super::peer::read;
 use super::super::router::{
     ActorId, Frame, FrameId, MAX_PEER_DEPTH, Origin, PeerReadiness, TargetSpec,
 };
 use super::super::supervise;
 use super::core::{Ask, EngineOp, Host, LiveStream, PostCommitAction, spawn_box};
+use super::framed::{self, Frame as BoxFrame, Kind as Wire, Payload};
 use super::timer::MAX_TIMER_MS;
+
+const MAX_ORPHANS: usize = 8;
+const MAX_TIMEOUTS: u32 = 3;
+const MAX_PONG_WAIT: Duration = Duration::from_millis(400);
+const TOO_LARGE: &str = r#""error":"too_large""#;
+
+enum BoxAnswer<'a> {
+    Reply(&'a str),
+    Error {
+        code: &'a str,
+        text: Option<&'a str>,
+    },
+    TooLarge,
+    StreamStart,
+    StreamChunk(SseEvent),
+    StreamDone,
+}
+
+impl<'a> BoxAnswer<'a> {
+    fn parse(kind: Wire, payload: &'a Payload, depth: usize) -> Option<Self> {
+        match kind {
+            Wire::StreamDone => return Some(Self::StreamDone),
+            Wire::TooLarge => return Some(Self::TooLarge),
+            Wire::Call | Wire::Cancel | Wire::Ping | Wire::Pong => return None,
+            Wire::Reply | Wire::Error | Wire::StreamStart | Wire::StreamChunk => {}
+        }
+        let Payload::Bytes(bytes) = payload else {
+            return Some(Self::TooLarge);
+        };
+        let text = std::str::from_utf8(bytes).ok()?;
+        let Some(json) = Json::parse(text, depth) else {
+            let shallow = clipped(bytes, depth)?;
+            let json = Json::parse(std::str::from_utf8(&shallow).ok()?, depth)?;
+            return (json
+                .get(match kind {
+                    Wire::Reply => "reply",
+                    Wire::Error => "error",
+                    Wire::StreamStart => "streamStart",
+                    Wire::StreamChunk => "chunk",
+                    Wire::Call
+                    | Wire::Cancel
+                    | Wire::Ping
+                    | Wire::TooLarge
+                    | Wire::StreamDone
+                    | Wire::Pong => return None,
+                })
+                .is_some()
+                && valid_nested(text))
+            .then_some(Self::TooLarge);
+        };
+        let count = json.entries().len();
+        match kind {
+            Wire::Reply if count == 1 => Some(Self::Reply(json.get("reply")?.raw)),
+            Wire::Error if (1..=2).contains(&count) => {
+                let code = json
+                    .get("error")
+                    .filter(|value| value.text().is_some())?
+                    .raw;
+                let text = json
+                    .get("text")
+                    .map(|value| value.text().map(|_| value.raw));
+                match (count, text) {
+                    (1, None) => Some(Self::Error { code, text: None }),
+                    (2, Some(Some(text))) => Some(Self::Error {
+                        code,
+                        text: Some(text),
+                    }),
+                    _ => None,
+                }
+            }
+            Wire::StreamStart
+                if count == 1
+                    && json
+                        .get("streamStart")
+                        .is_some_and(|value| matches!(value.kind, Kind::Object(_))) =>
+            {
+                Some(Self::StreamStart)
+            }
+            Wire::StreamChunk if count == 1 => {
+                Some(Self::StreamChunk(parse_sse_event(json.get("chunk")?)?))
+            }
+            _ => None,
+        }
+    }
+
+    fn ask_body(&self) -> Option<String> {
+        match self {
+            Self::Reply(reply) => Some(format!(r#""ok":{reply}"#)),
+            Self::Error { code, text: None } => {
+                Some(format!(r#""error":"box_error","code":{code}"#))
+            }
+            Self::Error {
+                code,
+                text: Some(text),
+            } => Some(format!(
+                r#""error":"box_error","code":{code},"text":{text}"#
+            )),
+            Self::TooLarge => Some(TOO_LARGE.into()),
+            Self::StreamStart | Self::StreamChunk(_) | Self::StreamDone => None,
+        }
+    }
+}
 
 pub(super) fn valid_tag(tag: &Json) -> bool {
     match &tag.kind {
@@ -153,7 +258,7 @@ impl Host {
         let held = &self.boxes[index];
         let call_id = self.next;
         let call = format!(
-            r#"{{"id":{call_id},"fn":{},"args":{}}}"#,
+            r#"{{"fn":{},"args":{}}}"#,
             quoted(&spec.fn_name),
             spec.args_raw
         );
@@ -172,93 +277,152 @@ impl Host {
         }
         let held = &mut self.boxes[index];
         if let Some(input) = held.input.as_mut() {
-            input.push(&call);
+            framed::queue(input, Wire::Call, call_id, call.as_bytes());
             let deadline = Instant::now() + self.manifest.deadline;
-            held.streams.insert(
-                call_id,
-                LiveStream {
-                    conn_id,
-                    deadline,
-                    closed: false,
-                },
-            );
+            held.streams
+                .insert(call_id, LiveStream { conn_id, deadline });
             self.next += 1;
         }
     }
 
-    pub(super) fn handle_stream_line(&mut self, index: usize, id: u64, json: &Json) -> bool {
-        if !self.boxes[index].streams.contains_key(&id) {
-            return false;
-        }
-        let n = json.entries().len();
-        if n == 2
-            && json
-                .get("streamStart")
-                .is_some_and(|v| matches!(v.kind, Kind::Object(_)))
-        {
-            return true;
-        }
-        if n == 2
-            && let Some(chunk) = json.get("chunk")
-        {
-            let Some(ev) = parse_sse_event(chunk) else {
-                self.kill(index);
-                return true;
-            };
-            if let Some(live) = self.boxes[index].streams.get(&id)
-                && !live.closed
-                && !self.listen.push_sse_event(live.conn_id, &ev)
-                && let Some(live) = self.boxes[index].streams.get_mut(&id)
-            {
-                live.closed = true;
+    pub(super) fn answered(&mut self, index: usize, frame: BoxFrame) {
+        let BoxFrame { kind, id, payload } = frame;
+        if kind == Wire::Pong {
+            let held = &mut self.boxes[index];
+            if held.ping.is_some_and(|(seq, _)| seq == id) {
+                held.ping = None;
+                if let Some(log) = self.conform.as_mut() {
+                    log.write(&format!(
+                        r#"{{"instance":"Host","key":"pong","from":"Box","payload":{{"seq":{id}}}}}"#
+                    ));
+                }
             }
-            return true;
+            return;
         }
-        let done = n == 2 && matches!(json.get("done").map(|v| &v.kind), Some(Kind::Bool(true)));
-        let err = json.get("error").and_then(Json::text).is_some()
-            && json
-                .entries()
-                .iter()
-                .all(|(k, _)| matches!(k.as_str(), "id" | "error" | "text"))
-            && json.get("text").is_none_or(|t| t.text().is_some());
-        if done || err {
-            if let Some(live) = self.boxes[index].streams.remove(&id)
-                && !live.closed
-            {
-                self.listen.finish_sse_stream(live.conn_id);
+
+        let Some(answer) = BoxAnswer::parse(kind, &payload, self.manifest.depth) else {
+            return self.kill(index);
+        };
+        let held = &mut self.boxes[index];
+        if held.cancelled.contains(&id) {
+            if matches!(
+                kind,
+                Wire::Reply | Wire::Error | Wire::TooLarge | Wire::StreamDone
+            ) {
+                held.cancelled.remove(&id);
             }
-            return true;
+            return;
         }
-        self.kill(index);
-        true
+        if held.streams.contains_key(&id) {
+            return self.answer_box_stream(index, id, kind, answer);
+        }
+        let Some(body) = answer.ask_body() else {
+            return self.kill(index);
+        };
+        let Some(ask) = held.open.remove(&id) else {
+            return self.kill(index);
+        };
+        let healthy = !matches!(answer, BoxAnswer::TooLarge);
+        if healthy {
+            held.consecutive_timeouts = 0;
+        }
+        self.log_box_answer(&ask, if healthy { "boxOk" } else { "boxTooLarge" });
+        self.answer(ask.frame, &ask.tag, &body, healthy);
     }
 
-    fn close_box_streams(&mut self, index: usize) {
-        for live in std::mem::take(&mut self.boxes[index].streams).into_values() {
-            if !live.closed {
-                self.listen.finish_sse_stream(live.conn_id);
+    fn log_box_answer(&mut self, ask: &Ask, key: &str) {
+        if let (Some(log), Some(tag)) = (self.conform.as_mut(), ask.conform_tag.as_deref()) {
+            log.write(&format!(
+                r#"{{"instance":"Host","key":"{key}","from":"Box","payload":{{"tag":"{tag}"}}}}"#
+            ));
+        }
+    }
+
+    fn answer_box_stream(&mut self, index: usize, id: u64, kind: Wire, answer: BoxAnswer<'_>) {
+        match answer {
+            BoxAnswer::StreamStart => {}
+            BoxAnswer::StreamChunk(event) => {
+                let conn_id = self.boxes[index].streams[&id].conn_id;
+                if !self.listen.push_sse_event(conn_id, &event) {
+                    self.close_box_stream(index, id, false, Instant::now());
+                }
+            }
+            BoxAnswer::StreamDone | BoxAnswer::Error { .. } => {
+                self.boxes[index].consecutive_timeouts = 0;
+                self.finish_box_stream(index, id);
+            }
+            BoxAnswer::TooLarge => {
+                if kind == Wire::TooLarge {
+                    self.finish_box_stream(index, id);
+                } else {
+                    self.close_box_stream(index, id, false, Instant::now());
+                }
+            }
+            BoxAnswer::Reply(_) => self.kill(index),
+        }
+    }
+
+    fn finish_box_stream(&mut self, index: usize, id: u64) {
+        if let Some(live) = self.boxes[index].streams.remove(&id) {
+            self.listen.finish_sse_stream(live.conn_id);
+        }
+    }
+
+    fn close_box_stream(&mut self, index: usize, id: u64, timed_out: bool, now: Instant) {
+        self.finish_box_stream(index, id);
+        self.cancel_box_call(index, id, timed_out, now);
+    }
+
+    pub(super) fn close_disconnected_box_streams(&mut self, now: Instant) {
+        for index in 0..self.boxes.len() {
+            let closed: Vec<_> = self.boxes[index]
+                .streams
+                .iter()
+                .filter(|(_, stream)| !self.listen.is_stream_open(stream.conn_id))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in closed {
+                if !self.boxes[index].alive {
+                    break;
+                }
+                self.close_box_stream(index, id, false, now);
             }
         }
     }
 
     fn expire_box_streams(&mut self, now: Instant) {
-        for i in 0..self.boxes.len() {
-            let late: Vec<u64> = self.boxes[i]
+        for index in 0..self.boxes.len() {
+            let late: Vec<_> = self.boxes[index]
                 .streams
                 .iter()
-                .filter(|(_, s)| s.deadline <= now)
-                .map(|(id, _)| *id)
+                .filter(|(_, stream)| stream.deadline <= now)
+                .map(|(&id, _)| id)
                 .collect();
-            for id in &late {
-                if let Some(live) = self.boxes[i].streams.remove(id)
-                    && !live.closed
-                {
-                    self.listen.finish_sse_stream(live.conn_id);
+            for id in late {
+                if !self.boxes[index].alive {
+                    break;
                 }
+                self.close_box_stream(index, id, true, now);
             }
-            if !late.is_empty() {
-                self.kill(i);
-            }
+        }
+    }
+
+    fn cancel_box_call(&mut self, index: usize, id: u64, timed_out: bool, now: Instant) {
+        let held = &mut self.boxes[index];
+        let Some(input) = held.input.as_mut() else {
+            return self.kill(index);
+        };
+        held.cancelled.insert(id);
+        framed::queue(input, Wire::Cancel, id, &[]);
+        held.consecutive_timeouts += u32::from(timed_out);
+        if held.consecutive_timeouts >= MAX_TIMEOUTS || held.cancelled.len() > MAX_ORPHANS {
+            return self.kill(index);
+        }
+        if held.ping.is_none() {
+            let seq = held.next_ping;
+            held.next_ping = seq.wrapping_add(1);
+            held.ping = Some((seq, now + (self.manifest.deadline / 2).min(MAX_PONG_WAIT)));
+            framed::queue(input, Wire::Ping, seq, &[]);
         }
     }
 
@@ -552,6 +716,9 @@ impl Host {
         }
         held.input = None;
         held.output = None;
+        held.cancelled.clear();
+        held.consecutive_timeouts = 0;
+        held.ping = None;
         let open = std::mem::take(&mut held.open);
         held.supervisor.on_death(Instant::now());
         if let Some(log) = self.conform.as_mut() {
@@ -560,7 +727,9 @@ impl Host {
         for ask in open.into_values() {
             self.answer(ask.frame, &ask.tag, r#""error":"box_dead""#, false);
         }
-        self.close_box_streams(index);
+        for stream in std::mem::take(&mut self.boxes[index].streams).into_values() {
+            self.listen.finish_sse_stream(stream.conn_id);
+        }
     }
 
     pub(super) fn restart_boxes(&mut self) {
@@ -606,17 +775,31 @@ impl Host {
 
     pub(super) fn expire_boxes(&mut self, now: Instant) {
         for index in 0..self.boxes.len() {
-            let open = &mut self.boxes[index].open;
-            let late: Vec<u64> = open
+            let late: Vec<_> = self.boxes[index]
+                .open
                 .iter()
                 .filter(|(_, ask)| ask.deadline <= now)
-                .map(|(id, _)| *id)
+                .map(|(&id, _)| id)
                 .collect();
-            for id in &late {
-                let ask = self.boxes[index].open.remove(id).unwrap();
+            for id in late {
+                let Some(ask) = self.boxes[index].open.remove(&id) else {
+                    break;
+                };
+                if ask.conform_tag.is_some()
+                    && let Some(log) = self.conform.as_mut()
+                {
+                    log.write(r#"{"instance":"Host","key":"expire"}"#);
+                }
                 self.answer(ask.frame, &ask.tag, r#""error":"timeout""#, false);
+                self.cancel_box_call(index, id, true, now);
             }
-            if !late.is_empty() {
+            if self.boxes[index]
+                .ping
+                .is_some_and(|(_, deadline)| deadline <= now)
+            {
+                if let Some(log) = self.conform.as_mut() {
+                    log.write(r#"{"instance":"Host","key":"pingExpired"}"#);
+                }
                 self.kill(index);
             }
         }
@@ -735,13 +918,6 @@ impl Host {
         let Some(&index) = found else {
             return self.answer(frame, tag_raw, r#""error":"no_box""#, false);
         };
-        let conform_tag = self.conform.as_mut().map(|log| {
-            let ct = log.fresh_tag();
-            log.write(&format!(
-                r#"{{"instance":"Host","key":"ask","from":"Engine","payload":{{"tag":"{ct}"}}}}"#
-            ));
-            ct
-        });
         let held = &mut self.boxes[index];
         if !held.alive {
             return self.answer(frame, tag_raw, r#""error":"box_dead""#, false);
@@ -749,11 +925,21 @@ impl Host {
         if held.open.len() + held.streams.len() >= self.manifest.waiting {
             return self.answer(frame, tag_raw, r#""error":"box_busy""#, false);
         }
+        let call = format!(r#"{{"fn":{fn_raw},"args":{args_raw}}}"#);
+        if call.len() > self.manifest.line {
+            return self.answer(frame, tag_raw, TOO_LARGE, false);
+        }
         let Some(input) = held.input.as_mut() else {
             return self.answer(frame, tag_raw, r#""error":"box_dead""#, false);
         };
-        let call = format!(r#"{{"id":{},"fn":{fn_raw},"args":{args_raw}}}"#, self.next);
-        input.push(&call);
+        let conform_tag = self.conform.as_mut().map(|log| {
+            let ct = log.fresh_tag();
+            log.write(&format!(
+                r#"{{"instance":"Host","key":"ask","from":"Engine","payload":{{"tag":"{ct}"}}}}"#
+            ));
+            ct
+        });
+        framed::queue(input, Wire::Call, self.next, call.as_bytes());
         let asked = Ask {
             frame,
             tag: tag_raw.to_string(),

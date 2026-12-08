@@ -26,13 +26,14 @@ use super::super::net::http::HttpOutcome;
 use super::super::net::http_cb::CircuitBreaker;
 use super::super::net::http_pool::HttpPool;
 use super::super::net::tls_load::load_client_config;
-use super::super::peer::{Lines, Writer, unblock};
+use super::super::peer::{Writer, unblock};
 use super::super::router::{ActorId, Frame, FrameId, Router};
 #[cfg(target_os = "linux")]
 use super::super::sandbox::cgroup;
 #[cfg(target_os = "macos")]
 use super::super::sandbox::{seatbelt, seatbelt_darwin};
 use super::super::supervise::{self, Supervisor};
+use super::framed::FramedReader;
 use super::timer::{ScheduleState, TimerWheel};
 use tts_wal::{KvRequest, MemKv, PendingKvOp, PendingWalTurn, WalStore};
 
@@ -65,7 +66,6 @@ pub(super) struct Ask {
 pub(super) struct LiveStream {
     pub(super) conn_id: u64,
     pub(super) deadline: Instant,
-    pub(super) closed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -86,11 +86,15 @@ pub(super) struct PendingHttp {
 pub(super) struct Held {
     pub(super) child: Option<BoxChild>,
     pub(super) input: Option<Writer>,
-    pub(super) output: Option<Lines>,
+    pub(super) output: Option<FramedReader>,
     pub(super) error: Option<OwnedFd>,
     pub(super) stderr: supervise::StderrRing,
     pub(super) open: BTreeMap<u64, Ask>,
     pub(super) streams: BTreeMap<u64, LiveStream>,
+    pub(super) cancelled: HashSet<u64>,
+    pub(super) consecutive_timeouts: u32,
+    pub(super) ping: Option<(u64, Instant)>,
+    pub(super) next_ping: u64,
     pub(super) alive: bool,
     pub(super) supervisor: Supervisor,
 }
@@ -703,7 +707,7 @@ pub(super) fn spawn_box(
     node: &Path,
     m: &Manifest,
     i: usize,
-) -> io::Result<(BoxChild, Writer, Lines, OwnedFd)> {
+) -> io::Result<(BoxChild, Writer, FramedReader, OwnedFd)> {
     let held = &m.boxes[i];
     #[cfg(target_os = "linux")]
     let (mut cmd, leaf) = launcher(own, m, i)?;
@@ -713,6 +717,8 @@ pub(super) fn spawn_box(
     node_command(&mut cmd, node, m);
     let mut child = cmd
         .arg(held.folder.join("entry.mjs"))
+        .arg("--framed")
+        .arg(format!("--max-line={}", m.line))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -740,7 +746,7 @@ pub(super) fn spawn_box(
             leaf,
         },
         Writer::new(input),
-        Lines::new(output, m.line),
+        FramedReader::new(output, m.line),
         error,
     ))
 }
@@ -751,7 +757,7 @@ pub(super) fn spawn_box(
     _node: &Path,
     manifest: &Manifest,
     index: usize,
-) -> io::Result<(BoxChild, Writer, Lines, OwnedFd)> {
+) -> io::Result<(BoxChild, Writer, FramedReader, OwnedFd)> {
     let _ = (
         &manifest.bound,
         manifest.descriptors,
@@ -777,6 +783,10 @@ pub(super) fn boxed(
         stderr: supervise::StderrRing::default(),
         open: BTreeMap::new(),
         streams: BTreeMap::new(),
+        cancelled: HashSet::new(),
+        consecutive_timeouts: 0,
+        ping: None,
+        next_ping: 1,
         alive: true,
         supervisor: Supervisor::new(manifest.boxes[index].restart),
     })

@@ -2,6 +2,7 @@
 
 mod calls;
 mod core;
+mod framed;
 mod http_call;
 mod kv_crypto;
 mod kv_seal;

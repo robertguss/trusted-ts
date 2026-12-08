@@ -435,7 +435,7 @@ Each declared peer target uses the request type of its `from: "peer"` input bran
 
 ## 4. Inside a box
 
-A box is started as `node <folder>/entry.mjs` behind the launcher. Install writes `entry.mjs`, and it is the same for every box. It reads calls on standard input and writes answers on standard output, one JSON object on one line each.
+A box is started as `node <folder>/entry.mjs` behind the launcher. Install writes `entry.mjs`, and it is the same for every box. With no framing flags, it reads and writes newline-delimited JSON (NDJSON), one object per line. The host opts into binary IPC with `--framed --max-line=<N>`.
 
 | Line | Meaning |
 |---|---|
@@ -448,16 +448,43 @@ A box is started as `node <folder>/entry.mjs` behind the launcher. Install write
 
 The entry file:
 
-- Keeps standard output for answers before it loads anything. What the package prints with `console.log` or `process.stdout` goes to standard error.
+- Keeps standard output for answers before it loads anything. What the package prints with `console.log` or `process.stdout` goes to standard error. In both modes the entry writes asynchronously to fd 1, queues complete answers, and applies stdin backpressure while stdout drains.
 - Loads `./adapter.mjs` with `import()` when `<folder>/adapter.mjs` exists; otherwise loads the box's package with `import()`, by the name in `package.json`. If the load fails, it exits with status 1. An adapter runs inside the same box and under the same lock, imports the box's package itself, and exposes plain functions whose arguments and return values are JSON.
 - Looks `fn` up as an own property of the module's exports. If there is none and the `default` export is an object or a function, it looks `fn` up as an own property of that. The value found must be a function. Otherwise the answer is `no_function` and nothing is called.
 - Calls the function as a method of the object it was found on, with the elements of `args` as its arguments. If the result is a promise, it waits for it.
 - Writes the result as `JSON.stringify` does. A result that gives no JSON text, such as `undefined`, a `BigInt` or a value with a cycle, gets the answer `bad_value`.
 - Answers `threw` when the function throws or its promise is rejected. `text` is the thrown value's `message` when that is a string, and is left out otherwise.
 - Answers in any order, and keeps answering after an error.
-- Exits with status 1 on a line that is not a call, and with status 0 at the end of its input.
+- Exits with status 1 on invalid input. On clean input EOF it flushes queued answers before exiting with status 0.
 
-Everything in this section runs inside the box. The host trusts none of it, and section 6.4 says what it does with a line that is not an answer.
+Framed mode uses a 20-byte big-endian header followed by exactly `payload_len` bytes:
+
+| Bytes | Field |
+|---|---|
+| `0..4` | Magic `TTSF` (`54 54 53 46` hex) |
+| `4` | Version `1` |
+| `5` | Frame kind |
+| `6..8` | Reserved, zero |
+| `8..16` | Unsigned 64-bit `id`, or `seq` for `Ping` and `Pong` |
+| `16..20` | Unsigned 32-bit `payload_len`, at most `max_line` |
+| `20..20+payload_len` | UTF-8 JSON payload, or zero bytes for payload-free kinds |
+
+| Kind | Name | Payload |
+|---|---|---|
+| 1 | `Call` | `{"fn":…,"args":[…]}` |
+| 2 | `Cancel` | Empty |
+| 3 | `Ping` | Empty |
+| 4 | `Reply` | `{"reply":…}` |
+| 5 | `Error` | `{"error":…,"text"?:…}` |
+| 6 | `TooLarge` | Empty |
+| 7 | `StreamStart` | `{"streamStart":{"status":…,"headers":[…]}}` |
+| 8 | `StreamChunk` | `{"chunk":{…}}` |
+| 9 | `StreamDone` | Empty |
+| 10 | `Pong` | Empty |
+
+The entry checks the serialized UTF-8 size of each `Reply`, `Error`, `StreamStart` and `StreamChunk` before writing. An oversized payload becomes a terminal `TooLarge` for that ID. On `Cancel`, the entry suppresses further output for that ID and requests cleanup through the active async iterator's `return()` when available. Ordinary functions still receive exactly the arguments in `args`. The entry answers `Ping` with a `Pong` using the same sequence, ahead of queued data frames.
+
+The host validates box output as specified in section 6.4.
 
 ## 5. The manifest
 
@@ -605,11 +632,11 @@ Both checks follow symbolic links. They cannot see a second hard link to a file.
 2. It binds every TCP listener of `listen` in non-blocking mode (`SO_REUSEADDR`). If any bind fails, the host exits with status 2. When `TTS_BOX_LISTEN_FILE` is set and non-empty in the host's environment, the host writes one JSON object `{"<name>":"<ip>:<port>",…}` mapping each listener's name to its bound local socket address to that file.
 3. With a memory group, and at least one box, the host makes one trial. It starts a launcher as step 5 does, for the first box's folder and with the empty grant, whose program is `<node> -e 0`. If the trial does not exit with status 0, the host exits with status 2, and its line holds what the trial wrote on standard error.
 4. It initializes the in-process `tts-engine` runtime with the manifest's flags and each program file of `processes` and `pools` once (with zero ambient filesystem, environment, or syscall access), and spawns each static process of `processes` under its name (or restores durable actors from `<file>` when `--db=<file>` is given, as section 6.9 says). Pool instances are spawned on demand (section 6.6). If the engine refuses a program, the host passes the refusal on and exits with status 2.
-5. It starts each box with its own three pipes, the selected resource mode and `--min-landlock-abi` from the manifest:
-   - With a user systemd scope: `systemd-run --user --scope -q --collect -p MemoryMax=<memory> -p MemorySwapMax=0 -p TasksMax=<tasks> -p CPUWeight=<cpuWeight> -- tts-box run <host's process id> <folder> --memory=<memory> --tasks=<tasks> --cpu-weight=<cpuWeight> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs`.
+5. It starts each box with its own three pipes, the selected resource mode and `--min-landlock-abi` from the manifest. The host uses non-blocking pipe I/O and invokes `entry.mjs --framed --max-line=<N>` with `N` from `limits.maxLine` on Linux and macOS. Reinstall boxes whose entry file predates framed IPC before running them under this host.
+   - With a user systemd scope: `systemd-run --user --scope -q --collect -p MemoryMax=<memory> -p MemorySwapMax=0 -p TasksMax=<tasks> -p CPUWeight=<cpuWeight> -- tts-box run <host's process id> <folder> --memory=<memory> --tasks=<tasks> --cpu-weight=<cpuWeight> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs --framed --max-line=<N>`.
    - With direct cgroup v2, the host creates and configures a leaf, moves the launcher's PID into `cgroup.procs` before executing it, and passes the corresponding memory and task limit flags. It passes the CPU weight flag when the CPU controller is enabled. It removes the leaf at box exit, restart or host shutdown.
    - In container mode the host applies the Node settings and launcher limits described in section 5.
-   - With an explicit address-space limit: `tts-box run <host's process id> <folder> --address-space=<addressSpace> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs`.
+   - With an explicit address-space limit: `tts-box run <host's process id> <folder> --address-space=<addressSpace> --descriptors=<descriptors> <the grant's flags> -- <node> <folder>/entry.mjs --framed --max-line=<N>`.
 6. When `--db=<file>` recovered any uncommitted in-flight side effect at the tail of the WAL (section 6.9), it re-drives that tail effect, then serves the caller and any `listen` sockets.
 
 No box is started unless every check passed and the engine took every program. With a memory group the engine is not started unless the trial passed, so a host that refuses has left no process behind.
@@ -708,8 +735,8 @@ Error names of an envelope:
 | `no_box` | The process was not handed a box of that name. No box receives anything. |
 | `box_dead` | The box has ended or was killed, before the ask or during it. |
 | `box_busy` | The box already has as many asks open as `waiting` allows. |
-| `timeout` | The box did not answer within `deadline`. The host kills the box. |
-| `too_large` | The engine line that would carry the answer is longer than the line limit or nested deeper than the JSON depth limit. The box is not harmed. |
+| `timeout` | This ask did not answer within `deadline`. The host cancels it. |
+| `too_large` | The serialized call or answer exceeds the byte limit, or the engine envelope exceeds its line or JSON depth limit. Only this ask settles with `too_large`. |
 | `box_error` | The box answered with an error. The envelope adds `"code":"<the box's code>"`, and `"text":"<the box's text>"` when the box sent one. |
 | `bad_answer` | The envelope that would carry what the box said does not fit the process's message type, and the engine refused it: an `ok` envelope, or a `box_error` envelope with its `code` and `text`. The process gets this envelope in its place and never sees the answer. The box is not harmed. |
 
@@ -717,11 +744,16 @@ Error names of an envelope:
 
 An envelope that carries only one of the host's own names, `bad_answer` among them, can be refused too, when the process's message type has no member for it. The host then ends the caller's request with `bad_message` (section 6.2), and `handle` does not run for that ask.
 
-The host kills a box, and every ask open on it gets `box_dead`, when the box:
+A timeout or SSE client disconnect settles only the affected request. The host records the ID in its `cancelled` set, sends `Cancel(id)` and probes liveness with `Ping(seq)` if there is no probe in flight. Valid frames for cancelled IDs are silently dropped. A late terminal `Reply`, `Error`, `TooLarge` or `StreamDone` removes the ID from the set. A matching `Pong(seq)` clears the probe. A healthy `Reply`, `Error` or `StreamDone` for an open request resets the consecutive timeout count.
 
-- writes a line longer than the line limit;
-- writes a line that is not an answer of section 4, or an answer whose `id` is not open;
-- exits, with any status.
+For IPC supervision the host escalates to `SIGKILL`, settling the remaining open asks with `box_dead`, when any of these conditions holds:
+
+- A `Pong` liveness timeout expires after `min(deadline / 2, 400 ms)`.
+- Three consecutive requests time out without a healthy completion.
+- The cancelled set exceeds eight IDs (`MAX_ORPHANS`).
+- The box violates the protocol, including invalid magic, version, kind or reserved bytes, an unknown non-cancelled ID, malformed JSON or an invalid payload shape, or a pipe fails with EOF or EPIPE.
+
+A valid `TooLarge` frame settles only its request. If a valid data frame declares a payload over the limit, the host skips those bytes without allocating space for them and settles that request with `too_large`. Sibling requests and the box remain live.
 
 A box that the kernel ends at the limit of its memory group has exited, and its asks get `box_dead` like those of any other box that ended. No reply tells that end from another. The kernel counts it in `memory.events` of the group that holds the box's group.
 
@@ -823,7 +855,7 @@ When an HTTP/1.1 connection or request arrives on an `"http"` listener `<name>`:
 While handling a `listen` request, `to` may perform box `ask`s, outbound `http` calls, `peer` asks, `kv` calls, `crypto` calls and `timer` waits just as for a caller request. Its terminal `{ reply: <resp> }` (or `{ stop: <resp> }`) must hold an object `{ status, headers?, body?, json?, bodyBase64?, sse?, streamBox? }`, where `status` is an integer from `100` to `599`, optional `headers` is `[string, string][]` with valid HTTP header names/values (none holding `\r`, `\n` or `\0`, and none naming `content-length`, `transfer-encoding` or `connection` ignoring ASCII case; repeated header names such as multiple `Set-Cookie` entries are emitted in order), and optional `body` (a UTF-8 string), `json` (any JSON value, serialized with `content-type: application/json` unless `headers` sets `content-type` ignoring ASCII case), `bodyBase64` (a strict standard RFC 4648 Base64 string decoded to exact raw response bytes), `sse` (declarative Server-Sent Events array), and `streamBox` (live host-relayed box streaming descriptor) are mutually exclusive (at most one may be present; malformed `bodyBase64`, `sse` or `streamBox` answers `502 Bad Gateway`).
 
 - **Declarative actor SSE (`sse: [...]`).** `sse` is an array of `0..=1024` event objects `{ data, event?, id?, retry? }` where `data` is a required string, optional `event` and `id` are strings containing no `\r`, `\n` or `\0`, and optional `retry` is a whole number `0..=86,400,000`. The host responds with HTTP/1.1 `Transfer-Encoding: chunked`, default `Content-Type: text/event-stream; charset=utf-8` (unless `headers` specifies `content-type`), `Cache-Control: no-cache`, `X-Request-Id`, and any configured CORS/HSTS headers, formatting each event per the WHATWG EventSource wire format (`event:`, `id:`, `retry:`, and one `data:` line per `\r\n`/`\n`/`\r`-delimited line followed by a blank `\n`), streaming each event as an HTTP/1.1 chunk, incrementing `tts_box_sse_events_total` per event, and tracking `tts_box_sse_streams_active` while open.
-- **Live box SSE relay (`streamBox: { box, fn, args }`).** `streamBox` names a box `<box>` granted in the responding process's manifest `boxes` allowlist (else `502 Bad Gateway`), string function name `<fn>`, and JSON array `<args>`. The host validates the box grant, transitions the HTTP connection into chunked `text/event-stream; charset=utf-8` (`Cache-Control: no-cache`, `Transfer-Encoding: chunked`, `tts_box_sse_streams_active += 1`), sends `{"id":<n>,"fn":<fn>,"args":<args>}` to the sandboxed box, and forwards each arriving `{"id":<n>,"chunk":{…}}` NDJSON line live onto the HTTP/TLS socket without buffering the full stream in `tts` actor memory (`tts_box_sse_events_total += 1` per chunk), enforcing `limits.deadline`, a bounded write buffer, and immediate stream cleanup on `{"id":<n>,"done":true}`, box crash, timeout, or client socket disconnect.
+- **Live box SSE relay (`streamBox: { box, fn, args }`).** `streamBox` names a box `<box>` granted in the responding process's manifest `boxes` allowlist (else `502 Bad Gateway`), string function name `<fn>`, and JSON array `<args>`. The host validates the box grant, transitions the HTTP connection into chunked `text/event-stream; charset=utf-8` (`Cache-Control: no-cache`, `Transfer-Encoding: chunked`, `tts_box_sse_streams_active += 1`), sends a framed `Call` to the sandboxed box, and forwards each `StreamChunk` live onto the HTTP/TLS socket without buffering the full stream in actor memory (`tts_box_sse_events_total += 1` per chunk). The relay enforces `limits.deadline` and a bounded write buffer. `StreamDone` ends the stream. `TooLarge` terminates only that stream. A timeout or client disconnect cancels only that stream and triggers the liveness probe in section 6.4.
 
 If listener `<name>` sets `"parse": "json"` and `tts` rejects the `listen` envelope with `bad_message` whose `at` begins with `"body"`, the host writes `HTTP/1.1 400 Bad Request` (`Connection: close`, leaving `to` untouched). For any other `bad_message`, or if `to` rolls back with `invariant_violated` (staying alive at its pre-turn state), ends, fails, or returns any other `<resp>` shape, the host writes `HTTP/1.1 502 Bad Gateway` (`Connection: close`). Every non-streaming HTTP response carries `Content-Length` and either `Connection: keep-alive` or `Connection: close` as specified above (omitting body bytes on `"HEAD"`).
 

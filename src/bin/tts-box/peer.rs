@@ -121,9 +121,8 @@ impl Writer {
         }
     }
 
-    pub fn push(&mut self, line: &str) {
-        self.queue.extend_from_slice(line.as_bytes());
-        self.queue.push(b'\n');
+    pub(super) fn push_bytes(&mut self, bytes: &[u8]) {
+        self.queue.extend_from_slice(bytes);
     }
 
     pub fn pending(&self) -> usize {
@@ -172,10 +171,10 @@ mod tests {
         unblock(&reader);
         unblock(&writer);
         let mut writer = Writer::new(writer);
-        let line = "x".repeat(1000);
-        let mut taken = vec![0; line.len() + 1];
+        let line = vec![b'x'; 1001];
+        let mut taken = vec![0; line.len()];
         for round in 0..20000 {
-            writer.push(&line);
+            writer.push_bytes(&line);
             if round >= 200 {
                 assert_eq!(read(&reader, &mut taken), Some(taken.len()));
             }

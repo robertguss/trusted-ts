@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::os::fd::AsRawFd;
 use std::time::Instant;
 
-use super::super::json::{Json, clipped, quoted};
+use super::super::json::{Json, quoted};
 use super::super::listen::{
     self, AdminRoute, InboundEvent, InboundMcpCall, InboundRequest, mcp_error_json, mcp_init_json,
     mcp_tool_result_json, parse_mcp_envelope, parse_mcp_tool_call,
@@ -25,18 +25,6 @@ const ERROR: usize = 3;
 const EACH: usize = 3;
 const REAP: i32 = 5;
 const WAL_BATCH_MAX: usize = 64;
-
-fn body(json: &Json) -> Option<String> {
-    let text = |key: &str| json.get(key).map(|part| part.text().map(|_| part.raw));
-    match (json.get("reply"), text("error"), text("text")) {
-        (Some(reply), None, _) => Some(format!(r#""ok":{}"#, reply.raw)),
-        (None, Some(Some(code)), None) => Some(format!(r#""error":"box_error","code":{code}"#)),
-        (None, Some(Some(code)), Some(Some(text))) => Some(format!(
-            r#""error":"box_error","code":{code},"text":{text}"#
-        )),
-        _ => None,
-    }
-}
 
 fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
     let text = std::str::from_utf8(line.as_deref()?).ok()?;
@@ -313,39 +301,6 @@ impl Host {
             _ => unreachable!(),
         }
         let _ = self.start_online_compact_if_due();
-    }
-
-    fn answered(&mut self, index: usize, line: Option<Vec<u8>>) {
-        let depth = self.manifest.depth;
-        let shallow = line.as_deref().and_then(|line| clipped(line, depth));
-        let deep = shallow.is_some();
-        let line = shallow.or(line);
-        let json = parsed(&line, depth);
-        let large = || r#""error":"too_large""#.to_string();
-        let body = json.as_ref().and_then(body);
-        let body = body.map(|body| if deep { large() } else { body });
-        let asked = json.as_ref().and_then(|json| json.get("id")?.whole());
-        if let (Some(id), Some(json)) = (asked, json.as_ref())
-            && !deep
-            && self.handle_stream_line(index, id, json)
-        {
-            return;
-        }
-        let open = &mut self.boxes[index].open;
-        match (body, asked.and_then(|id| open.remove(&id))) {
-            (Some(body), Some(ask)) => {
-                if let (Some(log), Some(ct)) = (self.conform.as_mut(), ask.conform_tag.as_deref()) {
-                    log.write(&format!(
-                        r#"{{"instance":"Host","key":"boxOk","from":"Box","payload":{{"tag":"{ct}"}}}}"#
-                    ));
-                }
-                self.answer(ask.frame, &ask.tag, &body, !deep);
-            }
-            (_, ask) => {
-                open.extend(asked.zip(ask));
-                self.kill(index);
-            }
-        }
     }
 
     pub(super) fn dispatch_inbound_event(&mut self, ev: InboundEvent) {
@@ -707,7 +662,7 @@ impl Host {
                 fds.push(
                     held.output
                         .as_ref()
-                        .map_or_else(empty_poll_fd, |o| o.poll_fd(libc::POLLIN)),
+                        .map_or_else(empty_poll_fd, |o| o.poll_fd()),
                 );
                 fds.push(poll_fd_opt(held.error.as_ref(), libc::POLLIN));
                 fds.push(
@@ -725,6 +680,7 @@ impl Host {
                     .values()
                     .map(|ask| ask.deadline)
                     .chain(held.streams.values().map(|s| s.deadline))
+                    .chain(held.ping.map(|(_, when)| when))
             });
             let restart_deadlines = self
                 .boxes
@@ -814,13 +770,13 @@ impl Host {
                 if ready(OUTPUT + EACH * index)
                     && let Some(output) = held.output.as_mut()
                 {
-                    let (lines, open) = output.pull();
-                    for line in lines {
+                    let (frames, status) = output.pull();
+                    for frame in frames {
                         if self.boxes[index].alive {
-                            self.answered(index, line);
+                            self.answered(index, frame);
                         }
                     }
-                    if !open && self.boxes[index].alive {
+                    if status.is_err() && self.boxes[index].alive {
                         self.kill(index);
                     }
                 }
@@ -832,6 +788,7 @@ impl Host {
             self.restart_boxes();
             self.flush_deferred_inbound();
             let inbound = self.listen.drive(&fds[listen_base..], Instant::now());
+            self.close_disconnected_box_streams(Instant::now());
             for ev in inbound {
                 let defer = match &ev {
                     InboundEvent::Http(req) => self.compact_quiescing.contains(&req.to_process),

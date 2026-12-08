@@ -106,6 +106,45 @@ pub fn clipped(line: &[u8], depth: usize) -> Option<Vec<u8>> {
     (deepest > depth).then_some(kept)
 }
 
+pub(crate) fn valid_nested(text: &str) -> bool {
+    fn validate(text: &str) -> Result<(), Bad> {
+        let mut reader = Reader::new(text, 1);
+        let mut closes = Vec::new();
+        loop {
+            match reader.peek().ok_or(Bad)? {
+                open @ (b'{' | b'[') => {
+                    let close = if open == b'{' { b'}' } else { b']' };
+                    if reader.opens(open, close, 1)? {
+                        closes.push(close);
+                        if close == b'}' {
+                            reader.string()?;
+                            reader.eat(b':')?;
+                        }
+                        continue;
+                    }
+                }
+                _ => {
+                    reader.value(1, &mut None)?;
+                }
+            }
+            loop {
+                let Some(&close) = closes.last() else {
+                    return reader.finished().then_some(()).ok_or(Bad);
+                };
+                if reader.more(close)? {
+                    if close == b'}' {
+                        reader.string()?;
+                        reader.eat(b':')?;
+                    }
+                    break;
+                }
+                closes.pop();
+            }
+        }
+    }
+    validate(text).is_ok()
+}
+
 pub fn fits(text: &str, depth: usize) -> bool {
     Reader::new(text, depth).value(1, &mut None).is_ok()
 }

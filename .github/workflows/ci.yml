@@ -72,6 +72,7 @@ jobs:
       - run: target/release/tts --help
       - run: target/release/tts-box --help
       - run: target/release/tts-box status
+      - run: TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-framed-ipc.test.mjs
       - run: target/release/tts-box doctor --json | jq -e '.ok == true'
       - run: |
           rm -rf /tmp/ci-init-demo
@@ -162,6 +163,8 @@ jobs:
           target/release/tts-box status | grep -Fx 'sandbox macos-seatbelt'
           TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-macos.test.mjs
           cargo test --test phase3_2_macos_seatbelt
+      - run: cargo test --test phase3_3_framed_ipc_isolation
+      - run: TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-framed-ipc.test.mjs
       - name: Verify macOS init, check --json, tts test --jobs, prove cache/SARIF, wal verify, and audit
         shell: bash
         run: |
