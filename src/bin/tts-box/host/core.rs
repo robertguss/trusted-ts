@@ -673,7 +673,8 @@ pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), 
         return Ok(());
     }
     Err(format!(
-        "no box starts in macos-seatbelt: {}",
+        "no box starts in macos-seatbelt: {}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     ))
 }

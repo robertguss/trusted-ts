@@ -133,9 +133,6 @@ fn prepare(grant: &Grant, folder: &Path) -> Result<(), String> {
         return Err(format!("setpriority: {}", io::Error::last_os_error()));
     }
     limit(libc::RLIMIT_CORE, 0).map_err(|e| format!("RLIMIT_CORE: {e}"))?;
-    if let Some(descriptors) = grant.descriptors {
-        limit(libc::RLIMIT_NOFILE, descriptors).map_err(|e| format!("RLIMIT_NOFILE: {e}"))?;
-    }
     Ok(())
 }
 
@@ -159,11 +156,15 @@ pub(crate) fn enter(
     ])?;
     let folder = path::real(&grant.folder)?;
     let program = path::real(program)?;
-    let read = roots(&program, path::node_lib(&program))
+    let runtime = roots(&program, path::node_lib(&program))
         .into_iter()
         .filter(|(p, _)| p.exists())
-        .chain(grant.read.iter().cloned().map(|p| (p, true)))
         .map(|(p, tree)| canonical_rule(&p, tree))
+        .collect::<Result<Vec<_>, _>>()?;
+    let read = grant
+        .read
+        .iter()
+        .map(|p| canonical_rule(p, true))
         .collect::<Result<Vec<_>, _>>()?;
     let write = grant
         .write
@@ -177,6 +178,7 @@ pub(crate) fn enter(
     let spec = SeatbeltSpec {
         program: text_path(&program)?,
         folder: text_path(&folder)?,
+        runtime: &runtime,
         read: &read,
         write: &write,
         devices: &devices,
@@ -192,6 +194,9 @@ pub(crate) fn enter(
         .envs(env::vars_os().filter(|(name, _)| grant.env.contains(name)));
     prepare(grant, &folder)?;
     install_profile(&spec)?;
+    if let Some(descriptors) = grant.descriptors {
+        limit(libc::RLIMIT_NOFILE, descriptors).map_err(|e| format!("RLIMIT_NOFILE: {e}"))?;
+    }
     Err(format!("{}: {}", program.display(), cmd.exec()))
 }
 
@@ -218,14 +223,15 @@ pub(crate) fn probe_child() -> Result<(), String> {
     install_profile(&SeatbeltSpec {
         program: own,
         folder: own,
-        read: &[],
-        write: &[],
-        devices: &[],
+        runtime: &[("/usr/lib".into(), true)],
+        read: &[("/usr/lib".into(), true), (own.into(), false)],
+        write: &[("/tmp".into(), true), (own.into(), false)],
+        devices: &["/dev/null".into()],
         net: true,
-        install: false,
+        install: true,
         listen: true,
-        connect_tcp: &[],
-        bind_tcp: &[],
+        connect_tcp: &[443],
+        bind_tcp: &[8080],
     })
 }
 

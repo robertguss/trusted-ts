@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const SYSTEM: &[(&str, bool)] = &[
@@ -37,6 +38,7 @@ const MIB: u64 = 1024 * 1024;
 pub(crate) struct SeatbeltSpec<'a> {
     pub(crate) program: &'a str,
     pub(crate) folder: &'a str,
+    pub(crate) runtime: &'a [(String, bool)],
     pub(crate) read: &'a [(String, bool)],
     pub(crate) write: &'a [(String, bool)],
     pub(crate) devices: &'a [String],
@@ -59,7 +61,11 @@ pub(crate) fn roots(program: &Path, node_lib: Option<PathBuf>) -> Vec<(PathBuf, 
     {
         paths.extend(BREW.map(|path| (prefix.join(path), true)));
     }
-    paths.extend(node_lib.map(|lib| (lib, true)));
+    paths.extend(
+        node_lib
+            .filter(|lib| fs::symlink_metadata(lib).is_ok_and(|meta| meta.is_dir()))
+            .map(|lib| (lib, true)),
+    );
     paths
 }
 
@@ -91,31 +97,44 @@ pub(crate) fn build_profile(spec: &SeatbeltSpec<'_>) -> (String, Vec<(String, St
          (allow sysctl-write (sysctl-name \"kern.tcsm_enable\"))\n\
          (allow mach-priv-task-port (target self))\n\
          (allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
-           (global-name \"com.apple.system.logger\")\n\
-           (global-name \"com.apple.CoreServices.coreservicesd\"))\n\
+           (global-name \"com.apple.system.logger\"))\n\
          (allow process-exec (literal (param \"PROG\")))\n\
          (allow file-read-data file-map-executable (literal (param \"PROG\")))\n",
     );
     let mut params = vec![("PROG".into(), spec.program.into())];
-    let mut path_rule = |operations: &str, path: &str, tree| {
+    let mut path_rule = |path: &str, tree| {
         let key = format!("P{}", params.len() - 1);
         let filter = if tree { "subpath" } else { "literal" };
-        let _ = writeln!(profile, "(allow {operations} ({filter} (param \"{key}\")))");
+        let rule = format!("({filter} (param \"{key}\"))");
         params.push((key, path.to_owned()));
+        rule
     };
-    path_rule("file-read-data file-map-executable", spec.folder, true);
+    for (path, tree) in std::iter::once((spec.folder, true)).chain(
+        spec.runtime
+            .iter()
+            .map(|(path, tree)| (path.as_str(), *tree)),
+    ) {
+        let rule = path_rule(path, tree);
+        let _ = writeln!(profile, "(allow file-read-data file-map-executable {rule})");
+    }
     for (path, tree) in spec.read {
-        path_rule("file-read-data file-map-executable", path, *tree);
+        let rule = path_rule(path, *tree);
+        let _ = writeln!(profile, "(allow file-read-data {rule})");
     }
     for (path, tree) in spec.write {
-        path_rule(
-            "file-read-data file-write-data file-write-create file-write-unlink",
-            path,
-            *tree,
+        let rule = path_rule(path, *tree);
+        let _ = writeln!(
+            profile,
+            "(allow file-read-data file-write-data file-write-create file-write-unlink {rule})\n\
+             (deny file-map-executable {rule})"
         );
     }
     for path in spec.devices {
-        path_rule("file-read-data file-write-data file-ioctl", path, false);
+        let rule = path_rule(path, false);
+        let _ = writeln!(
+            profile,
+            "(allow file-read-data file-write-data file-ioctl {rule})"
+        );
     }
     profile.push_str(
         "(deny file-write-create (require-not (vnode-type REGULAR-FILE DIRECTORY SYMLINK)))\n",
@@ -131,9 +150,11 @@ pub(crate) fn build_profile(spec: &SeatbeltSpec<'_>) -> (String, Vec<(String, St
         profile.push_str("(allow network-outbound (remote tcp \"*:443\") (remote udp \"*:53\"))\n");
     }
     if spec.net {
-        profile.push_str("(allow network-outbound (remote ip))\n");
+        profile.push_str("(allow network-outbound (remote tcp \"*:*\") (remote udp \"*:*\"))\n");
         if spec.listen {
-            profile.push_str("(allow network-bind network-inbound (local ip))\n");
+            profile.push_str(
+                "(allow network-bind network-inbound (local tcp \"*:*\") (local udp \"*:*\"))\n",
+            );
         }
     }
     for port in spec.connect_tcp {
@@ -154,12 +175,13 @@ pub(crate) fn build_profile(spec: &SeatbeltSpec<'_>) -> (String, Vec<(String, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     fn spec() -> SeatbeltSpec<'static> {
         SeatbeltSpec {
             program: "/bin/node",
             folder: "/box",
+            runtime: &[],
             read: &[],
             write: &[],
             devices: &[],
@@ -192,15 +214,14 @@ mod tests {
         assert!(!profile.contains("(subpath \"/\")"));
         assert!(profile.contains("(allow process-exec (literal (param \"PROG\")))"));
         assert!(profile.contains("(allow signal (target self))"));
+        assert!(!profile.contains("coreservicesd"));
         assert!(!profile.contains("process-fork"));
         assert!(!profile.contains("allow default"));
         assert!(!profile.contains(injected));
         assert!(
             profile.contains("(allow file-read-data file-map-executable (subpath (param \"P0\")))")
         );
-        assert!(
-            profile.contains("(allow file-read-data file-map-executable (literal (param \"P1\")))")
-        );
+        assert!(profile.contains("(allow file-read-data (literal (param \"P1\")))"));
         assert!(profile.contains("(allow file-read-data file-write-data file-write-create file-write-unlink (subpath (param \"P2\")))"));
         assert!(profile.contains(
             "(allow file-read-data file-write-data file-ioctl (literal (param \"P3\")))"
@@ -231,6 +252,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[test]
+    fn writable_paths_override_executable_runtime_and_folder_rules() {
+        let runtime = [("/runtime".into(), true)];
+        let read = [("/box/data".into(), true), ("/data".into(), false)];
+        let write = [("/box/data".into(), true), ("/runtime/cache".into(), false)];
+        let (profile, _) = build_profile(&SeatbeltSpec {
+            runtime: &runtime,
+            read: &read,
+            write: &write,
+            ..spec()
+        });
+        for key in ["P0", "P1"] {
+            let allow =
+                format!("(allow file-read-data file-map-executable (subpath (param \"{key}\")))");
+            for (filter, writable) in [("subpath", "P4"), ("literal", "P5")] {
+                let deny = format!("(deny file-map-executable ({filter} (param \"{writable}\")))");
+                assert!(profile.find(&allow).unwrap() < profile.find(&deny).unwrap());
+            }
+        }
+        assert!(profile.contains("(allow file-read-data (subpath (param \"P2\")))"));
+        assert!(profile.contains("(allow file-read-data (literal (param \"P3\")))"));
+        assert!(!profile.contains("file-map-executable (subpath (param \"P2\")"));
+        assert!(!profile.contains("file-map-executable (literal (param \"P3\")"));
     }
 
     #[test]
@@ -269,7 +315,8 @@ mod tests {
             net: true,
             ..spec()
         });
-        assert!(net.contains("(allow network-outbound (remote ip))"));
+        assert!(net.contains("(remote tcp \"*:*\") (remote udp \"*:*\")"));
+        assert!(!net.contains("(remote ip)"));
         assert!(net.contains("mDNSResponder"));
         assert!(!net.contains("network-bind"));
         assert!(!net.contains("network-inbound"));
@@ -278,7 +325,8 @@ mod tests {
             listen: true,
             ..spec()
         });
-        assert!(listen.contains("(allow network-bind network-inbound (local ip))"));
+        assert!(listen.contains("(local tcp \"*:*\") (local udp \"*:*\")"));
+        assert!(!listen.contains("(local ip)"));
     }
 
     #[test]
@@ -298,7 +346,7 @@ mod tests {
         for prefix in ["/opt/homebrew", "/usr/local"] {
             let prefix = Path::new(prefix);
             let program = prefix.join("Cellar/node/bin/node");
-            let selected = roots(&program, Some("/tmp/a node/lib".into()));
+            let selected = roots(&program, None);
             assert!(selected.starts_with(&system));
             for suffix in [
                 "lib",
@@ -309,12 +357,31 @@ mod tests {
             ] {
                 assert!(selected.contains(&(prefix.join(suffix), true)));
             }
-            assert!(selected.contains(&(PathBuf::from("/tmp/a node/lib"), true)));
         }
         assert_eq!(
             devices().collect::<Vec<_>>(),
             [Path::new("/dev/null"), Path::new("/dev/dtracehelper")]
         );
+    }
+
+    #[test]
+    fn implicit_node_lib_requires_a_real_directory() {
+        let prefix =
+            std::env::temp_dir().join(format!("tts-seatbelt-node-lib-{}", std::process::id()));
+        fs::create_dir(&prefix).unwrap();
+        let program = prefix.join("bin/node");
+        let lib = prefix.join("lib");
+        let target = prefix.join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &lib).unwrap();
+        let entry = (lib.clone(), true);
+        let symlink_is_granted = roots(&program, Some(lib.clone())).contains(&entry);
+        fs::remove_file(&lib).unwrap();
+        fs::create_dir(&lib).unwrap();
+        let directory_is_granted = roots(&program, Some(lib)).contains(&entry);
+        fs::remove_dir_all(&prefix).unwrap();
+        assert!(!symlink_is_granted);
+        assert!(directory_is_granted);
     }
 
     #[test]

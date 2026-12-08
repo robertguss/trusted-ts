@@ -17,8 +17,9 @@ test("the box contract specifies macOS confinement and resource semantics", () =
     "process-exec", "RLIMIT_CORE=0", "RLIMIT_NOFILE", "PR_SET_PDEATHSIG",
     "proc_pid_rusage", "RUSAGE_INFO_V2", "mDNSResponder", "--max-old-space-size",
     "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+    "KERN_PROCARGS2", "/System/Library/OpenSSL", "executable mappings",
   ]) assert.ok(text.includes(term), term);
-  assert.match(text, /Raw `tts-box run` refuses .* with status 2/);
+  assert.match(text, /Raw `tts-box run` refuses [^\n]*`--min-landlock-abi` with status 2/);
   assert.match(text, /\*\*Box fast-sync\.\*\* On Linux and macOS/);
 });
 
@@ -26,6 +27,10 @@ function invoke(args) {
   const out = spawnSync(box, args, { encoding: "utf8", timeout: 10_000 });
   assert.ifError(out.error);
   return out;
+}
+
+function diagnostic({ status, signal, stdout, stderr }) {
+  return JSON.stringify({ status, signal, stdout, stderr });
 }
 
 test("macOS reports the Seatbelt sandbox without warnings", macos, () => {
@@ -79,12 +84,17 @@ server.listen(0, "127.0.0.1", () => {
     "run", String(process.pid), folder, ...flags, "--", process.execPath, script, secret,
   ]);
   const result = run();
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, diagnostic(result));
   assert.equal(result.stderr, "");
   assert.equal(result.stdout, "confined\n");
-  const refusal = run("--memory=1073741824");
-  assert.equal(refusal.status, 2, refusal.stderr);
-  assert.equal(refusal.stdout, "");
-  assert.match(refusal.stderr, /--memory.*macos-seatbelt/);
+  for (const flag of [
+    "--memory=1073741824", "--tasks=16", "--cpu-weight=100",
+    "--address-space=1073741824", "--min-landlock-abi=4",
+  ]) {
+    const refusal = run(flag);
+    assert.equal(refusal.status, 2, diagnostic(refusal));
+    assert.equal(refusal.stdout, "");
+    assert.ok(refusal.stderr.includes(`${flag.split("=")[0]} is unavailable in macos-seatbelt`), diagnostic(refusal));
+  }
   assert.equal(readFileSync(secret, "utf8"), "outside");
 });
