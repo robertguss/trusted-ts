@@ -457,7 +457,14 @@ fn slice8_daily_driver_ops_desk_end_to_end() {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new(TTS_BOX).arg("status").output().unwrap();
+        assert!(status.status.success() && status.stderr.is_empty());
+        assert!(status.stdout.starts_with(b"sandbox macos-seatbelt\n"));
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let non_linux = Command::new(TTS_BOX).arg("status").output().unwrap();
         assert_eq!(non_linux.status.code(), Some(2));

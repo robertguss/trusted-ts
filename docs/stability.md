@@ -35,7 +35,7 @@ Across all `1.x.y` releases (`MINOR` and `PATCH` bumps under SemVer 2.0.0):
 - **Exit Codes**:
   - `0`: success / clean pass / verified.
   - `1`: domain/verification failure (test failure, `tts prove` `FALSIFIED` / `UNKNOWN` / `TAINT_REFUSED`, `tts-box audit` OSV advisories found, `tts-box doctor` failing check, `tts-box wal verify` mismatch).
-  - `2`: usage error, refusal, missing prerequisite, or Linux-only command/manifest invoked off Linux (`requires Linux (Landlock + seccomp)`).
+  - `2`: usage error, refusal, missing prerequisite, or an unsupported sandbox command, manifest, or platform-specific flag. Linux uses Landlock and seccomp, and macOS uses `macos-seatbelt`.
 - Existing CLI flags (`--json`, `--sarif`, `--cache`, `--cert`, `--jobs`, `--compare-node`, `--db`, `--log-format`, `--template`, `--box-src`, `--offline`, `--osv-file`, `--osv-url`, `--keep-snapshots`, `--seeds`, `--cap`, `--alloc`, `--total`, `--fuel`, `--depth`, `--line`, `--timeout`, `--unwind`) keep their names, flag syntax, and default behavior throughout `1.x`.
 
 ### 2.3 Machine-Readable Wire & Report Schemas

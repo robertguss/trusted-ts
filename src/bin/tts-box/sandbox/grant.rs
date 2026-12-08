@@ -133,7 +133,10 @@ impl Grant {
         if g.listen && !g.net && g.bind_tcp.is_empty() {
             return Err("--listen needs --net or --bind-tcp".into());
         }
-        if (g.tasks.is_some() || g.cpu_weight.is_some()) && g.memory.is_none() {
+        if cfg!(target_os = "linux")
+            && (g.tasks.is_some() || g.cpu_weight.is_some())
+            && g.memory.is_none()
+        {
             return Err("--tasks and --cpu-weight need --memory".into());
         }
         Ok(g)

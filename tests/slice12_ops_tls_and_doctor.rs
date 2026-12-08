@@ -1051,7 +1051,7 @@ export function handle(state: State, msg: In) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn readyz_reports_503_when_box_dies() {
     let tmp = TempDir::new("dead-box-readyz");

@@ -1,4 +1,4 @@
-//! Cross-platform lockfile, optional adapter, program guard, and Linux-box support checks (`contract/boxes.md` §1, §3.1).
+//! Cross-platform lockfile, optional adapter, program guard, and sandbox support checks (`contract/boxes.md` §1, §3.1).
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -26,7 +26,7 @@ const APP_EXTS: &str = "ts mts js mjs cjs json html css sql svg txt md wasm ejs 
 #[derive(Debug)]
 pub enum Failed {
     Refused(String),
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Npm(Vec<u8>),
 }
 
@@ -39,7 +39,7 @@ impl Failed {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn manifest_lockfile_span(
     manifest: &Path,
     box_name: &str,
@@ -65,7 +65,7 @@ pub(crate) fn manifest_lockfile_span(
     )))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn write_manifest_lockfile(
     manifest: &Path,
     prepared: (String, usize, usize),
@@ -82,13 +82,13 @@ pub(crate) fn run_tts_dx_sync(manifest: &Path) -> Result<(), String> {
     tts_dx::sync::sync_manifest_file(manifest)
 }
 
-pub(crate) fn linux_only_refusal(subject: &str) -> String {
-    format!("{subject} requires Linux (Landlock + seccomp)")
+pub(crate) fn unsupported_sandbox(subject: &str) -> String {
+    format!("{subject} requires Linux (Landlock + seccomp) or macOS (macos-seatbelt)")
 }
 
-pub(crate) fn check_boxes_supported(has_boxes: bool, is_linux: bool) -> Result<(), String> {
-    if has_boxes && !is_linux {
-        Err(linux_only_refusal("boxes"))
+pub(crate) fn check_boxes_supported(has_boxes: bool, supported: bool) -> Result<(), String> {
+    if has_boxes && !supported {
+        Err(unsupported_sandbox("boxes"))
     } else {
         Ok(())
     }
@@ -187,11 +187,26 @@ pub(crate) fn guard_programs(guarded: &mut Vec<PathBuf>) -> Result<PathBuf, Stri
     let npm = shipped(&node);
     let mut found = vec![named_node, node.clone(), npm.clone()];
     found.extend(node_lib(&node));
+    #[cfg(target_os = "macos")]
+    found.extend(
+        super::super::sandbox::seatbelt::roots(&node, None)
+            .into_iter()
+            .map(|(p, _)| p),
+    );
     found.extend(named(&here, "npm"));
     if let Some(distro) = npm.canonicalize().ok().as_deref().and_then(distro_npm_read) {
         found.push(distro.to_path_buf());
     }
-    for name in ["PATH", "LD_LIBRARY_PATH"] {
+    for name in [
+        "PATH",
+        "LD_LIBRARY_PATH",
+        #[cfg(target_os = "macos")]
+        "DYLD_LIBRARY_PATH",
+        #[cfg(target_os = "macos")]
+        "DYLD_FRAMEWORK_PATH",
+        #[cfg(target_os = "macos")]
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ] {
         if let Some(val) = env::var_os(name) {
             found.extend(env::split_paths(&val).map(|f| here.join(f)));
         }
@@ -407,22 +422,25 @@ mod tests {
 
     use super::super::super::json::{DEPTH, Json};
     use super::{
-        Path, check, check_boxes_supported, distro_npm_read, linux_only_refusal, npm_layout,
-        optional_app,
+        Path, check, check_boxes_supported, distro_npm_read, npm_layout, optional_app,
+        unsupported_sandbox,
     };
 
     #[test]
-    fn linux_only_refusal_and_boxes_gate_format_cleanly() {
+    fn unsupported_sandbox_and_boxes_gate_format_cleanly() {
         for sub in ["run", "add", "install", "status"] {
-            let msg = linux_only_refusal(sub);
-            assert_eq!(msg, format!("{sub} requires Linux (Landlock + seccomp)"));
+            let msg = unsupported_sandbox(sub);
+            assert_eq!(
+                msg,
+                format!("{sub} requires Linux (Landlock + seccomp) or macOS (macos-seatbelt)")
+            );
         }
         assert!(check_boxes_supported(false, false).is_ok());
         assert!(check_boxes_supported(false, true).is_ok());
         assert!(check_boxes_supported(true, true).is_ok());
         assert_eq!(
             check_boxes_supported(true, false),
-            Err("boxes requires Linux (Landlock + seccomp)".to_string())
+            Err("boxes requires Linux (Landlock + seccomp) or macOS (macos-seatbelt)".to_string())
         );
 
         let dir = std::env::temp_dir().join(format!("tts-lockfile-unit-{}", std::process::id()));

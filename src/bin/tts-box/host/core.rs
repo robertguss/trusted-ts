@@ -6,16 +6,16 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write, stdout};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::id;
 use std::process::{Child, ExitStatus, exit};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::super::config::Bound;
 use super::super::config::{self, Manifest};
 use super::super::json::quoted;
@@ -30,6 +30,8 @@ use super::super::peer::{Lines, Writer, unblock};
 use super::super::router::{ActorId, Frame, FrameId, Router};
 #[cfg(target_os = "linux")]
 use super::super::sandbox::cgroup;
+#[cfg(target_os = "macos")]
+use super::super::sandbox::{seatbelt, seatbelt_darwin};
 use super::super::supervise::{self, Supervisor};
 use super::timer::{ScheduleState, TimerWheel};
 use tts_wal::{KvRequest, MemKv, PendingKvOp, PendingWalTurn, WalStore};
@@ -228,6 +230,8 @@ pub(super) struct Host {
     pub(super) engine_in: VecDeque<String>,
     pub(super) boxes: Vec<Held>,
     pub(super) http_rx: OwnedFd,
+    #[cfg(target_os = "macos")]
+    pub(super) footprint_wake: Option<seatbelt_darwin::FootprintWake>,
     pub(super) http_tx: Arc<fs::File>,
     pub(super) http_done: Arc<Mutex<VecDeque<(u64, HttpOutcome)>>>,
     pub(super) http_pool: Arc<HttpPool>,
@@ -553,10 +557,16 @@ fn launcher(own: &Path, m: &Manifest, index: usize) -> io::Result<(Command, Opti
         }
         _ => return Err(io::Error::other("box resource mode is unavailable")),
     };
+    launch_args(&mut cmd, m, index);
+    cmd.args(limits)
+        .arg(format!("--min-landlock-abi={}", m.min_landlock_abi));
+    Ok((cmd, leaf))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn launch_args(cmd: &mut Command, m: &Manifest, index: usize) {
     cmd.args(["run", &id().to_string()])
         .arg(&m.boxes[index].folder)
-        .args(limits)
-        .arg(format!("--min-landlock-abi={}", m.min_landlock_abi))
         .arg(format!("--descriptors={}", m.descriptors));
     for c in &m.crypto {
         cmd.env_remove(&c.env_name);
@@ -582,7 +592,6 @@ fn launcher(own: &Path, m: &Manifest, index: usize) -> io::Result<(Command, Opti
             cmd.env_remove(env_name);
         }
     }
-    Ok((cmd, leaf))
 }
 
 #[cfg(target_os = "linux")]
@@ -629,7 +638,66 @@ pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), 
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn launcher(own: &Path, m: &Manifest, index: usize) -> Command {
+    let mut cmd = Command::new(own);
+    launch_args(&mut cmd, m, index);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+fn memory_bytes(bound: Bound) -> u64 {
+    match bound {
+        Bound::Group { memory, .. } | Bound::Space(memory) => memory,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn node_command(cmd: &mut Command, node: &Path, m: &Manifest) {
+    let heap = seatbelt::heap_mib(memory_bytes(m.bound));
+    cmd.arg("--")
+        .arg(node)
+        .arg(format!("--max-old-space-size={heap}"));
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn trial(own: &Path, node: &Path, manifest: &Manifest) -> Result<(), String> {
+    let mut cmd = launcher(own, manifest, 0);
+    node_command(&mut cmd, node, manifest);
+    let output = cmd
+        .args(["-e", "0"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "no box starts in macos-seatbelt: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+#[cfg(target_os = "macos")]
+impl Host {
+    pub(super) fn check_box_footprints(&mut self) {
+        let limit = memory_bytes(self.manifest.bound);
+        for index in 0..self.boxes.len() {
+            let held = &self.boxes[index];
+            if held.alive
+                && held.child.as_ref().is_some_and(|child| {
+                    seatbelt_darwin::footprint(child.process.id())
+                        .is_ok_and(|usage| seatbelt::exceeds_footprint(limit, usage))
+                })
+            {
+                self.kill(index);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn spawn_box(
     own: &Path,
     node: &Path,
@@ -637,7 +705,10 @@ pub(super) fn spawn_box(
     i: usize,
 ) -> io::Result<(BoxChild, Writer, Lines, OwnedFd)> {
     let held = &m.boxes[i];
+    #[cfg(target_os = "linux")]
     let (mut cmd, leaf) = launcher(own, m, i)?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = launcher(own, m, i);
     cmd.args(&held.flags);
     node_command(&mut cmd, node, m);
     let mut child = cmd
@@ -665,6 +736,7 @@ pub(super) fn spawn_box(
     Ok((
         BoxChild {
             process: child,
+            #[cfg(target_os = "linux")]
             leaf,
         },
         Writer::new(input),
@@ -673,7 +745,7 @@ pub(super) fn spawn_box(
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn spawn_box(
     _own: &Path,
     _node: &Path,
@@ -686,7 +758,7 @@ pub(super) fn spawn_box(
         &manifest.boxes[index].flags,
     );
     Err(io::Error::other(
-        super::super::pkg::lockfile::linux_only_refusal("boxes"),
+        super::super::pkg::lockfile::unsupported_sandbox("boxes"),
     ))
 }
 

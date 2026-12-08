@@ -16,7 +16,9 @@ tts test --compare-node {{DIR}}/policy.test.ts
 tts prove {{DIR}}/policy.ts
 ```
 
-## Pin & Install Box (Linux)
+## Pin & Install Box
+
+Linux uses Landlock and seccomp-BPF. macOS uses the local `macos-seatbelt` sandbox.
 
 ```sh
 tts-box add {{DIR}}/box hono zod --adapter={{DIR}}/box/adapter.mjs

@@ -14,12 +14,12 @@ use super::super::json::{DEPTH, Json, quoted};
 use super::super::listen::log::LogFormat;
 use super::super::listen::{install_signal_handlers, stop_count};
 use super::super::pkg::lockfile::run_tts_dx_sync;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::super::pkg::{
     install::stamp,
     lockfile::{Failed, optional_adapter, optional_app},
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::super::sandbox::path::beside;
 use super::super::sandbox::path::real;
 
@@ -138,7 +138,7 @@ fn run_cmd(bin: &Path, args: &[&OsStr]) -> Result<(), String> {
     Err(String::from_utf8_lossy(raw).trim().into())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sync_box(
     exe: &Path,
     b: &WatchBox,
@@ -286,7 +286,7 @@ pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
     install_signal_handlers(-1);
     let tmp_name = format!(".tts-box-dev.{}.manifest.json", std::process::id());
     let tmp_m = manifest.parent().unwrap_or(Path::new(".")).join(tmp_name);
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut ov = BTreeMap::new();
     let mut known_good = plan.1.clone();
     known_good.retain(|p| !p.ends_with(".tts/caps.ts"));
@@ -332,7 +332,7 @@ pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
             {
                 watch = watch_plan(&manifest, &plan, &known_good)?;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             for b in &plan.2 {
                 let is_lock = changed.contains(&b.2.join("package-lock.json"));
                 if is_lock

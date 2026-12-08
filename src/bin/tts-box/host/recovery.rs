@@ -24,7 +24,7 @@ use super::super::replay::{
 use super::super::router::{FrameId, Router};
 #[cfg(target_os = "linux")]
 use super::super::sandbox::lock;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::core::trial;
 use super::core::{ConformLog, DurabilityConformLog, Host, Mode, StartMode, boxed, wake_pipe};
 use super::timer::{ScheduleState, TimerWheel};
@@ -415,6 +415,10 @@ pub(super) fn build_host(
     {
         trial(&own, node_path, &manifest)?;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(node_path) = node.as_deref() {
+        trial(&own, node_path, &manifest)?;
+    }
     let mode = match start_mode {
         StartMode::Line => Mode::Line,
         StartMode::Serve => Mode::Serve,
@@ -428,6 +432,12 @@ pub(super) fn build_host(
     let (engine, schema_hashes, pending, had_prior_history) =
         engine_with_recovery(&manifest, &mut router, wal.as_mut())?;
     let (http_rx, http_tx) = wake_pipe()?;
+    #[cfg(target_os = "macos")]
+    let footprint_wake = node
+        .as_ref()
+        .map(|_| super::super::sandbox::seatbelt_darwin::FootprintWake::new(Arc::clone(&http_tx)))
+        .transpose()
+        .map_err(failed)?;
     let http_counts = vec![0; manifest.http.len()];
     let http_breakers = manifest
         .http
@@ -497,6 +507,8 @@ pub(super) fn build_host(
         engine_in: VecDeque::new(),
         boxes,
         http_rx,
+        #[cfg(target_os = "macos")]
+        footprint_wake,
         http_tx,
         http_done: Arc::new(Mutex::new(VecDeque::new())),
         http_pool: Arc::new(HttpPool::new()),

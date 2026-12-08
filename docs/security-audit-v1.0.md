@@ -81,9 +81,9 @@ All **`137` `unsafe` sites** (`67` in `crates/` and `src/` outside Kani, `3` in 
 
 ---
 
-## 5. Trust Boundary 4 — Linux Sandbox & Supply-Chain Containment
+## 5. Trust Boundary 4 — Sandbox & Supply-Chain Containment
 
-- **Fail-Closed Platform Gate (`src/bin/tts-box/pkg/lockfile.rs`, `config/mod.rs`)**: Off Linux (macOS), `tts-box run`, `add`, `install`, `status`, and any manifest with non-empty `boxes` refuse immediately (`exit 2`, `"requires Linux (Landlock + seccomp)"`) — zero fallback to unsandboxed execution (`tests/slice11_cross_platform_box.rs`).
+- **Fail-closed platform gate** (`src/bin/tts-box/pkg/lockfile.rs`, `config/mod.rs`). Box commands and manifests with non-empty `boxes` use Landlock and seccomp on Linux and `macos-seatbelt` on macOS. Unsupported platforms refuse box execution with exit 2. The [security model](security-model.md) describes the macOS same-UID boundary.
 - **Pre-Exec Hardening (`src/bin/tts-box/sandbox/lock.rs`, `tests/lock.rs`)**: Refuses execution as `root` (`uid/euid == 0`), with Linux capabilities, on a TTY (`fd 0..2`), or on kernels with Landlock ABI `< 6`. Applies environment allow-listing, `close_range(3, u32::MAX)`, `setsid()`, `PR_SET_PDEATHSIG(SIGKILL)`, `RLIMIT_CORE=0` + `/proc/self/coredump_filter=0`, `nice(19)`, `oom_score_adj=1000`, `PR_SET_NO_NEW_PRIVS`, Landlock v6+ path/TCP-port/IPC rules, 64-bit seccomp-BPF allow-list (blocking 32-bit/x32 ABI confusion, `io_uring`, `ptrace`, namespaces), and `systemd-run --user` cgroup v2 (`MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `CPUWeight`).
 - **Write-Path Guards (`src/bin/tts-box/config/mod.rs`, `sandbox/group.rs`)**: Blocks box write grants into `$HOME`, `.git`, workspace files, `listen[].tls`, `http[].tls`, and user systemd unit dirs.
 - **Supply-Chain & `app/**` Hardening (`src/bin/tts-box/pkg/{add,audit,install,lockfile}.rs`)**:

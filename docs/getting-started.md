@@ -39,7 +39,7 @@ tts-box --version
 tts-box doctor
 ```
 
-> **Platform note**: `tts` and strict-actor `tts-box` (`boxes: []`: `init`, `dev`, `doctor`, `audit`, `serve`, `host`, `mcp`, `wal`, `replay`) run natively on **Linux and macOS**. Sandboxed npm boxes (`tts-box add`, `install`, `run`, `status`, and manifests with non-empty `boxes`) require **Linux** with Landlock ABI 1+ and 64-bit `seccomp-BPF`. Package installation and port-scoped TCP grants require ABI 4+. Run `tts-box doctor --json` to see the selected resource mode (delegated cgroup v2, user systemd, or container bounds). Off Linux, box commands refuse cleanly with `exit 2`.
+> **Platform note**. `tts` and `tts-box` run on Linux and macOS. Sandboxed npm boxes need Node.js 22.18 or newer, and `add` and `install` need npm 11.10 or newer. Linux uses Landlock ABI 1+ and seccomp-BPF, with ABI 4+ for npm installation and port-scoped grants. macOS uses the local `macos-seatbelt` sandbox with a host-side memory watchdog. Use `tts-box doctor --json` to check the host.
 
 ---
 
@@ -94,7 +94,7 @@ If you break `invariant(state)` or leak a `__label`-tainted secret across a capa
 WEBHOOK_SECRET="dev-secret" tts-box dev --db=./dev.db manifest.json
 ```
 
-For Linux web-framework projects (`hono` / `express`), install the locked box once (`tts-box add` + `tts-box audit` + `tts-box install`) and then run `tts-box dev`: edits to `box/app/*.ts` or `box/adapter.mjs` fast-sync in ~400 ms without re-running `npm ci`, while keeping Landlock + seccomp (`net: false`) enforced at all times.
+For Linux and macOS web-framework projects (`hono` / `express`), install the locked box once (`tts-box add` + `tts-box audit` + `tts-box install`) and then run `tts-box dev`: edits to `box/app/*.ts` or `box/adapter.mjs` fast-sync in ~400 ms without re-running `npm ci`, while retaining the platform sandbox and `net: false`.
 
 ---
 

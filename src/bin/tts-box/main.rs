@@ -11,24 +11,26 @@ mod router;
 mod sandbox;
 mod supervise;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::convert::Infallible;
 use std::env;
 use std::ffi::OsString;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::{Write, stderr};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::exit;
 
 use listen::log::LogFormat;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use pkg::lockfile::Failed;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use sandbox::grant::Grant;
 #[cfg(target_os = "linux")]
 use sandbox::lock;
+#[cfg(target_os = "macos")]
+use sandbox::seatbelt_darwin;
 
 const HELP: &str = "\
 usage: tts-box <command> [flags] [args]
@@ -59,8 +61,8 @@ Commands:
   tts-box wal compact <manifest> <db> [flags]        Snapshot live actors and compact WAL
   tts-box wal backup <db> <dest>                     Create an online atomic SQLite WAL backup
   tts-box wal verify <manifest> <db> [--json]        Verify WAL integrity, sequence, and snapshots
-  tts-box run <parent pid> <folder> [grants] -- ...  Enter Landlock + seccomp box sandbox
-  tts-box status                                     Report Landlock ABI and system read paths
+  tts-box run <parent pid> <folder> [grants] -- ...  Enter the platform box sandbox
+  tts-box status                                     Report the sandbox and system read paths
   tts-box --help | -h                                Print this subcommand help summary
   tts-box --version                                  Print the 40-character build commit hash";
 
@@ -94,7 +96,7 @@ fn parse_host_args(
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
     let split = arguments
         .iter()
@@ -102,7 +104,11 @@ fn run(arguments: &[OsString]) -> Result<Infallible, String> {
         .ok_or(USAGE)?;
     let grant = Grant::parse(&arguments[..split])?;
     let (program, rest) = arguments[split + 1..].split_first().ok_or(USAGE)?;
-    lock::enter(&grant, Path::new(program), rest)
+    #[cfg(target_os = "linux")]
+    let enter = lock::enter;
+    #[cfg(target_os = "macos")]
+    let enter = seatbelt_darwin::enter;
+    enter(&grant, Path::new(program), rest)
 }
 
 fn err_exit(message: impl std::fmt::Display) -> i32 {
@@ -110,7 +116,7 @@ fn err_exit(message: impl std::fmt::Display) -> i32 {
     2
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn exit_failed(failed: Failed) -> i32 {
     match failed {
         Failed::Refused(message) => err_exit(message),
@@ -144,7 +150,7 @@ fn main() {
                 )
             })
             .map_or_else(err_exit, |()| 0),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("run") => {
             let Err(message) = run(&arguments[1..]);
             err_exit(message)
@@ -163,12 +169,12 @@ fn main() {
         },
         Some("replay") => replay::run_cli(&arguments[1..], USAGE).map_or_else(err_exit, |()| 0),
         Some("wal") => cli::run_wal_cli(&arguments[1..], USAGE).unwrap_or_else(err_exit),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("add") => pkg::add::add(&arguments[1..], USAGE).map_or_else(exit_failed, |stamp| {
             println!("{stamp}");
             0
         }),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("install") if arguments.len() == 3 => {
             pkg::install::install(Path::new(&arguments[1]), Path::new(&arguments[2]))
                 .map_or_else(exit_failed, |()| 0)
@@ -201,9 +207,21 @@ fn main() {
             }
             0
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        Some("--probe-seatbelt") if arguments.len() == 1 => {
+            seatbelt_darwin::probe_child().map_or_else(err_exit, |()| 0)
+        }
+        #[cfg(target_os = "macos")]
+        Some("status") => {
+            println!("sandbox macos-seatbelt");
+            for path in seatbelt_darwin::always() {
+                println!("read {}", path.display());
+            }
+            0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Some(cmd @ ("run" | "add" | "install" | "status")) => {
-            err_exit(pkg::lockfile::linux_only_refusal(cmd))
+            err_exit(pkg::lockfile::unsupported_sandbox(cmd))
         }
         _ => {
             eprintln!("{USAGE}");
