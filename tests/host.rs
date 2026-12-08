@@ -663,7 +663,7 @@ fn an_answer_too_long_for_the_engine_reaches_the_process_as_an_error() {
     );
     assert_eq!(
         session.call(3, "bad", "long", "[5000]"),
-        r#""reply":{"from":"box","tag":2,"error":"box_dead"}"#
+        r#""reply":{"from":"box","tag":2,"error":"too_large"}"#
     );
     let large = format!(
         r#"{{"id":4,"op":"send","to":"asker","msg":"{}"}}"#,
@@ -671,6 +671,10 @@ fn an_answer_too_long_for_the_engine_reaches_the_process_as_an_error() {
     );
     session.write(&large);
     assert_eq!(session.reply(4), r#""error":"too_large""#);
+    assert_eq!(
+        session.call(5, "bad", "count", "[]"),
+        r#""reply":{"from":"box","tag":3,"ok":1}"#
+    );
     session.write(&"x".repeat(5000));
     assert_eq!(
         session.next().unwrap(),

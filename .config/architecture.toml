@@ -15,9 +15,9 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Measured ceilings include native strict checking and delegated cgroup, container, Landlock and runtime discovery code.
-core_token_lines = 66382
-crate = { "tts-kernel" = 6682, "tts-wal" = 2919, "tts-engine" = 28107, "tts-prove" = 11508, tts = 17166 }
+# Measured ceilings include native strict checking and delegated cgroup, container, Landlock and runtime discovery code, plus framed box IPC and request supervision.
+core_token_lines = 66803
+crate = { "tts-kernel" = 6682, "tts-wal" = 2919, "tts-engine" = 28107, "tts-prove" = 11508, tts = 17587 }
 
 [surface]
 # The kernel exposes the legacy Landlock seccomp supplement. The WAL exposes indexed debugger reads.

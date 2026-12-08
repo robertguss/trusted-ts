@@ -22,11 +22,13 @@ impl Project {
         fs::write(dir.join("box.stamp"), format!("{STAMP}\n")).unwrap();
         fs::write(
             dir.join("box/entry.mjs"),
-            r#"import { createInterface } from "node:readline";
-for await (const line of createInterface({ input: process.stdin })) {
-  const { id } = JSON.parse(line);
-  process.stdout.write(JSON.stringify({ id, reply: process.env.UV_THREADPOOL_SIZE }) + "\n");
-}
+            include_str!("../src/bin/tts-box/entry.mjs"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("box/adapter.mjs"),
+            r#"export const pool = () => process.env.UV_THREADPOOL_SIZE;
+export const pid = () => String(process.pid);
 "#,
         )
         .unwrap();
@@ -439,17 +441,6 @@ exec "$1" --exact direct_cgroup_is_removed_after_host_sigkill --nocapture
         .unwrap()
         .replace(r#""tasks":2"#, r#""tasks":64"#);
     fs::write(&path, text).unwrap();
-    fs::write(
-        project.0.join("box/entry.mjs"),
-        r#"
-import { createInterface } from "node:readline";
-for await (const line of createInterface({input: process.stdin})) {
-  console.log(JSON.stringify({id: JSON.parse(line).id, reply: String(process.pid)}));
-}
-"#,
-    )
-    .unwrap();
-
     let policy_root = manager.parent().unwrap();
     // A fresh manager with default resource knobs is not an attestation
     // that sibling placement preserves policy. Only the exact root opts in.
