@@ -33,6 +33,7 @@ let writing = false;
 let queuedBytes = 0;
 let paused = false;
 let reading = true;
+let ending = false;
 let running = 0;
 
 output.on('error', (error) => {
@@ -44,13 +45,16 @@ function drain() {
     return;
   }
   while (queue.length > 0) {
-    const { call, wire, resolve } = queue.shift();
-    if (call?.controller.signal.aborted) {
+    const { call, wire, terminal, abortable, resolve } = queue.shift();
+    if (abortable && call?.controller.signal.aborted) {
       queuedBytes -= wire.length;
       resolve(false);
       continue;
     }
     writing = true;
+    if (terminal) {
+      call.terminalSent = true;
+    }
     output.write(wire, (error) => {
       if (error) {
         return;
@@ -66,14 +70,15 @@ function drain() {
     paused = false;
     input.resume();
   }
-  if (!reading && running === 0 && !writing) {
+  if (!reading && running === 0 && !writing && queue.length === 0 && !ending) {
+    ending = true;
     output.end(() => process.exit(0));
   }
 }
 
-function enqueue(wire, call) {
+function enqueue(wire, call, terminal = false, abortable = true) {
   return new Promise((resolve) => {
-    const pending = { call, wire, resolve };
+    const pending = { call, wire, terminal, abortable, resolve };
     if (call === undefined) {
       queue.unshift(pending);
     } else {
@@ -101,39 +106,45 @@ function frame(kind, id, payload) {
   return wire;
 }
 
+const isTerminal = (kind) => kind === REPLY || kind === ERROR || kind === TOO_LARGE || kind === STREAM_DONE;
+
 async function send(kind, call, json) {
-  if (call.controller.signal.aborted) {
+  if (call.controller.signal.aborted || call.terminalSent) {
     return false;
   }
   if (!framed) {
-    return enqueue(Buffer.from(`{"id":${call.id},${(json ?? '{"done":true}').slice(1)}\n`), call);
+    return enqueue(Buffer.from(`{"id":${call.id},${(json ?? '{"done":true}').slice(1)}\n`), call, isTerminal(kind));
   }
   if (json !== undefined && Buffer.byteLength(json) > maxLine) {
-    await enqueue(frame(TOO_LARGE, call.id), call);
+    await enqueue(frame(TOO_LARGE, call.id), call, true);
     return false;
   }
   const payload = json === undefined ? undefined : Buffer.from(json);
-  return enqueue(frame(kind, call.id, payload), call);
+  return enqueue(frame(kind, call.id, payload), call, isTerminal(kind));
 }
 
 function sendError(call, error, text) {
   return send(ERROR, call, JSON.stringify({ error, text }));
 }
 
-function closeIterator(call) {
-  const iterator = call.iterator;
-  call.iterator = undefined;
-  try {
-    Promise.resolve(iterator?.return?.()).catch(() => {});
-  } catch {}
+function closeIterator(call, iterable) {
+  const iterator = call.iterator ?? iterable?.[Symbol.asyncIterator]();
+  if (iterator !== undefined) {
+    call.iterator = undefined;
+    call.cleanup = (async () => {
+      try {
+        await iterator.return?.();
+      } catch {}
+    })();
+  }
+  return call.cleanup;
 }
 
 function cancel(id) {
   const call = active.get(id);
   if (call !== undefined) {
-    active.delete(id);
     call.controller.abort();
-    closeIterator(call);
+    void closeIterator(call);
   }
 }
 
@@ -299,7 +310,7 @@ async function relay(call, iterable, emit) {
     }
     return false;
   } finally {
-    closeIterator(call);
+    await closeIterator(call);
   }
 }
 
@@ -326,8 +337,7 @@ async function streamResponse(call, resp) {
   }
   if (!await send(STREAM_START, call, JSON.stringify({ streamStart: { status: resp.status, headers } }))) {
     if (resp.body !== null) {
-      call.iterator = resp.body[Symbol.asyncIterator]();
-      closeIterator(call);
+      await closeIterator(call, resp.body);
     }
     return;
   }
@@ -385,10 +395,15 @@ async function answer(call, fn, args) {
     return sendError(call, 'no_function');
   }
   const value = await held[fn](...args);
+  const sse = isSseResponse(value);
   if (call.controller.signal.aborted) {
+    const iterable = sse ? value.body : value;
+    if (isAsyncIterable(iterable)) {
+      await closeIterator(call, iterable);
+    }
     return;
   }
-  if (isSseResponse(value)) {
+  if (sse) {
     return streamResponse(call, value);
   }
   if (isAsyncIterable(value)) {
@@ -406,7 +421,9 @@ function dispatch(id, data) {
       typeof data.fn !== 'string' || !Array.isArray(data.args) || (framed && active.has(id))) {
     process.exit(1);
   }
-  const call = { id, controller: new AbortController(), iterator: undefined };
+  const call = {
+    id, controller: new AbortController(), iterator: undefined, cleanup: undefined, terminalSent: false,
+  };
   if (framed) {
     active.set(id, call);
   }
@@ -414,7 +431,13 @@ function dispatch(id, data) {
   answer(call, data.fn, data.args).catch((thrown) => {
     const message = thrown?.message;
     return sendError(call, 'threw', typeof message === 'string' ? message : undefined);
-  }).finally(() => {
+  }).finally(async () => {
+    if (framed && call.controller.signal.aborted) {
+      await call.cleanup;
+      if (!call.terminalSent) {
+        void enqueue(frame(STREAM_DONE, id), call, true, false);
+      }
+    }
     running--;
     if (active.get(id) === call) {
       active.delete(id);

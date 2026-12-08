@@ -184,6 +184,17 @@ impl Session {
         write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
         stream
     }
+
+    fn disconnect_after_first_event(&self) {
+        let mut stream = BufReader::new(self.connect("/"));
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).unwrap() > 0);
+            if line.trim_end() == "data: first" {
+                return;
+            }
+        }
+    }
 }
 
 impl Drop for Session {
@@ -299,15 +310,7 @@ fn ndjson_backpressure_keeps_the_event_loop_alive_and_flushes_at_eof() {
 fn disconnect_cancels_the_generator_and_oversized_sse_chunks_end_only_their_stream() {
     let mut host = Session::start(4096, 3000);
     let pid = host.pid(1);
-    let mut stream = BufReader::new(host.connect("/"));
-    loop {
-        let mut line = String::new();
-        assert!(stream.read_line(&mut line).unwrap() > 0);
-        if line.trim_end() == "data: first" {
-            break;
-        }
-    }
-    drop(stream);
+    host.disconnect_after_first_event();
     let mut id = 2;
     wait_until(Duration::from_secs(1), || {
         id += 1;
@@ -320,6 +323,34 @@ fn disconnect_cancels_the_generator_and_oversized_sse_chunks_end_only_their_stre
     assert!(!response.contains("data: after-large"));
     assert!(response.ends_with("0\r\n\r\n"));
     assert_eq!(host.pid(id + 1), pid);
+}
+
+#[test]
+fn ten_sse_disconnects_clean_up_without_exhausting_the_orphan_budget() {
+    let mut host = Session::start(4096, 3000);
+    let pid = host.pid(1);
+    let mut id = 1;
+    for expected in 1..=10 {
+        host.disconnect_after_first_event();
+        wait_until(Duration::from_secs(1), || {
+            id += 1;
+            number(&host.call(id, "cleanupCount", "[]")) == expected
+        });
+        id += 1;
+        assert_eq!(host.pid(id), pid);
+    }
+}
+
+#[test]
+fn ten_slow_calls_that_settle_after_timeout_release_the_orphan_budget() {
+    let mut host = Session::start(4096, 250);
+    let pid = host.pid(1);
+    for id in (2..=20).step_by(2) {
+        expect_error(&host.call(id, "wait", "[350]"), "timeout");
+        assert_eq!(host.pid(id + 1), pid);
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert_eq!(host.pid(22), pid);
 }
 
 #[test]

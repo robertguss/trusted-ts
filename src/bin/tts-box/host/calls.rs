@@ -47,22 +47,22 @@ impl<'a> BoxAnswer<'a> {
         };
         let text = std::str::from_utf8(bytes).ok()?;
         let Some(json) = Json::parse(text, depth) else {
+            let expected = match kind {
+                Wire::Reply => "reply",
+                Wire::StreamStart => "streamStart",
+                Wire::StreamChunk => "chunk",
+                Wire::Error
+                | Wire::Call
+                | Wire::Cancel
+                | Wire::Ping
+                | Wire::TooLarge
+                | Wire::StreamDone
+                | Wire::Pong => return None,
+            };
             let shallow = clipped(bytes, depth)?;
             let json = Json::parse(std::str::from_utf8(&shallow).ok()?, depth)?;
-            return (json
-                .get(match kind {
-                    Wire::Reply => "reply",
-                    Wire::Error => "error",
-                    Wire::StreamStart => "streamStart",
-                    Wire::StreamChunk => "chunk",
-                    Wire::Call
-                    | Wire::Cancel
-                    | Wire::Ping
-                    | Wire::TooLarge
-                    | Wire::StreamDone
-                    | Wire::Pong => return None,
-                })
-                .is_some()
+            return (json.entries().len() == 1
+                && json.get(expected).is_some()
                 && valid_nested(text))
             .then_some(Self::TooLarge);
         };
@@ -116,6 +116,15 @@ impl<'a> BoxAnswer<'a> {
             Self::TooLarge => Some(TOO_LARGE.into()),
             Self::StreamStart | Self::StreamChunk(_) | Self::StreamDone => None,
         }
+    }
+}
+
+fn matches_request(kind: Wire, stream: bool) -> bool {
+    match kind {
+        Wire::Reply => !stream,
+        Wire::StreamStart | Wire::StreamChunk | Wire::StreamDone => stream,
+        Wire::Error | Wire::TooLarge => true,
+        Wire::Call | Wire::Cancel | Wire::Ping | Wire::Pong => false,
     }
 }
 
@@ -313,7 +322,11 @@ impl Host {
             }
             return;
         }
-        if held.streams.contains_key(&id) {
+        let stream = held.streams.contains_key(&id);
+        if !matches_request(kind, stream) {
+            return self.kill(index);
+        }
+        if stream {
             return self.answer_box_stream(index, id, kind, answer);
         }
         let Some(body) = answer.ask_body() else {
@@ -1090,5 +1103,49 @@ impl Host {
                 .into_iter()
                 .for_each(|f| self.propagate_frame_failure(f, detail, peer_err));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_kind_must_match_the_open_request_even_when_oversized() {
+        let oversized = Payload::Oversized;
+        for kind in [Wire::Reply, Wire::StreamStart, Wire::StreamChunk] {
+            assert!(matches!(
+                BoxAnswer::parse(kind, &oversized, 2),
+                Some(BoxAnswer::TooLarge)
+            ));
+            assert_eq!(matches_request(kind, true), kind != Wire::Reply);
+            assert_eq!(matches_request(kind, false), kind == Wire::Reply);
+        }
+        assert!(!matches_request(Wire::StreamDone, false));
+        assert!(matches_request(Wire::StreamDone, true));
+        assert!(matches_request(Wire::TooLarge, false));
+        assert!(matches_request(Wire::TooLarge, true));
+    }
+
+    #[test]
+    fn deep_payloads_must_be_valid_json_with_the_expected_single_key() {
+        for (kind, key) in [
+            (Wire::Reply, "reply"),
+            (Wire::StreamStart, "streamStart"),
+            (Wire::StreamChunk, "chunk"),
+        ] {
+            let valid = Payload::Bytes(format!(r#"{{"{key}":{{"deep":[[]]}}}}"#).into_bytes());
+            assert!(matches!(
+                BoxAnswer::parse(kind, &valid, 2),
+                Some(BoxAnswer::TooLarge)
+            ));
+            let extra =
+                Payload::Bytes(format!(r#"{{"{key}":{{"deep":[[]]}},"extra":0}}"#).into_bytes());
+            assert!(BoxAnswer::parse(kind, &extra, 2).is_none());
+            let invalid = Payload::Bytes(format!(r#"{{"{key}":{{"deep":[[],]}}}}"#).into_bytes());
+            assert!(BoxAnswer::parse(kind, &invalid, 2).is_none());
+        }
+        let deep_err = Payload::Bytes(br#"{"error":[[[]]]}"#.to_vec());
+        assert!(BoxAnswer::parse(Wire::Error, &deep_err, 2).is_none());
     }
 }

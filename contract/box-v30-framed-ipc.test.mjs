@@ -34,12 +34,19 @@ export const large = () => 'é'.repeat(4096);
 export const garbage = () => { writeSync(1, 'corrupt'); };
 let closed = 0;
 export const cleanupCount = () => closed;
+export async function lateResponse() {
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  return new Response(new ReadableStream({ cancel: () => { closed++; } }), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
 export async function* stream() {
   try {
     yield 'ready';
     await new Promise((resolve) => setTimeout(resolve, 30));
     yield 'after-cancel';
   } finally {
+    await new Promise((resolve) => setTimeout(resolve, 30));
     closed++;
   }
 }
@@ -114,10 +121,16 @@ test('installed entry handles fragmented frames, u64 IDs, cancellation and prior
   child.stdin.write(Buffer.concat([frame(2, id), frame(3, id - 1n), frame(1, 1n, { fn: 'large', args: [] })]));
   assert.deepEqual(await next(), [10, id - 1n, undefined]);
   assert.deepEqual(await next(), [6, 1n, undefined]);
+  assert.deepEqual(await next(), [9, id, undefined]);
   child.stdin.write(frame(1, 2n, { fn: 'slow', args: [80] }));
   assert.deepEqual(await next(), [4, 2n, { reply: 'late' }]);
-  child.stdin.end(frame(1, 3n, { fn: 'cleanupCount', args: [] }));
-  assert.deepEqual(await next(), [4, 3n, { reply: 1 }]);
+  child.stdin.write(Buffer.concat([
+    frame(1, 3n, { fn: 'lateResponse', args: [] }), frame(2, 3n), frame(3, 4n),
+  ]));
+  assert.deepEqual(await next(), [10, 4n, undefined]);
+  assert.deepEqual(await next(), [9, 3n, undefined]);
+  child.stdin.end(frame(1, 5n, { fn: 'cleanupCount', args: [] }));
+  assert.deepEqual(await next(), [4, 5n, { reply: 2 }]);
   assert.equal((await replies.next()).done, true);
 });
 

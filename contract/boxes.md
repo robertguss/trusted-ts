@@ -482,7 +482,7 @@ Framed mode uses a 20-byte big-endian header followed by exactly `payload_len` b
 | 9 | `StreamDone` | Empty |
 | 10 | `Pong` | Empty |
 
-The entry checks the serialized UTF-8 size of each `Reply`, `Error`, `StreamStart` and `StreamChunk` before writing. An oversized payload becomes a terminal `TooLarge` for that ID. On `Cancel`, the entry suppresses further output for that ID and requests cleanup through the active async iterator's `return()` when available. Ordinary functions still receive exactly the arguments in `args`. The entry answers `Ping` with a `Pong` using the same sequence, ahead of queued data frames.
+The entry checks the serialized UTF-8 size of each `Reply`, `Error`, `StreamStart` and `StreamChunk` before writing. An oversized payload becomes a terminal `TooLarge` for that ID. On `Cancel`, the entry suppresses further data frames for that ID and requests cleanup through the async iterator's `return()` when available. After the call and its cleanup settle, the entry sends an empty terminal `StreamDone` if it has yet to write a terminal frame for that ID. Calls that never settle continue to count against the host's orphan budget. Ordinary functions still receive exactly the arguments in `args`. The entry answers `Ping` with a `Pong` using the same sequence, ahead of queued data frames.
 
 The host validates box output as specified in section 6.4.
 

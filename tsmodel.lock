@@ -13,7 +13,7 @@
     "crates/tts-wal/src/store.rs#WalStore::open": "b18e68106b81",
     "crates/tts-wal/src/store.rs#WalStore::save_snapshot_with_schema": "80f38721264c",
     "src/bin/tts-box/host/calls.rs#Host::answer": "974c2ba113d3",
-    "src/bin/tts-box/host/calls.rs#Host::answered": "3e34c1546d01",
+    "src/bin/tts-box/host/calls.rs#Host::answered": "72b30f1c9b07",
     "src/bin/tts-box/host/calls.rs#Host::ask": "913662055b8a",
     "src/bin/tts-box/host/calls.rs#Host::cancel_box_call": "0c2e6672f435",
     "src/bin/tts-box/host/calls.rs#Host::complete_frame": "b9e7cea7bf58",
