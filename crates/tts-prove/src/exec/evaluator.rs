@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tts_kernel::bytecode::Op;
 
-use super::loop_inv::{InductOutcome, maybe_resume_await, try_induct_loop};
+use super::loop_inv::{InductOutcome, maybe_resume_await, synthesize_with_runner, try_induct_loop};
 use crate::builtins::{step_builtin, step_length, step_new_map, step_prop_or_metric, step_size};
 use crate::domain::SymCtx;
 use crate::smt::{
@@ -37,6 +37,17 @@ pub(crate) fn explore_fn<'p>(
         inducted_pcs: BTreeSet::new(),
     };
     run_states(env, ctx, vec![init], RunMode::Normal, unwind)
+}
+
+pub(crate) fn synthesize_candidates_for_unwind<'p>(
+    env: ProveEnv<'p>,
+    ctx: &mut SymCtx<'p>,
+    unwind_path: &UnwindPath,
+    unwind: usize,
+) -> Vec<String> {
+    let mut runner = run_states
+        as fn(ProveEnv<'p>, &mut SymCtx<'p>, Vec<PathState>, RunMode<'_>, usize) -> ExecSummary;
+    synthesize_with_runner(env, ctx, unwind_path, unwind, &mut runner)
 }
 
 fn pop_merged_state(worklist: &mut Vec<PathState>) -> Option<PathState> {
@@ -79,7 +90,7 @@ fn pop_merged_state(worklist: &mut Vec<PathState>) -> Option<PathState> {
     Some(st)
 }
 
-fn run_states<'p>(
+pub(super) fn run_states<'p>(
     env: ProveEnv<'p>,
     ctx: &mut SymCtx<'p>,
     mut worklist: Vec<PathState>,
@@ -94,6 +105,7 @@ fn run_states<'p>(
             out.unwinds.push(UnwindPath {
                 conds: state.conds,
                 location: format_loc(env.program, top.fn_id, top.pc),
+                loop_head: None,
             });
             continue;
         }

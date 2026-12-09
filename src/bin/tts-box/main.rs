@@ -1,3 +1,4 @@
+mod attest;
 mod cli;
 mod config;
 mod host;
@@ -19,10 +20,8 @@ use std::ffi::OsString;
 use std::io::{Write, stderr};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::exit;
 
-use listen::log::LogFormat;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use pkg::lockfile::Failed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -52,13 +51,15 @@ Commands:
   tts-box add <source> <spec> [<spec>...] [flags]    Resolve npm packages under the install lock
   tts-box install <source> <folder>                  Build a locked box folder from a lockfile
   tts-box audit <source> [flags]                     Audit lockfile packages against OSV advisories
-  tts-box host [--db=<file>] [--log-format=plain|json] <manifest>
+  tts-box attest --keygen | <manifest> --out=<file> [flags]
+                                                     Generate Ed25519 keys or signed proof attestations
+  tts-box host [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest>
                                                      Run strict actors and boxes over JSON lines
-  tts-box serve [--db=<file>] [--log-format=plain|json] <manifest>
+  tts-box serve [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest>
                                                      Serve inbound HTTP/HTTPS/MCP/admin listeners
-  tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest>
+  tts-box mcp [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest>
                                                      Serve stdio JSON-RPC 2.0 MCP tools
-  tts-box codemode [--db=<file>] [--log-format=plain|json] <manifest>
+  tts-box codemode [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest>
                                                      Run verified LLM Code Mode over stdio/HTTP/MCP
   tts-box replay <manifest> <db> [flags]             Reconstruct actor state offline from WAL
   tts-box wal status <db>                            Inspect WAL turns, snapshots, and pending workflows
@@ -70,35 +71,7 @@ Commands:
   tts-box --help | -h                                Print this subcommand help summary
   tts-box --version                                  Print the 40-character build commit hash";
 
-const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--min-landlock-abi=<1..=6>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [<spec>...] [--before=<cutoff>] [--adapter=<file>] [--manifest=<path> --box=<name>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box init <dir> [--template=basic|webhook|mcp|hono|express] | tts-box cage <dir> [--out=<dir>] [--name=<name>] [--port=<n>] [--no-install] | tts-box dev [--sync] [--db=<file>] [--log-format=plain|json] [--box-src=<name>=<dir>]... <manifest> | tts-box sync [--check] [--out=<path>] <manifest> | tts-box shadow [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--fail-on-diff] [--json] <candidate-manifest> <db> | tts-box bisect [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--json] (<predicate>) <manifest> <db> | tts-box repro --seq=<n> [--workflow] [--out=<file.test.ts>] <manifest> <db> | tts-box studio [--listen=<addr:port>] [--allow-remote] <manifest> <db> | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] <manifest> | tts-box codemode [--db=<file>] [--log-format=plain|json] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box wal verify <manifest> <db> [--json] | tts-box status | tts-box --help | -h | tts-box --version";
-
-fn parse_host_args(
-    args: &[OsString],
-) -> Result<(PathBuf, Option<PathBuf>, LogFormat), &'static str> {
-    let (mut db, mut log_fmt, mut manifest) = (None, None, None);
-    for arg in args {
-        let s = arg.to_str().ok_or(USAGE)?;
-        if let Some(v) = s.strip_prefix("--db=") {
-            if v.is_empty() || db.replace(PathBuf::from(v)).is_some() {
-                return Err(USAGE);
-            }
-        } else if let Some(v) = s.strip_prefix("--log-format=") {
-            if log_fmt
-                .replace(LogFormat::from_flag(v).ok_or(USAGE)?)
-                .is_some()
-            {
-                return Err(USAGE);
-            }
-        } else if s.starts_with("--") || manifest.replace(PathBuf::from(s)).is_some() {
-            return Err(USAGE);
-        }
-    }
-    Ok((
-        manifest.ok_or(USAGE)?,
-        db,
-        log_fmt.unwrap_or_else(LogFormat::default_from_env),
-    ))
-}
+const USAGE: &str = "usage: tts-box run <parent pid> <folder> [--read=<path>]... [--write=<path>]... [--env=<NAME>]... [--memory=<bytes> [--tasks=<count>] [--cpu-weight=<weight>]] [--address-space=<bytes>] [--descriptors=<count>] [--min-landlock-abi=<1..=6>] [--net [--listen] | --install | [--connect-tcp=<port>]... [--bind-tcp=<port>]... [--listen]] -- <program> [argument]... | tts-box add <source> <spec> [<spec>...] [--before=<cutoff>] [--adapter=<file>] [--manifest=<path> --box=<name>] | tts-box install <source> <folder> | tts-box audit <source> [--offline] [--osv-file=<path> | --osv-url=<url>] | tts-box attest --keygen | tts-box attest <manifest> --out=<file> [--osv-file=<path> | --osv-url=<url>] [--offline] [--attest-key-env=<ENV>] [--unwind=<k>] [--timeout=<ms>] | tts-box init <dir> [--template=basic|webhook|mcp|hono|express] | tts-box cage <dir> [--out=<dir>] [--name=<name>] [--port=<n>] [--no-install] | tts-box dev [--sync] [--db=<file>] [--log-format=plain|json] [--box-src=<name>=<dir>]... <manifest> | tts-box sync [--check] [--out=<path>] <manifest> | tts-box shadow [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--fail-on-diff] [--json] <candidate-manifest> <db> | tts-box bisect [--process=<name>] [--from-seq=<n>] [--to-seq=<n>] [--json] (<predicate>) <manifest> <db> | tts-box repro --seq=<n> [--workflow] [--out=<file.test.ts>] <manifest> <db> | tts-box studio [--listen=<addr:port>] [--allow-remote] <manifest> <db> | tts-box doctor [--json] [<manifest>] | tts-box host [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest> | tts-box serve [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest> | tts-box mcp [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest> | tts-box codemode [--db=<file>] [--log-format=plain|json] [--require-attest=<file>] <manifest> | tts-box replay <manifest> <db> [--process=<name>] [--to-seq=<n>] | tts-box wal status <db> | tts-box wal compact <manifest> <db> [--keep-snapshots=<n>] | tts-box wal backup <db> <dest> | tts-box wal verify <manifest> <db> [--json] | tts-box status | tts-box --help | -h | tts-box --version";
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run(arguments: &[OsString]) -> Result<Infallible, String> {
@@ -160,13 +133,33 @@ fn main() {
             err_exit(message)
         }
         Some(cmd @ ("host" | "serve" | "mcp" | "codemode")) => {
-            match parse_host_args(&arguments[1..]) {
-                Ok((manifest, db, log_fmt)) => {
+            match attest::parse_host_args(&arguments[1..], USAGE) {
+                Ok(parsed) => {
                     let res = match cmd {
-                        "host" => host::run(&manifest, db.as_deref(), log_fmt),
-                        "serve" => host::run_serve(&manifest, db.as_deref(), log_fmt),
-                        "codemode" => host::run_codemode(&manifest, db.as_deref(), log_fmt),
-                        _ => host::run_mcp(&manifest, db.as_deref(), log_fmt),
+                        "host" => host::run(
+                            &parsed.manifest,
+                            parsed.db.as_deref(),
+                            parsed.log_fmt,
+                            parsed.attest.as_ref(),
+                        ),
+                        "serve" => host::run_serve(
+                            &parsed.manifest,
+                            parsed.db.as_deref(),
+                            parsed.log_fmt,
+                            parsed.attest.as_ref(),
+                        ),
+                        "codemode" => host::run_codemode(
+                            &parsed.manifest,
+                            parsed.db.as_deref(),
+                            parsed.log_fmt,
+                            parsed.attest.as_ref(),
+                        ),
+                        _ => host::run_mcp(
+                            &parsed.manifest,
+                            parsed.db.as_deref(),
+                            parsed.log_fmt,
+                            parsed.attest.as_ref(),
+                        ),
                     };
                     let Err(message) = res;
                     err_exit(message)
@@ -174,6 +167,7 @@ fn main() {
                 Err(message) => err_exit(message),
             }
         }
+        Some("attest") => attest::cli(&arguments[1..]),
         Some("replay") => replay::run_cli(&arguments[1..], USAGE).map_or_else(err_exit, |()| 0),
         Some("wal") => cli::run_wal_cli(&arguments[1..], USAGE).unwrap_or_else(err_exit),
         #[cfg(any(target_os = "linux", target_os = "macos"))]

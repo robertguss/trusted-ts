@@ -928,6 +928,7 @@ dependencies = [
  "tts-dx",
  "tts-engine",
  "tts-kernel",
+ "tts-lsp",
  "tts-prove",
  "tts-studio",
  "tts-vm",
@@ -963,6 +964,15 @@ name = "tts-kernel"
 version = "0.26.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "tts-lsp"
+version = "0.26.0"
+dependencies = [
+ "tts-engine",
+ "tts-kernel",
+ "tts-prove",
 ]
 
 [[package]]

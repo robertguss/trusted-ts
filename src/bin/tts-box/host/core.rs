@@ -351,6 +351,7 @@ pub(super) struct Host {
     pub(super) reloads_total: u64,
     pub(super) reload_failures_total: u64,
     pub(super) schema_hashes: HashMap<String, String>,
+    pub(super) attested_manifest_sha256: Option<String>,
     pub(super) codemode_cfg: Option<CodeModeConfig>,
     pub(super) codemode: CodeModeState,
     pub(super) next: u64,
@@ -560,6 +561,17 @@ impl Host {
     }
 
     fn stage_reload(&self) -> Result<StagedReload, String> {
+        if let Some(expected_sha) = &self.attested_manifest_sha256 {
+            let raw = fs::read(&self.manifest_path)
+                .map_err(|e| format!("{}: {e}", self.manifest_path.display()))?;
+            let actual = tts_kernel::crypto::sha256_hex(&raw);
+            if actual != *expected_sha {
+                return Err(format!(
+                    "attestation mismatch on SIGHUP: {} sha256 {actual} != attested {expected_sha}",
+                    self.manifest_path.display()
+                ));
+            }
+        }
         let listen = self.listen.stage_tls_reload()?;
         let mut http = Vec::new();
         for (idx, origin) in self.manifest.http.iter().enumerate() {
@@ -713,6 +725,7 @@ fn launch_args(cmd: &mut Command, m: &Manifest, index: usize) {
             cmd.env_remove(env_name);
         }
     }
+    cmd.env_remove("TTS_ATTEST_SIGNING_KEY");
 }
 
 #[cfg(target_os = "linux")]

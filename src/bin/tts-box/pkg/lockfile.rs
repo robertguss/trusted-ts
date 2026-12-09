@@ -359,7 +359,7 @@ fn open_nofollow(path: &Path, want_dir: bool) -> Result<fs::File, Failed> {
     Ok(file)
 }
 
-pub(super) fn read_regular(path: &Path) -> Result<Vec<u8>, Failed> {
+pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>, Failed> {
     let mut bytes = Vec::new();
     open_nofollow(path, false)?
         .read_to_end(&mut bytes)

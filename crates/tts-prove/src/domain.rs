@@ -11,8 +11,8 @@ use super::smt::{
     smt_string_literal,
 };
 use super::types::{
-    IntConstraint, JsonTpl, LoopCertEntry, LoopFailure, LoopRecord, ObligationStatus, ProveEnv,
-    SymHeap, SymVal,
+    IntConstraint, JsonTpl, LoopCertEntry, LoopFailure, LoopRecord, ObligationStatus, PathState,
+    ProveEnv, SymHeap, SymVal,
 };
 use super::z3_session::Z3Session;
 
@@ -86,6 +86,8 @@ pub(crate) struct SymTables {
     pub(crate) inst_unwinds: Vec<Vec<String>>,
     loop_certs: Vec<LoopCertEntry>,
     loop_failures: Vec<LoopFailure>,
+    loop_candidates: BTreeMap<String, Vec<String>>,
+    uninducted_loops: Vec<(u32, u32, PathState)>,
 }
 
 pub(crate) struct SymCtx<'p> {
@@ -665,6 +667,52 @@ impl<'p> SymCtx<'p> {
             push_unique_cert(dst_certs, lc.clone());
         }
         self.t.loop_failures.first().cloned()
+    }
+
+    pub(crate) fn record_loop_candidates(&mut self, location: &str, cands: Vec<String>) {
+        if cands.is_empty() {
+            return;
+        }
+        let slot = self
+            .t
+            .loop_candidates
+            .entry(location.to_string())
+            .or_default();
+        for c in cands {
+            if !slot.contains(&c) {
+                slot.push(c);
+            }
+        }
+    }
+
+    pub(crate) fn loop_candidates_for(&self, location: &str) -> Vec<String> {
+        self.t
+            .loop_candidates
+            .get(location)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_uninducted_loop(&mut self, fn_id: u32, head_pc: u32, entry: &PathState) {
+        if !self
+            .t
+            .uninducted_loops
+            .iter()
+            .any(|(f, pc, _)| *f == fn_id && *pc == head_pc)
+        {
+            self.t
+                .uninducted_loops
+                .push((fn_id, head_pc, entry.clone()));
+        }
+    }
+
+    pub(crate) fn take_uninducted_loop(&mut self, fn_id: u32, head_pc: u32) -> Option<PathState> {
+        let pos = self
+            .t
+            .uninducted_loops
+            .iter()
+            .position(|(f, pc, _)| *f == fn_id && *pc == head_pc)?;
+        Some(self.t.uninducted_loops.swap_remove(pos).2)
     }
 }
 

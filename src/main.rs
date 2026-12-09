@@ -127,8 +127,9 @@ Commands:
   tts check [--json] <file.ts>...              Type-check and validate strict TypeScript files
   tts test [--jobs=<n>] [flags] <file.ts | dir>...  Run native unit tests in isolated VM regions
   tts sim [flags] <file.ts | manifest.json>    Run deterministic simulation and fault schedules
-  tts prove [--jobs=<n>] [--sarif=<file>] [flags] <file.ts | manifest.json>  Verify invariants and taint flows in Z3
+  tts prove [--jobs=<n>] [--sarif=<file>] [--emit-test=<dir>] [flags] <file.ts | manifest.json>  Verify invariants and taint flows in Z3
   tts eval [flags] <file.ts | ->               Run a single-shot strict TypeScript script in an isolated VM
+  tts lsp                                      Serve the zero-dependency Language Server Protocol over stdio
   tts --help | -h                              Print this subcommand help summary
   tts --version                                Print the 40-character build commit hash";
 
@@ -153,9 +154,10 @@ fn main() {
         Some("sim") => sim::cli(&arguments[1..]),
         Some("prove") => prove::cli(&arguments[1..]),
         Some("eval") => eval::cli(&arguments[1..]),
+        Some("lsp") => tts_lsp::cli(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: tts run [--flag=value]... <file.ts>... | tts check [--json] <file.ts>... | tts test [flags] <file.ts | dir>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts eval [flags] <file.ts | -> | tts --help | tts --version"
+                "usage: tts run [--flag=value]... <file.ts>... | tts check [--json] <file.ts>... | tts test [flags] <file.ts | dir>... | tts sim [flags] <file.ts | manifest.json> | tts prove [flags] <file.ts | manifest.json> | tts eval [flags] <file.ts | -> | tts lsp | tts --help | tts --version"
             );
             2
         }

@@ -401,8 +401,8 @@ fn crossing_taint_enforces_kv_and_crypto_allow_labels() {
     assert!(!cache_files.is_empty(), "expected cache files");
     let cache_raw = fs::read_to_string(cache_files[0].path()).unwrap();
     assert!(
-        cache_raw.contains(r#""format":"tts-prove-cache-v12""#),
-        "expected tts-prove-cache-v12: {cache_raw}"
+        cache_raw.contains(r#""format":"tts-prove-cache-v13""#),
+        "expected tts-prove-cache-v13: {cache_raw}"
     );
     let (code2, stdout2, stderr2) = run_tts(&[
         "prove",

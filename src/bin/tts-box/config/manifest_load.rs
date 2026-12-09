@@ -338,7 +338,15 @@ pub(crate) fn reload_listen_network_policies(
 }
 
 pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
-    let manifest = read_manifest(file, db_file)?;
+    read_with_db_and_guards(file, db_file, &[])
+}
+
+pub(crate) fn read_with_db_and_guards(
+    file: &Path,
+    db_file: Option<&Path>,
+    extra_guarded: &[PathBuf],
+) -> Result<Manifest, String> {
+    let manifest = read_manifest(file, db_file, extra_guarded)?;
     #[cfg(target_os = "linux")]
     if let Err(reason) = &manifest.active_resource {
         return Err(reason.clone());
@@ -347,10 +355,14 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
 }
 
 pub(crate) fn read_for_doctor(file: &Path) -> Result<Manifest, String> {
-    read_manifest(file, None)
+    read_manifest(file, None, &[])
 }
 
-fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
+fn read_manifest(
+    file: &Path,
+    db_file: Option<&Path>,
+    extra_guarded: &[PathBuf],
+) -> Result<Manifest, String> {
     let file = real(file)?;
     let base = file.parent().unwrap();
     let content = load_manifest_json(&file)?;
@@ -478,6 +490,11 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
     let mut guarded = vec![file.clone(), real(&own)?];
     if let Ok(tts) = real(&own.with_file_name("tts")) {
         guarded.push(tts);
+    }
+    let cwd_for_guards = env::current_dir().map_err(|e| e.to_string())?;
+    for extra in extra_guarded {
+        let joined = cwd_for_guards.join(extra);
+        guard_settled(&joined, &mut guarded);
     }
     let http = parse_http_origins(json.get("http"), base, &mut guarded)?;
     let kv = parse_kv_entries(json.get("kv"))?;

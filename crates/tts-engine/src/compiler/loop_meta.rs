@@ -36,6 +36,7 @@ pub struct LoopMeta {
     pub body_pc: u32,
     pub exit_pc: u32,
     pub live_slots: u32,
+    pub slot_names: Vec<Option<String>>,
     pub kind: LoopKindMeta,
     pub location: String,
     pub inv_src: Option<String>,

@@ -1,12 +1,12 @@
 //! Pure symbolic domain value, heap, and environment types.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tts_engine::compiler::meta::ProgramMeta;
 use tts_kernel::bytecode::Program;
 use tts_kernel::names::Names;
 
-use super::smt::{SmtVal, smt_real_literal, smt_string_literal};
+use super::smt::{SmtVal, push_conds, smt_real_literal, smt_string_literal};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProveEnv<'p> {
@@ -46,6 +46,7 @@ pub(crate) struct LoopFailure {
     pub location: String,
     pub detail: String,
     pub model: Option<HashMap<String, SmtVal>>,
+    pub candidate_invariants: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,14 +158,14 @@ pub(crate) struct SymField {
 }
 
 impl SymField {
-    pub fn definite(val: SymVal) -> Self {
+    pub(crate) fn definite(val: SymVal) -> Self {
         SymField {
             present: "true".to_string(),
             val,
         }
     }
 
-    pub fn get_val(&self) -> SymVal {
+    pub(crate) fn get_val(&self) -> SymVal {
         if self.present == "true" {
             self.val.clone()
         } else {
@@ -431,7 +432,7 @@ impl SymHeap {
         rb(val)
     }
 
-    pub fn alloc_obj(&mut self, fields: BTreeMap<u32, SymField>) -> usize {
+    pub(crate) fn alloc_obj(&mut self, fields: BTreeMap<u32, SymField>) -> usize {
         self.alloc_sym_obj(SymObj {
             fields,
             ..SymObj::default()
@@ -443,14 +444,42 @@ impl SymHeap {
         self.objs.len() - 1
     }
 
-    pub fn alloc_arr(&mut self, arr: SymArr) -> usize {
+    pub(crate) fn alloc_arr(&mut self, arr: SymArr) -> usize {
         self.arrays.push(arr);
         self.arrays.len() - 1
     }
 
-    pub fn alloc_map(&mut self, map: SymMap) -> usize {
+    pub(crate) fn alloc_map(&mut self, map: SymMap) -> usize {
         self.maps.push(map);
         self.maps.len() - 1
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub fn_id: u32,
+    pub pc: u32,
+    pub slots: Vec<SymVal>,
+    pub stack: Vec<SymVal>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PathState {
+    pub frames: Vec<Frame>,
+    pub heap: SymHeap,
+    pub conds: Vec<String>,
+    pub back_edges: HashMap<(u32, u32), usize>,
+    pub inducted_pcs: BTreeSet<(u32, u32)>,
+}
+
+impl PathState {
+    pub(crate) fn push_cond(&mut self, cond: String) -> bool {
+        push_conds(&mut self.conds, &[cond])
+    }
+
+    pub(crate) fn forked_with(&self, cond: String) -> Option<Self> {
+        let mut next = self.clone();
+        next.push_cond(cond).then_some(next)
     }
 }
 

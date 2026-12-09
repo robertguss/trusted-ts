@@ -1,16 +1,19 @@
 //! Offline deterministic time-travel replay and WAL compaction (`tts-box replay`, `tts-box wal compact`, `contract/boxes.md` §8).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
+use std::fs;
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
 
 use tts_engine::compiler::compile_file_with_meta;
 use tts_engine::runtime::{Config, Kind, Runtime};
+use tts_kernel::crypto::sha256_hex;
 use tts_kernel::names::Names;
 use tts_kernel::region::{self, RESERVE};
 use tts_wal::{WalReader, WalStore};
 
+use super::attest::{VerifiedAttestation, canonical_module_key};
 use super::config::{self, Manifest};
 use super::json::{Json, Kind as JsonKind, quoted};
 
@@ -100,6 +103,13 @@ pub(crate) type ProcessSchemas = HashMap<String, (String, bool)>;
 pub(crate) fn start_in_process_engine(
     manifest: &Manifest,
 ) -> Result<(Runtime, ProcessSchemas), String> {
+    start_in_process_engine_attested(manifest, None)
+}
+
+pub(crate) fn start_in_process_engine_attested(
+    manifest: &Manifest,
+    attest: Option<&VerifiedAttestation>,
+) -> Result<(Runtime, ProcessSchemas), String> {
     let mut config = Config::default();
     for flag in &manifest.flags {
         config
@@ -114,6 +124,7 @@ pub(crate) fn start_in_process_engine(
     let mut names = Names::default();
     let mut kinds: Vec<Kind> = Vec::new();
     let mut schemas = HashMap::new();
+    let mut compiled_modules: BTreeMap<String, String> = BTreeMap::new();
     for path in manifest.unique_programs() {
         let stem = path
             .file_name()
@@ -130,6 +141,19 @@ pub(crate) fn start_in_process_engine(
         }
         let (program, meta) =
             compile_file_with_meta(path, &mut names).map_err(single_line_engine_err)?;
+        if let Some(att) = attest {
+            for (shown, bytes) in &meta.module_sources {
+                let key = canonical_module_key(shown, &att.manifest_dir);
+                let digest = sha256_hex(bytes);
+                if let Some(prev) = compiled_modules.insert(key.clone(), digest.clone())
+                    && prev != digest
+                {
+                    return Err(format!(
+                        "attest: module {key} changed during startup compilation"
+                    ));
+                }
+            }
+        }
         schemas.insert(
             kind_str,
             (meta.state_schema_hash, program.migrate.is_some()),
@@ -138,6 +162,18 @@ pub(crate) fn start_in_process_engine(
             name: kind_u16,
             program,
         });
+    }
+    if let Some(att) = attest {
+        if let Some(prelude) = manifest
+            .codemode
+            .as_ref()
+            .and_then(|c| c.prelude.as_deref())
+        {
+            let bytes = fs::read(prelude).map_err(|e| format!("{}: {e}", prelude.display()))?;
+            let key = canonical_module_key(&prelude.to_string_lossy(), &att.manifest_dir);
+            compiled_modules.insert(key, sha256_hex(&bytes));
+        }
+        att.verify_compiled_modules(&compiled_modules)?;
     }
     Ok((Runtime::headless(config, kinds, names), schemas))
 }

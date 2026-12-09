@@ -144,8 +144,15 @@ pub(super) fn compile_path_inner(
 }
 
 pub fn subset_refusals(path: &Path) -> Vec<String> {
+    subset_refusals_with_virtual(path, None)
+}
+
+pub(super) fn subset_refusals_with_virtual(
+    path: &Path,
+    virtual_module: Option<(&Path, &str)>,
+) -> Vec<String> {
     let allocator = Allocator::default();
-    let mut modules = match load_graph(path, &allocator, None) {
+    let mut modules = match load_graph(path, &allocator, virtual_module) {
         Ok(modules) => modules,
         Err(error) => return vec![error],
     };

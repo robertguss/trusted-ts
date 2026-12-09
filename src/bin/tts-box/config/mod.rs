@@ -17,6 +17,7 @@ use super::supervise::RestartPolicy;
 pub(crate) use super::sandbox::{Bound, ResourceMode};
 pub(crate) use manifest_load::read_for_doctor;
 pub use manifest_load::read_with_db;
+pub(crate) use manifest_load::read_with_db_and_guards;
 pub(crate) use manifest_load::reload_listen_network_policies;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

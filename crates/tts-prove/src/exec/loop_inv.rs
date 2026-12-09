@@ -5,6 +5,9 @@ use std::collections::{BTreeSet, HashMap};
 use tts_engine::compiler::loop_meta::{LoopKindMeta, LoopMeta};
 use tts_kernel::bytecode::{Builtin, Function, Op};
 
+use super::loop_hints::{
+    AuxPred, PredKind, PredTarget, extra_synthesis_preds, render_aux_candidates,
+};
 use super::mod_set::{ModSet, Tags, ValTag, discover_mod_set};
 use crate::domain::{FracSnapshot, SymCtx};
 use crate::smt::{
@@ -245,7 +248,6 @@ fn havoc_origin(
     }
     for tag in refs {
         if matches!(tag, ValTag::LocalObj(..) | ValTag::LocalArr(..)) {
-            // A collection may hold distinct values from the same allocation site.
             return None;
         }
         let value = havoc_tags(ctx, &Tags::from([tag]), heap, modified, active)?;
@@ -276,7 +278,6 @@ fn build_havoc_base(
     let frame = h.frames.last_mut()?;
     frame.pc = lm.head_pc;
     h.inducted_pcs.insert((lm.fn_id, lm.head_pc));
-    // A repeated allocation site does not establish either aliasing or distinctness.
     let mut active = BTreeSet::new();
     for (&slot, kinds) in &modified.slots {
         frame.slots[slot as usize] = havoc_tags(ctx, kinds, &mut h.heap, modified, &mut active)?;
@@ -312,42 +313,6 @@ fn build_havoc_base(
         };
     }
     Some(h)
-}
-
-#[derive(Clone, Copy)]
-enum PredTarget {
-    Slot(u32),
-    Field(usize, u32),
-}
-
-#[derive(Clone)]
-enum PredKind {
-    Int,
-    Ge(String),
-    Le(String),
-    Lt(String),
-}
-
-#[derive(Clone)]
-struct AuxPred(PredTarget, PredKind);
-
-impl AuxPred {
-    fn eval(&self, st: &PathState, fracs: &FracSnapshot) -> Option<String> {
-        let val = match self.0 {
-            PredTarget::Slot(s) => st.frames.last()?.slots.get(s as usize)?,
-            PredTarget::Field(o, k) => {
-                let fld = st.heap.object(o).fields.get(&k)?;
-                (fld.present == "true").then_some(&fld.val)?
-            }
-        };
-        let SymVal::Num(n) = val else { return None };
-        Some(match &self.1 {
-            PredKind::Int => fracs.is_int_smt(n),
-            PredKind::Ge(b) => format!("(num-ge {n} {b})"),
-            PredKind::Le(b) => format!("(num-le {n} {b})"),
-            PredKind::Lt(b) => format!("(num-lt {n} {b})"),
-        })
-    }
 }
 
 struct AutoBound {
@@ -620,28 +585,32 @@ fn record_fail(
     location: &str,
     detail: String,
     model: Option<HashMap<String, crate::smt::SmtVal>>,
+    candidate_invariants: Vec<String>,
 ) -> InductOutcome {
     ctx.record_loop(LoopRecord::Failure(LoopFailure {
         status,
         location: location.to_string(),
         detail,
         model,
+        candidate_invariants,
     }));
     InductOutcome::Handled
 }
 
 fn verify_inv_on_states<'p, R>(
     r: &mut LoopRunner<'_, 'p, R>,
-    inv_fn: &Function,
     states: &[PathState],
     lm: &LoopMeta,
     unwind: usize,
     phase: &str,
-    inv_src: &str,
+    candidates: Vec<String>,
 ) -> Option<InductOutcome>
 where
     R: FnMut(ProveEnv<'p>, &mut SymCtx<'p>, Vec<PathState>, RunMode<'_>, usize) -> ExecSummary,
 {
+    let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src) else {
+        return None;
+    };
     let mut viols = Vec::new();
     for st in states {
         let (inv_expr, inv_faults, inv_unwinds) = r.eval_inv(inv_fn, st, lm.live_slots, unwind);
@@ -655,6 +624,7 @@ where
                 &lm.location,
                 format!("loop `@invariant` exceeded the symbolic bound on {phase}"),
                 None,
+                candidates,
             ));
         }
         for f in &inv_faults {
@@ -668,6 +638,7 @@ where
                     &lm.location,
                     format!("loop `@invariant` faulted on {phase} (`{inv_src}`)"),
                     Some(m),
+                    Vec::new(),
                 ));
             }
         }
@@ -693,6 +664,7 @@ where
             &lm.location,
             format!("loop `@invariant` {phase} falsified (`{inv_src}`)"),
             Some(m),
+            candidates,
         )),
         CheckResult::Unknown(reason) => Some(record_fail(
             r.ctx,
@@ -700,6 +672,7 @@ where
             &lm.location,
             format!("solver `{reason}` checking `@invariant` {phase} (`{inv_src}`)"),
             None,
+            candidates,
         )),
     }
 }
@@ -780,6 +753,7 @@ where
                     .map(|conds| UnwindPath {
                         conds,
                         location: format_loc(env.program, lm.fn_id, lm.head_pc),
+                        loop_head: Some((lm.fn_id, lm.head_pc)),
                     }),
             );
             let f = &mut cmp_st.frames[f_idx];
@@ -813,17 +787,14 @@ where
         return InductOutcome::Handled;
     }
 
-    if let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src)
-        && let Some(outcome) = verify_inv_on_states(
-            &mut r,
-            inv_fn,
-            std::slice::from_ref(&entry),
-            lm,
-            unwind,
-            "initiation",
-            inv_src,
-        )
-    {
+    if let Some(outcome) = verify_inv_on_states(
+        &mut r,
+        std::slice::from_ref(&entry),
+        lm,
+        unwind,
+        "initiation",
+        Vec::new(),
+    ) {
         return outcome;
     }
 
@@ -840,8 +811,10 @@ where
                 &lm.location,
                 "could not establish loop `@invariant` consecution".to_string(),
                 None,
+                Vec::new(),
             )
         } else {
+            ctx.record_uninducted_loop(lm.fn_id, lm.head_pc, &entry);
             InductOutcome::NotInducted(Box::new(entry))
         }
     };
@@ -853,6 +826,7 @@ where
     } else if let Some(ab) = detect_auto_counter(&mut r, &entry, lm, &mod_set, unwind) {
         Some(ab)
     } else {
+        r.ctx.record_uninducted_loop(lm.fn_id, lm.head_pc, &entry);
         return InductOutcome::NotInducted(Box::new(entry));
     };
 
@@ -903,15 +877,15 @@ where
         }
     }
 
-    if let (Some(inv_fn), Some(inv_src)) = (&lm.inv_fn, &lm.inv_src) {
+    if let Some(inv_src) = &lm.inv_src {
+        let cands = render_aux_candidates(env, &entry, lm, &active, &mod_set.loop_consts);
         if let Some(outcome) = verify_inv_on_states(
             &mut r,
-            inv_fn,
             &iter_out.back_edges,
             lm,
             unwind,
             "consecution",
-            inv_src,
+            cands,
         ) {
             return outcome;
         }
@@ -923,6 +897,7 @@ where
     } else if let Some(ab) = &auto_bound {
         let SymVal::Num(pre_c) = &havoc_base.frames.last().unwrap().slots[ab.counter_slot as usize]
         else {
+            r.ctx.record_uninducted_loop(lm.fn_id, lm.head_pc, &entry);
             return InductOutcome::NotInducted(Box::new(entry));
         };
         let progressed = iter_out.back_edges.iter().all(|b| {
@@ -938,6 +913,9 @@ where
             is_unsat_under(r.ctx, &b.conds, smt_not(&step_ok))
         });
         if !progressed {
+            let cands = render_aux_candidates(env, &entry, lm, &active, &mod_set.loop_consts);
+            r.ctx.record_loop_candidates(&lm.location, cands);
+            r.ctx.record_uninducted_loop(lm.fn_id, lm.head_pc, &entry);
             return InductOutcome::NotInducted(Box::new(entry));
         }
         r.ctx.record_loop(LoopRecord::Cert {
@@ -949,4 +927,82 @@ where
 
     out.absorb(iter_out, true, worklist);
     InductOutcome::Handled
+}
+
+pub(super) fn synthesize_with_runner<'p, R>(
+    env: ProveEnv<'p>,
+    ctx: &mut SymCtx<'p>,
+    unwind_path: &UnwindPath,
+    unwind: usize,
+    run_fn: &mut R,
+) -> Vec<String>
+where
+    R: FnMut(ProveEnv<'p>, &mut SymCtx<'p>, Vec<PathState>, RunMode<'_>, usize) -> ExecSummary,
+{
+    let lm = unwind_path
+        .loop_head
+        .and_then(|(fn_id, head_pc)| {
+            env.meta
+                .loops
+                .iter()
+                .find(|l| l.fn_id == fn_id && l.head_pc == head_pc)
+        })
+        .or_else(|| {
+            env.meta
+                .loops
+                .iter()
+                .find(|l| l.location == unwind_path.location)
+        });
+    let Some(lm) = lm else {
+        return Vec::new();
+    };
+    let existing = ctx.loop_candidates_for(&lm.location);
+    if !existing.is_empty() {
+        return existing;
+    }
+    let Some(entry) = ctx.take_uninducted_loop(lm.fn_id, lm.head_pc) else {
+        return Vec::new();
+    };
+    let Some(mod_set) = discover_mod_set(env, &entry, lm) else {
+        return Vec::new();
+    };
+    let Some(mut havoc_base) = build_havoc_base(ctx, &entry, lm, &mod_set) else {
+        return Vec::new();
+    };
+    havoc_base.back_edges.clear();
+    let mut r = LoopRunner { env, ctx, run_fn };
+    let fracs = r.ctx.snapshot_fracs();
+    let entry_slice = std::slice::from_ref(&entry);
+    let mut active = candidate_aux_preds(&entry, lm, &mod_set, None);
+    active.extend(extra_synthesis_preds(env, &entry, lm, &mod_set));
+    while !active.is_empty() {
+        let (next, ok) = prune_step(r.ctx, active, |p| pred_viols(p, entry_slice, &fracs));
+        active = next;
+        if ok {
+            break;
+        }
+    }
+    while !active.is_empty() {
+        let mut h_try = havoc_base.clone();
+        let aux_exprs: Vec<String> = active
+            .iter()
+            .filter_map(|p| p.eval(&h_try, &fracs))
+            .collect();
+        let _ = push_conds(&mut h_try.conds, &aux_exprs);
+        let iter_out = r.run_range(h_try, lm.fn_id, lm.head_pc, lm.exit_pc, unwind);
+        if iter_out.back_edges.is_empty() {
+            break;
+        }
+        let fracs_step = r.ctx.snapshot_fracs();
+        let (next, ok) = prune_step(r.ctx, active, |p| {
+            pred_viols(p, &iter_out.back_edges, &fracs_step)
+        });
+        active = next;
+        if ok {
+            break;
+        }
+    }
+    let cands = render_aux_candidates(env, &entry, lm, &active, &mod_set.loop_consts);
+    r.ctx.record_loop_candidates(&lm.location, cands.clone());
+    cands
 }
