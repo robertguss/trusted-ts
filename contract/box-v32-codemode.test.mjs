@@ -120,7 +120,7 @@ export type Input = { token: Secret; key: string };
     code: `export async function main(_input: { key: string }, caps: Caps): Promise<{ status: number }> {
   const res = await caps.http({ origin: "api", method: "GET", path: "/ping", parse: "json" });
   if ("ok" in res) return { status: res.ok.status };
-  throw new Error(res.error);
+  throw res.error;
 }
 `,
     input: { key: "k1" },
@@ -133,7 +133,7 @@ export type Input = { token: Secret; key: string };
     id: 3,
     code: `export async function main(_input: null, caps: Caps): Promise<string> {
   await caps.kv({ store: "store", op: "put", key: "tx", value: "must-rollback" });
-  throw new Error("boom");
+  throw "boom";
 }
 `,
     input: null,
@@ -146,7 +146,7 @@ export type Input = { token: Secret; key: string };
     code: `export async function main(_input: null, caps: Caps): Promise<{ val: string | null }> {
   const r = await caps.kv({ store: "store", op: "get", key: "tx" });
   if ("ok" in r && "value" in r.ok) return { val: r.ok.value };
-  throw new Error("unexpected kv reply");
+  throw "unexpected kv reply";
 }
 `,
     input: null,
@@ -160,7 +160,7 @@ export type Input = { token: Secret; key: string };
   await caps.kv({ store: "store", op: "put", key: "tx", value: "committed-ok" });
   const r = await caps.kv({ store: "store", op: "get", key: "tx" });
   if ("ok" in r && "value" in r.ok) return { val: r.ok.value };
-  throw new Error("unexpected kv reply");
+  throw "unexpected kv reply";
 }
 `,
     input: null,

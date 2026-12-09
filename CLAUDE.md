@@ -9,7 +9,7 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
 - `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
-`contract/` and `slices/1/pass-line.md` are based on the checks repository `trusted-ts-checks` at commit `feac56ac72d0bdd5836287a60d991c18535d0659`. Engine Contract v25 adds `tts eval` (section 10.4) and codifies the snapshot `__tts_map`/`__tts_set` property refusal (section 4.2). Box Contract v32 adds verified Code Mode (`tts-box codemode`, `listen[].mode: "codemode"`, MCP `execute_code`), transactional `Caps.kv` rollback, and `kind = "codemode"` hash-chained WAL audit records (section 7.4).
+`contract/` and `slices/1/pass-line.md` are based on the checks repository `trusted-ts-checks` at commit `5b5cb97e872cee75b633d7a4862da0d6f15a17a4`. Engine Contract v25 adds `tts eval` (section 10.4) and codifies the snapshot `__tts_map`/`__tts_set` property refusal (section 4.2). Box Contract v32 adds verified Code Mode (`tts-box codemode`, `listen[].mode: "codemode"`, MCP `execute_code`), transactional `Caps.kv` rollback, and `kind = "codemode"` hash-chained WAL audit records (section 7.4).
 
 The Box Contract v31 WAL extension adds dedicated group commit with a commit-acknowledgment fence, incremental KV accounting, and CPS timer checkpoints. Stored `state_json` remains the actor’s ordinary `State`. Recovery uses `cps_state_json` to restore suspended continuations and `wal_timers.fire_at_ms` to resume their original deadlines.
 
