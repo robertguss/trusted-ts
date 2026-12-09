@@ -173,7 +173,7 @@ fn single_exact_hdr<'a>(
     Ok(found)
 }
 
-fn has_json_content_type(headers: &[(String, String)]) -> bool {
+pub(super) fn has_json_content_type(headers: &[(String, String)]) -> bool {
     let Ok(Some(ct)) = single_exact_hdr(headers, "content-type") else {
         return false;
     };

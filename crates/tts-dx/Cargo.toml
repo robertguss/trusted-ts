@@ -16,3 +16,4 @@ workspace = true
 tts-kernel = { path = "../tts-kernel" }
 tts-wal = { path = "../tts-wal" }
 tts-engine = { path = "../tts-engine" }
+tts-vm = { path = "../tts-vm" }

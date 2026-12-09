@@ -940,6 +940,7 @@ version = "0.26.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
+ "tts-vm",
  "tts-wal",
 ]
 

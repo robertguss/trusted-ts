@@ -83,6 +83,19 @@ pub struct ListenGrantSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct CodeModeSpec {
+    pub http: Vec<String>,
+    pub kv: Vec<String>,
+    pub crypto: Vec<String>,
+    pub boxes: Vec<String>,
+    pub peers: Vec<String>,
+    pub reply_labels: Vec<String>,
+    pub prelude: Option<PathBuf>,
+    pub cap: usize,
+    pub fuel: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct ManifestSpec {
     pub path: PathBuf,
     pub raw_bytes: Vec<u8>,
@@ -95,6 +108,7 @@ pub struct ManifestSpec {
     pub crypto: BTreeMap<String, CryptoGrantSpec>,
     pub listen: Vec<ListenGrantSpec>,
     pub schedule: Vec<(String, String)>,
+    pub codemode: Option<CodeModeSpec>,
 }
 
 fn string_list(val: Option<&JsonVal>, place: &str) -> Result<Vec<String>, String> {
@@ -682,6 +696,18 @@ fn parse_listen_grant(
                 .ok_or_else(|| format!("listen {name} missing to or routes"))?
         }
         "mcp" if !l.has_any("to routes parse cors") => String::new(),
+        "codemode"
+            if !l.has_any("to routes parse cors allowedOrigins")
+                && l.opt_str_ok("path", |p| {
+                    p.starts_with('/')
+                        && !p
+                            .bytes()
+                            .any(|b| b <= b' ' || b == 0x7f || b == b'?' || b == b'#')
+                        && !p.chars().any(char::is_whitespace)
+                }) =>
+        {
+            String::new()
+        }
         "admin" if !l.has_any(ADMIN_BAN) => String::new(),
         _ => return Err("invalid listen mode or listener field".to_string()),
     };
@@ -830,7 +856,11 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         Some(JsonVal::Obj(map)) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
         _ => return Err(format!("{}: missing processes array", path.display())),
     };
-    if procs_entries.is_empty() {
+    let listen_arr = root.opt_arr("listen", || "listen must be an array".to_string())?;
+    let has_codemode_listen = listen_arr
+        .iter()
+        .any(|l| l.get("mode").and_then(JsonVal::as_str) == Some("codemode"));
+    if procs_entries.is_empty() && root.get("codemode").is_none() && !has_codemode_listen {
         return Err(format!("{}: processes must not be empty", path.display()));
     }
     let grants = Grants {
@@ -839,20 +869,27 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         kv: &kv,
         crypto: &crypto,
     };
-    let (mut actors, mut seen_proc_names) = (Vec::new(), HashSet::new());
+    let (mut actors, mut seen_proc_names, mut seen_pool_names, mut handed_boxes) =
+        (Vec::new(), HashSet::new(), HashSet::new(), HashSet::new());
     for (name, p) in procs_entries {
         if !seen_proc_names.insert(name.clone()) {
             return Err(format!("two processes are named {name}"));
         }
-        actors.push(parse_actor_entry(name, p, false, base, &grants)?);
+        let actor = parse_actor_entry(name, p, false, base, &grants)?;
+        for bx in &actor.boxes {
+            if !handed_boxes.insert(bx.clone()) {
+                return Err(format!("box {bx} is handed out more than once"));
+            }
+        }
+        actors.push(actor);
     }
     for p in root.opt_arr("pools", || "pools must be an array".to_string())? {
         let name = p.req_str("name", "a pool is missing name")?;
+        seen_pool_names.insert(name.clone());
         actors.push(parse_actor_entry(name, p, true, base, &grants)?);
     }
 
-    let listen = root
-        .opt_arr("listen", || "listen must be an array".to_string())?
+    let listen = listen_arr
         .iter()
         .map(|l| parse_listen_grant(l, base, config.line as u64, &seen_proc_names))
         .collect::<Result<Vec<_>, _>>()?;
@@ -861,6 +898,62 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         .map(|sv| validate_schedule_spec(sv, &seen_proc_names))
         .transpose()?
         .unwrap_or_default();
+    let codemode = root
+        .get("codemode")
+        .map(|cm| {
+            let bounds = [
+                ("cap", false, 1..=(tts_kernel::region::MAX_BYTES as u64)),
+                ("fuel", false, 1..=(i64::MAX as u64)),
+            ];
+            let keys = "http kv crypto boxes peers replyLabels prelude cap fuel";
+            cm.check_spec(keys, "codemode", &bounds, &[], || {
+                "codemode: invalid cap or fuel".into()
+            })?;
+            let cm_boxes = checked_grant_list(cm.get("boxes"), &boxes, "codemode boxes")?;
+            for bx in &cm_boxes {
+                if !handed_boxes.insert(bx.clone()) {
+                    return Err(format!("box {bx} is handed out more than once"));
+                }
+            }
+            let cm_peers = string_list(cm.get("peers"), "codemode peers")?;
+            let mut seen_peers = HashSet::new();
+            for entry in &cm_peers {
+                let ok = entry.strip_suffix(":*").map_or_else(
+                    || !entry.contains(':') && seen_proc_names.contains(entry),
+                    |pool| seen_pool_names.contains(pool),
+                );
+                if !ok || !seen_peers.insert(entry.as_str()) {
+                    return Err(format!("codemode: invalid or duplicate peer {entry}"));
+                }
+            }
+            let prelude = cm
+                .get("prelude")
+                .map(|v| {
+                    let s = v
+                        .as_str()
+                        .filter(|s| {
+                            !s.is_empty() && !Path::new(s).is_absolute() && s.ends_with(".ts")
+                        })
+                        .ok_or("codemode.prelude must be a relative .ts file path")?;
+                    Ok::<_, String>(base.join(s))
+                })
+                .transpose()?;
+            Ok::<_, String>(CodeModeSpec {
+                http: checked_grant_list(cm.get("http"), &http, "codemode http")?,
+                kv: checked_grant_list(cm.get("kv"), &kv, "codemode kv")?,
+                crypto: checked_grant_list(cm.get("crypto"), &crypto, "codemode crypto")?,
+                boxes: cm_boxes,
+                peers: cm_peers,
+                reply_labels: label_list(cm.get("replyLabels"), "codemode replyLabels")?,
+                prelude,
+                cap: cm.get("cap").and_then(JsonVal::as_u64).unwrap_or(4_194_304) as usize,
+                fuel: cm
+                    .get("fuel")
+                    .and_then(JsonVal::as_u64)
+                    .unwrap_or(100_000_000),
+            })
+        })
+        .transpose()?;
 
     Ok(ManifestSpec {
         path: path.to_path_buf(),
@@ -874,6 +967,7 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         crypto,
         listen,
         schedule,
+        codemode,
     })
 }
 
@@ -1098,12 +1192,7 @@ mod tests {
         );
         assert!(checked_grant_list(Some(&jp(r#"["missing"]"#)), &kv_map, "process a kv").is_err());
         assert!(
-            checked_grant_list(
-                Some(&jp(r#"["sessions","sessions"]"#)),
-                &kv_map,
-                "process a kv"
-            )
-            .is_err()
+            checked_grant_list(Some(&jp(r#"["sessions","sessions"]"#)), &kv_map, "kv").is_err()
         );
     }
 }

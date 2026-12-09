@@ -12,8 +12,9 @@ use crate::chain::{
 };
 use crate::counters::KvCounters;
 use crate::group::{
-    KvCodec, KvRequest, PendingKvOp, PendingKvOutcome, PendingWalTurn, PlainKv, clear_kv_tail,
-    ensure_v29_kv_columns, kv_get_in, kv_now_ms, save_kv_tail,
+    KvCodec, KvRequest, PendingKvOp, PendingKvOutcome, PendingWalTurn, PlainKv,
+    apply_mutations_sql, clear_kv_tail, ensure_v29_kv_columns, kv_get_in, kv_now_ms, query_sql,
+    save_kv_tail,
 };
 use crate::json_scan::parse_schedule_envelope;
 use crate::workflows::{PendingWorkflow, TurnRow, Workflows};
@@ -300,9 +301,13 @@ impl WalStore {
                 }
                 let kv_out = kv_op
                     .as_ref()
-                    .map(|PendingKvOp::Request(req)| {
-                        req.execute_sql(&tx, &mut counters, now_ms, codec)
-                            .map(PendingKvOutcome::Answer)
+                    .map(|op| match op {
+                        PendingKvOp::Request(req) => req
+                            .execute_sql(&tx, &mut counters, now_ms, codec)
+                            .map(PendingKvOutcome::Answer),
+                        PendingKvOp::Query(_) | PendingKvOp::Batch(_) => {
+                            Err("invalid KV op in actor turn commit".into())
+                        }
                     })
                     .transpose()?;
                 if let Some(PendingKvOutcome::Answer(answer)) = &kv_out {
@@ -546,6 +551,9 @@ impl WalStore {
         let last_snap_seq: HashMap<String, u64> = last_seq.clone();
 
         for turn in &all_turns {
+            if turn.kind == "codemode" {
+                continue;
+            }
             last_seq
                 .entry(turn.process.clone())
                 .and_modify(|cur| *cur = (*cur).max(turn.seq))
@@ -627,6 +635,9 @@ impl WalStore {
             .collect();
         let mut turns_by_proc: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, turn) in all_turns.iter().enumerate() {
+            if turn.kind == "codemode" {
+                continue;
+            }
             turns_by_proc
                 .entry(turn.process.clone())
                 .or_default()
@@ -699,6 +710,106 @@ impl WalStore {
 
     pub fn kv_get(&self, store: &str, key: &str) -> Result<Option<String>, String> {
         kv_get_in(&self.conn, store, key, kv_now_ms())
+    }
+
+    pub(crate) fn query_kv(
+        &mut self,
+        query: &KvRequest,
+        codec: &impl KvCodec,
+    ) -> Result<PendingKvOutcome, String> {
+        self.refresh_kv_counters()?;
+        let now_ms = kv_now_ms();
+        let mut counters = self.kv_counters.batch();
+        query_sql(&self.conn, &mut counters, query, now_ms, codec)
+    }
+
+    pub(crate) fn commit_codemode(
+        &mut self,
+        turn: &PendingWalTurn,
+        mutations: &[KvRequest],
+        fail_effect_json: Option<&str>,
+        codec: &impl KvCodec,
+    ) -> Result<(u64, bool), String> {
+        let err = |e: rusqlite::Error| format!("wal codemode write failed: {e}");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut counters = self.kv_counters.batch();
+        let now_ms = kv_now_ms();
+        let mut committed = true;
+        if !mutations.is_empty() {
+            tx.execute_batch("SAVEPOINT cm_kv").map_err(err)?;
+            counters.purge(&tx, now_ms).map_err(err)?;
+            committed = apply_mutations_sql(&tx, &mut counters, mutations, now_ms, codec)?;
+            if committed {
+                tx.execute_batch("RELEASE SAVEPOINT cm_kv").map_err(err)?;
+            } else {
+                tx.execute_batch("ROLLBACK TO SAVEPOINT cm_kv; RELEASE SAVEPOINT cm_kv")
+                    .map_err(err)?;
+            }
+        }
+        let effect_json = if committed {
+            turn.effect_json.as_str()
+        } else {
+            fail_effect_json.unwrap_or(turn.effect_json.as_str())
+        };
+        let seq = self.next_seq;
+        let prev_hash = self
+            .last_hash
+            .get(&turn.process)
+            .map_or(GENESIS_HASH, String::as_str);
+        let row_hash = compute_turn_hash(
+            prev_hash,
+            seq,
+            turn.workflow_id,
+            &turn.process,
+            &turn.kind,
+            turn.cap,
+            &turn.envelope_json,
+            &turn.effect_kind,
+            effect_json,
+        );
+        tx.prepare_cached(
+            "INSERT INTO wal_turns (seq, workflow_id, process, kind, cap, envelope_json, effect_kind, effect_json, prev_hash, row_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .and_then(|mut s| {
+            s.execute(params![
+                seq as i64,
+                turn.workflow_id as i64,
+                turn.process,
+                turn.kind,
+                turn.cap.map(|c| c as i64),
+                turn.envelope_json,
+                turn.effect_kind,
+                effect_json,
+                prev_hash,
+                row_hash
+            ])
+        })
+        .map_err(err)?;
+        let mut meta = tx
+            .prepare_cached("INSERT OR REPLACE INTO wal_meta (k, v) VALUES (?1, ?2)")
+            .map_err(err)?;
+        meta.execute(params![format!("chain_head:{}", turn.process), row_hash])
+            .map_err(err)?;
+        meta.execute(params!["last_seq", seq.to_string()])
+            .map_err(err)?;
+        drop(meta);
+        tx.prepare_cached(
+            "INSERT INTO wal_meta (k, v) VALUES ('last_workflow', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = max(CAST(v AS INTEGER), ?1)",
+        )
+        .and_then(|mut s| s.execute([turn.workflow_id as i64]))
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        if committed {
+            counters.commit();
+        }
+        self.next_seq = seq + 1;
+        self.counts.0 += 1;
+        self.last_hash.insert(turn.process.clone(), row_hash);
+        Ok((seq, committed))
     }
 }
 

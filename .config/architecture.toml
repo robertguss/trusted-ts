@@ -15,9 +15,9 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Measured ceilings include the dedicated WAL writer, incremental KV counters, suspended timer checkpoints, Meter::peak, EntryMode::Eval in-memory typecheck/CPS/taint/runtime helpers, and tts eval CLI wiring.
-core_token_lines = 68725
-crate = { "tts-kernel" = 6714, "tts-wal" = 3229, "tts-engine" = 29234, "tts-prove" = 11512, tts = 18036 }
+# Measured ceilings include the dedicated WAL writer, incremental KV counters, suspended timer checkpoints, Meter::peak, EntryMode::Eval in-memory typecheck/CPS/taint/runtime helpers, tts eval CLI wiring, and PR 4.2 tts-box codemode host/transports/transactional KV/WAL audit.
+core_token_lines = 70546
+crate = { "tts-kernel" = 6714, "tts-wal" = 3586, "tts-engine" = 29326, "tts-prove" = 11512, tts = 19408 }
 
 [surface]
 # The kernel exposes the legacy Landlock seccomp supplement. The WAL exposes indexed debugger reads.
@@ -33,7 +33,7 @@ rule = [
   { name = "tts-wal", allowed = ["tts-kernel"], law = "tts-wal provides the single canonical SQLite WAL store, hash chain, compaction, and read-only verifier" },
   { name = "tts-engine", allowed = ["tts-kernel"], law = "tts-engine builds compiler, bytecode VM, line-protocol runtime, and simulator over tts-kernel" },
   { name = "tts-prove", allowed = ["tts-kernel", "tts-engine"], law = "tts-prove builds Z3 SMT verification, taint analysis, and proof certificates over tts-kernel and tts-engine" },
-  { name = "tts-dx", allowed = ["tts-kernel", "tts-wal", "tts-engine"], law = "tts-dx provides companion developer tooling linked into tts-box outside the verified core" },
+  { name = "tts-dx", allowed = ["tts-kernel", "tts-wal", "tts-engine", "tts-vm"], law = "tts-dx provides companion developer tooling linked into tts-box outside the verified core" },
   { name = "tts-studio", allowed = ["tts-wal", "tts-engine", "tts-dx"], law = "tts-studio serves the loopback debugger library linked into tts-box outside the verified core" },
   { name = "tts-vm", allowed = ["tts-kernel", "tts-engine"], law = "tts-vm provides the embeddable metered VM and pre-execution taint verifier outside the verified core" },
   { name = "tts", allowed = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts-dx", "tts-studio", "tts-vm"], law = "tts provides the two-binary CLI facade (tts + tts-box) and Linux sandbox host" },

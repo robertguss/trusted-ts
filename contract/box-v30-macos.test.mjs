@@ -11,7 +11,7 @@ const detail = "macos-seatbelt (local sandbox: FS/net/no-fork enforced; no Linux
 
 test("the box contract specifies macOS confinement and resource semantics", () => {
   const text = readFileSync(new URL("boxes.md", import.meta.url), "utf8");
-  assert.match(text, /^Box contract version: 31$/m);
+  assert.ok(Number(/^Box contract version: (\d+)$/m.exec(text)?.[1]) >= 31);
   for (const term of [
     "sandbox macos-seatbelt", detail, "sandbox_init_with_parameters", "process-fork",
     "process-exec", "RLIMIT_CORE=0", "RLIMIT_NOFILE", "PR_SET_PDEATHSIG",

@@ -41,6 +41,12 @@ pub(crate) struct InboundMcpCall {
     pub(crate) traceparent: Option<String>,
 }
 
+pub(crate) struct InboundCodeMode {
+    pub(crate) conn_id: u64,
+    pub(crate) body: Vec<u8>,
+    pub(crate) traceparent: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum AdminRoute {
     Healthz,
@@ -51,6 +57,7 @@ pub(crate) enum AdminRoute {
 pub(crate) enum InboundEvent {
     Http(InboundRequest),
     McpCall(InboundMcpCall),
+    CodeMode(InboundCodeMode),
     Admin { conn_id: u64, route: AdminRoute },
 }
 
@@ -96,6 +103,9 @@ pub(crate) enum ListenTarget {
         path: String,
         allowed_origins: Vec<String>,
     },
+    CodeMode {
+        path: String,
+    },
     Admin,
 }
 
@@ -117,7 +127,7 @@ impl Listener {
     pub(crate) fn auth_entries(&self) -> impl Iterator<Item = &InboundAuth> {
         let routes = match &self.target {
             ListenTarget::Http { routes, .. } => routes.as_slice(),
-            ListenTarget::Mcp { .. } | ListenTarget::Admin => &[],
+            ListenTarget::Mcp { .. } | ListenTarget::CodeMode { .. } | ListenTarget::Admin => &[],
         };
         self.auth
             .iter()

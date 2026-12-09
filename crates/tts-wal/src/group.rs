@@ -20,11 +20,20 @@ pub struct PendingWalTurn {
 #[derive(Clone, Debug)]
 pub enum PendingKvOp {
     Request(KvRequest),
+    Query(KvRequest),
+    Batch(Vec<KvRequest>),
 }
 
 #[derive(Clone, Debug)]
 pub enum PendingKvOutcome {
     Answer(String),
+    QueriedGet {
+        value: Option<(String, u64)>,
+        store_keys: u64,
+        store_bytes: u64,
+    },
+    QueriedList(Vec<(String, Option<String>)>),
+    BatchCommitted(bool),
 }
 
 impl PendingKvOp {
@@ -362,21 +371,29 @@ impl KvRows for MemRows<'_> {
 impl MemKv {
     pub fn execute(
         &mut self,
-        req: &KvRequest,
+        op: &PendingKvOp,
         now_ms: i64,
         codec: &impl KvCodec,
-    ) -> Result<String, String> {
+    ) -> Result<PendingKvOutcome, String> {
         self.purge(now_ms);
-        req.execute(
-            &mut MemRows {
-                store: &req.store,
-                entries: self.rows.entry(req.store.clone()).or_default(),
-                expiry: &mut self.expiry,
-                counters: &mut self.counters,
-            },
-            now_ms,
-            codec,
-        )
+        match op {
+            PendingKvOp::Request(req) => req
+                .execute(
+                    &mut MemRows {
+                        store: &req.store,
+                        entries: self.rows.entry(req.store.clone()).or_default(),
+                        expiry: &mut self.expiry,
+                        counters: &mut self.counters,
+                    },
+                    now_ms,
+                    codec,
+                )
+                .map(PendingKvOutcome::Answer),
+            PendingKvOp::Query(req) => self.query(req, codec),
+            PendingKvOp::Batch(ops) => self
+                .apply_batch(ops, now_ms, codec)
+                .map(PendingKvOutcome::BatchCommitted),
+        }
     }
 
     fn purge(&mut self, now_ms: i64) {
@@ -395,6 +412,223 @@ impl MemKv {
         self.purge(now_ms);
         self.counters.total_bytes
     }
+
+    fn query(&self, req: &KvRequest, codec: &impl KvCodec) -> Result<PendingKvOutcome, String> {
+        let store = &req.store;
+        match &req.op {
+            KvOperation::Get(key) => {
+                let (store_keys, store_bytes) = self.counters.get(store);
+                let value = self
+                    .rows
+                    .get(store)
+                    .and_then(|rows| rows.get(key))
+                    .map(|entry| {
+                        codec
+                            .decode(store, &entry.value)
+                            .map(|plain| (plain, entry.value_bytes))
+                    })
+                    .transpose()?;
+                Ok(PendingKvOutcome::QueriedGet {
+                    value,
+                    store_keys,
+                    store_bytes,
+                })
+            }
+            KvOperation::List {
+                prefix,
+                limit,
+                value_budget,
+            } => {
+                use std::ops::Bound::{Included, Unbounded};
+                let mut entries = Vec::new();
+                if let Some(rows) = self.rows.get(store) {
+                    for (k, entry) in rows
+                        .range::<str, _>((Included(prefix.as_str()), Unbounded))
+                        .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+                        .take(*limit)
+                    {
+                        let val = value_budget
+                            .map(|_| codec.decode(store, &entry.value))
+                            .transpose()?;
+                        entries.push((k.clone(), val));
+                    }
+                }
+                Ok(PendingKvOutcome::QueriedList(entries))
+            }
+            _ => Err("invalid KV query operation".into()),
+        }
+    }
+
+    fn apply_batch(
+        &mut self,
+        ops: &[KvRequest],
+        now_ms: i64,
+        codec: &impl KvCodec,
+    ) -> Result<bool, String> {
+        let mut store_totals: HashMap<&str, (u64, u64)> = HashMap::new();
+        let mut key_lens: HashMap<(&str, &str), Option<u64>> = HashMap::new();
+        for req in ops {
+            let store = req.store.as_str();
+            let totals = store_totals
+                .entry(store)
+                .or_insert_with(|| self.counters.get(store));
+            match &req.op {
+                KvOperation::Write(write) => {
+                    let old_len = *key_lens.entry((store, &write.key)).or_insert_with(|| {
+                        self.rows
+                            .get(store)
+                            .and_then(|m| m.get(write.key.as_str()))
+                            .map(|e| e.value_bytes)
+                    });
+                    if !kv_budget(totals.0, totals.1, old_len, write) {
+                        return Ok(false);
+                    }
+                    let key_bytes = write.key.len() as u64;
+                    let new_len = write.value.len() as u64;
+                    if let Some(ol) = old_len {
+                        totals.1 = totals.1.saturating_sub(key_bytes + ol);
+                    } else {
+                        totals.0 += 1;
+                    }
+                    totals.1 = totals.1.saturating_add(key_bytes + new_len);
+                    key_lens.insert((store, &write.key), Some(new_len));
+                }
+                KvOperation::Delete(key) => {
+                    let old_len = *key_lens.entry((store, key.as_str())).or_insert_with(|| {
+                        self.rows
+                            .get(store)
+                            .and_then(|m| m.get(key.as_str()))
+                            .map(|e| e.value_bytes)
+                    });
+                    if let Some(ol) = old_len {
+                        totals.0 = totals.0.saturating_sub(1);
+                        totals.1 = totals.1.saturating_sub(key.len() as u64 + ol);
+                        key_lens.insert((store, key.as_str()), None);
+                    }
+                }
+                _ => return Err("invalid KV batch mutation".into()),
+            }
+        }
+        let mut encoded = Vec::with_capacity(ops.len());
+        for req in ops {
+            if let KvOperation::Write(w) = &req.op {
+                encoded.push(Some(codec.encode(&req.store, &w.value)?));
+            } else {
+                encoded.push(None);
+            }
+        }
+        for (req, enc) in ops.iter().zip(encoded) {
+            let mut rows = MemRows {
+                store: &req.store,
+                entries: self.rows.entry(req.store.clone()).or_default(),
+                expiry: &mut self.expiry,
+                counters: &mut self.counters,
+            };
+            match &req.op {
+                KvOperation::Write(write) => {
+                    let exp = write.ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+                    let _ = rows.put(write, enc.expect("put encoded"), exp)?;
+                }
+                KvOperation::Delete(key) => {
+                    let _ = rows.delete(key)?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) fn query_sql(
+    conn: &Connection,
+    counters: &mut CounterBatch<'_>,
+    req: &KvRequest,
+    now_ms: i64,
+    codec: &impl KvCodec,
+) -> Result<PendingKvOutcome, String> {
+    let store = &req.store;
+    match &req.op {
+        KvOperation::Get(key) => {
+            let (store_keys, store_bytes) = counters.get(store);
+            let raw: Option<(String, i64)> = conn
+                .prepare_cached(
+                    "SELECT v, COALESCE(value_bytes, LENGTH(CAST(v AS BLOB))) FROM wal_kv
+                     WHERE store = ?1 AND k = ?2
+                     AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
+                )
+                .and_then(|mut s| {
+                    s.query_row(params![store, key, now_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+                })
+                .optional()
+                .map_err(kv_err)?;
+            let value = raw
+                .map(|(v, len)| {
+                    codec
+                        .decode(store, &v)
+                        .map(|plain| (plain, len.max(0) as u64))
+                })
+                .transpose()?;
+            Ok(PendingKvOutcome::QueriedGet {
+                value,
+                store_keys,
+                store_bytes,
+            })
+        }
+        KvOperation::List {
+            prefix,
+            limit,
+            value_budget,
+        } => {
+            let sql_kv = SqlKv {
+                conn,
+                store,
+                now_ms,
+                counters,
+            };
+            let mut entries = Vec::new();
+            let with_values = value_budget.is_some();
+            sql_kv.list(prefix, *limit, with_values, |key, value| {
+                let decoded = with_values
+                    .then(|| codec.decode(store, value))
+                    .transpose()?;
+                entries.push((key.to_string(), decoded));
+                Ok(true)
+            })?;
+            Ok(PendingKvOutcome::QueriedList(entries))
+        }
+        _ => Err("invalid KV query operation".into()),
+    }
+}
+
+pub(crate) fn apply_mutations_sql(
+    conn: &Connection,
+    counters: &mut CounterBatch<'_>,
+    ops: &[KvRequest],
+    now_ms: i64,
+    codec: &impl KvCodec,
+) -> Result<bool, String> {
+    for req in ops {
+        let mut sql_kv = SqlKv {
+            conn,
+            store: &req.store,
+            now_ms,
+            counters,
+        };
+        match &req.op {
+            KvOperation::Write(write) => {
+                let encoded = codec.encode(&req.store, &write.value)?;
+                let exp = write.ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+                if !sql_kv.put(write, encoded, exp)? {
+                    return Ok(false);
+                }
+            }
+            KvOperation::Delete(key) => {
+                let _ = sql_kv.delete(key)?;
+            }
+            _ => return Err("invalid KV batch mutation".into()),
+        }
+    }
+    Ok(true)
 }
 
 impl KvRequest {

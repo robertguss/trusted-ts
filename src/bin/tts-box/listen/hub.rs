@@ -38,6 +38,7 @@ impl ListenHub {
                     allowed_origins.clone(),
                     cfg.max_waiting,
                 )),
+                ListenTarget::CodeMode { path } => ListenerKind::CodeMode { path: path.clone() },
                 ListenTarget::Admin => ListenerKind::Admin,
             };
             let (tls_spec, tls) = s.tls.as_ref().map_or((None, None), |l| {
@@ -1027,6 +1028,27 @@ impl ListenHub {
         match &self.listeners[idx].kind {
             ListenerKind::Http { .. } => unreachable!(),
             ListenerKind::Mcp(_) => self.dispatch_mcp(id, idx, &req, ka, leftover),
+            ListenerKind::CodeMode { path } => {
+                let kal = ka.then_some(leftover);
+                if path_only != path {
+                    self.respond_built(id, 404, &[], &[], kal, 1);
+                    return None;
+                }
+                if req.method != "POST" {
+                    self.respond_built(id, 405, &[("Allow", "POST")], &[], kal, 1);
+                    return None;
+                }
+                if !mcp_http::has_json_content_type(&req.headers) {
+                    self.respond_built(id, 415, &[], &[], kal, 1);
+                    return None;
+                }
+                self.set_waiting(id, false, false, ka, kal.unwrap_or_default());
+                Some(InboundEvent::CodeMode(InboundCodeMode {
+                    conn_id: id,
+                    body: req.body,
+                    traceparent: tp,
+                }))
+            }
             ListenerKind::Admin => {
                 let kal = ka.then_some(leftover);
                 let route = match path_only {

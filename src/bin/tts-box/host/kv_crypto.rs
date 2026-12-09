@@ -10,7 +10,9 @@ use super::super::json::{Json, Kind};
 use super::super::router::{ActorId, FrameId};
 use super::calls::valid_tag;
 use super::core::{Host, PreparedKv};
-use tts_wal::{KvCondition, KvOperation, KvRequest, KvWrite, kv_now_ms};
+use tts_wal::{
+    KvCondition, KvOperation, KvRequest, KvWrite, PendingKvOp, PendingKvOutcome, kv_now_ms,
+};
 
 use super::kv_seal::StoreCodec;
 
@@ -61,19 +63,25 @@ fn crypto_str<'a>(call: &'a Json<'a>, field: &str) -> Result<&'a str, &'static s
         .ok_or("bad_request")
 }
 
-fn parse_call<'a>(call: &'a Json<'a>, allowed: &[&str]) -> Option<(&'a str, &'a str)> {
+fn parse_call<'a>(
+    call: &'a Json<'a>,
+    allowed: &[&str],
+    require_tag: bool,
+) -> Option<(&'a str, &'a str)> {
     if !matches!(call.kind, Kind::Object(_))
         || call
             .entries()
             .iter()
-            .any(|(k, _)| !allowed.contains(&k.as_str()))
+            .any(|(k, _)| !allowed.contains(&k.as_str()) || (!require_tag && k == "tag"))
     {
         return None;
     }
-    Some((
-        call.get("op")?.text()?,
-        call.get("tag").filter(|t| valid_tag(t))?.raw,
-    ))
+    let tag = if require_tag {
+        call.get("tag").filter(|t| valid_tag(t))?.raw
+    } else {
+        r#""cm""#
+    };
+    Some((call.get("op")?.text()?, tag))
 }
 
 impl Host {
@@ -91,6 +99,16 @@ impl Host {
     }
 
     pub(super) fn prepare_kv_call(&self, actor_id: ActorId, call: &Json) -> PreparedKv {
+        let grants = self.router.actor_kv(&self.manifest, actor_id);
+        self.prepare_kv_for_grants(grants, call, true)
+    }
+
+    pub(super) fn prepare_kv_for_grants(
+        &self,
+        grants: &[usize],
+        call: &Json,
+        require_tag: bool,
+    ) -> PreparedKv {
         const ALLOWED: [&str; 10] = [
             "store",
             "op",
@@ -103,15 +121,13 @@ impl Host {
             "includeValues",
             "tag",
         ];
-        let Some(((op, tag), store_name)) =
-            parse_call(call, &ALLOWED).and_then(|p| Some((p, call.get("store")?.text()?)))
+        let Some(((op, tag), store_name)) = parse_call(call, &ALLOWED, require_tag)
+            .and_then(|p| Some((p, call.get("store")?.text()?)))
         else {
             return PreparedKv::BadReturn;
         };
         let tag = tag.to_string();
-        let Some(&store_idx) = self
-            .router
-            .actor_kv(&self.manifest, actor_id)
+        let Some(&store_idx) = grants
             .iter()
             .find(|&&i| self.manifest.kv[i].name == store_name)
         else {
@@ -258,7 +274,14 @@ impl Host {
                 let result = if let Some((wal, seq)) = durable {
                     wal.execute_kv_tail(workflow, seq, &req, &codec)
                 } else {
-                    self.mem_kv.execute(&req, kv_now_ms(), &codec)
+                    match self
+                        .mem_kv
+                        .execute(&PendingKvOp::Request(req), kv_now_ms(), &codec)
+                    {
+                        Ok(PendingKvOutcome::Answer(a)) => Ok(a),
+                        Ok(_) => Err("unexpected KV outcome".into()),
+                        Err(e) => Err(e),
+                    }
                 };
                 let answer = self.wal_or_exit(result);
                 self.refresh_kv_bytes();
@@ -267,15 +290,14 @@ impl Host {
         }
     }
 
-    fn execute_crypto(
+    fn execute_crypto_for_grants(
         &self,
-        actor_id: usize,
+        grants: &[usize],
         op: &str,
         call: &Json,
     ) -> Result<String, &'static str> {
         let find_grant = |key_name: &str| {
-            self.router
-                .actor_crypto(&self.manifest, actor_id)
+            grants
                 .iter()
                 .find(|&&i| self.manifest.crypto[i].name == key_name)
                 .map(|&i| &self.manifest.crypto[i])
@@ -354,11 +376,33 @@ impl Host {
         let Some(actor_id) = self.router.frame(frame).map(|f| f.actor) else {
             return;
         };
-        let Some((op, tag)) = parse_call(call, &ALLOWED) else {
+        let Some((op, tag)) = parse_call(call, &ALLOWED, true) else {
             return self.fail_frame(frame, "bad_return");
         };
         self.crypto_ops_total += 1;
-        let res = self.execute_crypto(actor_id, op, call);
+        let grants = self.router.actor_crypto(&self.manifest, actor_id);
+        let res = self.execute_crypto_for_grants(grants, op, call);
         self.crossing_res("crypto", frame, tag, res);
+    }
+
+    pub(super) fn crypto_call_codemode(&mut self, grants: &[usize], call: &Json) -> String {
+        const ALLOWED: [&str; 8] = [
+            "op",
+            "data",
+            "a",
+            "b",
+            "key",
+            "signature",
+            "encoding",
+            "tag",
+        ];
+        let Some((op, _)) = parse_call(call, &ALLOWED, false) else {
+            return r#"{"error":"bad_request"}"#.to_string();
+        };
+        self.crypto_ops_total += 1;
+        match self.execute_crypto_for_grants(grants, op, call) {
+            Ok(body) => format!("{{{body}}}"),
+            Err(code) => format!(r#"{{"error":"{code}"}}"#),
+        }
     }
 }

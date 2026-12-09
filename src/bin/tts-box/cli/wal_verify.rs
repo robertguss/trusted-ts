@@ -408,6 +408,15 @@ fn replay_and_verify(
     let mut replayed = Vec::new();
     for t in turns {
         let lbl = format!("turn seq {} on {:?}", t.seq, t.process);
+        if t.kind == "codemode" {
+            if Json::parse(&t.envelope_json, m.depth).is_none() {
+                errors.push(format!("{lbl}: invalid JSON in envelope_json"));
+            }
+            if t.effect_kind != "codemode" || Json::parse(&t.effect_json, m.depth).is_none() {
+                errors.push(format!("{lbl}: invalid codemode audit record"));
+            }
+            continue;
+        }
         if t.seq > migrated_at(&t.process) {
             first_seq.entry(t.process.clone()).or_insert(t.seq);
             replayed.push(t.clone());

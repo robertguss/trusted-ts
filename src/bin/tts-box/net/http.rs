@@ -80,6 +80,7 @@ pub struct HttpOrigin {
     pub(crate) tls: Option<LoadedOutboundTls>,
     pub secret_headers: Vec<(String, String)>,
     pub secret_envs: Vec<String>,
+    pub allow_labels: Vec<String>,
 }
 
 pub struct HttpSpec {

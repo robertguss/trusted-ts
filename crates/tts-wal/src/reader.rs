@@ -71,7 +71,7 @@ impl WalReader {
     }
 
     pub fn processes_up_to(&self, target_seq: u64) -> Result<Vec<String>, String> {
-        let sql = "SELECT process FROM wal_turns WHERE seq <= ?1 UNION SELECT process FROM wal_snapshots WHERE snap_seq <= ?1 ORDER BY process ASC";
+        let sql = "SELECT process FROM wal_turns WHERE seq <= ?1 AND kind != 'codemode' UNION SELECT process FROM wal_snapshots WHERE snap_seq <= ?1 AND kind != 'codemode' ORDER BY process ASC";
         let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
         stmt.query_map(params![target_seq as i64], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?

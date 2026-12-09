@@ -19,7 +19,7 @@ use std::time::Instant;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::super::config::Bound;
-use super::super::config::{self, Manifest};
+use super::super::config::{self, CodeModeConfig, Manifest};
 use super::super::json::quoted;
 use super::super::listen::http_resp::ListenerNetPolicy;
 use super::super::listen::log::LogFormat;
@@ -36,6 +36,7 @@ use super::super::sandbox::cgroup;
 use super::super::sandbox::{seatbelt, seatbelt_darwin};
 use super::super::supervise::{self, Supervisor};
 use super::framed::FramedReader;
+use super::kv_overlay::CodeModeState;
 use super::timer::{ScheduleState, TimerWheel};
 use tts_wal::{
     KvCodec, KvRequest, MemKv, PendingKvOp, PendingWalTurn, WalAck, WalCommand, WalStats, WalStore,
@@ -109,11 +110,13 @@ pub(super) enum StartMode {
     Line,
     Serve,
     Mcp,
+    Code,
 }
 
 pub(super) enum Mode {
     Line,
     Serve,
+    Code,
     Mcp {
         tools_json: String,
         calls: HashMap<u64, String>,
@@ -348,6 +351,8 @@ pub(super) struct Host {
     pub(super) reloads_total: u64,
     pub(super) reload_failures_total: u64,
     pub(super) schema_hashes: HashMap<String, String>,
+    pub(super) codemode_cfg: Option<CodeModeConfig>,
+    pub(super) codemode: CodeModeState,
     pub(super) next: u64,
 }
 
@@ -412,7 +417,7 @@ impl Host {
     fn emit_mode(&mut self, caller: u64, line_body: &str, mcp_body: &str, is_err: bool) {
         match &mut self.mode {
             Mode::Line => self.write_stdout_line(&format!(r#"{{"id":{caller},{line_body}}}"#)),
-            Mode::Serve => {}
+            Mode::Serve | Mode::Code => {}
             Mode::Mcp { calls, .. } => {
                 if let Some(rpc_id) = calls.remove(&caller) {
                     self.write_stdout_line(&mcp_tool_result_json(&rpc_id, mcp_body, is_err));

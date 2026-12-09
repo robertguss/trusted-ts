@@ -673,6 +673,10 @@ impl Host {
         if source == "http" && !checked {
             self.http_outbound_errors_total += 1;
         }
+        if let Some(run_id) = super::kv_overlay::run_id_from_frame(frame) {
+            self.codemode.push_answer(run_id, body);
+            return;
+        }
         if self.router.frame(frame).is_none() {
             return;
         }

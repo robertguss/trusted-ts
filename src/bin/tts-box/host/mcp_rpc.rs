@@ -291,6 +291,7 @@ impl Host {
         match ev {
             InboundEvent::Http(req) => self.dispatch_listen(req),
             InboundEvent::McpCall(call) => self.dispatch_mcp_http(call),
+            InboundEvent::CodeMode(req) => self.dispatch_codemode_http(req),
             InboundEvent::Admin { conn_id, route } => self.dispatch_admin(conn_id, route),
         }
     }
@@ -330,6 +331,9 @@ impl Host {
                 listen::log::traceparent_field(call.traceparent.as_deref())
             )
         });
+        if call.tool_name == "execute_code" && self.manifest.codemode.is_some() {
+            return self.dispatch_codemode_mcp_http(call);
+        }
         let Some(actor_id) = self.router.lookup_static(&call.tool_name) else {
             let body = mcp_error_json(&call.rpc_id, -32602, "Unknown tool");
             return self
@@ -505,6 +509,9 @@ impl Host {
         if matches!(self.mode, Mode::Mcp { .. }) {
             return self.mcp_asked(line);
         }
+        if matches!(self.mode, Mode::Code) {
+            return self.codemode_asked(line);
+        }
         if line.is_none() {
             return self.write_stdout_line(r#"{"id":null,"error":"too_large"}"#);
         }
@@ -583,6 +590,9 @@ impl Host {
                 listen::log::emit(self.log_format, "info", "mcp_call", || {
                     format!(r#""tool":{},"requestId":{}"#, quoted(name), quoted(&req_id))
                 });
+                if name == "execute_code" && self.manifest.codemode.is_some() {
+                    return self.dispatch_codemode_mcp_stdio(rpc_id, args_raw);
+                }
                 if self.router.lookup_static(name).is_none() {
                     return self.mcp_error(rpc_id, -32602, "Unknown tool");
                 }
@@ -616,7 +626,8 @@ impl Host {
             && self.engine_in.is_empty()
             && !self.engine.has_work()
             && self.wal.as_ref().is_none_or(|w| w.effects.is_empty())
-            && !self.compact_armed)
+            && !self.compact_armed
+            && !self.codemode_has_active())
             || now >= deadline
         {
             self.finish_gracefully();
@@ -630,7 +641,11 @@ impl Host {
         loop {
             self.drain_wal();
             self.check_stop(&mut drain_until);
-            if caller.is_none() && !matches!(self.mode, Mode::Serve) && !self.compact_armed {
+            if caller.is_none()
+                && !matches!(self.mode, Mode::Serve)
+                && !self.compact_armed
+                && !self.codemode_has_active()
+            {
                 self.finish_gracefully();
             }
             self.check_reload();
@@ -638,6 +653,7 @@ impl Host {
                 self.fire_schedules(Instant::now());
             }
             self.drive_engine_once();
+            self.drain_codemode_answers();
             for index in 0..self.boxes.len() {
                 if self.boxes[index]
                     .input
@@ -699,6 +715,7 @@ impl Host {
                 .chain(schedule_deadline)
                 .chain(listen_deadline)
                 .chain(self.compact_quiesce_deadline)
+                .chain(self.codemode_next_deadline())
                 .chain(drain_until)
                 .min()
                 .map_or(-1, |first| {
@@ -723,7 +740,9 @@ impl Host {
                 wait
             };
             let wait = if !self.wal_backpressured()
-                && (self.engine.has_work() || !self.engine_in.is_empty())
+                && (self.engine.has_work()
+                    || !self.engine_in.is_empty()
+                    || self.codemode.has_pending_answers())
             {
                 0
             } else {
@@ -788,9 +807,11 @@ impl Host {
                 }
             }
             let now = Instant::now();
+            self.expire_codemode(now);
             self.expire_boxes(now);
             self.expire_http(now);
             self.expire_timers_and_streams(now);
+            self.drain_codemode_answers();
             self.restart_boxes();
             self.flush_deferred_inbound();
             let inbound = self.listen.drive(&fds[listen_base..], Instant::now());
@@ -802,7 +823,7 @@ impl Host {
                         .router
                         .lookup_static(&call.tool_name)
                         .is_some_and(|id| self.compact_quiescing.contains(&id)),
-                    InboundEvent::Admin { .. } => false,
+                    InboundEvent::Admin { .. } | InboundEvent::CodeMode(_) => false,
                 };
                 if defer {
                     self.deferred_inbound.push(ev);
@@ -819,7 +840,7 @@ impl Host {
                 }
                 if !open {
                     caller = None;
-                    if !self.compact_armed {
+                    if !self.compact_armed && !self.codemode_has_active() {
                         self.finish_gracefully();
                     }
                 }
@@ -934,6 +955,10 @@ impl Host {
             }
             WalAck::Updated | WalAck::Shutdown => {}
             WalAck::Compacted(counts) => self.compacted(counts),
+            WalAck::KvQueried(id, res) => self.codemode_kv_queried(id, res),
+            WalAck::CodeModeCommitted { id, committed, .. } => {
+                self.codemode_committed(id, committed)
+            }
             WalAck::Flushed(id) => match wal.fences.remove(&id) {
                 Some(Fence::Admin(conn_id, route)) => self.serve_admin(conn_id, route),
                 Some(Fence::Reload) => self.reload(),

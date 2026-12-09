@@ -11,7 +11,7 @@ use tts_engine::sim::manifest_spec::{ActorSpec, load_manifest_spec};
 use tts_kernel::crypto::sha256_hex;
 use tts_kernel::message::Literal;
 
-fn ts_string(value: &str) -> String {
+pub(crate) fn ts_string(value: &str) -> String {
     let mut out = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -66,7 +66,7 @@ fn pascal_names(actors: &[&ActorSpec]) -> BTreeMap<String, String> {
     out
 }
 
-fn union_literals(values: &[String]) -> String {
+pub(crate) fn union_literals(values: &[String]) -> String {
     values
         .iter()
         .map(|v| ts_string(v))
@@ -76,7 +76,7 @@ fn union_literals(values: &[String]) -> String {
         .join(" | ")
 }
 
-fn peer_target(value: &str) -> String {
+pub(crate) fn peer_target(value: &str) -> String {
     value.strip_suffix(":*").map_or_else(
         || ts_string(value),
         |pool| {

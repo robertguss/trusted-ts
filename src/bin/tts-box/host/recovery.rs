@@ -27,6 +27,7 @@ use super::super::sandbox::lock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::core::trial;
 use super::core::{ConformLog, DurabilityConformLog, Host, Mode, StartMode, boxed, wake_pipe};
+use super::kv_overlay::CodeModeState;
 use super::timer::{ScheduleState, TimerWheel};
 use tts_engine::runtime::Runtime;
 use tts_wal::{PendingWorkflow, SnapshotRow, WalStore};
@@ -309,6 +310,9 @@ fn engine_with_recovery(
         }
 
         for turn in &plan.replay_turns {
+            if turn.kind == "codemode" {
+                continue;
+            }
             let actor_id = match router.lookup_any(&turn.process) {
                 Some(id) => id,
                 None => {
@@ -435,9 +439,20 @@ pub(super) fn build_host(
     if let Some(node_path) = node.as_deref() {
         trial(&own, node_path, &manifest)?;
     }
+    let (codemode_cfg, codemode) = if matches!(start_mode, StartMode::Code)
+        || manifest.codemode.is_some()
+        || manifest.has_codemode_listen()
+    {
+        let cfg = manifest.effective_codemode();
+        let policy = manifest.codemode_policy_spec(&cfg)?;
+        (Some(cfg), CodeModeState::with_policy(policy))
+    } else {
+        (None, CodeModeState::default())
+    };
     let mode = match start_mode {
         StartMode::Line => Mode::Line,
         StartMode::Serve => Mode::Serve,
+        StartMode::Code => Mode::Code,
         StartMode::Mcp => Mode::Mcp {
             tools_json: tools_json.ok_or_else(|| "missing MCP tools schema".to_string())?,
             calls: HashMap::new(),
@@ -462,7 +477,7 @@ pub(super) fn build_host(
         .collect();
     let caller = match start_mode {
         StartMode::Serve => None,
-        StartMode::Line | StartMode::Mcp => {
+        StartMode::Line | StartMode::Mcp | StartMode::Code => {
             let fd = stdin().as_fd().try_clone_to_owned().map_err(failed)?;
             Some(Lines::new(fd, manifest.line))
         }
@@ -556,6 +571,8 @@ pub(super) fn build_host(
         reloads_total: 0,
         reload_failures_total: 0,
         schema_hashes,
+        codemode_cfg,
+        codemode,
         next: 1,
     };
     host.redrive_pending(pending, wal.as_mut());
