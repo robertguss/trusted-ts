@@ -9,8 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::super::sandbox::path::beside;
 use super::install::{clear, npm, place, run_npm, stamp};
 use super::lockfile::{
-    Failed, MAX_DEPS, check, io, manifest_lockfile_span, node, optional_adapter, optional_app,
-    parsed, read_regular, refused, regular_tarball_name, run_tts_dx_sync, write_manifest_lockfile,
+    BoxEntry, Failed, MAX_DEPS, check, io, manifest_lockfile_span, node, optional_app,
+    optional_bridge, optional_entry, parsed, read_regular, refused, regular_tarball_name,
+    run_tts_dx_sync, write_manifest_lockfile,
 };
 
 const DEFAULT_COOLDOWN_DAYS: u64 = 7;
@@ -210,19 +211,26 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     }
     let (source, exists) = resolve_source(Path::new(&arguments[0]))?;
     let new_adapter = adapter_arg.map(read_regular).transpose()?;
-    let final_adapter = match &new_adapter {
-        Some(b) => Some(b.clone()),
-        None if exists => optional_adapter(&source)?,
-        None => None,
+    let entry = match &new_adapter {
+        Some(b) => {
+            if exists && optional_bridge(&source)?.is_some() {
+                return Err(refused(
+                    "adapter.mjs and bridge.json are mutually exclusive".into(),
+                ));
+            }
+            BoxEntry::Adapter(b.clone())
+        }
+        None if exists => optional_entry(&source)?,
+        None => BoxEntry::Plain,
     };
-    let has_adapter = final_adapter.is_some();
-    if specs.len() >= 2 && !has_adapter {
+    if specs.len() >= 2 && !entry.allows_app() {
         return Err(refused(
-            "adding multiple packages requires --adapter=<file> or an existing adapter.mjs".into(),
+            "adding multiple packages requires --adapter=<file>, an existing adapter.mjs, or bridge.json"
+                .into(),
         ));
     }
     let app_files = if exists {
-        optional_app(&source, has_adapter)?
+        optional_app(&source, entry.allows_app())?
     } else {
         Vec::new()
     };
@@ -264,19 +272,13 @@ pub fn add(arguments: &[OsString], usage: &str) -> Result<String, Failed> {
     let (spkg, slock) = (held.join("package.json"), held.join("package-lock.json"));
     let (pb, lb) = (|| -> Result<(Vec<u8>, Vec<u8>), Failed> {
         let (pb, lb) = (read_regular(&spkg)?, read_regular(&slock)?);
-        check(
-            &parsed(&spkg, &pb)?,
-            &parsed(&slock, &lb)?,
-            &source,
-            has_adapter,
-        )
-        .map_err(refused)?;
+        check(&parsed(&spkg, &pb)?, &parsed(&slock, &lb)?, &source, &entry).map_err(refused)?;
         Ok((pb, lb))
     })()
     .inspect_err(|_| {
         let _ = clear(&staging);
     })?;
-    let mark = stamp(&lb, final_adapter.as_deref(), &app_files);
+    let mark = stamp(&lb, &entry, &app_files);
     fs::create_dir_all(&source).map_err(io(&source))?;
     place(&source.join("package.json"), &pb).map_err(io(&source))?;
     place(&source.join("package-lock.json"), &lb).map_err(io(&source))?;

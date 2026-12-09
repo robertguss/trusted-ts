@@ -149,9 +149,18 @@ function cancel(id) {
 }
 
 const adapter = new URL('./adapter.mjs', import.meta.url);
+const bridge = new URL('./bridge.json', import.meta.url);
+const hasAdapter = existsSync(adapter);
+const hasBridge = existsSync(bridge);
 let exported;
-if (existsSync(adapter)) {
+if (hasAdapter && hasBridge) {
+  process.stderr.write('tts-box: adapter.mjs and bridge.json are mutually exclusive\n');
+  process.exit(1);
+} else if (hasAdapter) {
   exported = await import(adapter.href);
+} else if (hasBridge) {
+  const { createBridge } = await import(new URL('./bridge.mjs', import.meta.url).href);
+  exported = await createBridge(bridge);
 } else {
   const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
   exported = await import(Object.keys(manifest.dependencies)[0]);

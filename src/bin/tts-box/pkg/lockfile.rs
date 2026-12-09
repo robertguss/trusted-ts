@@ -21,7 +21,20 @@ pub(super) const MAX_DEPS: usize = 64;
 const MAX_APP_FILES: usize = 256;
 const MAX_APP_DEPTH: usize = 8;
 const MAX_APP_BYTES: usize = 16 * 1024 * 1024;
-const APP_EXTS: &str = "ts mts js mjs cjs json html css sql svg txt md wasm ejs hbs njk pug yaml yml map ttf otf woff woff2 png jpg jpeg webp gif ico avif xml webmanifest br gz";
+const APP_EXTS: &str = "ts mts cts js mjs cjs json html css sql svg txt md wasm ejs hbs njk pug yaml yml map ttf otf woff woff2 png jpg jpeg webp gif ico avif xml webmanifest br gz";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BoxEntry {
+    Plain,
+    Adapter(Vec<u8>),
+    Bridge(Vec<u8>),
+}
+
+impl BoxEntry {
+    pub(crate) fn allows_app(&self) -> bool {
+        !matches!(self, Self::Plain)
+    }
+}
 
 #[derive(Debug)]
 pub enum Failed {
@@ -253,20 +266,38 @@ pub(super) fn check(
     package: &Json,
     lock: &Json,
     source: &Path,
-    has_adapter: bool,
-) -> Result<(), String> {
-    let deps = package.get("dependencies").map_or(&[][..], Json::entries);
-    if !has_adapter {
-        if deps.len() != 1 || deps[0].1.text().is_none() {
-            return Err("package.json must name exactly one package under dependencies".into());
+    entry: &BoxEntry,
+) -> Result<usize, String> {
+    let deps = match package.get("dependencies") {
+        None => &[][..],
+        Some(v) => match &v.kind {
+            Kind::Object(entries) => entries.as_slice(),
+            _ => return Err("package.json dependencies must be an object".into()),
+        },
+    };
+    match entry {
+        BoxEntry::Plain => {
+            if deps.len() != 1 || deps[0].1.text().is_none() {
+                return Err("package.json must name exactly one package under dependencies".into());
+            }
         }
-    } else if deps.is_empty()
-        || deps.len() > MAX_DEPS
-        || deps.iter().any(|(_, v)| v.text().is_none())
-    {
-        return Err(format!(
-            "package.json must name 1 to {MAX_DEPS} packages under dependencies"
-        ));
+        BoxEntry::Adapter(_) => {
+            if deps.is_empty()
+                || deps.len() > MAX_DEPS
+                || deps.iter().any(|(_, v)| v.text().is_none())
+            {
+                return Err(format!(
+                    "package.json must name 1 to {MAX_DEPS} packages under dependencies"
+                ));
+            }
+        }
+        BoxEntry::Bridge(_) => {
+            if deps.len() > MAX_DEPS || deps.iter().any(|(_, v)| v.text().is_none()) {
+                return Err(format!(
+                    "package.json must name 0 to {MAX_DEPS} packages under dependencies"
+                ));
+            }
+        }
     }
     if let Some(key) = UNWANTED.iter().find(|k| package.get(k).is_some()) {
         return Err(format!("package.json may not have {key}"));
@@ -277,16 +308,23 @@ pub(super) fn check(
     let Some(Kind::Object(packages)) = lock.get("packages").map(|p| &p.kind) else {
         return Err("package-lock.json names no packages".into());
     };
-    let non_root: Vec<_> = packages.iter().filter(|(n, _)| !n.is_empty()).collect();
-    if non_root.is_empty() {
+    if packages.is_empty() {
         return Err("package-lock.json names no packages".into());
     }
-    for (name, entry) in non_root {
-        let integrity = entry.get("integrity").and_then(Json::text).unwrap_or("");
+    let non_root: Vec<_> = packages.iter().filter(|(n, _)| !n.is_empty()).collect();
+    let allow_zero = matches!(entry, BoxEntry::Bridge(_)) && deps.is_empty();
+    if non_root.is_empty() && !allow_zero {
+        return Err("package-lock.json names no packages".into());
+    }
+    for (name, pkg_entry) in non_root {
+        let integrity = pkg_entry
+            .get("integrity")
+            .and_then(Json::text)
+            .unwrap_or("");
         if integrity.len() <= 7 || !integrity.starts_with("sha512-") {
             return Err(format!("package-lock.json: {name} has no sha512 integrity"));
         }
-        let resolved = entry
+        let resolved = pkg_entry
             .get("resolved")
             .and_then(Json::text)
             .ok_or_else(|| format!("package-lock.json: {name} has no resolved URL"))?;
@@ -296,7 +334,7 @@ pub(super) fn check(
             ));
         }
     }
-    Ok(())
+    Ok(deps.len())
 }
 
 fn open_nofollow(path: &Path, want_dir: bool) -> Result<fs::File, Failed> {
@@ -335,6 +373,87 @@ pub(crate) fn optional_adapter(source: &Path) -> Result<Option<Vec<u8>>, Failed>
         Ok(_) => read_regular(&path).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(refused(&path, e)),
+    }
+}
+
+fn validate_bridge_json(source: &Path, path: &Path, bytes: &[u8]) -> Result<(), Failed> {
+    let json = parsed(path, bytes)?;
+    let Kind::Object(entries) = &json.kind else {
+        return Err(refused(path, "bridge.json must be a JSON object"));
+    };
+    for (k, _) in entries {
+        if !matches!(k.as_str(), "kind" | "entry" | "export") {
+            return Err(refused(path, format!("unknown key {k} in bridge.json")));
+        }
+    }
+    match json.get("kind").and_then(Json::text) {
+        Some("fetch" | "node-http") => {}
+        _ => {
+            return Err(refused(
+                path,
+                "bridge.json kind must be \"fetch\" or \"node-http\"",
+            ));
+        }
+    }
+    let Some(entry) = json.get("entry").and_then(Json::text) else {
+        return Err(refused(path, "bridge.json entry must be a string"));
+    };
+    if entry.is_empty()
+        || entry.starts_with('/')
+        || entry.contains('\\')
+        || entry.contains('\0')
+        || entry.contains("..")
+        || entry.split('/').any(|seg| seg.is_empty() || seg == ".")
+    {
+        return Err(refused(
+            path,
+            "bridge.json entry must be a safe relative path",
+        ));
+    }
+    if let Some(exp) = json.get("export") {
+        let Some(name) = exp.text() else {
+            return Err(refused(path, "bridge.json export must be a string"));
+        };
+        if name.is_empty() || name.contains('\0') {
+            return Err(refused(
+                path,
+                "bridge.json export must be a non-empty string",
+            ));
+        }
+    }
+    let segments: Vec<&str> = entry.split('/').collect();
+    let mut cur = source.to_path_buf();
+    for (i, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        open_nofollow(&cur, i + 1 < segments.len())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn optional_bridge(source: &Path) -> Result<Option<Vec<u8>>, Failed> {
+    let path = source.join("bridge.json");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let bytes = read_regular(&path)?;
+            validate_bridge_json(source, &path, &bytes)?;
+            Ok(Some(bytes))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(refused(&path, e)),
+    }
+}
+
+pub(crate) fn optional_entry(source: &Path) -> Result<BoxEntry, Failed> {
+    let adapter = optional_adapter(source)?;
+    let bridge = optional_bridge(source)?;
+    match (adapter, bridge) {
+        (Some(_), Some(_)) => Err(refused(
+            &source.join("bridge.json"),
+            "adapter.mjs and bridge.json are mutually exclusive",
+        )),
+        (Some(bytes), None) => Ok(BoxEntry::Adapter(bytes)),
+        (None, Some(bytes)) => Ok(BoxEntry::Bridge(bytes)),
+        (None, None) => Ok(BoxEntry::Plain),
     }
 }
 
@@ -395,7 +514,7 @@ fn walk_app(
 
 pub(crate) fn optional_app(
     source: &Path,
-    has_adapter: bool,
+    allow_app: bool,
 ) -> Result<Vec<(String, Vec<u8>)>, Failed> {
     let root = source.join("app");
     match fs::symlink_metadata(&root) {
@@ -403,8 +522,8 @@ pub(crate) fn optional_app(
         Err(e) => return Err(refused(&root, e)),
         Ok(_) => {}
     }
-    if !has_adapter {
-        return Err(refused(&root, "app/ requires adapter.mjs"));
+    if !allow_app {
+        return Err(refused(&root, "app/ requires adapter.mjs or bridge.json"));
     }
     let (mut files, mut total) = (Vec::new(), 0usize);
     walk_app(&root, "app", 0, &mut total, &mut files)?;
@@ -422,8 +541,8 @@ mod tests {
 
     use super::super::super::json::{DEPTH, Json};
     use super::{
-        Path, check, check_boxes_supported, distro_npm_read, npm_layout, optional_app,
-        unsupported_sandbox,
+        BoxEntry, Path, check, check_boxes_supported, distro_npm_read, npm_layout, optional_app,
+        optional_entry, unsupported_sandbox,
     };
 
     #[test]
@@ -452,48 +571,60 @@ mod tests {
             DEPTH,
         )
         .unwrap();
+        let lock_empty = Json::parse(r#"{"lockfileVersion":3,"packages":{"":{}}}"#, DEPTH).unwrap();
         let pkg2 = Json::parse(r#"{"dependencies":{"a":"1.0.0","b":"2.0.0"}}"#, DEPTH).unwrap();
-        assert!(check(&pkg2, &lock, &dir, false).is_err());
-        assert!(check(&pkg2, &lock, &dir, true).is_ok());
+        let adapter_entry = BoxEntry::Adapter(Vec::new());
+        let bridge_entry = BoxEntry::Bridge(Vec::new());
+        assert!(check(&pkg2, &lock, &dir, &BoxEntry::Plain).is_err());
+        assert_eq!(check(&pkg2, &lock, &dir, &adapter_entry), Ok(2));
+        assert_eq!(check(&pkg2, &lock, &dir, &bridge_entry), Ok(2));
 
         let pkg_empty = Json::parse(r#"{"dependencies":{}}"#, DEPTH).unwrap();
-        assert!(check(&pkg_empty, &lock, &dir, true).is_err());
+        assert!(check(&pkg_empty, &lock, &dir, &adapter_entry).is_err());
+        assert_eq!(check(&pkg_empty, &lock_empty, &dir, &bridge_entry), Ok(0));
+        assert!(check(&pkg2, &lock_empty, &dir, &bridge_entry).is_err());
 
-        // No app/ dir => empty list
         assert!(optional_app(&dir, false).unwrap().is_empty());
 
-        // Valid app/ tree with sorted POSIX paths
         let app = dir.join("app");
         fs::create_dir_all(app.join("sub")).unwrap();
         fs::write(app.join("sub/b.ts"), b"export const b = 1;\n").unwrap();
         fs::write(app.join("a.json"), b"{}\n").unwrap();
+        fs::write(app.join("c.cts"), b"export const c = 2;\n").unwrap();
         assert!(optional_app(&dir, false).is_err());
         let files = optional_app(&dir, true).unwrap();
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 3);
         assert_eq!(files[0].0, "app/a.json");
-        assert_eq!(files[1].0, "app/sub/b.ts");
+        assert_eq!(files[1].0, "app/c.cts");
+        assert_eq!(files[2].0, "app/sub/b.ts");
 
-        // Disallowed extension
+        fs::write(
+            dir.join("bridge.json"),
+            br#"{"kind":"fetch","entry":"app/sub/b.ts"}"#,
+        )
+        .unwrap();
+        assert!(matches!(optional_entry(&dir), Ok(BoxEntry::Bridge(_))));
+        fs::write(dir.join("adapter.mjs"), b"export const x = 1;\n").unwrap();
+        assert!(optional_entry(&dir).is_err());
+        fs::remove_file(dir.join("adapter.mjs")).unwrap();
+        fs::remove_file(dir.join("bridge.json")).unwrap();
+
         fs::write(app.join("bad.sh"), b"echo hi").unwrap();
         assert!(optional_app(&dir, true).is_err());
         fs::remove_file(app.join("bad.sh")).unwrap();
 
-        // Dotfile
         fs::write(app.join(".env"), b"SECRET=1").unwrap();
         assert!(optional_app(&dir, true).is_err());
         fs::remove_file(app.join(".env")).unwrap();
 
-        // node_modules dir
         fs::create_dir_all(app.join("node_modules")).unwrap();
         assert!(optional_app(&dir, true).is_err());
         fs::remove_dir_all(app.join("node_modules")).unwrap();
 
-        // Symlink inside app/
         symlink(app.join("a.json"), app.join("link.json")).unwrap();
         assert!(optional_app(&dir, true).is_err());
         fs::remove_file(app.join("link.json")).unwrap();
 
-        // Empty app/
         fs::remove_dir_all(&app).unwrap();
         fs::create_dir_all(&app).unwrap();
         assert!(optional_app(&dir, true).is_err());

@@ -16,8 +16,8 @@ use super::super::listen::{install_signal_handlers, stop_count};
 use super::super::pkg::lockfile::run_tts_dx_sync;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::super::pkg::{
-    install::stamp,
-    lockfile::{Failed, optional_adapter, optional_app},
+    install::{BRIDGE, stamp},
+    lockfile::{BoxEntry, Failed, optional_app, optional_entry},
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::super::sandbox::path::beside;
@@ -89,7 +89,11 @@ fn parse_plan(m: &Path, srcs: &BTreeMap<String, PathBuf>) -> Result<Plan, String
         let sib = (folder.file_name() == Some(OsStr::new("installed")))
             .then(|| folder.parent())
             .flatten()
-            .filter(|p| p.join("adapter.mjs").exists() || p.join("package-lock.json").exists());
+            .filter(|p| {
+                p.join("adapter.mjs").exists()
+                    || p.join("bridge.json").exists()
+                    || p.join("package-lock.json").exists()
+            });
         let src = srcs
             .get(n)
             .map(|p| canon(p.clone()))
@@ -115,7 +119,9 @@ fn watch_plan(
     );
     paths.insert(manifest.to_path_buf());
     for (_, _, source) in &plan.2 {
-        paths.extend(["package-lock.json", "adapter.mjs"].map(|name| source.join(name)));
+        paths.extend(
+            ["package-lock.json", "adapter.mjs", "bridge.json"].map(|name| source.join(name)),
+        );
     }
     WatchSet::new(
         paths,
@@ -180,8 +186,8 @@ fn sync_box(
         return Ok(raw.trim().into());
     }
     let lock = fs::read(src.join("package-lock.json")).map_err(|e| ioe(src, e))?;
-    let ad = optional_adapter(src).map_err(Failed::into_msg)?;
-    let app = optional_app(src, ad.is_some()).map_err(Failed::into_msg)?;
+    let entry = optional_entry(src).map_err(Failed::into_msg)?;
+    let app = optional_app(src, entry.allows_app()).map_err(Failed::into_msg)?;
     let (dst_app, staged) = (folder.join("app"), beside(folder, ".dev-a"));
     let _ = (fs::remove_dir_all(&staged), fs::remove_dir_all(&dst_app));
     if !app.is_empty() {
@@ -194,11 +200,22 @@ fn sync_box(
         }
         mv(&staged, &dst_app)?;
     }
-    let lh = stamp(&lock, ad.as_deref(), &app);
-    match &ad {
-        Some(b) => put(&folder.join("adapter.mjs"), b)?,
-        None => {
+    let lh = stamp(&lock, &entry, &app);
+    match &entry {
+        BoxEntry::Plain => {
             let _ = fs::remove_file(folder.join("adapter.mjs"));
+            let _ = fs::remove_file(folder.join("bridge.json"));
+            let _ = fs::remove_file(folder.join("bridge.mjs"));
+        }
+        BoxEntry::Adapter(b) => {
+            put(&folder.join("adapter.mjs"), b)?;
+            let _ = fs::remove_file(folder.join("bridge.json"));
+            let _ = fs::remove_file(folder.join("bridge.mjs"));
+        }
+        BoxEntry::Bridge(b) => {
+            let _ = fs::remove_file(folder.join("adapter.mjs"));
+            put(&folder.join("bridge.json"), b)?;
+            put(&folder.join("bridge.mjs"), BRIDGE.as_bytes())?;
         }
     }
     put(&beside(folder, ".stamp"), format!("{lh}\n").as_bytes())?;
@@ -337,6 +354,7 @@ pub(crate) fn run_cli(raw_args: &[OsString]) -> Result<i32, String> {
                 let is_lock = changed.contains(&b.2.join("package-lock.json"));
                 if is_lock
                     || changed.contains(&b.2.join("adapter.mjs"))
+                    || changed.contains(&b.2.join("bridge.json"))
                     || changed.contains(&b.2.join("app"))
                 {
                     ov.insert(b.0.clone(), sync_box(&exe, b, is_lock, &mut child)?);

@@ -1,8 +1,3 @@
-// Hono-style TypeScript routes executed directly by Node 24+ native TS stripping.
-// When installing real `hono` via `tts-box add box hono zod --adapter=box/adapter.mjs`,
-// replace MiniHono below with `import { Hono } from "hono";` — the WinterCG `app.fetch(req)`
-// contract in `box/adapter.mjs` stays completely unchanged.
-
 interface Route {
   readonly method: string;
   readonly path: string;

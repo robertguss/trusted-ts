@@ -774,7 +774,16 @@ app.post("/binary/echo", async (req: Request) => {
     )
     .unwrap();
 
-    let adapter_path = repo_root().join("examples/hono-api/box/adapter.mjs");
+    fs::copy(
+        repo_root().join("examples/hono-api/box/bridge.json"),
+        box_src.join("bridge.json"),
+    )
+    .unwrap();
+    fs::copy(
+        repo_root().join("examples/hono-api/box/app/package.json"),
+        app_dir.join("package.json"),
+    )
+    .unwrap();
     let policy_dst = tmp.0.join("policy.ts");
     fs::copy(repo_root().join("examples/hono-api/policy.ts"), &policy_dst).unwrap();
 
@@ -785,7 +794,6 @@ app.post("/binary/echo", async (req: Request) => {
             &format!("file:{tgz_hono}"),
             &format!("file:{tgz_mw}"),
             "--before=0d",
-            &format!("--adapter={}", adapter_path.display()),
         ])
         .output()
         .unwrap();
@@ -1041,7 +1049,16 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     )
     .unwrap();
 
-    let adapter_path = repo_root().join("examples/express-app/box/adapter.mjs");
+    fs::copy(
+        repo_root().join("examples/express-app/box/bridge.json"),
+        box_src.join("bridge.json"),
+    )
+    .unwrap();
+    fs::copy(
+        repo_root().join("examples/express-app/box/app/package.json"),
+        app_dir.join("package.json"),
+    )
+    .unwrap();
     let policy_dst = tmp.0.join("policy.ts");
     fs::copy(
         repo_root().join("examples/express-app/policy.ts"),
@@ -1056,7 +1073,6 @@ app.use(async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
             &format!("file:{tgz_express}"),
             &format!("file:{tgz_mw}"),
             "--before=0d",
-            &format!("--adapter={}", adapter_path.display()),
         ])
         .output()
         .unwrap();
