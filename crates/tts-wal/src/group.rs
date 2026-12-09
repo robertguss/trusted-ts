@@ -1,8 +1,11 @@
 //! Atomic write-before-effect WAL turn and KV batch records (`contract/boxes.md` §6.8–§6.9).
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::counters::{CounterBatch, KvCounters};
+
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// Staged WAL turn waiting to commit inside an atomic batch.
 #[derive(Clone, Debug)]
 pub struct PendingWalTurn {
     pub workflow_id: u64,
@@ -14,45 +17,18 @@ pub struct PendingWalTurn {
     pub effect_json: String,
 }
 
-/// Host-mediated KV operation staged alongside a WAL turn commit.
 #[derive(Clone, Debug)]
 pub enum PendingKvOp {
     Request(KvRequest),
-    Get {
-        store: String,
-        key: String,
-    },
-    Put {
-        store: String,
-        key: String,
-        value: String,
-        max_keys: u64,
-        max_total_bytes: u64,
-    },
-    Delete {
-        store: String,
-        key: String,
-    },
-    List {
-        store: String,
-        prefix: String,
-        limit: usize,
-    },
 }
 
-/// Outcome of an atomic WAL-committed KV operation.
 #[derive(Clone, Debug)]
 pub enum PendingKvOutcome {
     Answer(String),
-    Get(Option<String>),
-    Put(Result<(bool, u64, u64), &'static str>),
-    Delete(Option<u64>),
-    List(Vec<String>),
 }
 
 impl PendingKvOp {
-    /// Returns the exclusive lexicographic upper bound for prefix range queries.
-    pub fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
         let mut chars: Vec<char> = prefix.chars().collect();
         while let Some(c) = chars.pop() {
             let code = u32::from(c);
@@ -64,149 +40,21 @@ impl PendingKvOp {
         }
         None
     }
-
-    pub(crate) fn apply_in_tx(
-        &self,
-        conn: &Connection,
-        now_ms: i64,
-        codec: &impl KvCodec,
-    ) -> Result<PendingKvOutcome, String> {
-        kv_purge(conn, now_ms)?;
-        match self {
-            Self::Request(req) => req
-                .execute_sql(conn, now_ms, codec)
-                .map(PendingKvOutcome::Answer),
-            Self::Get { store, key } => kv_get_in(conn, store, key).map(PendingKvOutcome::Get),
-            Self::Put {
-                store,
-                key,
-                value,
-                max_keys,
-                max_total_bytes,
-            } => kv_put_in(conn, store, key, value, *max_keys, *max_total_bytes)
-                .map(PendingKvOutcome::Put),
-            Self::Delete { store, key } => {
-                kv_delete_in(conn, store, key).map(PendingKvOutcome::Delete)
-            }
-            Self::List {
-                store,
-                prefix,
-                limit,
-            } => kv_list_in(conn, store, prefix, *limit).map(PendingKvOutcome::List),
-        }
-    }
 }
 
 pub(crate) fn kv_get_in(
     conn: &Connection,
     store: &str,
     key: &str,
+    now_ms: i64,
 ) -> Result<Option<String>, String> {
-    conn.prepare_cached("SELECT v FROM wal_kv WHERE store = ?1 AND k = ?2")
-        .and_then(|mut st| st.query_row(params![store, key], |r| r.get(0)))
-        .optional()
-        .map_err(|e| format!("wal kv get failed: {e}"))
-}
-
-pub(crate) fn kv_put_in(
-    conn: &Connection,
-    store: &str,
-    key: &str,
-    value: &str,
-    max_keys: u64,
-    max_total_bytes: u64,
-) -> Result<Result<(bool, u64, u64), &'static str>, String> {
-    let err = |e: rusqlite::Error| format!("wal kv put failed: {e}");
-    let old_v_len: Option<i64> = conn
-        .prepare_cached("SELECT COALESCE(value_bytes, LENGTH(CAST(v AS BLOB))) FROM wal_kv WHERE store = ?1 AND k = ?2")
-        .and_then(|mut st| st.query_row(params![store, key], |r| r.get(0)))
-        .optional()
-        .map_err(err)?;
-    let (store_count, store_bytes): (i64, i64) = conn
-        .prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + COALESCE(value_bytes, LENGTH(CAST(v AS BLOB)))), 0)
-             FROM wal_kv WHERE store = ?1",
-        )
-        .and_then(|mut st| st.query_row(params![store], |r| Ok((r.get(0)?, r.get(1)?))))
-        .map_err(err)?;
-    let existed = old_v_len.is_some();
-    if !existed && (store_count.max(0) as u64) >= max_keys {
-        return Ok(Err("quota_exceeded"));
-    }
-    let key_bytes = key.len() as u64;
-    let old_entry = old_v_len.map_or(0, |v| key_bytes + v.max(0) as u64);
-    let new_entry = key_bytes + value.len() as u64;
-    let new_store_bytes = (store_bytes.max(0) as u64)
-        .saturating_sub(old_entry)
-        .saturating_add(new_entry);
-    if new_store_bytes > max_total_bytes {
-        return Ok(Err("quota_exceeded"));
-    }
-    conn.prepare_cached("INSERT OR REPLACE INTO wal_kv (store, k, v) VALUES (?1, ?2, ?3)")
-        .and_then(|mut st| st.execute(params![store, key, value]))
-        .map_err(err)?;
-    Ok(Ok((existed, old_entry, new_entry)))
-}
-
-pub(crate) fn kv_delete_in(
-    conn: &Connection,
-    store: &str,
-    key: &str,
-) -> Result<Option<u64>, String> {
-    let err = |e: rusqlite::Error| format!("wal kv delete failed: {e}");
-    let old_v_len: Option<i64> = conn
-        .prepare_cached("SELECT COALESCE(value_bytes, LENGTH(CAST(v AS BLOB))) FROM wal_kv WHERE store = ?1 AND k = ?2")
-        .and_then(|mut st| st.query_row(params![store, key], |r| r.get(0)))
-        .optional()
-        .map_err(err)?;
-    let Some(old_v) = old_v_len else {
-        return Ok(None);
-    };
-    conn.prepare_cached("DELETE FROM wal_kv WHERE store = ?1 AND k = ?2")
-        .and_then(|mut st| st.execute(params![store, key]))
-        .map_err(err)?;
-    Ok(Some(key.len() as u64 + old_v.max(0) as u64))
-}
-
-pub(crate) fn kv_list_in(
-    conn: &Connection,
-    store: &str,
-    prefix: &str,
-    limit: usize,
-) -> Result<Vec<String>, String> {
-    let err = |e: rusqlite::Error| format!("wal kv list failed: {e}");
-    let lim = limit as i64;
-    if prefix.is_empty() {
-        let mut st = conn
-            .prepare_cached("SELECT k FROM wal_kv WHERE store = ?1 ORDER BY k ASC LIMIT ?2")
-            .map_err(err)?;
-        st.query_map(params![store, lim], |r| r.get::<_, String>(0))
-            .map_err(err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(err)
-    } else if let Some(upper) = PendingKvOp::prefix_upper_bound(prefix) {
-        let mut st = conn
-            .prepare_cached(
-                "SELECT k FROM wal_kv WHERE store = ?1 AND k >= ?2 AND k < ?3 ORDER BY k ASC LIMIT ?4",
-            )
-            .map_err(err)?;
-        st.query_map(params![store, prefix, upper, lim], |r| {
-            r.get::<_, String>(0)
-        })
-        .map_err(err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(err)
-    } else {
-        let mut st = conn
-            .prepare_cached(
-                "SELECT k FROM wal_kv WHERE store = ?1 AND k >= ?2 ORDER BY k ASC LIMIT ?3",
-            )
-            .map_err(err)?;
-        st.query_map(params![store, prefix, lim], |r| r.get::<_, String>(0))
-            .map_err(err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(err)
-    }
+    conn.prepare_cached(
+        "SELECT v FROM wal_kv WHERE store = ?1 AND k = ?2
+         AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
+    )
+    .and_then(|mut st| st.query_row(params![store, key, now_ms], |r| r.get(0)))
+    .optional()
+    .map_err(kv_err)
 }
 
 #[derive(Clone, Debug)]
@@ -293,13 +141,6 @@ pub fn kv_now_ms() -> i64 {
         .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
 }
 
-pub(crate) fn kv_purge(conn: &Connection, now_ms: i64) -> Result<(), String> {
-    conn.prepare_cached("DELETE FROM wal_kv WHERE expires_at_ms <= ?1")
-        .and_then(|mut s| s.execute([now_ms]))
-        .map(|_| ())
-        .map_err(kv_err)
-}
-
 fn kv_err(err: rusqlite::Error) -> String {
     format!("wal kv: {err}")
 }
@@ -326,14 +167,16 @@ trait KvRows {
     ) -> Result<bool, String>;
 }
 
-struct SqlKv<'a> {
+struct SqlKv<'a, 'b> {
     conn: &'a Connection,
     store: &'a str,
+    now_ms: i64,
+    counters: &'a mut CounterBatch<'b>,
 }
 
-impl KvRows for SqlKv<'_> {
+impl KvRows for SqlKv<'_, '_> {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        kv_get_in(self.conn, self.store, key)
+        kv_get_in(self.conn, self.store, key, self.now_ms)
     }
 
     fn put(
@@ -342,29 +185,40 @@ impl KvRows for SqlKv<'_> {
         value: String,
         expires: Option<i64>,
     ) -> Result<bool, String> {
-        let (count, bytes): (i64, i64) = self.conn.prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + COALESCE(value_bytes, LENGTH(CAST(v AS BLOB)))), 0)
-             FROM wal_kv WHERE store = ?1",
-        ).and_then(|mut s| s.query_row([self.store], |r| Ok((r.get(0)?, r.get(1)?)))).map_err(kv_err)?;
+        let (count, bytes) = self.counters.get(self.store);
         let old_len: Option<i64> = self.conn.prepare_cached(
             "SELECT COALESCE(value_bytes, LENGTH(CAST(v AS BLOB))) FROM wal_kv WHERE store = ?1 AND k = ?2",
         ).and_then(|mut s| s.query_row(params![self.store, write.key], |r| r.get(0))).optional().map_err(kv_err)?;
-        if !kv_budget(
-            count as u64,
-            bytes as u64,
-            old_len.map(|len| len as u64),
-            write,
-        ) {
+        let old_len = old_len.map(|len| len as u64);
+        if !kv_budget(count, bytes, old_len, write) {
             return Ok(false);
         }
         self.conn.prepare_cached(
             "INSERT OR REPLACE INTO wal_kv (store, k, v, expires_at_ms, value_bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
         ).and_then(|mut s| s.execute(params![self.store, write.key, value, expires, write.value.len() as i64])).map_err(kv_err)?;
+        let key_bytes = write.key.len() as u64;
+        self.counters.update(
+            self.store,
+            old_len.map(|len| key_bytes + len),
+            Some(key_bytes + write.value.len() as u64),
+        );
         Ok(true)
     }
 
     fn delete(&mut self, key: &str) -> Result<bool, String> {
-        kv_delete_in(self.conn, self.store, key).map(|old| old.is_some())
+        let deleted: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "DELETE FROM wal_kv WHERE store = ?1 AND k = ?2
+             RETURNING LENGTH(CAST(k AS BLOB)) + COALESCE(value_bytes, LENGTH(CAST(v AS BLOB)))",
+            )
+            .and_then(|mut s| s.query_row(params![self.store, key], |r| r.get(0)))
+            .optional()
+            .map_err(kv_err)?;
+        if let Some(bytes) = deleted {
+            self.counters.update(self.store, Some(bytes as u64), None);
+        }
+        Ok(deleted.is_some())
     }
 
     fn list(
@@ -410,19 +264,28 @@ impl KvRows for SqlKv<'_> {
 }
 
 #[derive(Default)]
-pub struct MemKv(std::collections::HashMap<String, std::collections::BTreeMap<String, MemEntry>>);
+pub struct MemKv {
+    rows: HashMap<String, BTreeMap<String, MemEntry>>,
+    expiry: BTreeSet<(i64, String, String)>,
+    counters: KvCounters,
+}
 
 struct MemEntry {
     value: String,
-    value_bytes: usize,
+    value_bytes: u64,
     expires: Option<i64>,
 }
 
-struct MemRows<'a>(&'a mut std::collections::BTreeMap<String, MemEntry>);
+struct MemRows<'a> {
+    store: &'a str,
+    entries: &'a mut BTreeMap<String, MemEntry>,
+    expiry: &'a mut BTreeSet<(i64, String, String)>,
+    counters: &'a mut KvCounters,
+}
 
 impl KvRows for MemRows<'_> {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        Ok(self.0.get(key).map(|entry| entry.value.clone()))
+        Ok(self.entries.get(key).map(|entry| entry.value.clone()))
     }
 
     fn put(
@@ -431,28 +294,47 @@ impl KvRows for MemRows<'_> {
         value: String,
         expires: Option<i64>,
     ) -> Result<bool, String> {
-        let bytes = self
-            .0
-            .iter()
-            .map(|(key, entry)| (key.len() + entry.value_bytes) as u64)
-            .sum();
-        let old_len = self.0.get(&write.key).map(|entry| entry.value_bytes as u64);
-        if !kv_budget(self.0.len() as u64, bytes, old_len, write) {
+        let (count, bytes) = self.counters.get(self.store);
+        let old_len = self.entries.get(&write.key).map(|entry| entry.value_bytes);
+        if !kv_budget(count, bytes, old_len, write) {
             return Ok(false);
         }
-        self.0.insert(
+        let value_bytes = write.value.len() as u64;
+        let old = self.entries.insert(
             write.key.clone(),
             MemEntry {
                 value,
                 expires,
-                value_bytes: write.value.len(),
+                value_bytes,
             },
+        );
+        if let Some(at) = old.and_then(|entry| entry.expires) {
+            self.expiry
+                .remove(&(at, self.store.into(), write.key.clone()));
+        }
+        if let Some(at) = expires {
+            self.expiry
+                .insert((at, self.store.into(), write.key.clone()));
+        }
+        let key_bytes = write.key.len() as u64;
+        self.counters.update(
+            self.store,
+            old_len.map(|len| key_bytes + len),
+            Some(key_bytes + value_bytes),
         );
         Ok(true)
     }
 
     fn delete(&mut self, key: &str) -> Result<bool, String> {
-        Ok(self.0.remove(key).is_some())
+        let Some(entry) = self.entries.remove(key) else {
+            return Ok(false);
+        };
+        if let Some(at) = entry.expires {
+            self.expiry.remove(&(at, self.store.into(), key.into()));
+        }
+        self.counters
+            .update(self.store, Some(key.len() as u64 + entry.value_bytes), None);
+        Ok(true)
     }
 
     fn list(
@@ -464,7 +346,7 @@ impl KvRows for MemRows<'_> {
     ) -> Result<bool, String> {
         use std::ops::Bound::{Included, Unbounded};
         for (key, entry) in self
-            .0
+            .entries
             .range::<str, _>((Included(prefix), Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix))
             .take(limit)
@@ -486,25 +368,32 @@ impl MemKv {
     ) -> Result<String, String> {
         self.purge(now_ms);
         req.execute(
-            &mut MemRows(self.0.entry(req.store.clone()).or_default()),
+            &mut MemRows {
+                store: &req.store,
+                entries: self.rows.entry(req.store.clone()).or_default(),
+                expiry: &mut self.expiry,
+                counters: &mut self.counters,
+            },
             now_ms,
             codec,
         )
     }
 
     fn purge(&mut self, now_ms: i64) {
-        for entries in self.0.values_mut() {
-            entries.retain(|_, entry| entry.expires.is_none_or(|expires| expires > now_ms));
+        while self.expiry.first().is_some_and(|(at, _, _)| *at <= now_ms) {
+            let Some((_, store, key)) = self.expiry.pop_first() else {
+                break;
+            };
+            if let Some(entry) = self.rows.get_mut(&store).and_then(|rows| rows.remove(&key)) {
+                self.counters
+                    .update(&store, Some(key.len() as u64 + entry.value_bytes), None);
+            }
         }
     }
 
     pub fn live_bytes(&mut self, now_ms: i64) -> u64 {
         self.purge(now_ms);
-        self.0
-            .values()
-            .flat_map(|entries| entries.iter())
-            .map(|(key, entry)| (key.len() + entry.value_bytes) as u64)
-            .sum()
+        self.counters.total_bytes
     }
 }
 
@@ -512,6 +401,7 @@ impl KvRequest {
     pub(crate) fn execute_sql(
         &self,
         conn: &Connection,
+        counters: &mut CounterBatch<'_>,
         now_ms: i64,
         codec: &impl KvCodec,
     ) -> Result<String, String> {
@@ -519,6 +409,8 @@ impl KvRequest {
             &mut SqlKv {
                 conn,
                 store: &self.store,
+                now_ms,
+                counters,
             },
             now_ms,
             codec,
@@ -660,22 +552,4 @@ pub(crate) fn kv_tail(
         let (saved_seq, answer) = entry.split_once(':')?;
         (saved_seq.parse() == Ok(seq)).then(|| answer.to_string())
     }))
-}
-
-pub(crate) fn execute_kv_tail(
-    conn: &mut Connection,
-    workflow: u64,
-    seq: u64,
-    request: &KvRequest,
-    codec: &impl KvCodec,
-) -> Result<String, String> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| format!("wal kv transaction: {e}"))?;
-    let now_ms = kv_now_ms();
-    kv_purge(&tx, now_ms)?;
-    let answer = request.execute_sql(&tx, now_ms, codec)?;
-    save_kv_tail(&tx, workflow, seq, &answer)?;
-    tx.commit().map_err(|e| format!("wal kv commit: {e}"))?;
-    Ok(answer)
 }

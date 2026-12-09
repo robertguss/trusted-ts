@@ -9,7 +9,9 @@ This repository holds `tts`, an engine that runs a small, strict subset of TypeS
 - `contract/smoke/` is the public smoke test. `contract/compare.mjs` compares a runtime's replies with the reference's.
 - `slices/1/pass-line.md` is what the owner approved for slice 1. The checks in the repository `trusted-ts-checks` measure the verdict on this engine against it.
 
-`contract/` and `slices/1/pass-line.md` are based on the checks repository `trusted-ts-checks` at commit `bf2e2f0d8bbb9d3a669d4308211a5cfac549da48`. Engine Contract v25 adds the ambiguous-checkpoint refusal and corrects the comparison reference in this repository.
+`contract/` and `slices/1/pass-line.md` are based on the checks repository `trusted-ts-checks` at commit `e7d3c0f7cd730fb8dbfabac0138241ae5b864f16`. Engine Contract v25 adds the ambiguous-checkpoint refusal and corrects the comparison reference in this repository.
+
+The Box Contract v31 WAL extension adds dedicated group commit with a commit-acknowledgment fence, incremental KV accounting, and CPS timer checkpoints. Stored `state_json` remains the actor’s ordinary `State`. Recovery uses `cps_state_json` to restore suspended continuations and `wal_timers.fire_at_ms` to resume their original deadlines.
 
 ## Rules for any session working here
 

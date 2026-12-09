@@ -12,7 +12,9 @@ use std::process::{Child, ExitStatus, exit};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -21,7 +23,7 @@ use super::super::config::{self, Manifest};
 use super::super::json::quoted;
 use super::super::listen::http_resp::ListenerNetPolicy;
 use super::super::listen::log::LogFormat;
-use super::super::listen::{self, InboundEvent, ListenHub, mcp_tool_result_json};
+use super::super::listen::{self, AdminRoute, InboundEvent, ListenHub, mcp_tool_result_json};
 use super::super::net::http::HttpOutcome;
 use super::super::net::http_cb::CircuitBreaker;
 use super::super::net::http_pool::HttpPool;
@@ -35,7 +37,10 @@ use super::super::sandbox::{seatbelt, seatbelt_darwin};
 use super::super::supervise::{self, Supervisor};
 use super::framed::FramedReader;
 use super::timer::{ScheduleState, TimerWheel};
-use tts_wal::{KvRequest, MemKv, PendingKvOp, PendingWalTurn, WalStore};
+use tts_wal::{
+    KvCodec, KvRequest, MemKv, PendingKvOp, PendingWalTurn, WalAck, WalCommand, WalStats, WalStore,
+    WalWriter,
+};
 
 pub(super) enum EngineOp {
     Send {
@@ -217,6 +222,78 @@ pub(super) enum PostCommitAction {
     Crypto,
 }
 
+pub(super) type Post = (ActorId, FrameId, PostCommitAction);
+
+pub(super) enum Fence {
+    Admin(u64, AdminRoute),
+    Reload,
+}
+
+pub(super) struct HostWal {
+    pub(super) commands: SyncSender<WalCommand>,
+    pub(super) replies: Receiver<Result<(WalAck, WalStats), String>>,
+    pub(super) thread: JoinHandle<()>,
+    pub(super) wake_rx: OwnedFd,
+    pub(super) queued: VecDeque<WalCommand>,
+    pub(super) effects: HashMap<u64, Post>,
+    pub(super) pending_actors: HashMap<ActorId, usize>,
+    pub(super) next_workflow: u64,
+    pub(super) dirty: HashMap<String, (u64, u64)>,
+    pub(super) unprunable: std::collections::HashSet<String>,
+    pub(super) stats: WalStats,
+    pub(super) fences: HashMap<u64, Fence>,
+    pub(super) shutting_down: bool,
+}
+
+impl HostWal {
+    pub(super) fn new(
+        store: WalStore,
+        codec: impl KvCodec + Send + 'static,
+    ) -> Result<Self, String> {
+        let (wake_rx, wake_tx) = wake_pipe()?;
+        let WalWriter {
+            commands,
+            replies,
+            thread,
+            stats,
+            snapshot_progress,
+            next_workflow,
+        } = WalWriter::start(store, codec, move || {
+            let _ = (&*wake_tx).write_all(&[1]);
+        })
+        .map_err(|e| format!("start WAL writer: {e}"))?;
+        Ok(Self {
+            commands,
+            replies,
+            thread,
+            wake_rx,
+            queued: VecDeque::new(),
+            effects: HashMap::new(),
+            pending_actors: HashMap::new(),
+            next_workflow,
+            dirty: snapshot_progress,
+            unprunable: Default::default(),
+            stats,
+            fences: HashMap::new(),
+            shutting_down: false,
+        })
+    }
+
+    pub(super) fn submit(&mut self) -> Result<(), String> {
+        while let Some(command) = self.queued.pop_front() {
+            match self.commands.try_send(command) {
+                Ok(()) => {}
+                Err(TrySendError::Full(command)) => {
+                    self.queued.push_front(command);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return Err("WAL writer disconnected".into()),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Host {
     pub(super) manifest_path: PathBuf,
     pub(super) manifest: Manifest,
@@ -227,7 +304,7 @@ pub(super) struct Host {
     pub(super) listen: ListenHub,
     pub(super) timers: TimerWheel,
     pub(super) schedules: Vec<ScheduleState>,
-    pub(super) wal: Option<WalStore>,
+    pub(super) wal: Option<HostWal>,
     pub(super) mem_kv: MemKv,
     pub(super) kv_bytes: u64,
     pub(super) engine: tts_engine::runtime::Runtime,
@@ -258,12 +335,11 @@ pub(super) struct Host {
     pub(super) turns_since_compact: u64,
     pub(super) wal_compactions_total: u64,
     pub(super) compact_armed: bool,
+    pub(super) compact_submitted: bool,
     pub(super) compact_quiescing: HashSet<ActorId>,
     pub(super) compact_quiesce_deadline: Option<Instant>,
     pub(super) deferred_inbound: Vec<InboundEvent>,
     pub(super) deferred_frames: Vec<(Frame, String)>,
-    pub(super) wal_batch: Vec<PendingWalEffect>,
-    pub(super) wal_batch_deadline: Option<Instant>,
     pub(super) mcp_calls_total: u64,
     pub(super) schedule_ticks_total: u64,
     pub(super) kv_ops_total: u64,
@@ -282,6 +358,50 @@ struct StagedReload {
 }
 
 impl Host {
+    pub(super) fn wal_backpressured(&self) -> bool {
+        self.wal
+            .as_ref()
+            .is_some_and(|w| w.effects.len() >= 256 || w.queued.len() >= 256)
+    }
+
+    pub(super) fn enqueue_wal_effect(&mut self, effect: PendingWalEffect) {
+        let id = self.next;
+        self.next += 1;
+        let wal = self
+            .wal
+            .as_mut()
+            .expect("durable effect requires WAL writer");
+        let PendingWalEffect {
+            actor_id,
+            frame_id,
+            item: (turn, op),
+            action,
+        } = effect;
+        *wal.pending_actors.entry(actor_id).or_default() += 1;
+        wal.effects.insert(id, (actor_id, frame_id, action));
+        self.submit_wal(WalCommand::Commit(id, turn, op));
+    }
+
+    pub(super) fn submit_wal(&mut self, command: WalCommand) {
+        if let Some(wal) = &mut self.wal
+            && !wal.shutting_down
+        {
+            wal.queued.push_back(command);
+            let result = wal.submit();
+            self.wal_or_exit(result);
+        }
+    }
+
+    pub(super) fn wal_or_exit<T>(&mut self, res: Result<T, String>) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("tts-box: {err}");
+                self.finish(1);
+            }
+        }
+    }
+
     pub(super) fn write_stdout_line(&mut self, line: &str) {
         let mut out = stdout().lock();
         if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
@@ -326,10 +446,11 @@ impl Host {
     }
 
     pub(super) fn admit_actor_trigger(&self, actor: ActorId) -> bool {
-        self.router.admit_external(self.manifest.waiting)
-            || !self
-                .engine
-                .serializes_workflows(self.router.actor_name(actor))
+        !self.wal_backpressured()
+            && (self.router.admit_external(self.manifest.waiting)
+                || !self
+                    .engine
+                    .serializes_workflows(self.router.actor_name(actor)))
     }
 
     pub(super) fn make_wal_effect(
@@ -374,15 +495,11 @@ impl Host {
             action,
         })
     }
-    pub(super) fn stage_wal_effect(&mut self, effect: PendingWalEffect) {
-        self.wal_batch.push(effect);
-        self.wal_batch_deadline
-            .get_or_insert_with(|| Instant::now() + std::time::Duration::from_millis(1));
-    }
-
     pub(super) fn alloc_workflow(&mut self) -> u64 {
         if let Some(wal) = self.wal.as_mut() {
-            wal.alloc_workflow()
+            let id = wal.next_workflow;
+            wal.next_workflow += 1;
+            id
         } else {
             let id = self.next;
             self.next += 1;
@@ -421,16 +538,14 @@ impl Host {
             .any(|op| matches!(op, EngineOp::Snapshot { .. }))
     }
 
-    pub(super) fn has_any_pending_send(&self) -> bool {
-        self.chains
-            .values()
-            .any(|op| matches!(op, EngineOp::Send { .. }))
-    }
-
     pub(super) fn has_pending_send_for(&self, actor: ActorId) -> bool {
         self.chains
             .values()
             .any(|op| matches!(op, EngineOp::Send { actor: a, .. } if *a == actor))
+            || self
+                .wal
+                .as_ref()
+                .is_some_and(|w| w.pending_actors.contains_key(&actor))
     }
 
     pub(super) fn has_pending_snapshot_for(&self, process: &str, target_seq: u64) -> bool {
@@ -458,10 +573,7 @@ impl Host {
         })
     }
 
-    pub(super) fn check_reload(&mut self) {
-        if listen::take_reload_signals() == 0 {
-            return;
-        }
+    pub(super) fn reload(&mut self) {
         match self.stage_reload() {
             Ok(staged) => {
                 let count = staged.net_policies.len() + staged.http.len();
@@ -795,9 +907,7 @@ pub(super) fn boxed(
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn pipe_cloexec_posix() -> Result<(OwnedFd, OwnedFd), String> {
     let mut ends = [0; 2];
-    // SAFETY: `ends` is a valid 2-element `c_int` buffer; on `0` return `pipe(2)` has opened
-    // two fresh descriptors whose ownership transfers immediately to `OwnedFd`, guaranteeing both
-    // descriptors are closed via `Drop` if a subsequent `fcntl` call fails.
+    // SAFETY: `ends` is a valid 2-element `c_int` buffer; on `0` return `pipe(2)` has opened two fresh descriptors whose ownership transfers immediately to `OwnedFd`, guaranteeing both descriptors are closed via `Drop` if a subsequent `fcntl` call fails.
     let (rx, tx) = unsafe {
         if libc::pipe(ends.as_mut_ptr()) != 0 {
             return Err(io::Error::last_os_error().to_string());
@@ -805,8 +915,7 @@ pub(crate) fn pipe_cloexec_posix() -> Result<(OwnedFd, OwnedFd), String> {
         (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
     };
     for fd in [&rx, &tx] {
-        // SAFETY: `fd` is a live file descriptor owned by `OwnedFd`; `F_GETFD` and `F_SETFD`
-        // take scalar integer flag arguments (`FD_CLOEXEC`) and dereference no pointers.
+        // SAFETY: `fd` is a live file descriptor owned by `OwnedFd`; `F_GETFD` and `F_SETFD` take scalar integer flag arguments (`FD_CLOEXEC`) and dereference no pointers.
         let rc = unsafe {
             let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
             if flags < 0 {
@@ -826,8 +935,7 @@ pub(crate) fn pipe_cloexec() -> Result<(OwnedFd, OwnedFd), String> {
     #[cfg(target_os = "linux")]
     {
         let mut ends = [0; 2];
-        // SAFETY: `ends` is a valid 2-element `c_int` array; on `0` return `pipe2(2)` has freshly
-        // opened two `O_CLOEXEC` file descriptors whose ownership transfers to `OwnedFd`.
+        // SAFETY: `ends` is a valid 2-element `c_int` array; on `0` return `pipe2(2)` has freshly opened two `O_CLOEXEC` file descriptors whose ownership transfers to `OwnedFd`.
         unsafe {
             if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
                 return Err(io::Error::last_os_error().to_string());

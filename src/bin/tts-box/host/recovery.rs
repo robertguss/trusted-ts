@@ -32,7 +32,7 @@ use tts_engine::runtime::Runtime;
 use tts_wal::{PendingWorkflow, SnapshotRow, WalStore};
 
 impl Host {
-    fn redrive_pending(&mut self, pending: Vec<PendingWorkflow>) {
+    fn redrive_pending(&mut self, pending: Vec<PendingWorkflow>, mut wal: Option<&mut WalStore>) {
         let now = Instant::now();
         for wf in pending {
             let mut cur_frame: Option<FrameId> = None;
@@ -92,27 +92,35 @@ impl Host {
             match top_step.effect_kind.as_str() {
                 "ask" => self.ask(top_frame, &effect_json),
                 "http" => self.http_call(top_frame, &effect_json),
-                "timer" => self.timer_call(top_frame, &effect_json),
+                "timer" => self.timer_call_at(top_frame, &effect_json, top_step.fire_at_ms),
                 "peer" => self.peer_call(top_frame, &effect_json),
-                "peer_abort" => {
-                    if let (Some(tag), Some(error)) =
-                        (effect_json.get("tag"), effect_json.get("error"))
+                kind @ ("peer_error" | "peer_ok") => {
+                    let answer = if kind == "peer_ok" { "ok" } else { "error" };
+                    if let (Some(tag), Some(value)) =
+                        (effect_json.get("tag"), effect_json.get(answer))
                     {
-                        self.peer_answer(top_frame, tag.raw, &format!(r#""error":{}"#, error.raw));
+                        self.peer_answer(
+                            top_frame,
+                            tag.raw,
+                            &format!(r#""{answer}":{}"#, value.raw),
+                        );
                     } else {
                         self.fail_frame(top_frame, "bad_return");
                     }
                 }
                 "kv" => {
-                    let saved = self
-                        .wal
+                    let saved = wal
                         .as_ref()
                         .map_or(Ok(None), |wal| wal.kv_tail(wf.workflow_id, top_step.seq));
                     if let Some(answer) = self.wal_or_exit(saved) {
                         self.kv_ops_total += 1;
                         self.deliver_kv_answer(top_frame, &answer);
                     } else {
-                        self.kv_call(top_frame, &effect_json, Some(top_step.seq));
+                        self.kv_call(
+                            top_frame,
+                            &effect_json,
+                            wal.as_deref_mut().map(|w| (w, top_step.seq)),
+                        );
                     }
                 }
                 "crypto" => self.crypto_call(top_frame, &effect_json),
@@ -156,6 +164,11 @@ fn run_snapshot_migration(
     cur_hash: &str,
     wal: Option<&mut WalStore>,
 ) -> Result<(), String> {
+    if snap.cps_state_json.is_some() {
+        return Err(format!(
+            "cannot migrate {name}: suspended workflows in the WAL checkpoint"
+        ));
+    }
     spawn_checked(
         engine,
         depth,
@@ -207,6 +220,11 @@ fn restore_with_migration(
         return run_snapshot_migration(engine, depth, kind, name, cap, s, cur_hash, wal);
     }
     if s.schema_hash.is_empty() && has_migrate {
+        if s.cps_state_json.is_some() {
+            return Err(format!(
+                "cannot restore {name}: suspended workflows require a matching WAL checkpoint schema"
+            ));
+        }
         let plain_line = format!(
             r#"{{"id":0,{}}}"#,
             format_spawn_body(kind, name, cap, Some(&s.state_json))
@@ -228,7 +246,7 @@ fn restore_with_migration(
         kind,
         name,
         cap,
-        Some(&s.state_json),
+        Some(s.cps_state_json.as_deref().unwrap_or(&s.state_json)),
         false,
         err_prefix,
     )
@@ -251,7 +269,6 @@ fn engine_with_recovery(
         .as_ref()
         .is_some_and(|p| !p.snapshots.is_empty() || !p.replay_turns.is_empty());
 
-    // 1. Spawn static processes (from snapshot if present, else from `start`).
     for process in &manifest.processes {
         let file = process.program.file_name().unwrap().to_string_lossy();
         let kind = file.strip_suffix(".ts").unwrap_or(&file);
@@ -269,7 +286,6 @@ fn engine_with_recovery(
         )?;
     }
 
-    // 2. Restore snapshotted pool actors and replay post-snapshot WAL turns without external calls!
     let mut pending = Vec::new();
     if let Some(plan) = plan {
         for (proc_name, snap) in &plan.snapshots {
@@ -471,10 +487,6 @@ pub(super) fn build_host(
             in_flight: false,
         })
         .collect();
-    let kv_bytes = match wal.as_ref() {
-        Some(w) => w.kv_total_bytes()?,
-        None => 0,
-    };
     let mut boxes: Vec<super::core::Held> = Vec::new();
     if let Some(node_path) = node.as_deref() {
         for index in 0..manifest.boxes.len() {
@@ -500,9 +512,9 @@ pub(super) fn build_host(
         listen,
         timers: TimerWheel::default(),
         schedules,
-        wal,
+        wal: None,
         mem_kv: tts_wal::MemKv::default(),
-        kv_bytes,
+        kv_bytes: 0,
         engine,
         engine_in: VecDeque::new(),
         boxes,
@@ -531,12 +543,11 @@ pub(super) fn build_host(
         turns_since_compact: 0,
         wal_compactions_total: 0,
         compact_armed: false,
+        compact_submitted: false,
         compact_quiescing: HashSet::new(),
         compact_quiesce_deadline: None,
         deferred_inbound: Vec::new(),
         deferred_frames: Vec::new(),
-        wal_batch: Vec::new(),
-        wal_batch_deadline: None,
         mcp_calls_total: 0,
         schedule_ticks_total: 0,
         kv_ops_total: 0,
@@ -547,6 +558,22 @@ pub(super) fn build_host(
         schema_hashes,
         next: 1,
     };
-    host.redrive_pending(pending);
+    host.redrive_pending(pending, wal.as_mut());
+    if let Some(store) = wal {
+        let config = host.manifest.kv.clone();
+        let writer = super::core::HostWal::new(store, super::kv_seal::StoreCodec(config));
+        let writer = match writer {
+            Ok(writer) => writer,
+            Err(error) => {
+                for child in host.boxes.iter_mut().filter_map(|held| held.child.as_mut()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(error);
+            }
+        };
+        host.kv_bytes = writer.stats.kv_total_bytes;
+        host.wal = Some(writer);
+    }
     Ok((host, caller))
 }

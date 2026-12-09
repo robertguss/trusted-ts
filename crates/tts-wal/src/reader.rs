@@ -7,15 +7,14 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Params, params};
 
+use crate::TurnRow;
 use crate::chain::{ChainVerdict, SnapHashView, TurnHashView, has_column};
 use crate::json_scan::{disk_bytes, quoted, settled};
 use crate::store::{
-    ProcessPlan, SnapshotRow, TurnRow, map_snapshot_row, map_turn_row, path_err,
-    pending_workflow_ids_from_meta, query_turn_meta, table_counts, validate_wal_schema,
-    validate_wal_tables,
+    ProcessPlan, SnapshotRow, map_snapshot_row, map_turn_row, path_err, table_counts,
+    validate_wal_schema, validate_wal_tables,
 };
 
-/// Unified read-only SQLite WAL reader used by `replay`, `wal status`, `wal backup`, `tts-dx`, and `tts-studio`.
 pub struct WalReader {
     path: PathBuf,
     conn: Connection,
@@ -43,7 +42,6 @@ fn sqlite_seq(seq: u64) -> i64 {
 }
 
 impl WalReader {
-    /// Opens `<path>` read-only and verifies `wal_turns`/`wal_snapshots` schema plus `PRAGMA quick_check(1)`.
     pub fn open(path: &Path) -> Result<Self, String> {
         let wal = Self::open_fast_readonly(path)?;
         validate_wal_schema(&wal.conn, path)?;
@@ -63,7 +61,6 @@ impl WalReader {
         })
     }
 
-    /// Returns the highest sequence number across `wal_turns` and `wal_snapshots`.
     pub fn max_seq(&self) -> Result<u64, String> {
         let sql = "SELECT MAX(s) FROM (SELECT COALESCE(MAX(seq), 0) AS s FROM wal_turns UNION ALL SELECT COALESCE(MAX(snap_seq), 0) AS s FROM wal_snapshots)";
         let max_s: i64 = self
@@ -73,7 +70,6 @@ impl WalReader {
         Ok(max_s.max(0) as u64)
     }
 
-    /// Returns distinct sorted process names recorded at or before `target_seq`.
     pub fn processes_up_to(&self, target_seq: u64) -> Result<Vec<String>, String> {
         let sql = "SELECT process FROM wal_turns WHERE seq <= ?1 UNION SELECT process FROM wal_snapshots WHERE snap_seq <= ?1 ORDER BY process ASC";
         let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -83,7 +79,6 @@ impl WalReader {
             .map_err(|e| e.to_string())
     }
 
-    /// Loads the latest snapshot at or before `target_seq` and all turns after it through `target_seq`.
     pub fn process_plan(
         &self,
         process: &str,
@@ -108,7 +103,6 @@ impl WalReader {
         )
     }
 
-    /// Change token comparable only across reads on this connection.
     pub fn data_version(&self) -> Result<i64, String> {
         self.conn
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -255,7 +249,6 @@ impl WalReader {
         Ok(())
     }
 
-    /// Loads recorded WAL turns filtered optionally by process and maximum sequence.
     pub fn load_turns(
         &self,
         process: Option<&str>,
@@ -309,14 +302,15 @@ impl WalReader {
     }
 
     fn snapshot_columns(&self) -> &'static str {
-        if has_column(&self.conn, "wal_snapshots", "turn_hash") {
+        if has_column(&self.conn, "wal_snapshots", "cps_state_json") {
+            "process, snap_seq, kind, cap, state_json, turn_hash, schema_hash, cps_state_json"
+        } else if has_column(&self.conn, "wal_snapshots", "turn_hash") {
             "process, snap_seq, kind, cap, state_json, turn_hash, schema_hash"
         } else {
             "process, snap_seq, kind, cap, state_json"
         }
     }
 
-    /// Loads snapshots grouped by process in ascending `snap_seq` order.
     pub fn load_snapshots(
         &self,
         process: Option<&str>,
@@ -350,7 +344,6 @@ impl WalReader {
         Ok(by_proc)
     }
 
-    /// Loads the single turn matching `seq`, if present.
     pub fn turn_by_seq(&self, seq: u64) -> Result<Option<TurnRow>, String> {
         let cols = self.turn_columns();
         let sql = format!("SELECT {cols} FROM wal_turns WHERE seq = ?1");
@@ -360,7 +353,6 @@ impl WalReader {
             .map_err(|e| e.to_string())
     }
 
-    /// Computes the canonical `tts-box wal status` JSON line without mutating `<db>`.
     pub fn status_json(&self) -> Result<String, String> {
         let err = path_err(&self.path);
         let (turns, latest_seq, snapshots): (i64, i64, i64) = self
@@ -371,7 +363,9 @@ impl WalReader {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(err)?;
-        let pending = pending_workflow_ids_from_meta(&query_turn_meta(&self.conn)?).len();
+        let pending = crate::workflows::Workflows::read(&self.conn)?
+            .pending()
+            .count();
         let _ = fs::metadata(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
         let bytes = disk_bytes(&self.path);
         Ok(format!(
@@ -379,7 +373,6 @@ impl WalReader {
         ))
     }
 
-    /// Performs an online atomic SQLite `VACUUM INTO` backup of `db_raw` to `dest_raw`.
     pub fn backup(db_raw: &str, dest_raw: &str) -> Result<String, String> {
         let (db_path, dest_path) = (Path::new(db_raw), Path::new(dest_raw));
         let dest_err = |msg: &str| format!("{}: {msg}", dest_path.display());
@@ -434,26 +427,21 @@ impl WalReader {
     }
 }
 
-/// Result of opening a WAL database for strict `tts-box wal verify` inspection.
 pub enum StrictIntegrity {
-    /// Both required tables exist (`PRAGMA integrity_check` verdict in `integrity`).
     Ready {
         reader: StrictVerifyReader,
         integrity: String,
     },
-    /// Database opened, but integrity check errored or required WAL tables are missing (exit `1`).
-    Broken { integrity: String },
+    Broken {
+        integrity: String,
+    },
 }
 
-/// Strictly un-smoothed WAL verifier honoring `ORDER BY rowid ASC` and signed column checks.
 pub struct StrictVerifyReader {
     conn: Connection,
 }
 
 impl StrictVerifyReader {
-    /// Opens `<db_path>` read-only, runs full `PRAGMA integrity_check`, and checks WAL tables.
-    ///
-    /// Returns `Err` (caller exits `2`) only on missing/unreadable files or `NotADatabase`/`CannotOpen`.
     pub fn open(db_path: &Path, errors: &mut Vec<String>) -> Result<StrictIntegrity, String> {
         if !db_path.is_file() {
             return Err(format!(
@@ -467,6 +455,8 @@ impl StrictVerifyReader {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| format!("{}: {e}", db_path.display()))?;
+        conn.execute_batch("BEGIN")
+            .map_err(|e| format!("{}: {e}", db_path.display()))?;
         let check_res: Result<Vec<String>, _> = conn
             .prepare("PRAGMA integrity_check")
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect());
@@ -517,7 +507,6 @@ impl StrictVerifyReader {
         })
     }
 
-    /// Reads raw rows via `ORDER BY rowid ASC` so non-monotonic or negative tampered values surface.
     pub fn read_turns_and_snapshots(
         &self,
         errors: &mut Vec<String>,
@@ -570,7 +559,10 @@ impl StrictVerifyReader {
             Ok(())
         });
         let has_snap_hash = has_column(&self.conn, "wal_snapshots", "turn_hash");
-        let snaps_sql = if has_snap_hash {
+        let has_cps = has_column(&self.conn, "wal_snapshots", "cps_state_json");
+        let snaps_sql = if has_cps {
+            "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash, cps_state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
+        } else if has_snap_hash {
             "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
         } else {
             "SELECT process, snap_seq, kind, cap, state_json FROM wal_snapshots ORDER BY process ASC, snap_seq ASC"
@@ -607,13 +599,18 @@ impl StrictVerifyReader {
                 state_json,
                 turn_hash,
                 schema_hash,
+                cps_state_json: if has_cps { r.get(7)? } else { None },
             });
             Ok(())
         });
+        if snaps.iter().any(|s| s.cps_state_json.is_some())
+            && let Err(error) = crate::workflows::Workflows::read(&self.conn)
+        {
+            errors.push(error);
+        }
         (turns, snaps)
     }
 
-    /// Reads recorded migration markers from `wal_meta`.
     pub fn read_migrations(&self, snaps: &[SnapshotRow]) -> HashMap<String, (u64, u64)> {
         let mut migrations: HashMap<String, (u64, u64)> = HashMap::new();
         let Ok(mut stmt) = self
@@ -650,7 +647,6 @@ impl StrictVerifyReader {
         migrations
     }
 
-    /// Validates per-process SHA-256 hash chains across `turns` and `snaps`.
     pub fn verify_hash_chains(
         &self,
         turns: &[TurnRow],

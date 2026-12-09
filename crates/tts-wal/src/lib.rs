@@ -1,10 +1,13 @@
 //! Shared SQLite WAL persistence, hash-chain verification, compaction, and read-only recovery (`contract/boxes.md` §6.8–§6.9, §8).
 
 mod chain;
+mod counters;
 mod group;
 mod json_scan;
 mod reader;
 mod store;
+mod workflows;
+mod writer;
 
 pub use chain::{ChainVerdict, GENESIS_HASH, SnapHashView, TurnHashView};
 pub use group::{
@@ -13,15 +16,21 @@ pub use group::{
 };
 pub use reader::{ActorSummary, StrictIntegrity, StrictVerifyReader, TurnSummaryRow, WalReader};
 pub use store::{
-    CompactPlan, CompactResult, OpenStep, PendingWorkflow, ProcessPlan, RecoveryPlan, SnapshotRow,
-    TurnRow, WalCompactor, WalStore,
+    CompactPlan, CompactResult, ProcessPlan, RecoveryPlan, SnapshotRow, WalCompactor, WalStats,
+    WalStore,
 };
+
+pub use workflows::{OpenStep, PendingWorkflow, TurnRow};
+pub use writer::{WalAck, WalCommand, WalWriter};
 
 #[cfg(test)]
 mod tests {
     use rusqlite::{Connection, params};
 
-    use super::{GENESIS_HASH, PendingKvOp, PendingKvOutcome, PendingWalTurn, WalReader, WalStore};
+    use super::{
+        GENESIS_HASH, KvCondition, KvOperation, KvRequest, KvWrite, PendingKvOp, PendingKvOutcome,
+        PendingWalTurn, WalReader, WalStore,
+    };
 
     fn batch_turn(workflow_id: u64, envelope_json: &str) -> PendingWalTurn {
         PendingWalTurn {
@@ -42,14 +51,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("batch.db");
         let mut store = WalStore::open(&db).unwrap();
+        let req = |op| {
+            Some(PendingKvOp::Request(KvRequest {
+                store: "main".into(),
+                tag: r#""t""#.into(),
+                op,
+            }))
+        };
         let put = |key: &str, value: &str| {
-            Some(PendingKvOp::Put {
-                store: "main".to_string(),
-                key: key.to_string(),
-                value: value.to_string(),
+            req(KvOperation::Write(KvWrite {
+                key: key.into(),
+                value: value.into(),
                 max_keys: 1,
                 max_total_bytes: 1024,
-            })
+                condition: KvCondition::Always,
+                ttl_ms: None,
+            }))
         };
         let items = vec![
             (
@@ -58,10 +75,7 @@ mod tests {
             ),
             (
                 batch_turn(2, r#"{"from":"schedule","name":"hb","tick":1}"#),
-                Some(PendingKvOp::Get {
-                    store: "main".to_string(),
-                    key: "a".to_string(),
-                }),
+                req(KvOperation::Get("a".into())),
             ),
             (
                 batch_turn(3, r#"{"from":"caller","msg":{}}"#),
@@ -69,40 +83,31 @@ mod tests {
             ),
             (
                 batch_turn(4, r#"{"from":"caller","msg":{}}"#),
-                Some(PendingKvOp::Delete {
-                    store: "main".to_string(),
-                    key: "a".to_string(),
-                }),
+                req(KvOperation::Delete("a".into())),
             ),
             (
                 batch_turn(5, r#"{"from":"caller","msg":{}}"#),
-                Some(PendingKvOp::List {
-                    store: "main".to_string(),
+                req(KvOperation::List {
                     prefix: String::new(),
                     limit: 10,
+                    value_budget: None,
                 }),
             ),
         ];
         let out = store.commit_batch(&items).unwrap();
         assert_eq!(out.len(), 5);
         assert!(out.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(matches!(
-            out[0].1,
-            Some(PendingKvOutcome::Put(Ok((false, _, _))))
-        ));
-        assert!(matches!(
-            out[1].1,
-            Some(PendingKvOutcome::Get(Some(ref v))) if v == "one"
-        ));
-        assert!(matches!(
-            out[2].1,
-            Some(PendingKvOutcome::Put(Err("quota_exceeded")))
-        ));
-        assert!(matches!(out[3].1, Some(PendingKvOutcome::Delete(Some(_)))));
-        assert!(matches!(
-            out[4].1,
-            Some(PendingKvOutcome::List(ref keys)) if keys.is_empty()
-        ));
+        for ((_, outcome), expected) in out.iter().zip([
+            r#""ok":{"existed":false}"#,
+            r#""ok":{"value":"one"}"#,
+            r#""error":"quota_exceeded""#,
+            r#""ok":{"existed":true}"#,
+            r#""ok":{"keys":[]}"#,
+        ]) {
+            assert!(
+                matches!(outcome, Some(PendingKvOutcome::Answer(answer)) if answer.contains(expected))
+            );
+        }
         assert_eq!(store.next_schedule_tick("hb"), 3);
         assert_eq!(store.kv_get("main", "a").unwrap(), None);
         assert!(store.should_snapshot("worker", 5));

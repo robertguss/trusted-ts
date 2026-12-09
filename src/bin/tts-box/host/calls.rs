@@ -164,7 +164,7 @@ impl Host {
                 None,
             )
         {
-            self.stage_wal_effect(effect);
+            self.enqueue_wal_effect(effect);
             return;
         }
         if !self.router.is_live(actor) {
@@ -465,6 +465,9 @@ impl Host {
         if self.wal.is_none() {
             return false;
         }
+        if self.wal.as_ref().is_some_and(|w| w.shutting_down) {
+            return false;
+        }
         if self.compact_armed {
             return self.compact_quiescing.is_empty();
         }
@@ -481,10 +484,14 @@ impl Host {
             .live_busy_actors()
             .into_iter()
             .filter_map(|(actor_id, name)| {
-                self.wal
-                    .as_ref()
-                    .is_some_and(|w| w.needs_quiesce_snapshot(&name, compact_every))
-                    .then_some(actor_id)
+                (!self.can_checkpoint_timer(actor_id, &name)
+                    && self.wal.as_ref().is_some_and(|w| {
+                        !w.unprunable.contains(&name)
+                            && w.dirty
+                                .get(&name)
+                                .is_some_and(|&(_, turns)| turns >= compact_every)
+                    }))
+                .then_some(actor_id)
             })
             .collect();
         if !starved.is_empty() {
@@ -498,13 +505,24 @@ impl Host {
         self.compact_armed
     }
 
+    fn can_checkpoint_timer(&self, actor: ActorId, name: &str) -> bool {
+        self.engine.serializes_workflows(name)
+            && self.timers.open_for(actor) == 1
+            && !self.has_pending_send_for(actor)
+    }
+
     pub(super) fn queue_compact_snapshots_and_finish(&mut self) {
         let mut to_snap: Vec<(String, String, Option<u64>, u64)> = Vec::new();
-        for (actor_id, name) in self.router.live_idle_actors() {
+        let timers = self
+            .router
+            .live_busy_actors()
+            .into_iter()
+            .filter(|(actor, name)| self.can_checkpoint_timer(*actor, name));
+        for (actor_id, name) in self.router.live_idle_actors().into_iter().chain(timers) {
             if self.has_pending_send_for(actor_id) {
                 continue;
             }
-            let Some(seq) = self.wal.as_ref().and_then(|w| w.unensured_seq(&name)) else {
+            let Some(&(seq, _)) = self.wal.as_ref().and_then(|w| w.dirty.get(&name)) else {
                 continue;
             };
             if !self.has_pending_snapshot_for(&name, seq) {
@@ -527,6 +545,7 @@ impl Host {
         let actors: Vec<ActorId> = self.compact_quiescing.iter().copied().collect();
         for actor_id in actors {
             if !self.router.is_live(actor_id)
+                || self.can_checkpoint_timer(actor_id, self.router.actor_name(actor_id))
                 || (!self.router.actor_has_inflight_frames(actor_id)
                     && !self.has_pending_send_for(actor_id))
             {
@@ -543,26 +562,9 @@ impl Host {
     }
 
     pub(super) fn finish_online_compact(&mut self) {
-        self.compact_armed = false;
-        if let Some(wal) = self.wal.as_mut() {
-            match wal.prune_online() {
-                Ok((ct, cs, rt, rs)) => {
-                    self.wal_compactions_total += 1;
-                    listen::log::emit(self.log_format, "info", "wal_compact", || {
-                        format!(
-                            r#""compactedTurns":{ct},"compactedSnapshots":{cs},"retainedTurns":{rt},"retainedSnapshots":{rs}"#
-                        )
-                    });
-                }
-                Err(err) => {
-                    eprintln!("tts-box: {err}");
-                    self.finish(1);
-                }
-            }
-        }
-        let deferred = std::mem::take(&mut self.deferred_frames);
-        for (frame, val) in deferred {
-            self.finish_frame_reply(frame, &val);
+        if !self.compact_submitted {
+            self.compact_submitted = true;
+            self.submit_wal(tts_wal::WalCommand::Compact);
         }
     }
 
@@ -881,6 +883,10 @@ impl Host {
     }
 
     pub(super) fn timer_call(&mut self, frame: FrameId, call: &Json) {
+        self.timer_call_at(frame, call, None);
+    }
+
+    pub(super) fn timer_call_at(&mut self, frame: FrameId, call: &Json, fire_at_ms: Option<i64>) {
         let Some(actor_id) = self.router.frame(frame).map(|f| f.actor) else {
             return;
         };
@@ -903,7 +909,12 @@ impl Host {
         if self.timers.open_for(actor_id) >= self.manifest.waiting {
             return self.crossing_answer("timer", frame, tag_raw, r#""error":"timer_busy""#, false);
         }
-        let due = Instant::now() + Duration::from_millis(after_ms);
+        let remaining = fire_at_ms.map_or(after_ms, |at| {
+            at.saturating_sub(tts_wal::kv_now_ms()).max(0) as u64
+        });
+        let Some(due) = Instant::now().checked_add(Duration::from_millis(remaining)) else {
+            return self.fail_frame(frame, "bad_return");
+        };
         self.timers
             .schedule(frame, actor_id, tag_raw.to_string(), due);
     }

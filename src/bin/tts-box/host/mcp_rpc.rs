@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::os::fd::AsRawFd;
+use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 use super::super::json::{Json, quoted};
@@ -14,17 +15,16 @@ use super::super::peer::{Lines, Writer, empty_poll_fd, poll_fd_opt, read};
 use super::super::router::Origin;
 #[cfg(target_os = "macos")]
 use super::super::sandbox::seatbelt_darwin::FootprintWake;
-use super::core::{
-    EngineOp, Host, Mode, PendingWalEffect, PostCommitAction, PostKvAction, PreparedKv,
-};
+use super::core::{EngineOp, Fence, Host, Mode, PostCommitAction, PostKvAction, PreparedKv};
+use tts_wal::{PendingKvOutcome, PendingWalTurn, SnapshotRow, WalAck, WalCommand, WalStats};
 
 const CALLER: usize = 0;
 const HTTP_WAKE: usize = 1;
-const OUTPUT: usize = 2;
-const ERROR: usize = 3;
+const WAL_WAKE: usize = 2;
+const OUTPUT: usize = 3;
+const ERROR: usize = 4;
 const EACH: usize = 3;
 const REAP: i32 = 5;
-const WAL_BATCH_MAX: usize = 64;
 
 fn parsed(line: &Option<Vec<u8>>, depth: usize) -> Option<Json<'_>> {
     let text = std::str::from_utf8(line.as_deref()?).ok()?;
@@ -37,6 +37,9 @@ impl Host {
     }
 
     fn fatal_desync(&mut self) -> ! {
+        if self.wal.is_some() {
+            self.finish(1);
+        }
         for caller in self.router.caller_ids() {
             self.fail(caller, "internal_error");
         }
@@ -56,6 +59,9 @@ impl Host {
     }
 
     fn drive_engine_once(&mut self) {
+        if self.wal_backpressured() {
+            return;
+        }
         let max_lines = self.engine.poll_lines();
         for _ in 0..max_lines {
             let Some(line) = self.engine_in.pop_front() else {
@@ -74,7 +80,6 @@ impl Host {
                 self.flush_deferred_inbound();
             }
         }
-        self.maybe_flush_wal_batch(Instant::now());
     }
 
     pub(super) fn log_durability_conform(&mut self, envelope_str: &str) {
@@ -125,28 +130,7 @@ impl Host {
                 cap,
                 seq,
             } => {
-                self.flush_wal_batch();
-                if let Some(wal) = self.wal.as_mut() {
-                    if let Some(state_val) = json.get("state") {
-                        let schema_hash = self.schema_hashes.get(&kind).map_or("", String::as_str);
-                        if let Err(err) = wal.save_snapshot_with_schema(
-                            &process,
-                            seq,
-                            &kind,
-                            cap,
-                            state_val.raw,
-                            schema_hash,
-                        ) {
-                            eprintln!("tts-box: {err}");
-                            self.finish(1);
-                        }
-                    } else if json.get("error").and_then(Json::text) != Some("busy") {
-                        wal.mark_unprunable(&process);
-                    }
-                }
-                if self.compact_armed && !self.has_pending_snapshots() {
-                    self.finish_online_compact();
-                }
+                self.handle_snapshot_reply(process, kind, cap, seq, &json);
                 return;
             }
             EngineOp::Send {
@@ -220,7 +204,7 @@ impl Host {
                     ) else {
                         return;
                     };
-                    self.enqueue_wal_effect(effect, true);
+                    self.enqueue_wal_effect(effect);
                     return;
                 }
                 self.router.mark_ended(actor_id);
@@ -271,7 +255,7 @@ impl Host {
             else {
                 return;
             };
-            self.enqueue_wal_effect(effect, key == "stop");
+            self.enqueue_wal_effect(effect);
             return;
         }
         self.log_durability_conform(&envelope);
@@ -382,10 +366,24 @@ impl Host {
     }
 
     fn dispatch_admin(&mut self, conn_id: u64, route: AdminRoute) {
-        self.flush_wal_batch();
+        if self.wal.as_ref().is_some_and(|wal| wal.fences.len() >= 256) {
+            self.listen.respond_status(conn_id, 503);
+            return;
+        }
+        if self.wal.is_some() {
+            self.wal_fence(Fence::Admin(conn_id, route));
+        } else {
+            self.serve_admin(conn_id, route);
+        }
+    }
+
+    pub(super) fn serve_admin(&mut self, conn_id: u64, route: AdminRoute) {
         let (live_actors, ended_actors) = self.router.actor_counts();
         let pending_workflows = self.router.pending_workflows();
-        let (wal_turns, wal_snapshots) = self.wal.as_ref().map_or((0, 0), |w| w.counts());
+        let (wal_turns, wal_snapshots) = self
+            .wal
+            .as_ref()
+            .map_or((0, 0), |w| (w.stats.wal_turns, w.stats.wal_snapshots));
         let live_boxes = self.boxes.iter().filter(|b| b.alive).count();
         match route {
             AdminRoute::Healthz => {
@@ -415,7 +413,7 @@ impl Host {
                     .iter()
                     .filter(|b| b.as_ref().is_some_and(|cb| cb.is_open()))
                     .count() as u64;
-                let wal_bytes = self.wal.as_ref().map_or(0, |w| w.disk_bytes());
+                let wal_bytes = self.wal.as_ref().map_or(0, |w| w.stats.wal_bytes);
                 let mut body = String::with_capacity(2048);
                 let write_metrics = |out: &mut String, rows: &[(&str, u64)]| {
                     for &(suffix, val) in rows {
@@ -605,8 +603,7 @@ impl Host {
             return;
         }
         if stops >= 2 || !matches!(self.mode, Mode::Serve) {
-            self.flush_wal_batch();
-            self.finish(0);
+            self.finish_gracefully();
         }
         let now = Instant::now();
         let deadline = *drain_until.get_or_insert_with(|| {
@@ -618,12 +615,11 @@ impl Host {
             && self.router.open_frames() == 0
             && self.engine_in.is_empty()
             && !self.engine.has_work()
-            && self.wal_batch.is_empty()
+            && self.wal.as_ref().is_none_or(|w| w.effects.is_empty())
             && !self.compact_armed)
             || now >= deadline
         {
-            self.flush_wal_batch();
-            self.finish(0);
+            self.finish_gracefully();
         }
     }
 
@@ -632,11 +628,10 @@ impl Host {
         let mut drain_until: Option<Instant> = None;
         let mut scratch = vec![0; 4096];
         loop {
-            self.maybe_flush_wal_batch(Instant::now());
+            self.drain_wal();
             self.check_stop(&mut drain_until);
             if caller.is_none() && !matches!(self.mode, Mode::Serve) && !self.compact_armed {
-                self.flush_wal_batch();
-                self.finish(0);
+                self.finish_gracefully();
             }
             self.check_reload();
             if drain_until.is_none() {
@@ -652,12 +647,16 @@ impl Host {
                     self.kill(index);
                 }
             }
-            let room = self.engine_in_bytes() < 4 * self.manifest.line;
+            let room = !self.wal_backpressured() && self.engine_in_bytes() < 4 * self.manifest.line;
             let caller_pfd = caller
                 .as_ref()
                 .filter(|_| room && self.compact_quiescing.is_empty())
                 .map_or_else(empty_poll_fd, |c| c.poll_fd(libc::POLLIN));
-            let mut fds = vec![caller_pfd, poll_fd_opt(Some(&self.http_rx), libc::POLLIN)];
+            let mut fds = vec![
+                caller_pfd,
+                poll_fd_opt(Some(&self.http_rx), libc::POLLIN),
+                poll_fd_opt(self.wal.as_ref().map(|w| &w.wake_rx), libc::POLLIN),
+            ];
             for held in &self.boxes {
                 fds.push(
                     held.output
@@ -700,7 +699,6 @@ impl Host {
                 .chain(schedule_deadline)
                 .chain(listen_deadline)
                 .chain(self.compact_quiesce_deadline)
-                .chain(self.wal_batch_deadline)
                 .chain(drain_until)
                 .min()
                 .map_or(-1, |first| {
@@ -724,7 +722,9 @@ impl Host {
             } else {
                 wait
             };
-            let wait = if self.engine.has_work() || !self.engine_in.is_empty() {
+            let wait = if !self.wal_backpressured()
+                && (self.engine.has_work() || !self.engine_in.is_empty())
+            {
                 0
             } else {
                 wait
@@ -734,6 +734,12 @@ impl Host {
             self.check_stop(&mut drain_until);
             self.check_reload();
             let ready = |index: usize| fds[index].revents != 0;
+            if ready(WAL_WAKE) {
+                if let Some(wal) = &self.wal {
+                    while matches!(read(&wal.wake_rx, &mut scratch), Some(n) if n > 0) {}
+                }
+                self.drain_wal();
+            }
             if ready(HTTP_WAKE) {
                 while matches!(read(&self.http_rx, &mut scratch), Some(n) if n > 0) {}
                 let completed: Vec<(u64, HttpOutcome)> = self
@@ -813,187 +819,333 @@ impl Host {
                 }
                 if !open {
                     caller = None;
-                    self.flush_wal_batch();
                     if !self.compact_armed {
-                        self.finish(0);
+                        self.finish_gracefully();
                     }
                 }
             }
             self.flush_deferred_inbound();
         }
     }
-}
 
-impl Host {
-    pub(super) fn enqueue_wal_effect(&mut self, effect: PendingWalEffect, immediate: bool) {
-        self.stage_wal_effect(effect);
-        if immediate
-            || self.wal_batch.len() >= WAL_BATCH_MAX
-            || (!self.has_any_pending_send()
-                && self.engine_in.is_empty()
-                && !self.engine.has_work())
-        {
-            self.flush_wal_batch();
-        }
-    }
-
-    pub(super) fn maybe_flush_wal_batch(&mut self, now: Instant) {
-        if !self.wal_batch.is_empty()
-            && (self.wal_batch.len() >= WAL_BATCH_MAX
-                || self.wal_batch_deadline.is_some_and(|d| now >= d)
-                || (!self.has_any_pending_send()
-                    && self.engine_in.is_empty()
-                    && !self.engine.has_work())
-                || self.compact_armed)
-        {
-            self.flush_wal_batch();
-        }
-    }
-
-    pub(super) fn flush_wal_batch(&mut self) {
-        self.wal_batch_deadline = None;
-        if self.wal_batch.is_empty() {
+    fn check_reload(&mut self) {
+        if listen::take_reload_signals() == 0 {
             return;
         }
-        let batch = std::mem::take(&mut self.wal_batch);
-        let mut items = Vec::with_capacity(batch.len());
-        let mut posts = Vec::with_capacity(batch.len());
-        for effect in batch {
-            items.push(effect.item);
-            posts.push((effect.actor_id, effect.frame_id, effect.action));
+        if self.wal.is_some() {
+            self.wal_fence(Fence::Reload);
+            while self
+                .wal
+                .as_ref()
+                .is_some_and(|w| w.fences.values().any(|f| matches!(f, Fence::Reload)))
+            {
+                let (ack, stats) = self.wait_wal_ack();
+                self.accept_wal_ack(ack, stats);
+                self.drain_wal();
+            }
+        } else {
+            self.reload();
         }
-        let committed = match self
+    }
+
+    fn finish_gracefully(&mut self) -> ! {
+        self.shutdown_wal();
+        self.finish(0);
+    }
+
+    pub(super) fn wal_fence(&mut self, fence: Fence) {
+        let id = self.next;
+        self.next += 1;
+        if let Some(wal) = &mut self.wal {
+            wal.fences.insert(id, fence);
+            self.submit_wal(WalCommand::Flush(id));
+        }
+    }
+
+    pub(super) fn drain_wal(&mut self) {
+        while let Some(wal) = &mut self.wal {
+            match wal.replies.try_recv() {
+                Ok(reply) => {
+                    let (ack, stats) = self.wal_or_exit(reply);
+                    self.accept_wal_ack(ack, stats);
+                }
+                Err(TryRecvError::Empty) => {
+                    let result = wal.submit();
+                    self.wal_or_exit(result);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.wal_or_exit::<()>(Err("WAL writer disconnected".into()));
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn shutdown_wal(&mut self) {
+        let Some(wal) = &mut self.wal else { return };
+        wal.shutting_down = true;
+        let send = std::mem::take(&mut wal.queued)
+            .into_iter()
+            .chain([WalCommand::Shutdown])
+            .try_for_each(|command| {
+                wal.commands
+                    .send(command)
+                    .map_err(|_| "WAL writer disconnected during shutdown".to_owned())
+            });
+        self.wal_or_exit(send);
+        while self.wal.is_some() {
+            let (ack, stats) = self.wait_wal_ack();
+            if matches!(ack, WalAck::Shutdown) {
+                if let Some(wal) = self.wal.take() {
+                    self.wal_or_exit(
+                        wal.thread
+                            .join()
+                            .map_err(|_| "WAL writer panicked".to_owned()),
+                    );
+                }
+                return;
+            }
+            self.accept_wal_ack(ack, stats);
+        }
+    }
+
+    fn wait_wal_ack(&mut self) -> (WalAck, WalStats) {
+        let wal = self.wal.as_ref().expect("WAL fence requires a writer");
+        let reply = wal
+            .replies
+            .recv()
+            .unwrap_or_else(|_| Err("WAL writer disconnected at a fence".into()));
+        self.wal_or_exit(reply)
+    }
+
+    fn accept_wal_ack(&mut self, ack: WalAck, stats: WalStats) {
+        self.kv_bytes = stats.kv_total_bytes;
+        let Some(wal) = &mut self.wal else { return };
+        wal.stats = stats;
+        match ack {
+            WalAck::Committed { batch_ids, results } => {
+                self.turns_since_compact += results.len() as u64;
+                for (id, (seq, turn, outcome)) in batch_ids.into_iter().zip(results) {
+                    self.dispatch_committed(id, seq, turn, outcome);
+                }
+                let _ = self.start_online_compact_if_due();
+                self.flush_deferred_inbound();
+            }
+            WalAck::Updated | WalAck::Shutdown => {}
+            WalAck::Compacted(counts) => self.compacted(counts),
+            WalAck::Flushed(id) => match wal.fences.remove(&id) {
+                Some(Fence::Admin(conn_id, route)) => self.serve_admin(conn_id, route),
+                Some(Fence::Reload) => self.reload(),
+                None => {}
+            },
+        }
+    }
+
+    pub(super) fn handle_snapshot_reply(
+        &mut self,
+        process: String,
+        kind: String,
+        cap: Option<u64>,
+        seq: u64,
+        json: &Json,
+    ) {
+        if let Some(state) = json.get("state") {
+            let now = Instant::now();
+            let wall = tts_wal::kv_now_ms();
+            let timers: Vec<_> = self
+                .router
+                .lookup_any(&process)
+                .into_iter()
+                .flat_map(|actor| {
+                    self.timers.for_actor(actor).filter_map(|timer| {
+                        let frame = self.router.frame(timer.frame)?;
+                        let remaining = timer.due.saturating_duration_since(now).as_millis() as i64;
+                        Some((
+                            frame.workflow_id,
+                            timer.tag.clone(),
+                            wall.saturating_add(remaining),
+                        ))
+                    })
+                })
+                .collect();
+            let cps = self.engine.inspect_cps_state(&process).and_then(|out| {
+                let json = Json::parse(std::str::from_utf8(&out).ok()?, self.manifest.depth)?;
+                Some(json.get("state")?.raw.to_owned())
+            });
+            if (timers.is_empty() && cps.is_none()) || (!timers.is_empty() && cps.is_some()) {
+                self.persist_snapshot(process, kind, cap, seq, state.raw.into(), cps, timers);
+            }
+        } else if json.get("error").and_then(Json::text) != Some("busy") {
+            if let Some(wal) = &mut self.wal {
+                wal.unprunable.insert(process.clone());
+            }
+            self.submit_wal(WalCommand::Unprunable(process));
+        }
+        if self.compact_armed && !self.has_pending_snapshots() {
+            self.finish_online_compact();
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records the engine snapshot and its timer checkpoint together"
+    )]
+    fn persist_snapshot(
+        &mut self,
+        process: String,
+        kind: String,
+        cap: Option<u64>,
+        seq: u64,
+        state_json: String,
+        cps_state_json: Option<String>,
+        timers: Vec<(u64, String, i64)>,
+    ) {
+        let Some(wal) = &mut self.wal else { return };
+        if wal
+            .dirty
+            .get(&process)
+            .is_some_and(|&(dirty_seq, _)| dirty_seq == seq)
+        {
+            wal.dirty.remove(&process);
+        }
+        wal.unprunable.remove(&process);
+        let schema_hash = self.schema_hashes.get(&kind).cloned().unwrap_or_default();
+        self.submit_wal(WalCommand::SaveSnapshot(
+            SnapshotRow {
+                process,
+                kind,
+                cap,
+                snap_seq: seq,
+                state_json,
+                schema_hash,
+                cps_state_json,
+                turn_hash: String::new(),
+            },
+            timers,
+        ));
+    }
+
+    fn dispatch_committed(
+        &mut self,
+        id: u64,
+        seq: u64,
+        turn: PendingWalTurn,
+        kv_out: Option<PendingKvOutcome>,
+    ) {
+        let wal = self
             .wal
             .as_mut()
-            .expect("wal_batch requires wal")
-            .commit_batch_with(&items, &super::kv_seal::StoreCodec(&self.manifest.kv))
-        {
-            Ok(committed) => committed,
-            Err(err) => {
-                eprintln!("tts-box: {err}");
-                self.finish(1);
-            }
+            .expect("commit acknowledgment requires WAL writer");
+        let Some((actor_id, frame_id, action)) = wal.effects.remove(&id) else {
+            self.wal_or_exit::<()>(Err(format!("unexpected WAL commit acknowledgment {id}")));
+            return;
         };
-        if items.iter().any(|(_, op)| op.is_some()) {
-            self.refresh_kv_bytes();
+        if let Some(n) = wal.pending_actors.get_mut(&actor_id) {
+            *n -= 1;
+            if *n == 0 {
+                wal.pending_actors.remove(&actor_id);
+            }
         }
-        self.turns_since_compact += items.len() as u64;
-        for (idx, ((actor_id, frame_id, action), (seq, kv_out))) in
-            posts.into_iter().zip(committed).enumerate()
+        let progress = wal.dirty.entry(turn.process.clone()).or_default();
+        progress.0 = seq;
+        progress.1 += 1;
+        let should_snap = progress.1 >= self.manifest.snapshot_every && !wal.shutting_down;
+        if turn.effect_kind != "ended" {
+            self.log_durability_conform(&turn.envelope_json);
+        }
+        if should_snap
+            && matches!(turn.effect_kind.as_str(), "reply" | "abort")
+            && (self.router.is_active_frame(actor_id, frame_id)
+                || !self.router.actor_has_other_frames(actor_id, frame_id))
+            && !self.has_pending_send_for(actor_id)
+            && !self.has_pending_snapshot_for(&turn.process, seq)
         {
-            let turn = &items[idx].0;
-            let has_later_for_actor = items[idx + 1..]
-                .iter()
-                .any(|(later, _)| later.process == turn.process);
-            if turn.effect_kind != "ended" {
-                self.log_durability_conform(&turn.envelope_json);
+            self.queue_snapshot(turn.process.clone(), turn.kind.clone(), turn.cap, seq);
+        }
+        match action {
+            PostCommitAction::Abort { detail, peer_err } => {
+                self.fail_frame_detail(frame_id, &detail, peer_err, None);
             }
-            if matches!(turn.effect_kind.as_str(), "reply" | "abort") && !has_later_for_actor {
-                let should_snap = (self.router.is_active_frame(actor_id, frame_id)
-                    || !self.router.actor_has_other_frames(actor_id, frame_id))
-                    && !self.has_pending_send_for(actor_id)
-                    && !self.has_pending_snapshot_for(&turn.process, seq)
-                    && self.wal.as_ref().is_some_and(|w| {
-                        w.should_snapshot(&turn.process, self.manifest.snapshot_every)
-                    });
-                if should_snap {
-                    self.queue_snapshot(turn.process.clone(), turn.kind.clone(), turn.cap, seq);
+            PostCommitAction::Ended { detail, peer_err } => {
+                self.router.mark_ended(actor_id);
+                self.timers.cancel_actor(actor_id);
+                self.fail_frame_detail(frame_id, &detail, peer_err, None);
+                let _ = self.start_online_compact_if_due();
+            }
+            PostCommitAction::Reply => self.complete_frame(frame_id, &turn.effect_json),
+            PostCommitAction::Stop => {
+                if let Some(frame) = self.router.take_frame(frame_id) {
+                    self.stop_actor(actor_id);
+                    self.advance_compact_quiesce(Instant::now());
+                    if matches!(frame.origin, Origin::Peer { .. })
+                        || !self.start_online_compact_if_due()
+                    {
+                        self.finish_frame_reply(frame, &turn.effect_json);
+                        let _ = self.start_online_compact_if_due();
+                    } else {
+                        self.deferred_frames.push((frame, turn.effect_json.clone()));
+                    }
                 }
             }
-            match action {
-                PostCommitAction::Abort { detail, peer_err } => {
-                    self.fail_frame_detail(frame_id, &detail, peer_err, None);
+            capability @ (PostCommitAction::Ask
+            | PostCommitAction::Peer
+            | PostCommitAction::Http
+            | PostCommitAction::Timer
+            | PostCommitAction::Crypto) => {
+                let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) else {
+                    return self.fail_frame(frame_id, "bad_return");
+                };
+                match capability {
+                    PostCommitAction::Ask => self.ask(frame_id, &call),
+                    PostCommitAction::Peer => self.peer_call(frame_id, &call),
+                    PostCommitAction::Http => self.http_call(frame_id, &call),
+                    PostCommitAction::Timer => self.timer_call(frame_id, &call),
+                    PostCommitAction::Crypto => self.crypto_call(frame_id, &call),
+                    _ => unreachable!(),
                 }
-                PostCommitAction::Ended { detail, peer_err } => {
-                    self.router.mark_ended(actor_id);
-                    self.timers.cancel_actor(actor_id);
-                    self.fail_frame_detail(frame_id, &detail, peer_err, None);
-                    let _ = self.start_online_compact_if_due();
+            }
+            PostCommitAction::Kv(prepared) => {
+                if !matches!(prepared, PostKvAction::BadReturn) {
+                    self.kv_ops_total += 1;
                 }
-                PostCommitAction::Reply => self.complete_frame(frame_id, &turn.effect_json),
-                PostCommitAction::Stop => {
-                    if let Some(frame) = self.router.take_frame(frame_id) {
-                        self.stop_actor(actor_id);
-                        self.advance_compact_quiesce(Instant::now());
-                        if matches!(frame.origin, Origin::Peer { .. })
-                            || !self.start_online_compact_if_due()
-                        {
-                            self.finish_frame_reply(frame, &turn.effect_json);
-                            let _ = self.start_online_compact_if_due();
-                        } else {
-                            self.deferred_frames.push((frame, turn.effect_json.clone()));
+                match prepared {
+                    PostKvAction::BadReturn => self.fail_frame(frame_id, "bad_return"),
+                    PostKvAction::Denied { tag } => {
+                        self.crossing_answer("kv", frame_id, &tag, r#""error":"denied""#, false);
+                    }
+                    PostKvAction::Error { tag, code } => {
+                        self.crossing_answer(
+                            "kv",
+                            frame_id,
+                            &tag,
+                            &format!(r#""error":"{code}""#),
+                            false,
+                        );
+                    }
+                    PostKvAction::Apply => {
+                        if let Some(tts_wal::PendingKvOutcome::Answer(answer)) = kv_out {
+                            self.deliver_kv_answer(frame_id, &answer);
                         }
-                    }
-                }
-                PostCommitAction::Ask => {
-                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
-                        self.ask(frame_id, &call);
-                    } else {
-                        self.fail_frame(frame_id, "bad_return");
-                    }
-                }
-                PostCommitAction::Peer => {
-                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
-                        self.peer_call(frame_id, &call);
-                    } else {
-                        self.fail_frame(frame_id, "bad_return");
-                    }
-                }
-                PostCommitAction::Http => {
-                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
-                        self.http_call(frame_id, &call);
-                    } else {
-                        self.fail_frame(frame_id, "bad_return");
-                    }
-                }
-                PostCommitAction::Timer => {
-                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
-                        self.timer_call(frame_id, &call);
-                    } else {
-                        self.fail_frame(frame_id, "bad_return");
-                    }
-                }
-                PostCommitAction::Kv(prepared) => {
-                    if !matches!(prepared, PostKvAction::BadReturn) {
-                        self.kv_ops_total += 1;
-                    }
-                    match prepared {
-                        PostKvAction::BadReturn => self.fail_frame(frame_id, "bad_return"),
-                        PostKvAction::Denied { tag } => {
-                            self.crossing_answer(
-                                "kv",
-                                frame_id,
-                                &tag,
-                                r#""error":"denied""#,
-                                false,
-                            );
-                        }
-                        PostKvAction::Error { tag, code } => {
-                            self.crossing_answer(
-                                "kv",
-                                frame_id,
-                                &tag,
-                                &format!(r#""error":"{code}""#),
-                                false,
-                            );
-                        }
-                        PostKvAction::Apply => {
-                            if let Some(tts_wal::PendingKvOutcome::Answer(answer)) = kv_out {
-                                self.deliver_kv_answer(frame_id, &answer);
-                            }
-                        }
-                    }
-                }
-                PostCommitAction::Crypto => {
-                    if let Some(call) = Json::parse(&turn.effect_json, self.manifest.depth) {
-                        self.crypto_call(frame_id, &call);
-                    } else {
-                        self.fail_frame(frame_id, "bad_return");
                     }
                 }
             }
         }
-        let _ = self.start_online_compact_if_due();
+    }
+
+    pub(super) fn compacted(&mut self, (ct, cs, rt, rs): (u64, u64, u64, u64)) {
+        self.compact_submitted = false;
+        self.compact_armed = false;
+        self.wal_compactions_total += 1;
+        listen::log::emit(self.log_format, "info", "wal_compact", || {
+            format!(
+                r#""compactedTurns":{ct},"compactedSnapshots":{cs},"retainedTurns":{rt},"retainedSnapshots":{rs}"#
+            )
+        });
+        let deferred = std::mem::take(&mut self.deferred_frames);
+        for (frame, val) in deferred {
+            self.finish_frame_reply(frame, &val);
+        }
         self.flush_deferred_inbound();
     }
 }

@@ -50,6 +50,12 @@ impl TimerWheel {
         id
     }
 
+    pub(super) fn for_actor(&self, actor: ActorId) -> impl Iterator<Item = &PendingTimer> {
+        self.by_id
+            .values()
+            .filter(move |timer| timer.actor == actor)
+    }
+
     pub fn next_due(&self) -> Option<Instant> {
         self.order.first().map(|(due, _)| *due)
     }
