@@ -258,6 +258,11 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
                 "process {proc_name:?} has no committed state at or before seq {target_seq}"
             ));
         };
+        if snap.is_none() && turns.iter().all(|t| t.kind == "codemode") {
+            return Err(format!(
+                "process {proc_name:?} has no replayable actor state at or before seq {target_seq}"
+            ));
+        }
 
         let mut alive = false;
         let mut last_seq = snap.as_ref().map_or(0, |s| s.snap_seq);

@@ -83,7 +83,7 @@ function verify({ manifest, db }) {
 
 test('Box Contract v31 specifies async WAL, incremental counters, and timer checkpoints', () => {
   const text = readFileSync(new URL('boxes.md', import.meta.url), 'utf8');
-  assert.match(text, /^Box contract version: 31$/m);
+  assert.ok(Number(/^Box contract version: (\d+)$/m.exec(text)?.[1]) >= 31);
   for (const term of [
     'dedicated background WAL writer thread', 'commit acknowledgment', 'SIGKILL',
     'once per commit batch', 'incrementally in O(1)', 'SUM(LENGTH(...))',

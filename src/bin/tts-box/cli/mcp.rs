@@ -469,6 +469,10 @@ pub fn build_tools_json(manifest: &Manifest) -> Result<String, String> {
         };
         tools.push(entry);
     }
+    if let Some(cm) = &manifest.codemode {
+        let spec = manifest.codemode_policy_spec(cm)?;
+        tools.push(tts_dx::codemode::mcp_tool_json(&spec));
+    }
     Ok(format!("[{}]", tools.join(",")))
 }
 

@@ -4,6 +4,7 @@ mod manifest_load;
 pub(crate) mod network_config;
 
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ pub struct Process {
     pub crypto: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
+    pub allow_labels: Vec<String>,
 }
 
 pub struct Pool {
@@ -46,6 +48,7 @@ pub struct Pool {
     pub crypto: Vec<usize>,
     pub peers: Vec<PeerGrant>,
     pub timer: bool,
+    pub allow_labels: Vec<String>,
 }
 
 pub struct Boxed {
@@ -54,6 +57,20 @@ pub struct Boxed {
     pub lockfile: String,
     pub flags: Vec<OsString>,
     pub restart: Option<RestartPolicy>,
+    pub allow_labels: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CodeModeConfig {
+    pub(crate) http: Vec<usize>,
+    pub(crate) kv: Vec<usize>,
+    pub(crate) crypto: Vec<usize>,
+    pub(crate) boxes: Vec<usize>,
+    pub(crate) peers: Vec<PeerGrant>,
+    pub(crate) reply_labels: Vec<String>,
+    pub(crate) prelude: Option<PathBuf>,
+    pub(crate) cap: usize,
+    pub(crate) fuel: u64,
 }
 
 pub struct Manifest {
@@ -67,6 +84,7 @@ pub struct Manifest {
     pub http: Vec<HttpOrigin>,
     pub(crate) kv: Vec<KvStoreSpec>,
     pub(crate) crypto: Vec<CryptoGrant>,
+    pub(crate) codemode: Option<CodeModeConfig>,
     pub deadline: Duration,
     pub waiting: usize,
     pub snapshot_every: u64,
@@ -96,6 +114,94 @@ impl Manifest {
         self.listen
             .iter()
             .any(|l| matches!(l.target, ListenTarget::Mcp { .. }))
+    }
+
+    pub(crate) fn has_codemode_listen(&self) -> bool {
+        self.listen
+            .iter()
+            .any(|l| matches!(l.target, ListenTarget::CodeMode { .. }))
+    }
+
+    pub(crate) fn effective_codemode(&self) -> CodeModeConfig {
+        if let Some(cm) = &self.codemode {
+            return cm.clone();
+        }
+        let boxes = (0..self.boxes.len())
+            .filter(|idx| !self.processes.iter().any(|p| p.boxes.contains(idx)))
+            .collect();
+        CodeModeConfig {
+            http: (0..self.http.len()).collect(),
+            kv: (0..self.kv.len()).collect(),
+            crypto: (0..self.crypto.len()).collect(),
+            boxes,
+            peers: (0..self.processes.len()).map(PeerGrant::Static).collect(),
+            reply_labels: Vec::new(),
+            prelude: None,
+            cap: tts_vm::DEFAULT_CAP_BYTES,
+            fuel: tts_vm::DEFAULT_FUEL_LIMIT,
+        }
+    }
+
+    pub(crate) fn codemode_policy_spec(
+        &self,
+        cfg: &CodeModeConfig,
+    ) -> Result<tts_dx::codemode::CodeModePolicySpec, String> {
+        let prelude = cfg
+            .prelude
+            .as_ref()
+            .map(|p| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display())))
+            .transpose()?;
+        let peers = cfg
+            .peers
+            .iter()
+            .map(|g| match *g {
+                PeerGrant::Static(i) => (
+                    self.processes[i].name.clone(),
+                    self.processes[i].allow_labels.clone(),
+                ),
+                PeerGrant::Pool(i) => (
+                    format!("{}:*", self.pools[i].name),
+                    self.pools[i].allow_labels.clone(),
+                ),
+            })
+            .collect();
+        Ok(tts_dx::codemode::CodeModePolicySpec {
+            http: cfg
+                .http
+                .iter()
+                .map(|&i| (self.http[i].name.clone(), self.http[i].allow_labels.clone()))
+                .collect(),
+            kv: cfg
+                .kv
+                .iter()
+                .map(|&i| (self.kv[i].name.clone(), self.kv[i].allow_labels.clone()))
+                .collect(),
+            crypto: cfg
+                .crypto
+                .iter()
+                .map(|&i| {
+                    (
+                        self.crypto[i].name.clone(),
+                        self.crypto[i].allow_labels.clone(),
+                    )
+                })
+                .collect(),
+            boxes: cfg
+                .boxes
+                .iter()
+                .map(|&i| {
+                    (
+                        self.boxes[i].name.clone(),
+                        self.boxes[i].allow_labels.clone(),
+                    )
+                })
+                .collect(),
+            peers,
+            reply_labels: cfg.reply_labels.clone(),
+            prelude,
+            default_cap: cfg.cap,
+            default_fuel: cfg.fuel,
+        })
     }
 
     pub(crate) fn unique_programs(&self) -> Vec<&Path> {
@@ -353,6 +459,7 @@ mod tests {
             secret: "super-secret-value".to_string(),
             prev_env_name: None,
             prev_secret: None,
+            allow_labels: Vec::new(),
         };
         assert_eq!(format!("{redacted:?}"), "CryptoGrant(..)");
     }

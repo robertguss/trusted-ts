@@ -24,7 +24,7 @@ use super::super::sandbox::cgroup;
 use super::super::sandbox::path::{beside, flag, guard_settled, real, settled};
 use super::super::supervise::RestartPolicy;
 
-use super::{Bound, Boxed, Manifest, PeerGrant, Pool, Process, ResourceMode};
+use super::{Bound, Boxed, CodeModeConfig, Manifest, PeerGrant, Pool, Process, ResourceMode};
 
 const FORBIDDEN_COMPONENTS: &str = ".git .github .ssh .npmrc CLAUDE.md";
 const HOME_GUARDED: &str = ".ssh .npmrc .gnupg .aws .kube .docker .netrc .git-credentials .gitconfig .bashrc .bash_profile .profile .zshrc";
@@ -178,6 +178,9 @@ fn valid_actor_name(name: &str, label: &str) -> Result<(), String> {
             "{label} {name:?} must be non-empty and hold no ':'"
         ));
     }
+    if name == "__codemode" {
+        return Err(format!("{label} {name:?} is reserved"));
+    }
     Ok(())
 }
 
@@ -244,6 +247,7 @@ struct CommonActorFields {
     crypto: Vec<usize>,
     raw_peers: Vec<String>,
     timer: bool,
+    allow_labels: Vec<String>,
 }
 
 fn parse_common_actor(
@@ -255,8 +259,8 @@ fn parse_common_actor(
     crypto: &[CryptoGrant],
 ) -> Result<CommonActorFields, String> {
     let c = (role, name);
-    label_tags(f.get("allowLabels"), &format!("{role} {name} allowLabels"))?;
-    label_tags(f.get("replyLabels"), &format!("{role} {name} replyLabels"))?;
+    let allow_labels = label_tags(f.get("allowLabels"), &format!("{role} {name} allowLabels"))?;
+    let _ = label_tags(f.get("replyLabels"), &format!("{role} {name} replyLabels"))?;
     Ok(CommonActorFields {
         http: parse_named_grants(
             f.get("http"),
@@ -279,6 +283,7 @@ fn parse_common_actor(
             .get("peers")
             .map_or(Ok(Vec::new()), |p| texts(p, &format!("a {role}'s peers")))?,
         timer: bool_opt(f.get("timer"), &format!("{role} {name} timer"), false)?,
+        allow_labels,
     })
 }
 
@@ -296,8 +301,8 @@ pub(super) fn parse_process_description(
     Ok(Some(desc))
 }
 
-const MANIFEST_OPT_KEYS: [&str; 9] = [
-    "boxes", "flags", "pools", "listen", "schedule", "http", "kv", "crypto", "limits",
+const MANIFEST_OPT_KEYS: [&str; 10] = [
+    "boxes", "flags", "pools", "listen", "schedule", "http", "kv", "crypto", "limits", "codemode",
 ];
 
 fn load_manifest_json(path: &Path) -> Result<String, String> {
@@ -528,7 +533,8 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
             ));
         }
         let restart = parse_restart(found.get("restart"), &name)?;
-        label_tags(found.get("allowLabels"), &format!("box {name} allowLabels"))?;
+        let allow_labels =
+            label_tags(found.get("allowLabels"), &format!("box {name} allowLabels"))?;
         let flags = granted(found.get("grant").unwrap(), base, &mut paths)?;
         guarded.extend([folder.clone(), real(&stamp)?]);
         boxes.push(Boxed {
@@ -537,6 +543,7 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
             lockfile: approved,
             flags,
             restart,
+            allow_labels,
         });
     }
     unique(boxes.iter().map(|h| &h.name), "boxes")?;
@@ -589,6 +596,7 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
             crypto: common.crypto,
             peers: Vec::new(),
             timer: common.timer,
+            allow_labels: common.allow_labels,
         });
     }
     unique(processes.iter().map(|p| &p.name), "processes")?;
@@ -635,6 +643,7 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
                 crypto: common.crypto,
                 peers: Vec::new(),
                 timer: common.timer,
+                allow_labels: common.allow_labels,
             });
         }
     }
@@ -650,6 +659,109 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
     for (p, raw) in pools.iter_mut().zip(&pool_peer_raw) {
         p.peers = parse_peer_grants(raw, &format!("pool {}", p.name), &pnames, &plnames)?;
     }
+    let codemode = match json.get("codemode") {
+        None => None,
+        Some(cm_val) => {
+            if processes.iter().any(|p| p.name == "execute_code") {
+                return Err(
+                    "process name execute_code is reserved when codemode is configured".into(),
+                );
+            }
+            let cm = object(
+                cm_val,
+                "codemode",
+                &[],
+                &[
+                    "http",
+                    "kv",
+                    "crypto",
+                    "boxes",
+                    "peers",
+                    "replyLabels",
+                    "prelude",
+                    "cap",
+                    "fuel",
+                ],
+            )?;
+            let c = ("codemode", "codemode");
+            let cm_http = parse_named_grants(
+                cm.get("http"),
+                c,
+                "http",
+                "http origin",
+                |i| &http[i].name,
+                http.len(),
+            )?;
+            let cm_kv =
+                parse_named_grants(cm.get("kv"), c, "kv", "kv store", |i| &kv[i].name, kv.len())?;
+            let cm_crypto = parse_named_grants(
+                cm.get("crypto"),
+                c,
+                "crypto",
+                "crypto grant",
+                |i| &crypto[i].name,
+                crypto.len(),
+            )?;
+            let mut cm_boxes = Vec::new();
+            if let Some(boxes_list) = cm.get("boxes") {
+                for wanted in texts(boxes_list, "codemode's boxes")? {
+                    let idx = boxes
+                        .iter()
+                        .position(|h| h.name == wanted)
+                        .ok_or_else(|| format!("codemode names no box {wanted}"))?;
+                    if handed.contains(&idx) {
+                        return Err(format!("box {wanted} is handed out more than once"));
+                    }
+                    handed.push(idx);
+                    cm_boxes.push(idx);
+                }
+            }
+            let raw_peers = cm
+                .get("peers")
+                .map_or(Ok(Vec::new()), |p| texts(p, "codemode's peers"))?;
+            let cm_peers = parse_peer_grants(&raw_peers, "codemode", &pnames, &plnames)?;
+            let reply_labels = label_tags(cm.get("replyLabels"), "codemode replyLabels")?;
+            let prelude = match cm.get("prelude") {
+                None => None,
+                Some(v) => {
+                    let raw = text(v, "codemode.prelude")?;
+                    if raw.is_empty() || Path::new(&raw).is_absolute() || !raw.ends_with(".ts") {
+                        return Err("codemode.prelude must be a relative .ts file path".into());
+                    }
+                    let resolved = real(&base.join(&raw))?;
+                    if !resolved.is_file() {
+                        return Err(format!(
+                            "codemode.prelude {} is not a regular file",
+                            resolved.display()
+                        ));
+                    }
+                    guarded.push(resolved.clone());
+                    Some(resolved)
+                }
+            };
+            let cap = opt_whole_range(
+                cm.get("cap"),
+                1..=(tts_kernel::region::MAX_BYTES as u64),
+                || "codemode.cap must be a positive integer within VM memory bounds".into(),
+            )?
+            .map_or(tts_vm::DEFAULT_CAP_BYTES, |n| n as usize);
+            let fuel = opt_whole_range(cm.get("fuel"), 1..=(i64::MAX as u64), || {
+                "codemode.fuel must be a positive integer".into()
+            })?
+            .unwrap_or(tts_vm::DEFAULT_FUEL_LIMIT);
+            Some(CodeModeConfig {
+                http: cm_http,
+                kv: cm_kv,
+                crypto: cm_crypto,
+                boxes: cm_boxes,
+                peers: cm_peers,
+                reply_labels,
+                prelude,
+                cap,
+                fuel,
+            })
+        }
+    };
     for (_, write) in paths.iter().filter(|(w, _)| *w) {
         if let Some(k) = guarded
             .iter()
@@ -685,6 +797,7 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
         http,
         kv,
         crypto,
+        codemode,
         deadline: Duration::from_millis(deadline),
         waiting: waiting as usize,
         snapshot_every,

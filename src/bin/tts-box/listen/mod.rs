@@ -24,11 +24,11 @@ use auth::InboundAuth;
 use cidr::{CidrNet, cidr_list_allows, normalize_ip};
 use cors::{CorsSpec, append_cors_headers};
 use http_resp::{
-    BoundRoute, HstsSpec, HttpDurationHistogram, ListenParse, ListenTarget, ListenerNetPolicy,
-    RouteOverride, build_http_response, build_preflight_response, cors_headers, encode_http_body,
-    extract_request_id, extract_traceparent, flush_interim_bytes, format_listen_envelope,
-    peek_effective_ip, peek_raw_request_id, peek_request_line, plain_response_cors,
-    rate_limited_response, status_forces_close, try_write_bytes,
+    BoundRoute, HstsSpec, HttpDurationHistogram, InboundCodeMode, ListenParse, ListenTarget,
+    ListenerNetPolicy, RouteOverride, build_http_response, build_preflight_response, cors_headers,
+    encode_http_body, extract_request_id, extract_traceparent, flush_interim_bytes,
+    format_listen_envelope, peek_effective_ip, peek_raw_request_id, peek_request_line,
+    plain_response_cors, rate_limited_response, status_forces_close, try_write_bytes,
 };
 use http_wire::{
     ParsedRequest, ReadOutcome, ReadStage, advance_http_read, read_plain_socket,
@@ -58,6 +58,9 @@ enum ListenerKind {
         routes: Vec<BoundRoute>,
     },
     Mcp(McpEndpoint),
+    CodeMode {
+        path: String,
+    },
     Admin,
 }
 

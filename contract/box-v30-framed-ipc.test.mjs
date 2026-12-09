@@ -98,7 +98,7 @@ async function* frames(stream) {
 
 test('Box Contract v31 specifies framed IPC and request isolation', () => {
   const text = readFileSync(new URL('boxes.md', import.meta.url), 'utf8');
-  assert.match(text, /^Box contract version: 31$/m);
+  assert.ok(Number(/^Box contract version: (\d+)$/m.exec(text)?.[1]) >= 31);
   for (const term of [
     'NDJSON', 'asynchronously to fd 1', '--framed --max-line=<N>', '20-byte big-endian', 'TTSF',
     'payload_len', 'UTF-8 JSON payload', 'Cancel(id)', 'Ping(seq)', 'Pong(seq)',

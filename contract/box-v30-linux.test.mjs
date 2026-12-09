@@ -12,7 +12,7 @@ const exec = promisify(execFile);
 
 test("Box Contract v30 documents Linux resource modes and confinement requirements", () => {
   const text = readFileSync(new URL("boxes.md", import.meta.url), "utf8");
-  assert.match(text, /^Box contract version: 31$/m);
+  assert.ok(Number(/^Box contract version: (\d+)$/m.exec(text)?.[1]) >= 31);
   assert.ok(text.includes("`/etc/pki/tls/certs/ca-bundle.crt`"));
   assert.ok(!text.includes("`/etc/pki`"));
   assert.ok(text.includes("does not retry under a weaker bound"));

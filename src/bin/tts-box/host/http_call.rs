@@ -27,7 +27,7 @@ struct ParsedHttpCall<'a> {
     default_json_ct: bool,
 }
 
-fn parse_http_call<'a>(call: &'a Json<'a>) -> Option<ParsedHttpCall<'a>> {
+fn parse_http_call<'a>(call: &'a Json<'a>, require_tag: bool) -> Option<ParsedHttpCall<'a>> {
     const ALLOWED: [&str; 9] = [
         "origin",
         "method",
@@ -39,11 +39,16 @@ fn parse_http_call<'a>(call: &'a Json<'a>) -> Option<ParsedHttpCall<'a>> {
         "parse",
         "tag",
     ];
+    let allowed = if require_tag {
+        &ALLOWED[..]
+    } else {
+        &ALLOWED[..8]
+    };
     if !matches!(call.kind, Kind::Object(_))
         || call
             .entries()
             .iter()
-            .any(|(k, _)| !ALLOWED.contains(&k.as_str()))
+            .any(|(k, _)| !allowed.contains(&k.as_str()))
     {
         return None;
     }
@@ -52,7 +57,11 @@ fn parse_http_call<'a>(call: &'a Json<'a>) -> Option<ParsedHttpCall<'a>> {
         call.get("method")?.text()?,
         call.get("path")?.text()?,
     );
-    let tag_raw = call.get("tag").filter(|t| valid_tag(t))?.raw;
+    let tag_raw = if require_tag {
+        call.get("tag").filter(|t| valid_tag(t))?.raw
+    } else {
+        r#""cm""#
+    };
     if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return None;
     }
@@ -160,6 +169,28 @@ impl Host {
         else {
             return;
         };
+        let origins = self.router.actor_http(&self.manifest, actor_id).to_vec();
+        self.dispatch_http_with_grants(frame, &origins, traceparent, call, true);
+    }
+
+    pub(super) fn http_call_codemode(
+        &mut self,
+        frame: FrameId,
+        origins: &[usize],
+        traceparent: Option<String>,
+        call: &Json,
+    ) {
+        self.dispatch_http_with_grants(frame, origins, traceparent, call, false);
+    }
+
+    fn dispatch_http_with_grants(
+        &mut self,
+        frame: FrameId,
+        origins: &[usize],
+        traceparent: Option<String>,
+        call: &Json,
+        require_tag: bool,
+    ) {
         let Some(ParsedHttpCall {
             origin_name,
             method,
@@ -169,8 +200,12 @@ impl Host {
             mut req_headers,
             payload,
             default_json_ct,
-        }) = parse_http_call(call)
+        }) = parse_http_call(call, require_tag)
         else {
+            if !require_tag {
+                self.http_outbound_requests_total += 1;
+                return self.http_answer(frame, r#""cm""#, r#""error":"invalid_request""#, false);
+            }
             if let Some(tag) = call.get("tag").filter(|t| valid_tag(t))
                 && call.get("bodyBase64").is_some()
             {
@@ -180,9 +215,7 @@ impl Host {
             return self.fail_frame(frame, "bad_return");
         };
         self.http_outbound_requests_total += 1;
-        let Some(&oid) = self
-            .router
-            .actor_http(&self.manifest, actor_id)
+        let Some(&oid) = origins
             .iter()
             .find(|&&i| self.manifest.http[i].name == origin_name)
         else {

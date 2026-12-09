@@ -5,11 +5,14 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use crate::{
-    KvCodec, PendingKvOp, PendingKvOutcome, PendingWalTurn, SnapshotRow, WalStats, WalStore,
+    KvCodec, KvRequest, PendingKvOp, PendingKvOutcome, PendingWalTurn, SnapshotRow, WalStats,
+    WalStore,
 };
 
 pub enum WalCommand {
     Commit(u64, PendingWalTurn, Option<PendingKvOp>),
+    QueryKv(u64, KvRequest),
+    CommitCodeMode(u64, PendingWalTurn, Vec<KvRequest>, Option<String>),
     SaveSnapshot(SnapshotRow, Vec<(u64, String, i64)>),
     Unprunable(String),
     Compact,
@@ -21,6 +24,12 @@ pub enum WalAck {
     Committed {
         batch_ids: Vec<u64>,
         results: Vec<(u64, PendingWalTurn, Option<PendingKvOutcome>)>,
+    },
+    KvQueried(u64, PendingKvOutcome),
+    CodeModeCommitted {
+        id: u64,
+        seq: u64,
+        committed: bool,
     },
     Updated,
     Compacted((u64, u64, u64, u64)),
@@ -112,6 +121,18 @@ fn write_commands(
                     .map(|((turn, _), (seq, outcome))| (seq, turn, outcome))
                     .collect();
                 WalAck::Committed { batch_ids, results }
+            }
+            WalCommand::QueryKv(id, query) => {
+                WalAck::KvQueried(id, store.query_kv(&query, &codec)?)
+            }
+            WalCommand::CommitCodeMode(id, turn, mutations, fail_effect_json) => {
+                let (seq, committed) = store.commit_codemode(
+                    &turn,
+                    &mutations,
+                    fail_effect_json.as_deref(),
+                    &codec,
+                )?;
+                WalAck::CodeModeCommitted { id, seq, committed }
             }
             WalCommand::SaveSnapshot(snapshot, timers) => {
                 store.save_checkpoint(&snapshot, &timers)?;

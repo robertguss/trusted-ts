@@ -1,10 +1,12 @@
 //! Host actor runtime, box supervision, inbound listeners, and MCP/line/serve modes (`contract/boxes.md` §6, §7).
 
 mod calls;
+mod codemode;
 mod core;
 mod framed;
 mod http_call;
 mod kv_crypto;
+mod kv_overlay;
 mod kv_seal;
 mod mcp_rpc;
 mod recovery;
@@ -48,4 +50,12 @@ pub(crate) fn run_mcp(
     log_format: LogFormat,
 ) -> Result<Infallible, String> {
     start(file, db_file, StartMode::Mcp, log_format)
+}
+
+pub(crate) fn run_codemode(
+    file: &Path,
+    db_file: Option<&Path>,
+    log_format: LogFormat,
+) -> Result<Infallible, String> {
+    start(file, db_file, StartMode::Code, log_format)
 }
