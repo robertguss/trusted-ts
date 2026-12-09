@@ -386,7 +386,12 @@ pub(super) fn build_host(
         .map(|cfg| verify_boot_attestation(cfg, &manifest_path))
         .transpose()?;
     let extra_guarded = attest_cfg.map_or_else(Vec::new, AttestConfig::guarded_paths);
-    let manifest = config::read_with_db_and_guards(file, db_file, &extra_guarded)?;
+    let manifest = config::read_with_db_and_guards(
+        file,
+        db_file,
+        &extra_guarded,
+        verified_attest.as_ref().map(|a| a.manifest_raw.as_str()),
+    )?;
     if matches!(start_mode, StartMode::Serve)
         && manifest.listen.is_empty()
         && manifest.schedule.is_empty()

@@ -7,16 +7,15 @@ use std::path::{Path, PathBuf};
 use tts_engine::sim::manifest_spec::JsonVal;
 
 const MAX_CONTENT_LENGTH: usize = 64 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_LINES: usize = 64;
 
-pub(crate) fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
-    let mut content_length: Option<usize> = None;
-    let mut saw_any = false;
-    let mut line = String::new();
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            if !saw_any {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
                 return Ok(None);
             }
             return Err(io::Error::new(
@@ -24,10 +23,47 @@ pub(crate) fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Stri
                 "truncated LSP header",
             ));
         }
-        saw_any = true;
+        let nl = available.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(available.len(), |idx| idx + 1);
+        if buf.len() + take > MAX_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP header line exceeds limit",
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if nl.is_some() {
+            return String::from_utf8(buf).map(Some).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "LSP header is not valid UTF-8")
+            });
+        }
+    }
+}
+
+pub(crate) fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut content_length: Option<usize> = None;
+    let mut header_count = 0usize;
+    loop {
+        let Some(line) = read_bounded_line(reader)? else {
+            if header_count == 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated LSP header",
+            ));
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many LSP headers",
+            ));
         }
         if let Some((name, val)) = trimmed.split_once(':')
             && name.trim().eq_ignore_ascii_case("Content-Length")
@@ -41,7 +77,12 @@ pub(crate) fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Stri
                     "Content-Length exceeds limit",
                 ));
             }
-            content_length = Some(parsed);
+            if content_length.replace(parsed).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Content-Length header",
+                ));
+            }
         }
     }
     let len = content_length
@@ -189,6 +230,21 @@ mod tests {
 
         let mut bad_utf8 = Cursor::new(b"Content-Length: 2\r\n\r\n\xff\xfe".to_vec());
         assert!(read_message(&mut bad_utf8).is_err());
+
+        let mut dup_len = Cursor::new(b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_vec());
+        assert!(read_message(&mut dup_len).is_err());
+
+        let mut long_hdr = Cursor::new(vec![b'a'; MAX_HEADER_LINE_BYTES + 1]);
+        assert!(read_message(&mut long_hdr).is_err());
+
+        let mut many_hdrs = Cursor::new("X: 1\r\n".repeat(MAX_HEADER_LINES + 2).into_bytes());
+        assert!(read_message(&mut many_hdrs).is_err());
+
+        let mut bad_hdr_utf8 = Cursor::new(b"X: \xff\r\n\r\n".to_vec());
+        assert!(read_message(&mut bad_hdr_utf8).is_err());
+
+        let mut eof_after_hdr = Cursor::new(b"X: 1\r\n".to_vec());
+        assert!(read_message(&mut eof_after_hdr).is_err());
 
         let mut out = Vec::new();
         write_message(&mut out, r#"{"ok":true}"#).unwrap();

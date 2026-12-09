@@ -16,8 +16,8 @@ core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
 # Measured ceilings include the dedicated WAL writer, incremental KV counters, suspended timer checkpoints, Meter::peak, EntryMode::Eval in-memory typecheck/CPS/taint/runtime helpers, tts eval CLI wiring, PR 4.2 tts-box codemode host/transports/transactional KV/WAL audit, PR 4.3 bridge.json validation/staging/stamping/dev fast-sync and tts-box cage CLI wiring, and PR 4.4 --emit-test counterexample generation, Houdini candidate @invariant synthesis, in-memory LSP compilation helper, and Ed25519 boot attestation/fail-closed verification.
-core_token_lines = 73114
-crate = { "tts-kernel" = 6714, "tts-wal" = 3586, "tts-engine" = 29435, "tts-prove" = 12530, tts = 20849 }
+core_token_lines = 73141
+crate = { "tts-kernel" = 6714, "tts-wal" = 3586, "tts-engine" = 29435, "tts-prove" = 12530, tts = 20876 }
 
 [surface]
 # The kernel exposes the legacy Landlock seccomp supplement. The WAL exposes indexed debugger reads.

@@ -4,7 +4,6 @@ mod manifest_load;
 pub(crate) mod network_config;
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -69,7 +68,7 @@ pub(crate) struct CodeModeConfig {
     pub(crate) boxes: Vec<usize>,
     pub(crate) peers: Vec<PeerGrant>,
     pub(crate) reply_labels: Vec<String>,
-    pub(crate) prelude: Option<PathBuf>,
+    pub(crate) prelude: Option<(PathBuf, String)>,
     pub(crate) cap: usize,
     pub(crate) fuel: u64,
 }
@@ -147,11 +146,7 @@ impl Manifest {
         &self,
         cfg: &CodeModeConfig,
     ) -> Result<tts_dx::codemode::CodeModePolicySpec, String> {
-        let prelude = cfg
-            .prelude
-            .as_ref()
-            .map(|p| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display())))
-            .transpose()?;
+        let prelude = cfg.prelude.as_ref().map(|(_, src)| src.clone());
         let peers = cfg
             .peers
             .iter()

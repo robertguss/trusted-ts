@@ -155,6 +155,7 @@ pub(super) struct AttestationPayload {
 pub(crate) struct VerifiedAttestation {
     pub(crate) manifest_dir: PathBuf,
     pub(crate) manifest_sha256: String,
+    pub(crate) manifest_raw: String,
     pub(super) modules: BTreeMap<String, String>,
     boxes: BTreeMap<String, (String, String)>,
     actors: BTreeSet<String>,
@@ -527,6 +528,8 @@ pub(crate) fn verify_boot_attestation(
             payload.manifest_sha256
         ));
     }
+    let manifest_raw = String::from_utf8(manifest_bytes)
+        .map_err(|_| format!("attest: {}: not valid UTF-8", manifest_path.display()))?;
     let manifest_dir = canon_manifest
         .parent()
         .ok_or_else(|| format!("{}: missing parent directory", manifest_path.display()))?
@@ -534,6 +537,7 @@ pub(crate) fn verify_boot_attestation(
     Ok(VerifiedAttestation {
         manifest_dir,
         manifest_sha256: payload.manifest_sha256,
+        manifest_raw,
         modules: payload.modules,
         boxes,
         actors,

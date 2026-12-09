@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs;
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
 
@@ -164,14 +163,18 @@ pub(crate) fn start_in_process_engine_attested(
         });
     }
     if let Some(att) = attest {
-        if let Some(prelude) = manifest
-            .codemode
-            .as_ref()
-            .and_then(|c| c.prelude.as_deref())
+        if let Some((prelude, prelude_src)) =
+            manifest.codemode.as_ref().and_then(|c| c.prelude.as_ref())
         {
-            let bytes = fs::read(prelude).map_err(|e| format!("{}: {e}", prelude.display()))?;
             let key = canonical_module_key(&prelude.to_string_lossy(), &att.manifest_dir);
-            compiled_modules.insert(key, sha256_hex(&bytes));
+            let digest = sha256_hex(prelude_src.as_bytes());
+            if let Some(prev) = compiled_modules.insert(key.clone(), digest.clone())
+                && prev != digest
+            {
+                return Err(format!(
+                    "attest: module {key} changed during startup compilation"
+                ));
+            }
         }
         att.verify_compiled_modules(&compiled_modules)?;
     }

@@ -210,7 +210,15 @@ fn run_generate(
             compile_file_with_meta(&actor.program, &mut names).map_err(GenerateError::Refused)?;
         for (shown, bytes) in &meta.module_sources {
             let key = canonical_module_key(shown, &manifest_dir);
-            modules.entry(key).or_insert_with(|| sha256_hex(bytes));
+            let digest = sha256_hex(bytes);
+            if let Some(prev) = modules.insert(key.clone(), digest.clone())
+                && prev != digest
+            {
+                seed.fill(0);
+                return Err(GenerateError::Refused(format!(
+                    "attest: module {key} changed during attestation"
+                )));
+            }
         }
         let taint = check_manifest_actor_taint(actor, &spec, &meta);
         if !taint.violations.is_empty() {
@@ -257,7 +265,15 @@ fn run_generate(
         let bytes = fs::read(prelude)
             .map_err(|e| GenerateError::Refused(format!("{}: {e}", prelude.display())))?;
         let key = canonical_module_key(&prelude.to_string_lossy(), &manifest_dir);
-        modules.insert(key, sha256_hex(&bytes));
+        let digest = sha256_hex(&bytes);
+        if let Some(prev) = modules.insert(key.clone(), digest.clone())
+            && prev != digest
+        {
+            seed.fill(0);
+            return Err(GenerateError::Refused(format!(
+                "attest: module {key} changed during attestation"
+            )));
+        }
     }
 
     let mut boxes = Vec::with_capacity(spec.boxes.len());
