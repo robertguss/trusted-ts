@@ -4,20 +4,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::chain::{
     GENESIS_HASH, compute_turn_hash, ensure_v26_columns, has_column, load_last_hashes,
     load_next_seq, write_compaction_anchor,
 };
+use crate::counters::KvCounters;
 use crate::group::{
     KvCodec, KvRequest, PendingKvOp, PendingKvOutcome, PendingWalTurn, PlainKv, clear_kv_tail,
-    ensure_v29_kv_columns, kv_delete_in, kv_get_in, kv_list_in, kv_now_ms, kv_purge, kv_put_in,
-    save_kv_tail,
+    ensure_v29_kv_columns, kv_get_in, kv_now_ms, save_kv_tail,
 };
-use crate::json_scan::{disk_bytes, extract_tag_raw, parse_schedule_envelope};
+use crate::json_scan::parse_schedule_envelope;
+use crate::workflows::{PendingWorkflow, TurnRow, Workflows};
 
-/// Persisted snapshot record for an actor in `wal_snapshots`.
 #[derive(Clone, Debug)]
 pub struct SnapshotRow {
     pub process: String,
@@ -27,120 +27,30 @@ pub struct SnapshotRow {
     pub state_json: String,
     pub turn_hash: String,
     pub schema_hash: String,
+    pub cps_state_json: Option<String>,
 }
 
-/// Persisted turn record in `wal_turns`.
-#[derive(Clone, Debug)]
-pub struct TurnRow {
-    pub seq: u64,
-    pub workflow_id: u64,
-    pub process: String,
-    pub kind: String,
-    pub cap: Option<u64>,
-    pub envelope_json: String,
-    pub effect_kind: String,
-    pub effect_json: String,
-    pub prev_hash: String,
-    pub row_hash: String,
-}
-
-/// In-flight effect frame inside an incomplete durable workflow.
-#[derive(Clone, Debug)]
-pub struct OpenStep {
-    pub seq: u64,
-    pub process: String,
-    pub effect_kind: String,
-    pub effect_json: String,
-    pub peer_tag_in_parent: Option<String>,
-}
-
-/// Incomplete workflow discovered during WAL crash recovery.
-#[derive(Clone, Debug)]
-pub struct PendingWorkflow {
-    pub workflow_id: u64,
-    pub schedule: Option<(String, u64)>,
-    pub stack: Vec<OpenStep>,
-}
-
-impl PendingWorkflow {
-    /// Derives all workflows that still hold an open non-terminal step.
-    pub fn collect(all_turns: &[TurnRow]) -> Vec<Self> {
-        let mut by_workflow: BTreeMap<u64, Vec<&TurnRow>> = BTreeMap::new();
-        for turn in all_turns {
-            by_workflow.entry(turn.workflow_id).or_default().push(turn);
-        }
-        let mut pending_workflows = Vec::new();
-        for (workflow_id, turns) in by_workflow {
-            let schedule = turns
-                .first()
-                .and_then(|t| parse_schedule_envelope(&t.envelope_json));
-            let mut stack: Vec<OpenStep> = Vec::new();
-            for turn in turns {
-                match turn.effect_kind.as_str() {
-                    "abort" if stack.last().is_some_and(|top| top.process == turn.process) => {
-                        if let Some(child) = stack.pop()
-                            && let Some(tag) = child.peer_tag_in_parent
-                            && let Some(parent) = stack.last_mut()
-                        {
-                            parent.effect_kind = "peer_abort".into();
-                            parent.effect_json =
-                                format!(r#"{{"tag":{tag},"error":{}}}"#, turn.effect_json);
-                        }
-                    }
-                    "reply" | "stop" | "ended" => {
-                        if stack.last().is_some_and(|top| top.process == turn.process) {
-                            stack.pop();
-                        }
-                    }
-                    "ask" | "http" | "timer" | "peer" | "kv" | "crypto" => {
-                        if let Some(top) = stack.last_mut().filter(|t| t.process == turn.process) {
-                            top.seq = turn.seq;
-                            top.effect_kind = turn.effect_kind.clone();
-                            top.effect_json = turn.effect_json.clone();
-                        } else {
-                            let peer_tag_in_parent = stack.last().and_then(|parent| {
-                                (parent.effect_kind == "peer")
-                                    .then(|| extract_tag_raw(&parent.effect_json))
-                                    .flatten()
-                            });
-                            stack.push(OpenStep {
-                                seq: turn.seq,
-                                process: turn.process.clone(),
-                                effect_kind: turn.effect_kind.clone(),
-                                effect_json: turn.effect_json.clone(),
-                                peer_tag_in_parent,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if !stack.is_empty() {
-                pending_workflows.push(Self {
-                    workflow_id,
-                    schedule,
-                    stack,
-                });
-            }
-        }
-        pending_workflows
-    }
-}
-
-/// Snapshot and post-snapshot turn replay plan for startup recovery.
 pub struct RecoveryPlan {
     pub snapshots: HashMap<String, SnapshotRow>,
     pub replay_turns: Vec<TurnRow>,
     pub pending_workflows: Vec<PendingWorkflow>,
 }
 
-/// Latest snapshot plus subsequent committed turns for a single process.
 pub type ProcessPlan = (Option<SnapshotRow>, Vec<TurnRow>);
 
-/// Read-write SQLite WAL store used by `tts-box` host, serve, and mcp modes.
+pub struct WalStats {
+    pub kv_total_bytes: u64,
+    pub wal_turns: u64,
+    pub wal_snapshots: u64,
+    pub wal_bytes: u64,
+}
+
 pub struct WalStore {
     path: PathBuf,
     conn: Connection,
+    kv_counters: KvCounters,
+    workflows: Workflows,
+    counts: (u64, u64),
     turns_since_snap: HashMap<String, u64>,
     last_seq: HashMap<String, u64>,
     last_snap_seq: HashMap<String, u64>,
@@ -148,7 +58,7 @@ pub struct WalStore {
     schedule_ticks: HashMap<String, u64>,
     unprunable: HashSet<String>,
     next_seq: u64,
-    next_workflow: u64,
+    pub(crate) next_workflow: u64,
 }
 
 const SCHEMA: &str = "
@@ -175,7 +85,17 @@ CREATE TABLE IF NOT EXISTS wal_snapshots (
     state_json     TEXT NOT NULL,
     turn_hash      TEXT NOT NULL DEFAULT '',
     schema_hash    TEXT NOT NULL DEFAULT '',
+    cps_state_json TEXT,
     PRIMARY KEY (process, snap_seq)
+);
+
+CREATE TABLE IF NOT EXISTS wal_timers (
+    process TEXT NOT NULL,
+    wf_id INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    fire_at_ms INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (process, wf_id, tag)
 );
 
 CREATE TABLE IF NOT EXISTS wal_meta (
@@ -192,7 +112,6 @@ CREATE TABLE IF NOT EXISTS wal_kv (
 ";
 
 impl WalStore {
-    /// Opens or initializes `<path>` in SQLite WAL mode with `synchronous = FULL`.
     pub fn open(path: &Path) -> Result<Self, String> {
         let err = path_err(path);
         let conn = Connection::open(path).map_err(&err)?;
@@ -204,17 +123,36 @@ impl WalStore {
         conn.execute_batch(SCHEMA).map_err(&err)?;
         ensure_v26_columns(&conn).map_err(&err)?;
         ensure_v29_kv_columns(&conn).map_err(&err)?;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(&err)?;
+        if !has_column(&conn, "wal_snapshots", "cps_state_json") {
+            conn.execute_batch("ALTER TABLE wal_snapshots ADD COLUMN cps_state_json TEXT")
+                .map_err(&err)?;
+        }
+        conn.execute_batch("COMMIT").map_err(&err)?;
 
         let max_wf: Option<i64> = conn
             .query_row("SELECT MAX(workflow_id) FROM wal_turns", [], |r| r.get(0))
             .map_err(&err)?;
-        let next_workflow = max_wf.map_or(1, |m| (m.max(0) as u64) + 1);
+        let stored_workflow = conn
+            .query_row(
+                "SELECT CAST(v AS INTEGER) FROM wal_meta WHERE k = 'last_workflow'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(&err)?
+            .unwrap_or_default();
+        let next_workflow = 1 + stored_workflow.max(max_wf.unwrap_or_default()).max(0) as u64;
+        let (turns, snapshots) = table_counts(&conn).map_err(&err)?;
         let next_seq = load_next_seq(&conn).map_err(&err)?;
         let last_hash = load_last_hashes(&conn).map_err(&err)?;
         let schedule_ticks = load_schedule_ticks(&conn, path)?;
 
         Ok(Self {
             path: path.to_path_buf(),
+            kv_counters: KvCounters::load(&conn).map_err(&err)?,
+            workflows: Workflows::read(&conn)?,
+            counts: (turns as u64, snapshots as u64),
             conn,
             turns_since_snap: HashMap::new(),
             last_seq: HashMap::new(),
@@ -227,30 +165,19 @@ impl WalStore {
         })
     }
 
-    /// Returns the next monotonic tick number (`>= 1`) for schedule `name`.
     pub fn next_schedule_tick(&self, name: &str) -> u64 {
         self.schedule_ticks.get(name).copied().unwrap_or(0) + 1
     }
 
-    /// Allocates a fresh durable workflow identifier.
-    pub fn alloc_workflow(&mut self) -> u64 {
-        let id = self.next_workflow;
-        self.next_workflow += 1;
-        id
+    pub(crate) fn stats(&self) -> WalStats {
+        WalStats {
+            kv_total_bytes: self.kv_total_bytes_cached(),
+            wal_turns: self.counts.0,
+            wal_snapshots: self.counts.1,
+            wal_bytes: crate::json_scan::disk_bytes(&self.path),
+        }
     }
 
-    /// Total on-disk byte size of the main DB file plus `-wal` and `-shm` sidecars.
-    pub fn disk_bytes(&self) -> u64 {
-        disk_bytes(&self.path)
-    }
-
-    /// Returns total committed `(turns, snapshots)` currently stored.
-    pub fn counts(&self) -> (u64, u64) {
-        let (turns, snapshots) = table_counts(&self.conn).unwrap_or((0, 0));
-        (turns.max(0) as u64, snapshots.max(0) as u64)
-    }
-
-    /// Persists a single turn synchronously in SQLite WAL.
     #[expect(
         clippy::too_many_arguments,
         reason = "keeps test and recovery calls concise without allocating a builder"
@@ -281,7 +208,6 @@ impl WalStore {
             .ok_or_else(|| "single WAL turn batch returned no sequence".to_string())
     }
 
-    /// Commits a batch of turns and optional KV mutations inside one SQLite transaction.
     pub fn commit_batch(
         &mut self,
         items: &[(PendingWalTurn, Option<PendingKvOp>)],
@@ -298,12 +224,17 @@ impl WalStore {
             return Ok(Vec::new());
         }
         let err = |e: rusqlite::Error| format!("wal write failed: {e}");
-        let tx = self.conn.transaction().map_err(err)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut counters = self.kv_counters.batch();
         let mut staged_ticks: HashMap<String, u64> = HashMap::new();
         let mut staged_heads: HashMap<&str, String> = HashMap::new();
         let mut out = Vec::with_capacity(items.len());
         let mut seq = self.next_seq;
         let now_ms = kv_now_ms();
+        counters.purge(&tx, now_ms).map_err(err)?;
         {
             let mut ins = tx
                 .prepare_cached(
@@ -358,9 +289,21 @@ impl WalStore {
                     staged_ticks.insert(sched_name, next_max);
                 }
                 clear_kv_tail(&tx, turn.workflow_id)?;
+                if matches!(turn.effect_kind.as_str(), "stop" | "ended") {
+                    tx.prepare_cached("DELETE FROM wal_timers WHERE process = ?1")
+                        .and_then(|mut s| s.execute([&turn.process]))
+                        .map_err(err)?;
+                } else if turn.envelope_json.starts_with(r#"{"from":"timer","#) {
+                    tx.prepare_cached("DELETE FROM wal_timers WHERE process = ?1 AND wf_id = ?2")
+                        .and_then(|mut s| s.execute(params![turn.process, turn.workflow_id as i64]))
+                        .map_err(err)?;
+                }
                 let kv_out = kv_op
                     .as_ref()
-                    .map(|op| op.apply_in_tx(&tx, now_ms, codec))
+                    .map(|PendingKvOp::Request(req)| {
+                        req.execute_sql(&tx, &mut counters, now_ms, codec)
+                            .map(PendingKvOutcome::Answer)
+                    })
                     .transpose()?;
                 if let Some(PendingKvOutcome::Answer(answer)) = &kv_out {
                     save_kv_tail(&tx, turn.workflow_id, seq, answer)?;
@@ -375,9 +318,19 @@ impl WalStore {
             }
             meta.execute(params!["last_seq", (seq - 1).to_string()])
                 .map_err(err)?;
+            if let Some(workflow) = items.iter().map(|(turn, _)| turn.workflow_id).max() {
+                tx.prepare_cached(
+                    "INSERT INTO wal_meta (k, v) VALUES ('last_workflow', ?1)
+                    ON CONFLICT(k) DO UPDATE SET v = max(CAST(v AS INTEGER), ?1)",
+                )
+                .and_then(|mut s| s.execute([workflow as i64]))
+                .map_err(err)?;
+            }
         }
         tx.commit().map_err(err)?;
+        counters.commit();
         self.next_seq = seq;
+        self.counts.0 += items.len() as u64;
         for (process, head) in staged_heads {
             self.last_hash.insert(process.to_string(), head);
         }
@@ -385,6 +338,14 @@ impl WalStore {
             self.schedule_ticks.insert(name, tick);
         }
         for ((turn, _), (seq, _)) in items.iter().zip(&out) {
+            self.workflows.track(
+                turn.workflow_id,
+                *seq,
+                &turn.process,
+                &turn.envelope_json,
+                &turn.effect_kind,
+                &turn.effect_json,
+            );
             self.last_seq.insert(turn.process.clone(), *seq);
             *self
                 .turns_since_snap
@@ -394,24 +355,21 @@ impl WalStore {
         Ok(out)
     }
 
-    /// Returns true once `process` has committed at least `snapshot_every` turns since its last snapshot.
-    pub fn should_snapshot(&self, process: &str, snapshot_every: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) fn should_snapshot(&self, process: &str, snapshot_every: u64) -> bool {
         self.turns_since_snap.get(process).copied().unwrap_or(0) >= snapshot_every
     }
 
-    /// Returns the newest turn sequence on `process` if it postdates the newest saved snapshot.
-    pub fn unensured_seq(&self, process: &str) -> Option<u64> {
+    fn unensured_seq(&self, process: &str) -> Option<u64> {
         let &seq = self.last_seq.get(process)?;
         let snap = self.last_snap_seq.get(process).copied().unwrap_or(0);
         (seq > snap).then_some(seq)
     }
 
-    /// Marks `process` as holding non-JSON-serializable state so compaction retains its full turn log.
-    pub fn mark_unprunable(&mut self, process: &str) {
+    pub(crate) fn mark_unprunable(&mut self, process: &str) {
         self.unprunable.insert(process.to_string());
     }
 
-    /// Writes or replaces a durable actor snapshot anchored to `snap_seq` and `schema_hash`.
     pub fn save_snapshot_with_schema(
         &mut self,
         process: &str,
@@ -421,6 +379,37 @@ impl WalStore {
         state_json: &str,
         schema_hash: &str,
     ) -> Result<(), String> {
+        self.save_checkpoint(
+            &SnapshotRow {
+                process: process.into(),
+                snap_seq,
+                kind: kind.into(),
+                cap,
+                state_json: state_json.into(),
+                schema_hash: schema_hash.into(),
+                turn_hash: String::new(),
+                cps_state_json: None,
+            },
+            &[],
+        )
+    }
+
+    pub(crate) fn save_checkpoint(
+        &mut self,
+        snapshot: &SnapshotRow,
+        timers: &[(u64, String, i64)],
+    ) -> Result<(), String> {
+        let SnapshotRow {
+            process,
+            snap_seq,
+            kind,
+            cap,
+            state_json,
+            schema_hash,
+            cps_state_json,
+            ..
+        } = snapshot;
+        let snap_seq = *snap_seq;
         let cap_i64 = cap.map(|c| c as i64);
         let turn_hash: String = if snap_seq == 0 {
             GENESIS_HASH.to_string()
@@ -441,28 +430,48 @@ impl WalStore {
                 })
                 .unwrap_or_default()
         };
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json, turn_hash, schema_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    process,
-                    snap_seq as i64,
-                    kind,
-                    cap_i64,
-                    state_json,
-                    &turn_hash,
-                    schema_hash
-                ],
+        let err = |e: rusqlite::Error| format!("snapshot write failed: {e}");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let replacing: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wal_snapshots WHERE process = ?1 AND snap_seq = ?2)",
+                params![process, snap_seq as i64],
+                |r| r.get(0),
             )
-            .map_err(|e| format!("snapshot write failed: {e}"))?;
-        self.turns_since_snap.insert(process.to_string(), 0);
-        self.last_snap_seq.insert(process.to_string(), snap_seq);
+            .map_err(err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO wal_snapshots (process, snap_seq, kind, cap, state_json, turn_hash, schema_hash, cps_state_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![process, snap_seq as i64, kind, cap_i64, state_json, turn_hash, schema_hash, cps_state_json],
+        ).map_err(err)?;
+        tx.execute("DELETE FROM wal_timers WHERE process = ?1", [process])
+            .map_err(err)?;
+        tx.execute(
+            "DELETE FROM wal_meta WHERE k = ?1",
+            [format!("cps_timer:{process}")],
+        )
+        .map_err(err)?;
+        for (workflow, tag, at) in timers {
+            self.workflows
+                .save_timer(&tx, process, snap_seq, *workflow, tag)
+                .map_err(err)?;
+            tx.prepare_cached("INSERT INTO wal_timers (process, wf_id, tag, fire_at_ms, seq) VALUES (?1, ?2, ?3, ?4, ?5)")
+                .and_then(|mut s| s.execute(params![process, *workflow as i64, tag, at, snap_seq as i64])).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        for (workflow, _, at) in timers {
+            self.workflows.mark_timer(*workflow, snap_seq, *at);
+        }
+        self.counts.1 += u64::from(!replacing);
+        self.turns_since_snap.insert(process.clone(), 0);
+        self.last_snap_seq.insert(process.clone(), snap_seq);
         self.unprunable.remove(process);
         Ok(())
     }
 
-    /// Atomically updates a migrated snapshot and records `wal_meta['migrated:<proc>:<seq>']`.
     pub fn update_migrated_snapshot(
         &mut self,
         snap: &SnapshotRow,
@@ -489,7 +498,6 @@ impl WalStore {
         Ok(())
     }
 
-    /// Stamps `schema_hash` onto a legacy unhashed snapshot after exact restoration succeeds.
     pub fn stamp_snapshot_schema(
         &mut self,
         snap: &SnapshotRow,
@@ -504,14 +512,13 @@ impl WalStore {
             .map_err(|e| format!("snapshot schema write failed: {e}"))
     }
 
-    /// Loads latest snapshots, post-snapshot replay turns, and incomplete workflows for startup recovery.
     pub fn load_recovery_plan(&mut self) -> Result<RecoveryPlan, String> {
         let mut snapshots: HashMap<String, SnapshotRow> = HashMap::new();
         {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT s.process, s.snap_seq, s.kind, s.cap, s.state_json, s.turn_hash, s.schema_hash
+                    "SELECT s.process, s.snap_seq, s.kind, s.cap, s.state_json, s.turn_hash, s.schema_hash, s.cps_state_json
                      FROM wal_snapshots s
                      INNER JOIN (
                          SELECT process, MAX(snap_seq) AS max_seq
@@ -552,7 +559,7 @@ impl WalStore {
         self.turns_since_snap = counts_after_snap;
         self.last_seq = last_seq;
         self.last_snap_seq = last_snap_seq;
-        let pending_workflows = PendingWorkflow::collect(&all_turns);
+        let pending_workflows = self.workflows.pending().cloned().collect();
 
         Ok(RecoveryPlan {
             snapshots,
@@ -561,101 +568,39 @@ impl WalStore {
         })
     }
 
-    /// Returns true if `process` can accept a quiescent pre-compaction snapshot.
-    pub fn needs_quiesce_snapshot(&self, process: &str, threshold: u64) -> bool {
-        !self.unprunable.contains(process)
-            && self.turns_since_snap.get(process).copied().unwrap_or(0) >= threshold
+    pub(crate) fn snapshot_progress(&self) -> impl Iterator<Item = (&str, u64, u64)> {
+        self.last_seq.iter().filter_map(|(process, &seq)| {
+            self.unensured_seq(process).map(|_| {
+                (
+                    process.as_str(),
+                    seq,
+                    self.turns_since_snap.get(process).copied().unwrap_or(0),
+                )
+            })
+        })
     }
 
-    /// Prunes superseded turns and older snapshots online while keeping open workflow tails intact.
     pub fn prune_online(&mut self) -> Result<(u64, u64, u64, u64), String> {
         let path = self.path.clone();
         let err = path_err(&path);
-        let (compacted_turns, compacted_snapshots, retained_turns, retained_snapshots) = {
-            let tx = self.conn.transaction().map_err(&err)?;
-            let snaps_by_proc = load_snapshots_by_proc(&tx, &path)?;
-            let meta = query_turn_meta(&tx)?;
-            let pending_wf_ids = pending_workflow_ids_from_meta(&meta);
-            let mut min_pending_seq: HashMap<String, u64> = HashMap::new();
-            let mut turns_by_proc: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
-            for (seq, wf_id, proc_name, _) in &meta {
-                if pending_wf_ids.contains(wf_id) {
-                    min_pending_seq
-                        .entry(proc_name.clone())
-                        .and_modify(|cur| *cur = (*cur).min(*seq))
-                        .or_insert(*seq);
-                }
-                turns_by_proc
-                    .entry(proc_name.clone())
-                    .or_default()
-                    .push((*seq, *wf_id));
-            }
-
-            let mut compacted_snapshots: u64 = 0;
-            let mut compacted_turns: u64 = 0;
-            for (proc_name, snaps) in &snaps_by_proc {
-                if self.unprunable.contains(proc_name) || snaps.is_empty() {
-                    continue;
-                }
-                let watermark = snapshot_watermark(snaps, min_pending_seq.get(proc_name).copied());
-                if snaps.len() > 1 {
-                    for s in &snaps[..snaps.len() - 1] {
-                        if Some(s.snap_seq) == watermark {
-                            continue;
-                        }
-                        let deleted = tx
-                            .execute(
-                                "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq = ?2",
-                                params![proc_name, s.snap_seq as i64],
-                            )
-                            .map_err(&err)?;
-                        compacted_snapshots += deleted as u64;
-                    }
-                }
-                if let Some(watermark_seq) = watermark
-                    && let Some(proc_turns) = turns_by_proc.get(proc_name)
-                {
-                    let mut del = tx
-                        .prepare("DELETE FROM wal_turns WHERE seq = ?1")
-                        .map_err(&err)?;
-                    let mut pruned_any = false;
-                    for &(seq, wf_id) in proc_turns {
-                        if seq <= watermark_seq && !pending_wf_ids.contains(&wf_id) {
-                            let n = del.execute(params![seq as i64]).map_err(&err)? as u64;
-                            compacted_turns += n;
-                            pruned_any |= n > 0;
-                        }
-                    }
-                    if pruned_any
-                        && let Some(wm_snap) = snaps.iter().find(|s| s.snap_seq == watermark_seq)
-                    {
-                        write_compaction_anchor(&tx, proc_name, watermark_seq, &wm_snap.turn_hash)
-                            .map_err(&err)?;
-                    }
-                }
-            }
-
-            let (retained_turns, retained_snapshots) = table_counts(&tx).map_err(&err)?;
-            tx.commit().map_err(&err)?;
-            (
-                compacted_turns,
-                compacted_snapshots,
-                retained_turns.max(0) as u64,
-                retained_snapshots.max(0) as u64,
-            )
-        };
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+        let min_pending_seq = self.workflows.watermarks();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(&err)?;
-        Ok((
-            compacted_turns,
-            compacted_snapshots,
-            retained_turns,
-            retained_snapshots,
-        ))
+        let snaps = load_snapshots_by_proc(&tx, &path)?;
+        let (ct, cs) = prune(&tx, &snaps, &min_pending_seq, &self.unprunable, 1).map_err(&err)?;
+        tx.commit().map_err(&err)?;
+        self.counts = (self.counts.0 - ct, self.counts.1 - cs);
+        self.conn.busy_timeout(Duration::ZERO).map_err(&err)?;
+        let result = checkpoint(&self.conn);
+        self.conn
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(&err)?;
+        result.map_err(&err)?;
+        Ok((ct, cs, self.counts.0, self.counts.1))
     }
 
-    /// Opens an offline exclusive compaction session against `db_path`.
     pub fn begin_offline_compaction(db_path: &Path) -> Result<WalCompactor, String> {
         if !db_path.is_file() {
             return Err(format!(
@@ -675,15 +620,25 @@ impl WalStore {
         conn.execute_batch("BEGIN EXCLUSIVE").map_err(&err)?;
         let snaps_by_proc = load_snapshots_by_proc(&conn, db_path)?;
         let all_turns = query_all_turns(&conn, None)?;
-        let idx = index_pending_turns(&all_turns);
+        let workflows = Workflows::read(&conn)?;
+        let pending_actors = workflows
+            .pending()
+            .flat_map(|wf| wf.stack.iter().map(|s| s.process.clone()))
+            .collect();
+        let mut turns_by_proc: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, turn) in all_turns.iter().enumerate() {
+            turns_by_proc
+                .entry(turn.process.clone())
+                .or_default()
+                .push(index);
+        }
         Ok(WalCompactor {
             path: db_path.to_path_buf(),
             conn,
             snaps_by_proc,
-            pending_wf_ids: idx.pending_wf_ids,
-            pending_actors: idx.pending_actors,
-            min_pending_seq: idx.min_pending_seq,
-            turns_by_proc: idx.turns_by_proc,
+            pending_actors,
+            min_pending_seq: workflows.watermarks(),
+            turns_by_proc,
             all_turns,
         })
     }
@@ -699,64 +654,54 @@ impl WalStore {
         request: &KvRequest,
         codec: &impl KvCodec,
     ) -> Result<String, String> {
-        crate::group::execute_kv_tail(&mut self.conn, workflow, seq, request, codec)
+        let err = |e: rusqlite::Error| format!("wal kv tail: {e}");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut counters = self.kv_counters.batch();
+        let now_ms = kv_now_ms();
+        counters.purge(&tx, now_ms).map_err(err)?;
+        let answer = request.execute_sql(&tx, &mut counters, now_ms, codec)?;
+        save_kv_tail(&tx, workflow, seq, &answer)?;
+        tx.commit().map_err(err)?;
+        counters.commit();
+        Ok(answer)
     }
 
-    /// Returns total UTF-8 key+value bytes across all KV stores persisted in `wal_kv`.
-    pub fn kv_total_bytes(&self) -> Result<u64, String> {
-        kv_purge(&self.conn, kv_now_ms())?;
-        let bytes: i64 = self
+    pub fn kv_total_bytes_cached(&self) -> u64 {
+        self.kv_counters.total_bytes
+    }
+
+    pub(crate) fn refresh_kv_counters(&mut self) -> Result<(), String> {
+        let err = |e: rusqlite::Error| format!("wal kv expiry: {e}");
+        let now_ms = kv_now_ms();
+        let expired: bool = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(LENGTH(CAST(k AS BLOB)) + COALESCE(value_bytes, LENGTH(CAST(v AS BLOB)))), 0) FROM wal_kv",
-                [],
-                |r| r.get(0),
+                "SELECT EXISTS(SELECT 1 FROM wal_kv WHERE expires_at_ms <= ?1)",
+                [now_ms],
+                |row| row.get(0),
             )
-            .map_err(|e| format!("wal kv bytes query failed: {e}"))?;
-        Ok(bytes.max(0) as u64)
+            .map_err(err)?;
+        if expired {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let mut counters = self.kv_counters.batch();
+            counters.purge(&tx, now_ms).map_err(err)?;
+            tx.commit().map_err(err)?;
+            counters.commit();
+        }
+        Ok(())
     }
 
-    /// Reads one persisted KV value directly (outside a turn commit).
     pub fn kv_get(&self, store: &str, key: &str) -> Result<Option<String>, String> {
-        kv_purge(&self.conn, kv_now_ms())?;
-        kv_get_in(&self.conn, store, key)
-    }
-
-    /// Persists one KV mutation directly (outside a turn commit).
-    pub fn kv_put(
-        &mut self,
-        store: &str,
-        key: &str,
-        value: &str,
-        max_keys: u64,
-        max_total_bytes: u64,
-    ) -> Result<Result<(bool, u64, u64), &'static str>, String> {
-        let err = |e: rusqlite::Error| format!("wal kv put failed: {e}");
-        let tx = self.conn.transaction().map_err(err)?;
-        kv_purge(&tx, kv_now_ms())?;
-        let out = kv_put_in(&tx, store, key, value, max_keys, max_total_bytes)?;
-        tx.commit().map_err(err)?;
-        Ok(out)
-    }
-
-    /// Deletes one persisted KV entry directly (outside a turn commit).
-    pub fn kv_delete(&mut self, store: &str, key: &str) -> Result<Option<u64>, String> {
-        let err = |e: rusqlite::Error| format!("wal kv delete failed: {e}");
-        let tx = self.conn.transaction().map_err(err)?;
-        kv_purge(&tx, kv_now_ms())?;
-        let out = kv_delete_in(&tx, store, key)?;
-        tx.commit().map_err(err)?;
-        Ok(out)
-    }
-
-    /// Lists KV keys matching `prefix` in UTF-8 lexicographic order.
-    pub fn kv_list(&self, store: &str, prefix: &str, limit: usize) -> Result<Vec<String>, String> {
-        kv_purge(&self.conn, kv_now_ms())?;
-        kv_list_in(&self.conn, store, prefix, limit)
+        kv_get_in(&self.conn, store, key, kv_now_ms())
     }
 }
 
-/// Extracted plan inputs exposed to offline compaction callers before committing truncation.
 pub struct CompactPlan<'a> {
     pub actors: BTreeSet<String>,
     pub snaps_by_proc: &'a BTreeMap<String, Vec<SnapshotRow>>,
@@ -765,7 +710,6 @@ pub struct CompactPlan<'a> {
     pub pending_actors: &'a HashSet<String>,
 }
 
-/// Summary counters produced by offline `tts-box wal compact`.
 #[derive(Clone, Copy, Debug)]
 pub struct CompactResult {
     pub compacted_turns: u64,
@@ -775,7 +719,6 @@ pub struct CompactResult {
 }
 
 impl CompactResult {
-    /// Formats the canonical JSON output line of `contract/boxes.md` §8.2.
     pub fn to_json(self) -> String {
         format!(
             r#"{{"compactedTurns":{},"compactedSnapshots":{},"retainedTurns":{},"retainedSnapshots":{}}}"#,
@@ -787,20 +730,17 @@ impl CompactResult {
     }
 }
 
-/// Exclusive write-transaction session driving `tts-box wal compact`.
 pub struct WalCompactor {
     path: PathBuf,
     conn: Connection,
     snaps_by_proc: BTreeMap<String, Vec<SnapshotRow>>,
     all_turns: Vec<TurnRow>,
-    pending_wf_ids: HashSet<u64>,
     pending_actors: HashSet<String>,
     min_pending_seq: HashMap<String, u64>,
     turns_by_proc: HashMap<String, Vec<usize>>,
 }
 
 impl WalCompactor {
-    /// Returns immutable views over snapshots, turns, and pending workflow actors.
     pub fn plan(&self) -> CompactPlan<'_> {
         let mut actors: BTreeSet<String> = BTreeSet::new();
         actors.extend(self.snaps_by_proc.keys().cloned());
@@ -814,7 +754,6 @@ impl WalCompactor {
         }
     }
 
-    /// Inserts a fresh idle snapshot produced by deterministic replay during offline compaction.
     pub fn record_fresh_snapshot(
         &mut self,
         proc_name: &str,
@@ -863,6 +802,17 @@ impl WalCompactor {
                 )
                 .map_err(&err)?;
         }
+        if has_column(&self.conn, "wal_snapshots", "cps_state_json") {
+            self.conn
+                .execute(
+                    "DELETE FROM wal_meta WHERE k = ?1",
+                    [format!("cps_timer:{proc_name}")],
+                )
+                .map_err(&err)?;
+            self.conn
+                .execute("DELETE FROM wal_timers WHERE process = ?1", [proc_name])
+                .map_err(&err)?;
+        }
         self.snaps_by_proc
             .entry(proc_name.to_string())
             .or_default()
@@ -874,84 +824,30 @@ impl WalCompactor {
                 state_json: state_json.to_string(),
                 turn_hash,
                 schema_hash: schema_hash.to_string(),
+                cps_state_json: None,
             });
         Ok(())
     }
 
-    /// Prunes superseded snapshots and turns outside open workflows, commits, checkpoints, and vacuums.
     pub fn finish(
-        mut self,
+        self,
         unprunable_actors: &HashSet<String>,
         keep_snapshots: usize,
     ) -> Result<CompactResult, String> {
         let err = path_err(&self.path);
-        let mut compacted_snapshots: u64 = 0;
-        for (proc_name, snaps) in &mut self.snaps_by_proc {
-            if unprunable_actors.contains(proc_name) || snaps.len() <= keep_snapshots {
-                continue;
-            }
-            let cutoff_seq = snaps[snaps.len() - keep_snapshots].snap_seq;
-            let watermark = snapshot_watermark(snaps, self.min_pending_seq.get(proc_name).copied());
-            let deleted = self
-                .conn
-                .execute(
-                    "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq < ?2 AND snap_seq != ?3",
-                    params![
-                        proc_name,
-                        cutoff_seq as i64,
-                        watermark.map_or(-1, |seq| seq as i64)
-                    ],
-                )
-                .map_err(&err)?;
-            snaps.retain(|s| s.snap_seq >= cutoff_seq || Some(s.snap_seq) == watermark);
-            compacted_snapshots += deleted as u64;
-        }
-
-        let mut compacted_turns: u64 = 0;
-        for (proc_name, snaps) in &self.snaps_by_proc {
-            if unprunable_actors.contains(proc_name) || snaps.is_empty() {
-                continue;
-            }
-            let Some(watermark_seq) =
-                snapshot_watermark(snaps, self.min_pending_seq.get(proc_name).copied())
-            else {
-                continue;
-            };
-            if let Some(indices) = self.turns_by_proc.get(proc_name) {
-                let mut pruned = 0u64;
-                for &idx in indices {
-                    let t = &self.all_turns[idx];
-                    if t.seq <= watermark_seq && !self.pending_wf_ids.contains(&t.workflow_id) {
-                        let deleted = self
-                            .conn
-                            .execute(
-                                "DELETE FROM wal_turns WHERE seq = ?1",
-                                params![t.seq as i64],
-                            )
-                            .map_err(&err)?;
-                        pruned += deleted as u64;
-                    }
-                }
-                compacted_turns += pruned;
-                if pruned > 0
-                    && let Some(wm_snap) = snaps.iter().find(|s| s.snap_seq == watermark_seq)
-                {
-                    write_compaction_anchor(
-                        &self.conn,
-                        proc_name,
-                        watermark_seq,
-                        &wm_snap.turn_hash,
-                    )
-                    .map_err(&err)?;
-                }
-            }
-        }
+        let (compacted_turns, compacted_snapshots) = prune(
+            &self.conn,
+            &self.snaps_by_proc,
+            &self.min_pending_seq,
+            unprunable_actors,
+            keep_snapshots,
+        )
+        .map_err(&err)?;
 
         let (retained_turns, retained_snapshots) = table_counts(&self.conn).map_err(&err)?;
         self.conn.execute_batch("COMMIT").map_err(&err)?;
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
-            .map_err(&err)?;
+        checkpoint(&self.conn).map_err(&err)?;
+        self.conn.execute_batch("VACUUM").map_err(&err)?;
         Ok(CompactResult {
             compacted_turns,
             compacted_snapshots,
@@ -974,6 +870,7 @@ pub(crate) fn map_snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Snapsh
         state_json: r.get(4)?,
         turn_hash: r.get(5).unwrap_or_default(),
         schema_hash: r.get(6).unwrap_or_default(),
+        cps_state_json: r.get(7).unwrap_or_default(),
     })
 }
 
@@ -998,7 +895,10 @@ pub(crate) fn load_snapshots_by_proc(
 ) -> Result<BTreeMap<String, Vec<SnapshotRow>>, String> {
     let err = path_err(path);
     let mut snaps_by_proc: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
-    let sql = if has_column(conn, "wal_snapshots", "turn_hash") {
+    let sql = if has_column(conn, "wal_snapshots", "cps_state_json") {
+        "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash, cps_state_json
+        FROM wal_snapshots ORDER BY process, snap_seq"
+    } else if has_column(conn, "wal_snapshots", "turn_hash") {
         "SELECT process, snap_seq, kind, cap, state_json, turn_hash, schema_hash
          FROM wal_snapshots
          ORDER BY process ASC, snap_seq ASC"
@@ -1015,51 +915,65 @@ pub(crate) fn load_snapshots_by_proc(
     Ok(snaps_by_proc)
 }
 
-struct PendingTurnIndex {
-    pending_wf_ids: HashSet<u64>,
-    pending_actors: HashSet<String>,
-    min_pending_seq: HashMap<String, u64>,
-    turns_by_proc: HashMap<String, Vec<usize>>,
-}
-
-fn index_pending_turns(all_turns: &[TurnRow]) -> PendingTurnIndex {
-    let pending_wfs = PendingWorkflow::collect(all_turns);
-    let pending_wf_ids: HashSet<u64> = pending_wfs.iter().map(|w| w.workflow_id).collect();
-    let pending_actors: HashSet<String> = pending_wfs
-        .iter()
-        .flat_map(|w| w.stack.iter().map(|s| s.process.clone()))
-        .collect();
-    let mut min_pending_seq: HashMap<String, u64> = HashMap::new();
-    let mut turns_by_proc: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, t) in all_turns.iter().enumerate() {
-        if pending_wf_ids.contains(&t.workflow_id) {
-            min_pending_seq
-                .entry(t.process.clone())
-                .and_modify(|cur| *cur = (*cur).min(t.seq))
-                .or_insert(t.seq);
+fn prune(
+    conn: &Connection,
+    snapshots: &BTreeMap<String, Vec<SnapshotRow>>,
+    min_pending_seq: &HashMap<String, u64>,
+    unprunable: &HashSet<String>,
+    keep: usize,
+) -> rusqlite::Result<(u64, u64)> {
+    let has_meta = has_column(conn, "wal_meta", "k");
+    let mut turns = 0;
+    let mut snaps = 0;
+    for (process, rows) in snapshots {
+        if unprunable.contains(process) {
+            continue;
         }
-        turns_by_proc
-            .entry(t.process.clone())
-            .or_default()
-            .push(idx);
+        let watermark = rows.iter().rev().find(|r| {
+            min_pending_seq
+                .get(process)
+                .is_none_or(|&min| r.snap_seq < min)
+        });
+        if let Some(row) = watermark {
+            let deleted = conn
+                .prepare_cached("DELETE FROM wal_turns WHERE process = ?1 AND seq <= ?2")?
+                .execute(params![process, row.snap_seq as i64])?;
+            if deleted > 0 {
+                write_compaction_anchor(conn, process, row.snap_seq, &row.turn_hash)?;
+                turns += deleted as u64;
+            }
+        }
+        if rows.len() > keep {
+            let cutoff = rows[rows.len() - keep].snap_seq;
+            let anchor = if has_meta {
+                conn.prepare_cached("SELECT CAST(substr(v, 1, instr(v, ':') - 1) AS INTEGER) FROM wal_meta WHERE k = ?1")?
+                    .query_row([format!("chain_anchor:{process}")], |r| r.get::<_, i64>(0))
+                    .optional()?.unwrap_or(-1)
+            } else {
+                -1
+            };
+            snaps += conn
+                .prepare_cached(
+                    "DELETE FROM wal_snapshots WHERE process = ?1 AND snap_seq < ?2
+                 AND snap_seq != ?3 AND snap_seq != ?4",
+                )?
+                .execute(params![
+                    process,
+                    cutoff as i64,
+                    watermark.map_or(-1, |w| w.snap_seq as i64),
+                    anchor
+                ])? as u64;
+        }
     }
-    PendingTurnIndex {
-        pending_wf_ids,
-        pending_actors,
-        min_pending_seq,
-        turns_by_proc,
-    }
+    Ok((turns, snaps))
 }
 
-fn snapshot_watermark(snaps: &[SnapshotRow], min_pending_seq: Option<u64>) -> Option<u64> {
-    match min_pending_seq {
-        Some(min_wf) => snaps
-            .iter()
-            .rev()
-            .find(|s| s.snap_seq < min_wf)
-            .map(|s| s.snap_seq),
-        None => snaps.last().map(|s| s.snap_seq),
+fn checkpoint(conn: &Connection) -> rusqlite::Result<()> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |_| Ok(()))?;
     }
+    Ok(())
 }
 
 pub(crate) fn table_counts(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
@@ -1100,47 +1014,6 @@ fn load_schedule_ticks(conn: &Connection, path: &Path) -> Result<HashMap<String,
         }
     }
     Ok(ticks)
-}
-
-pub(crate) type TurnMeta = (u64, u64, String, String);
-
-pub(crate) fn query_turn_meta(conn: &Connection) -> Result<Vec<TurnMeta>, String> {
-    let mut stmt = conn
-        .prepare("SELECT seq, workflow_id, process, effect_kind FROM wal_turns ORDER BY seq ASC")
-        .map_err(|e| e.to_string())?;
-    stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)? as u64,
-            r.get::<_, i64>(1)? as u64,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })
-    .map_err(|e| e.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| e.to_string())
-}
-
-pub(crate) fn pending_workflow_ids_from_meta(rows: &[TurnMeta]) -> HashSet<u64> {
-    let mut stacks: HashMap<u64, Vec<&str>> = HashMap::new();
-    for (_, wf_id, proc_name, eff) in rows {
-        let stack = stacks.entry(*wf_id).or_default();
-        match eff.as_str() {
-            "reply" | "stop" | "ended" | "abort" if stack.last() == Some(&proc_name.as_str()) => {
-                stack.pop();
-            }
-            "ask" | "http" | "timer" | "peer" | "kv" | "crypto"
-                if stack.last() != Some(&proc_name.as_str()) =>
-            {
-                stack.push(proc_name.as_str());
-            }
-            _ => {}
-        }
-    }
-    stacks
-        .into_iter()
-        .filter_map(|(wf_id, stack)| (!stack.is_empty()).then_some(wf_id))
-        .collect()
 }
 
 pub(crate) fn query_all_turns(

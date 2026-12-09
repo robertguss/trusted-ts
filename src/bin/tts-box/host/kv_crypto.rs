@@ -77,16 +77,6 @@ fn parse_call<'a>(call: &'a Json<'a>, allowed: &[&str]) -> Option<(&'a str, &'a 
 }
 
 impl Host {
-    pub(super) fn wal_or_exit<T>(&mut self, res: Result<T, String>) -> T {
-        match res {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("tts-box: {err}");
-                self.finish(1);
-            }
-        }
-    }
-
     fn crossing_res(
         &mut self,
         kind: &'static str,
@@ -240,14 +230,17 @@ impl Host {
     }
 
     pub(super) fn refresh_kv_bytes(&mut self) {
-        self.kv_bytes = if let Some(wal) = &self.wal {
-            self.wal_or_exit(wal.kv_total_bytes())
-        } else {
-            self.mem_kv.live_bytes(kv_now_ms())
-        };
+        if self.wal.is_none() {
+            self.kv_bytes = self.mem_kv.live_bytes(kv_now_ms());
+        }
     }
 
-    pub(super) fn kv_call(&mut self, frame: FrameId, call: &Json, seq: Option<u64>) {
+    pub(super) fn kv_call(
+        &mut self,
+        frame: FrameId,
+        call: &Json,
+        durable: Option<(&mut tts_wal::WalStore, u64)>,
+    ) {
         let Some((actor_id, workflow)) = self.router.frame(frame).map(|f| (f.actor, f.workflow_id))
         else {
             return;
@@ -261,8 +254,8 @@ impl Host {
             PreparedKv::Denied { tag } => self.crossing_res("kv", frame, &tag, Err("denied")),
             PreparedKv::Error { tag, code } => self.crossing_res("kv", frame, &tag, Err(code)),
             PreparedKv::Op(req) => {
-                let codec = StoreCodec(&self.manifest.kv);
-                let result = if let (Some(wal), Some(seq)) = (&mut self.wal, seq) {
+                let codec = StoreCodec(self.manifest.kv.as_slice());
+                let result = if let Some((wal, seq)) = durable {
                     wal.execute_kv_tail(workflow, seq, &req, &codec)
                 } else {
                     self.mem_kv.execute(&req, kv_now_ms(), &codec)

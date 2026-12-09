@@ -174,6 +174,24 @@ impl<'a> VerifyEngine<'a> {
                     s.process, s.snap_seq, live.raw, s.state_json
                 ));
             }
+            if let Some(cps) = &s.cps_state_json {
+                let saved =
+                    Json::parse(cps, d).ok_or_else(|| format!("{ctx}: invalid CPS JSON state"))?;
+                let live = self
+                    .engine
+                    .inspect_cps_state(&s.process)
+                    .ok_or_else(|| format!("{ctx}: missing suspended CPS state"))?;
+                let checkpoint = std::str::from_utf8(&live)
+                    .ok()
+                    .and_then(|raw| Json::parse(raw, d))
+                    .ok_or_else(|| format!("{ctx}: malformed CPS checkpoint"))?;
+                if !checkpoint
+                    .get("state")
+                    .is_some_and(|live| json_eq(live, &saved))
+                {
+                    return Err(format!("{ctx}: suspended CPS state differs from replay"));
+                }
+            }
             Ok(())
         });
         match res {
@@ -216,8 +234,6 @@ impl<'a> VerifyEngine<'a> {
             self.errors.push(format!("turn seq {}: {e}", t.seq));
             return true;
         }
-        // Enriched aborts carry evidence of the failed resume. Verify that
-        // evidence, then perform the same explicit rollback as legacy rows.
         if t.effect_kind == "abort" && t.envelope_json != "null" && !recorded_before_migration {
             let result = self.call_op(&format!(
                 r#""op":"send","to":{},"msg":{}"#,
@@ -316,7 +332,12 @@ impl<'a> VerifyEngine<'a> {
                     };
                     self.check_snap(s, r);
                 } else if migrated || ft.is_none_or(|f| s.snap_seq < f) {
-                    let r = self.spawn(proc_name, &s.kind, s.cap, Some(&s.state_json));
+                    let r = self.spawn(
+                        proc_name,
+                        &s.kind,
+                        s.cap,
+                        Some(s.cps_state_json.as_deref().unwrap_or(&s.state_json)),
+                    );
                     self.check_snap(s, r);
                 } else {
                     self.pending_snaps

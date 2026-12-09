@@ -60,7 +60,12 @@ fn suspended_state(
         .then(|| region.field(state, state_key, &mut fuel))
 }
 
-fn unwrap_async_snapshot(program: &Program, names: &Names, region: &Region, state: Value) -> Value {
+pub(super) fn unwrap_async_snapshot(
+    program: &Program,
+    names: &Names,
+    region: &Region,
+    state: Value,
+) -> Value {
     suspended_state(program, names, region, state).unwrap_or(state)
 }
 

@@ -268,7 +268,7 @@ pub fn run_cli(arguments: &[OsString], usage: &str) -> Result<(), String> {
                 &s.kind,
                 proc_name,
                 s.cap,
-                Some(&s.state_json),
+                Some(s.cps_state_json.as_deref().unwrap_or(&s.state_json)),
                 &format!("replay failed to restore {proc_name}"),
             )?;
             alive = true;
@@ -370,7 +370,7 @@ pub(crate) fn compact_wal(
                         &s.kind,
                         proc_name,
                         s.cap,
-                        Some(&s.state_json),
+                        Some(s.cps_state_json.as_deref().unwrap_or(&s.state_json)),
                         &format!("compact failed to restore {proc_name}"),
                     )?;
                     alive = true;

@@ -118,6 +118,15 @@ Measures the exact cost of each security and durability layer over HTTP keep-ali
 | **Tier C** | `tts-box serve` → Landlock/seccomp Hono box (HTTP, no WAL) | 2,234 (0.26 ms) | 7,330 (1.75 ms) | 11,767 (4.43 / 13.99 ms) | 107.20 MiB |
 | **Tier D** | Full Prod: TLS 1.3 + SQLite WAL (`synchronous=FULL`) + `Caps.crypto` + `Caps.kv` + Landlock Hono + `better-sqlite3` | 246 (2.63 ms) | 206 (69.99 ms) | 169 (369.94 / 535.39 ms) | 110.36 MiB |
 
+#### Async WAL follow-up at concurrency 64
+
+The Tier D workload was rerun on the 8-vCPU AMD EPYC 9554P VM with Linux 6.12.115 and Node.js v26.13.1, using the original Suite 3 TLS, Hono, `better-sqlite3`, `Caps.kv`, and `Caps.crypto` fixture and HTTP load worker. The c=64 measurement used 64 warm-up requests and 1,000 measured HTTPS POSTs. SQLite WAL used `synchronous = FULL` throughout.
+
+| Tier D at c=64 | RPS | p50 | p95 | p99 | Tree RSS |
+|---|---:|---:|---:|---:|---:|
+| Recorded pre-3.4 baseline | 169 | 369.94 ms | — | 535.39 ms | 110.36 MiB |
+| Dedicated WAL writer | 296 | 201.866 ms | 318.081 ms | 356.074 ms | 108.50 MiB |
+
 **Key Takeaways**:
 - **Tier B vs. Tier A**: Pure `tts` HTTP actors achieve **1.60× higher throughput** (29k vs. 18k RPS at `c=16`), **3.8× lower p99 tail latency** at `c=64` (8.8 ms vs. 33.5 ms), and **12.2× lower memory** (8.9 MiB vs. 108.0 MiB) than bare Node.js + Hono.
 - **Tier C vs. Tier A (Sandbox Tax)**: Isolating an untrusted npm framework (Hono) inside a Landlock/seccomp child box behind a Z3-proved `tts` policy actor retains **69% of bare Node throughput at `c=64`** (11,767 vs. 17,086 RPS) with identical ~107 MiB RSS and ~1.7–4.4 ms IPC/serialization tax.

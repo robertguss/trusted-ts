@@ -93,9 +93,7 @@ impl Runtime {
 
     pub fn headless(config: Config, kinds: Vec<Kind>, names: Names) -> Runtime {
         #[cfg(target_os = "linux")]
-        // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`1, 0, 0, 0`) and mutates
-        // only the current process's transparent-hugepage attribute so 16 MiB sparse actor
-        // regions do not fault 2 MiB hugepages and breach the 32 MiB host `VmHWM` bound.
+        // SAFETY: `PR_SET_THP_DISABLE` takes scalar integer arguments (`1, 0, 0, 0`) and mutates only the current process's transparent-hugepage attribute so 16 MiB sparse actor regions do not fault 2 MiB hugepages and breach the 32 MiB host `VmHWM` bound.
         unsafe {
             libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
         }
@@ -372,6 +370,12 @@ impl Runtime {
                 self.releases.push(region);
                 return Err("no_memory");
             };
+            let check_state = super::sched::unwrap_async_snapshot(
+                program,
+                &self.names,
+                &check_region,
+                check_state,
+            );
             let mut check_machine = Machine::new(check_region, check_meter, self.config.depth);
             check_machine.set_json_depth(self.config.json_depth);
             let outcome = match check_machine.start_fn(program, inv_fn, &[check_state]) {

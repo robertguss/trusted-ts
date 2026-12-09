@@ -129,6 +129,7 @@ fn doctor_checks_tts_binary_without_legacy_dx_or_studio_siblings() {
     assert!(!stdout.contains("tts_dx_binary"), "{stdout}");
     assert!(!stdout.contains("tts_studio_binary"), "{stdout}");
 
+    fs::remove_file(bin_dir.join("tts")).expect("remove copied tts");
     let fake_tts = temp.write(
         "bin/tts",
         "#!/bin/sh\necho 0000000000000000000000000000000000000000\n",

@@ -1,4 +1,4 @@
-//! In-process `Runtime::headless` runner over shared `tts_wal::WalReader` for offline Time Machine tools.
+//! In-process runner for offline WAL replay and Time Machine tools (`contract/boxes.md` §8.1, §8.3).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -218,6 +218,21 @@ impl HeadlessHost {
         let info = self.actors.get(kind);
         let cur_hash = info.map_or("", |i| i.schema_hash.as_str());
         let has_migrate = info.is_some_and(|i| i.has_migrate);
+        if let Some(cps) = &s.cps_state_json {
+            if cur_hash != s.schema_hash {
+                return Err(format!(
+                    "cannot migrate {name:?}: suspended workflows in the WAL checkpoint"
+                ));
+            }
+            let resp = self.spawn_raw(kind, name, cap, Some(cps), false)?;
+            return if is_ok_reply(&resp) {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "spawn suspended workflow for {name:?} failed: {resp}"
+                ))
+            };
+        }
         if !cur_hash.is_empty() && !s.schema_hash.is_empty() && s.schema_hash != cur_hash {
             if !has_migrate {
                 return Err(format!(

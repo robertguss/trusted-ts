@@ -48,7 +48,6 @@ fn reopening_wal_reuses_the_existing_process_sequence_index() {
     let path = fixture.0.join("upgrade.db");
     drop(WalStore::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
-    // An already-deployed database has the process/sequence index under this name.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_wal_turns_proc_seq ON wal_turns(process, seq)",
     )
@@ -314,8 +313,6 @@ export async function handle(state: number, input: { from: "peer"; peer: string;
         0,
     );
 
-    // Rebuild two internally consistent hash chains. Old WALs contain no
-    // continuation; a new-style row claiming a healthy resume failed is invalid.
     for (name, envelope, expected) in [
         ("legacy.db", "null".to_owned(), 0),
         ("false-abort.db", abort.envelope_json.replace("-6", "6"), 1),
@@ -373,15 +370,12 @@ export async function handle(state: number, input: { from: "peer"; peer: string;
         expect_status(cmd.arg(&manifest).arg(&db).output().unwrap(), 0);
         path
     };
-    // The root catches the mock's prefix sentinel; the call still happened.
     check_reproducer(&generate(1, false), 0);
     let solo = generate(5, false);
     let chain = generate(5, true);
     check_reproducer(&solo, 1);
     check_reproducer(&chain, 1);
 
-    // Do not regenerate either file. The solo mock still contains -6; the
-    // workflow must carry the leaf's changed result through *both* peer hops.
     fixture.write("leaf.ts", &leaf.replace("-input.msg", "input.msg"));
     check_reproducer(&chain, 0);
     check_reproducer(&solo, 1);
@@ -619,7 +613,7 @@ fn seed(fixture: &Fixture) -> PathBuf {
         let mut turns = tx.prepare("INSERT INTO wal_turns VALUES (?1, ?1, 'counter', 'counter', NULL, ?2, 'reply', ?3, ?4, ?5)").unwrap();
         let mut snapshots = tx
             .prepare(
-                "INSERT INTO wal_snapshots VALUES ('counter', ?1, 'counter', NULL, ?2, ?3, '')",
+                "INSERT INTO wal_snapshots (process, snap_seq, kind, cap, state_json, turn_hash, schema_hash) VALUES ('counter', ?1, 'counter', NULL, ?2, ?3, '')",
             )
             .unwrap();
         let envelope = r#"{"from":"caller","msg":1}"#;

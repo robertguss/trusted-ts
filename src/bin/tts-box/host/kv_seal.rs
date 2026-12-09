@@ -12,7 +12,7 @@ const SALT_LEN: usize = 32;
 const HEADER_LEN: usize = SALT_LEN + 8;
 const VERSION: ProtocolVersion = ProtocolVersion::TLSv1_2;
 
-pub(super) struct StoreCodec<'a>(pub &'a [KvStoreSpec]);
+pub(super) struct StoreCodec<T>(pub T);
 
 fn cipher() -> &'static dyn Tls13AeadAlgorithm {
     TLS13_AES_256_GCM_SHA384
@@ -75,9 +75,10 @@ fn unseal(store: &str, key: &[u8; 32], value: &str) -> Result<String, String> {
     String::from_utf8(plain).map_err(|_| invalid())
 }
 
-impl StoreCodec<'_> {
+impl<T: AsRef<[KvStoreSpec]>> StoreCodec<T> {
     fn key(&self, store: &str) -> Option<&[u8; 32]> {
         self.0
+            .as_ref()
             .iter()
             .find(|s| s.name == store)?
             .key
@@ -86,7 +87,7 @@ impl StoreCodec<'_> {
     }
 }
 
-impl KvCodec for StoreCodec<'_> {
+impl<T: AsRef<[KvStoreSpec]>> KvCodec for StoreCodec<T> {
     fn encode(&self, store: &str, value: &str) -> Result<String, String> {
         self.key(store)
             .map_or_else(|| Ok(value.into()), |key| seal(store, key, value))
