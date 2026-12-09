@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "tts-napi"
+version = "0.26.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tts-vm = { path = "../../../crates/tts-vm" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+[profile.release-napi]
+inherits = "release"
+panic = "unwind"

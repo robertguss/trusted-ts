@@ -56,6 +56,7 @@ pub(crate) fn build_from_type<'a>(
     mod_id: usize,
     ty: &'a TSType<'a>,
     aliases: &[HashMap<&'a str, AliasEntry<'a>>],
+    allow_collections: bool,
     names: &mut Names,
 ) -> Allowed<MessageType> {
     let mut b = Builder {
@@ -64,7 +65,7 @@ pub(crate) fn build_from_type<'a>(
         names,
         types: Vec::new(),
         ready: HashMap::new(),
-        allow_collections: true,
+        allow_collections,
     };
     let root = b.prepare(mod_id, ty, 0)?;
     Ok(MessageType {

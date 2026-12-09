@@ -6,12 +6,12 @@ use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Segment {
+pub(super) enum Segment {
     Key(u32),
     Index(usize),
 }
 
-pub enum Outcome {
+pub(super) enum Outcome {
     Pending,
     Fits,
     Misfit(Vec<Segment>),
@@ -54,7 +54,7 @@ struct Frame {
     work: Work,
 }
 
-pub struct Check {
+pub(super) struct Check {
     stack: Vec<Frame>,
 }
 
@@ -90,7 +90,7 @@ fn find_in_image(image: &Image, object: Value, key: u32) -> Option<Value> {
 }
 
 impl Check {
-    pub fn new(message: &MessageType, image: &Image) -> Check {
+    pub(super) fn new(message: &MessageType, image: &Image) -> Check {
         Check {
             stack: vec![Frame {
                 ty: message.root,
@@ -114,7 +114,7 @@ impl Check {
         segments
     }
 
-    pub fn step(
+    pub(super) fn step(
         &mut self,
         message: &MessageType,
         image: &Image,

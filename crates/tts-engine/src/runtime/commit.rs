@@ -8,8 +8,8 @@ use tts_kernel::End;
 use tts_kernel::region::Region;
 use tts_kernel::value::{Tag, Value};
 
-pub struct Commit {
-    pub fresh: Region,
+pub(super) struct Commit {
+    pub(super) fresh: Region,
     copier: Copier,
     copied: bool,
     state: Value,
@@ -19,7 +19,7 @@ pub struct Commit {
 }
 
 impl Commit {
-    pub fn begin(
+    pub(super) fn begin(
         machine: &mut Machine,
         spare: Option<Region>,
         result: Value,
@@ -59,7 +59,7 @@ impl Commit {
         })
     }
 
-    pub fn step(
+    pub(super) fn step(
         &mut self,
         machine: &mut Machine,
         limits: &Limits,
@@ -90,7 +90,7 @@ impl Commit {
         )
     }
 
-    pub fn finish(self, machine: &mut Machine) -> (Value, Region) {
+    pub(super) fn finish(self, machine: &mut Machine) -> (Value, Region) {
         machine
             .meter
             .refund(self.encoder.held() + machine.region.heap_bytes());

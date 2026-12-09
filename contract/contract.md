@@ -1,6 +1,6 @@
 # The slice 1 contract
 
-Contract version: 24
+Contract version: 25
 
 This file is the whole agreement between the engine and its checks. The engine is built from this file, the smoke test beside it and the pass line (through `slices/24/pass-line.md`). The checks are written from this file alone. Where this file and any other document differ about `tts`, this file wins. A change to it needs a new version number and the owner's approval.
 
@@ -17,6 +17,7 @@ The engine is one program named `tts`.
 | `tts test [flags] <file.ts \| dir>…` | Discovers target files (`*.test.ts` recursively under each `<dir>`, skipping `.git` and `node_modules`), type-checks with section 9 settings unless `--no-typecheck` is given, and executes every matched zero-argument synchronous or asynchronous `test_<name>` export inside isolated capped `tts` VM regions (`--cap`, `--fuel`, `--depth`, `--alloc`, `--jobs=<n>`, `--filter=<substr>`, `--json`, `--compare-node`, section 10.3). Exits 0 when all matched tests pass, 1 when any test or type-check fails (or no tests match when `--filter` is unset), and 2 on bad usage or a refused file. |
 | `tts sim [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, then runs deterministic type-directed message, fuel-preemption and (for a manifest) capability-fault schedules checking crash freedom, preemption equivalence and `invariant` (section 10). Exits 0 when all seeds pass, 1 when a seed fails, and 2 on bad usage or a refused file. |
 | `tts prove [flags] <file.ts \| manifest.json>` | Type-checks and compiles the target, checks `__label` crossing taint flows, and discharges `invariant` and crash-freedom obligations in Z3 (supporting `--jobs=<n>`, content-addressed caching via `--cache=<dir>` or `TTS_PROVE_CACHE=<dir>`, deterministic `--json` output, optional SARIF 2.1.0 output via `--sarif=<file>`, and an optional Markdown proof and capability certificate via `--cert=<file>`, section 10.2). Exits 0 when proved, 1 when falsified, unproved or taint-refused, and 2 on bad usage, missing Z3 or a refused file. |
+| `tts eval [flags] <file.ts \| ->` | Type-checks (unless `--no-typecheck` is given), compiles, enforces pure-Rust `__label` reply taint rules before instruction `0`, and executes a single-shot strict TypeScript `export function main(input?)` inside an isolated capped `tts` VM region, writing one deterministic JSON line `{ok,result,fuelUsed,peakBytes}` (or `{ok,error,code,fuelUsed,peakBytes}`) on standard output (section 10.4). Exits 0 on success, 1 on type/compile/taint/runtime/limit failure, and 2 on bad usage or an unreadable file. |
 | `tts --help` / `tts -h` | Prints a human-readable subcommand usage summary on standard output and exits 0. |
 | `tts --version` | Prints the 40-character commit hash the binary was built from, then a newline, on standard output and exits 0. |
 
@@ -477,7 +478,7 @@ Error codes, and the order in which a request is checked:
 | `busy` | `snapshot` names a live process whose state is not `idle` (a message is queued or a turn is in progress). |
 | `mailbox_full` | The process already has as many queued messages as the mailbox limit allows, or the message does not fit in what is left of the process's cap. The process is not affected. |
 | `bad_message` | The message does not fit the process's message type (section 3.7). The test is made when the process reaches the message, so until then the message waits in the mailbox and counts there like any other. The process is not affected. |
-| `bad_reply` | The reply value (or `snapshot` state value) holds a cycle or the reply line would be nested deeper than the JSON depth limit. A `send` reply also fails if it contains a `Map` or `Set`. |
+| `bad_reply` | The reply value (or `snapshot` state value) holds a cycle or the reply line would be nested deeper than the JSON depth limit. A `send` reply also fails if it contains a `Map` or `Set`. A `snapshot` state value also fails if any plain object holds an own property named `__tts_map` or `__tts_set` with a value other than `undefined`. |
 
 The JSON depth of a line counts the outer object as 1 and adds 1 for each object or array inside another.
 
@@ -587,7 +588,7 @@ It exits 0 when every reply matches and 1 when one does not, and prints each dif
 
 ## 9. Type-checking
 
-`tts check`, `tts test`, `tts sim` and `tts prove` type-check programs in-process using the strict TypeScript rules of `tsconfig.strict.json`. These commands require no external `node`, `tsc` or `tsgo` binary for type-checking. The reference for TypeScript semantics is `tsc` from `typescript@7.0.2` with the following settings:
+`tts check`, `tts test`, `tts sim`, `tts prove` and `tts eval` type-check programs in-process using the strict TypeScript rules of `tsconfig.strict.json`. These commands require no external `node`, `tsc` or `tsgo` binary for type-checking. The reference for TypeScript semantics is `tsc` from `typescript@7.0.2` with the following settings:
 
 `--noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --erasableSyntaxOnly --allowImportingTsExtensions --types '' --target esnext --module nodenext`
 
@@ -649,3 +650,25 @@ Open object synthesis can include additional string keys whose values satisfy th
 3. **Differential Node 24 parity (`--compare-node`) and `--json` output.**
    - With `--compare-node`, each selected `test_<name>()` is also invoked and awaited in Node 24 (`node` on `PATH`), verifying that Node 24 produces the same outcome (`true` / `null` / `undefined` return value, `false`, identical failure `string`, or thrown exception matching VM `error`/`stack`); any divergence marks the test failed (`ok: false`) with a parity mismatch message.
    - With `--json`, `tts test` writes one deterministic JSON summary line on standard output: `{"passed":<n>,"failed":<m>,"results":[{"file":"<path>","name":"test_<name>","ok":true|false,"durationMs":<ms>,"error":"<msg>"}]}` (where `"file"` is lexically normalized as in section 10.2, `"durationMs"` is a non-negative number, and `"error"` is omitted when `ok` is `true` and is a non-empty string when `ok` is `false`). When `--jobs=<n>` (`n > 1`, default `1`) is given, selected tests may execute concurrently across up to `<n>` isolated VM worker threads while preserving exact deterministic file and declaration result order relative to `--jobs=1`. Without `--json`, `tts test` prints human-readable per-test verdicts and a summary. `tts test` exits `0` when all selected tests pass (and at least one ran, or `--filter` matched zero) and `1` when any test fails.
+
+### 10.4 `tts eval`
+
+`tts eval [--input=<json>] [--prelude=<file.ts>] [--allow-reply-labels=<csv>] [--cap=<bytes>] [--alloc=<bytes>] [--depth=<n>] [--fuel=<n>] [--no-typecheck] <file.ts | ->` executes a single-shot strict TypeScript entrypoint inside a fresh, isolated `tts` VM region with pure-Rust pre-execution `__label` taint enforcement and zero Z3 dependency:
+
+1. **Usage and refusals (status 2).**
+   - Missing target, more than one target, unknown flags, invalid positive-integer flag values (`--cap`, `--alloc`, `--depth`, `--fuel`), empty `--prelude=`, or unreadable `<file.ts>` / `<prelude>` write an error on standard error, write nothing on standard output, and exit with status `2`.
+   - Passing `-` as the target reads the TypeScript source from standard input.
+2. **Entrypoint, prelude and type-checking.**
+   - A `tts eval` script exports `export function main()` or `export function main(input: T): R` (or `export async function main(input: T, caps: Caps): Promise<R>` when embedded via `tts-vm` / `@trusted-ts/vm` with a tool driver; calling `await` in standalone CLI `tts eval` without host tools fails with `code: "unsupported"`).
+   - When `--prelude=<file.ts>` is given, its contents are prepended to the script before type-checking, compilation and taint analysis (for example to declare branded `Input` types carrying `& { readonly __label?: "<tag>" }` or `/** @sanitizer */` helpers).
+   - Unless `--no-typecheck` is given, the script is type-checked in-process under section 9.
+   - The script is compiled under section 2 (without requiring `start` or `handle`).
+3. **Compile-time `__label` taint gate (before instruction `0`).**
+   - After compilation and before creating or running the VM region, `tts eval` runs the pure-Rust heap-aware crossing-taint analysis of section 10.2 item 1 on `main`'s return value (`reply`).
+   - Any phantom `__label` tag reaching `main`'s return value that is not listed in `--allow-reply-labels=<csv>` (default empty: default-deny for all labeled values) is refused **before instruction `0`** (`fuelUsed: 0`, `peakBytes: 0`, `code: "taint"`). Functions annotated with `/** @sanitizer */` declassify omitted labels identically to section 10.2 item 1.
+4. **Input decoding, metered execution and deterministic JSON output.**
+   - `--input=<json>` defaults to `null`. When `main` declares a parameter, `--input=<json>` is parsed as JSON and validated against the parameter's wire type (section 3.7); malformed JSON or a wire-type mismatch fails with `code: "input"` and `fuelUsed: 0`.
+   - Execution runs in a fresh isolated VM region bounded by `--cap` (default `4194304`), `--alloc` (default `1048576`), `--depth` (default `10000`) and `--fuel` (total VM instruction budget, default `100000000`). `peakBytes` records the peak metered heap and stack usage (`Meter::peak()`) reached during execution (including stack frames refunded before return).
+   - Standard output always carries one deterministic single-line JSON object:
+     - On success (exit `0`): `{"ok":true,"result":<json>,"fuelUsed":<n>,"peakBytes":<bytes>}` (where `undefined` result encodes as `null`, and cyclic or `Map`/`Set` return values fail with `code: "runtime"`).
+     - On failure (exit `1`): `{"ok":false,"error":"<msg>","code":"typecheck"|"refusal"|"taint"|"input"|"fuel"|"memory"|"depth"|"alloc"|"runtime"|"unsupported","fuelUsed":<n>,"peakBytes":<bytes>}`.

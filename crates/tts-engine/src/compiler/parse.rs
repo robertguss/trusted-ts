@@ -14,10 +14,10 @@ use super::check::allow::{self, PrimConst};
 use super::check::async_helpers::{self, AsyncHelper, HelperMap};
 use super::check::message;
 use super::check::start_const::{constant, find_direct_call_in_fn, starting_state};
-use super::check::{cps_caps, index_check};
+use super::check::{cps_caps, eval_caps, index_check};
 use super::diag::{
-    self, AliasEntry, Allowed, Refused, format_refused, line_col, refuse, top_function,
-    top_interface, top_type_alias, top_var_decl,
+    self, AliasEntry, Allowed, Refused, format_refused, line_col, top_function, top_interface,
+    top_type_alias, top_var_decl,
 };
 use super::emit::{Context, Emitter};
 use super::generics::{self, Specialized};
@@ -31,13 +31,91 @@ pub struct Refusal {
 }
 
 pub fn compile(source: &str, names: &mut Names) -> Result<Program, Refusal> {
-    parse_in_memory(source, names).map_err(|refused| {
-        let (line, col) = line_col(source, refused.at);
-        Refusal {
-            line: line as usize,
-            column: col as usize,
-            message: refused.what,
-        }
+    compile_in_memory(source, names, false, EntryMode::Actor)
+        .map(|o| o.program)
+        .map_err(|(_, refused)| {
+            let (line, col) = line_col(source, refused.at);
+            Refusal {
+                line: line as usize,
+                column: col as usize,
+                message: refused.what,
+            }
+        })
+}
+
+pub fn compile_eval_with_meta(
+    source: &str,
+    names: &mut Names,
+) -> Result<(Program, meta::ProgramMeta), String> {
+    compile_in_memory(source, names, true, EntryMode::Eval)
+        .map_err(|(msg, _)| msg)
+        .map(|o| (o.program, o.meta.expect("eval metadata requested")))
+}
+
+fn compile_in_memory(
+    source: &str,
+    names: &mut Names,
+    want_meta: bool,
+    entry_mode: EntryMode,
+) -> Result<TranslatedModules, (String, Refused)> {
+    let shown = if entry_mode == EntryMode::Eval {
+        "<eval>"
+    } else {
+        "<input>"
+    };
+    let wrap = |r: Refused| {
+        let msg = format_refused(
+            shown,
+            source,
+            Refused {
+                at: r.at,
+                what: r.what.clone(),
+            },
+        );
+        (msg, r)
+    };
+    diag::nesting(source).map_err(wrap)?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
+    if let Some(error) = parsed.diagnostics.errors().next() {
+        return Err(wrap(Refused {
+            at: error.labels.first().map_or(0, |label| label.offset()),
+            what: error.message.to_string(),
+        }));
+    }
+    if let Some(imp) = parsed.program.body.iter().find_map(|s| match s {
+        Statement::ImportDeclaration(i) => Some(i),
+        _ => None,
+    }) {
+        return Err(wrap(Refused {
+            at: imp.span.start,
+            what: "a top-level statement that is not allowed: ImportDeclaration (compile_file is required for imports)".to_string(),
+        }));
+    }
+    let mut module = Module {
+        shown: shown.to_string(),
+        source,
+        program: parsed.program,
+        imports: Vec::new(),
+        is_entry: true,
+    };
+    let specialized = generics::specialize(std::slice::from_mut(&mut module), &allocator)
+        .map_err(|(_, refusal)| wrap(refusal))?;
+    let mut single_err: Option<Refused> = None;
+    translate_modules_inner(
+        std::slice::from_ref(&module),
+        &specialized,
+        names,
+        &mut single_err,
+        want_meta,
+        entry_mode,
+    )
+    .map_err(|msg| {
+        let raw = single_err.unwrap_or_else(|| Refused {
+            at: 0,
+            what: msg.clone(),
+        });
+        (msg, raw)
     })
 }
 
@@ -132,50 +210,11 @@ pub fn metadata_with_generated_caps(
     .map(|o| o.meta.unwrap())
 }
 
-fn parse_in_memory(source: &str, names: &mut Names) -> Allowed<Program> {
-    diag::nesting(source)?;
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::ts().with_module(true)).parse();
-    if let Some(error) = parsed.diagnostics.errors().next() {
-        return Err(Refused {
-            at: error.labels.first().map_or(0, |label| label.offset()),
-            what: error.message.to_string(),
-        });
-    }
-    for stmt in &parsed.program.body {
-        if let Statement::ImportDeclaration(imp) = stmt {
-            return refuse(
-                imp.span,
-                "a top-level statement that is not allowed: ImportDeclaration (compile_file is required for imports)",
-            );
-        }
-    }
-    let mut module = Module {
-        shown: "<input>".to_string(),
-        source,
-        program: parsed.program,
-        imports: Vec::new(),
-        is_entry: true,
-    };
-    let specialized = generics::specialize(std::slice::from_mut(&mut module), &allocator)
-        .map_err(|(_, refusal)| refusal)?;
-    let mut single_err: Option<Refused> = None;
-    translate_modules_inner(
-        std::slice::from_ref(&module),
-        &specialized,
-        names,
-        &mut single_err,
-        false,
-        EntryMode::Actor,
-    )
-    .map(|o| o.program)
-    .map_err(|msg| single_err.unwrap_or(Refused { at: 0, what: msg }))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EntryMode {
     Actor,
     Test,
+    Eval,
 }
 
 fn check_non_caps_brands<'a>(
@@ -400,8 +439,14 @@ fn translate_modules_core<'a>(
                     && is_exported
                     && name.starts_with("test_")
                     && function.r#async;
-                if function.r#async && !entry_async && !test_async {
-                    if matches!(name, "handle" | "invariant" | "migrate" | "prevInvariant")
+                let eval_async = entry_mode == EntryMode::Eval
+                    && module.is_entry
+                    && is_exported
+                    && name == "main"
+                    && function.r#async;
+                if function.r#async && !entry_async && !test_async && !eval_async {
+                    if (entry_mode != EntryMode::Eval
+                        && matches!(name, "handle" | "invariant" | "migrate" | "prevInvariant"))
                         || name.starts_with("test_")
                     {
                         return err_at(
@@ -417,6 +462,7 @@ fn translate_modules_core<'a>(
                         params: Vec::new(),
                         caps_param: None,
                         caps_ops: Default::default(),
+                        eval_caps: Default::default(),
                         ask_err_keys: Vec::new(),
                     };
                     async_helpers[m_idx].insert(name, helper.clone());
@@ -425,7 +471,7 @@ fn translate_modules_core<'a>(
                     }
                     continue;
                 }
-                let fn_arity = if entry_async {
+                let fn_arity = if entry_async || (eval_async && function.params.items.len() >= 2) {
                     2
                 } else {
                     function.params.items.len() as u32
@@ -569,68 +615,92 @@ fn translate_modules_core<'a>(
             return Err((index, error));
         }
     }
+    let is_eval_mode = entry_mode == EntryMode::Eval;
     let mut entry_async_handle: Option<&Function<'a>> = None;
     let mut caps_aliases: HashSet<(usize, &'a str)> = HashSet::new();
-    for (m_idx, module) in modules.iter().enumerate() {
-        if m_idx < entry_idx || entry_mode == EntryMode::Actor {
-            for st in &module.program.body {
-                if let Some((f, true)) = top_function(st)
-                    && f.r#async
-                    && f.id.as_ref().is_some_and(|id| id.name == "handle")
-                {
-                    if m_idx == entry_idx {
-                        entry_async_handle = Some(f);
+    for helper in async_helpers.iter().flat_map(|helpers| helpers.values()) {
+        if is_eval_mode {
+            caps_aliases.extend(eval_caps::collect_eval_param_caps_aliases(
+                helper.module,
+                helper.function,
+                &alias_maps,
+            ));
+        } else {
+            caps_aliases.extend(cps_caps::collect_param_caps_aliases(
+                helper.module,
+                helper.function,
+                &alias_maps,
+            ));
+        }
+    }
+    let (entry_async_main, entry_eval_caps_info, entry_caps_info) = if is_eval_mode {
+        let (main_fn, info) = eval_caps::collect_and_validate_eval_caps(
+            modules,
+            &sources,
+            &local_types,
+            &alias_maps,
+            &local_fns,
+            &mut caps_aliases,
+            context.names,
+        )?;
+        (main_fn, info, None)
+    } else {
+        for (m_idx, module) in modules.iter().enumerate() {
+            if m_idx < entry_idx || entry_mode == EntryMode::Actor {
+                for st in &module.program.body {
+                    if let Some((f, true)) = top_function(st)
+                        && f.r#async
+                        && f.id.as_ref().is_some_and(|id| id.name == "handle")
+                    {
+                        if m_idx == entry_idx {
+                            entry_async_handle = Some(f);
+                        }
+                        caps_aliases.extend(cps_caps::collect_caps_aliases(m_idx, f, &alias_maps));
                     }
-                    caps_aliases.extend(cps_caps::collect_caps_aliases(m_idx, f, &alias_maps));
                 }
             }
         }
-    }
-    for helper in async_helpers.iter().flat_map(|helpers| helpers.values()) {
-        caps_aliases.extend(cps_caps::collect_param_caps_aliases(
-            helper.module,
-            helper.function,
-            &alias_maps,
-        ));
-    }
-    for (m_idx, module) in modules.iter().enumerate() {
-        for st in &module.program.body {
-            if let Some((iface, _)) = top_interface(st)
-                && cps_caps::interface_has_cap_member(m_idx, iface, &alias_maps)
-            {
-                cps_caps::validate_caps_interface(
+        for (m_idx, module) in modules.iter().enumerate() {
+            for st in &module.program.body {
+                if let Some((iface, _)) = top_interface(st)
+                    && cps_caps::interface_has_cap_member(m_idx, iface, &alias_maps)
+                {
+                    cps_caps::validate_caps_interface(
+                        &sources,
+                        m_idx,
+                        iface,
+                        &local_types,
+                        &alias_maps,
+                        &caps_aliases,
+                        context.names,
+                    )
+                    .map_err(|r| (m_idx, r))?;
+                    caps_aliases.insert((m_idx, iface.id.name.as_str()));
+                }
+            }
+        }
+        let info = entry_async_handle
+            .map(|f| {
+                cps_caps::validate_async_handle(
                     &sources,
-                    m_idx,
-                    iface,
+                    entry_idx,
+                    f,
                     &local_types,
                     &alias_maps,
+                    &local_fns[entry_idx],
                     &caps_aliases,
                     context.names,
                 )
-                .map_err(|r| (m_idx, r))?;
-                caps_aliases.insert((m_idx, iface.id.name.as_str()));
-            }
-        }
-    }
-
-    let entry_caps_info = entry_async_handle
-        .map(|f| {
-            cps_caps::validate_async_handle(
-                &sources,
-                entry_idx,
-                f,
-                &local_types,
-                &alias_maps,
-                &local_fns[entry_idx],
-                &caps_aliases,
-                context.names,
-            )
-            .map_err(|r| (entry_idx, r))
-        })
-        .transpose()?;
+                .map_err(|r| (entry_idx, r))
+            })
+            .transpose()?;
+        (None, None, info)
+    };
     async_helpers::validate(
         &mut async_helpers,
         entry_caps_info.as_ref().map(|info| &info.caps_ops),
+        entry_eval_caps_info.as_ref().map(|info| &info.tools),
+        is_eval_mode,
         &sources,
         &local_types,
         &alias_maps,
@@ -653,6 +723,7 @@ fn translate_modules_core<'a>(
     let annotations = meta::validate_sanitizers(modules, &alias_maps, context.names)?;
     let mut start = false;
     let mut handle: Option<&Function> = None;
+    let mut eval_main: Option<&Function> = None;
     let mut migrate_fn: Option<&Function> = None;
     let mut handle_caps_info: Option<cps_caps::CapsInfo<'a>> = None;
     let mut test_fns: Vec<(String, u32)> = Vec::new();
@@ -660,6 +731,7 @@ fn translate_modules_core<'a>(
         let at_m = |r| (m_idx, r);
         let is_actor = module.is_entry && entry_mode == EntryMode::Actor;
         let is_test = module.is_entry && entry_mode == EntryMode::Test;
+        let is_eval = module.is_entry && entry_mode == EntryMode::Eval;
         let mut mod_start = false;
         context.set_module(m_idx);
 
@@ -683,9 +755,11 @@ fn translate_modules_core<'a>(
                     && function.r#async;
                 let test_async =
                     is_test && exported && name.starts_with("test_") && function.r#async;
-                if function.r#async && !entry_async && !test_async {
+                let eval_async = is_eval && exported && name == "main" && function.r#async;
+                if function.r#async && !entry_async && !test_async && !eval_async {
                     if let Some(helper) = context.async_helpers[m_idx].get(name).cloned() {
-                        Emitter::validate_async_helper(&mut context, helper).map_err(at_m)?;
+                        Emitter::validate_async_helper(&mut context, helper, is_eval_mode)
+                            .map_err(at_m)?;
                     }
                     continue;
                 }
@@ -719,6 +793,38 @@ fn translate_modules_core<'a>(
                         m_idx,
                         call_span.start,
                         "async function handle may not be called directly",
+                    );
+                }
+                if module.is_entry
+                    && entry_async_main.is_some()
+                    && let Some(call_span) = find_direct_call_in_fn(function, "main")
+                {
+                    return err_at(
+                        m_idx,
+                        call_span.start,
+                        "async function main may not be called directly",
+                    );
+                }
+                if eval_async {
+                    let cinfo = entry_eval_caps_info.clone().unwrap_or_default();
+                    let compiled = Emitter::compile_async_eval(&mut context, function, &cinfo)
+                        .map_err(at_m)?;
+                    context.program.functions.push(compiled);
+                    context.program.handle = index;
+                    context.program.async_handle = cinfo.caps_name.is_some();
+                    eval_main = Some(function);
+                    continue;
+                }
+                if is_eval
+                    && exported
+                    && name == "main"
+                    && !function.r#async
+                    && function.params.items.len() > 1
+                {
+                    return err_at(
+                        m_idx,
+                        function.params.items[1].span.start,
+                        "non-async main may declare at most one parameter",
                     );
                 }
                 if entry_async {
@@ -847,6 +953,9 @@ fn translate_modules_core<'a>(
                     } else if name == "prevInvariant" {
                         context.program.prev_invariant = Some(index);
                     }
+                } else if is_eval && exported && name == "main" {
+                    context.program.handle = index;
+                    eval_main = Some(function);
                 } else if is_test && exported && name.starts_with("test_") {
                     test_fns.push((name.to_string(), index));
                 }
@@ -975,77 +1084,106 @@ fn translate_modules_core<'a>(
     if entry_mode == EntryMode::Test {
         return Ok(super::test_entry::finish(context.program, test_fns));
     }
-
-    match (start, handle) {
-        (true, Some(handle)) => {
-            if context.program.async_handle
-                && let Some(user_inv) = context.program.invariant
-            {
-                let wrap_idx = context.program.functions.len() as u32;
-                context.arity.push(1);
-                let wrap_fn =
-                    Emitter::emit_invariant_wrapper(&mut context, user_inv, entry_idx as u32);
-                context.program.functions.push(wrap_fn);
-                context.program.invariant = Some(wrap_idx);
-            }
-            if context.program.prev_invariant.is_some() && migrate_fn.is_none() {
-                return err_at(
-                    entry_idx,
-                    Span::default().start,
-                    "prevInvariant requires export function migrate",
-                );
-            }
-            if let Some(mig) = migrate_fn {
-                let param_ann = mig.params.items[0]
-                    .type_annotation
-                    .as_deref()
-                    .expect("migrate parameter type checked");
-                let prev_ty = message::build_from_type(
-                    &sources,
-                    entry_idx,
-                    &param_ann.type_annotation,
-                    &alias_maps,
-                    context.names,
-                )
-                .map_err(|r| (entry_idx, r))?;
-                debug_assert!(prev_ty.is_well_formed());
-                context.program.prev_state = Some(prev_ty);
-            }
-            let envs = handle_caps_info
-                .as_ref()
-                .map_or(&[][..], |c| c.envelopes.as_slice());
-            context.program.message = message::build_with_envelopes(
+    let is_eval = entry_mode == EntryMode::Eval;
+    if is_eval {
+        let Some(main_ast) = eval_main else {
+            return err_at(entry_idx, Span::default().start, "missing export: main");
+        };
+        if let Some(ann) = main_ast
+            .params
+            .items
+            .first()
+            .and_then(|p| p.type_annotation.as_deref())
+        {
+            let input_ty = message::build_from_type(
                 &sources,
                 entry_idx,
-                handle,
+                &ann.type_annotation,
                 &alias_maps,
-                envs,
+                false,
                 context.names,
             )
             .map_err(|r| (entry_idx, r))?;
-            context.program.compute_invariant_mutates();
-            debug_assert!(context.program.verify_stack_safety());
-            debug_assert!(context.program.message.is_well_formed());
-            let loops = context.loop_invs.take().unwrap_or_default();
-            let await_sites = context.await_sites.take().unwrap_or_default();
-            let built_meta = want_meta.then(|| {
-                meta::extract_meta(
-                    modules,
-                    &alias_maps,
-                    &local_fns,
-                    &context.async_helpers,
-                    (context.program.handle, annotations),
-                    (loops, await_sites),
-                    context.names,
-                )
-            });
-            Ok(TranslatedModules {
-                program: context.program,
-                meta: built_meta,
-                test_fns: Vec::new(),
-            })
+            debug_assert!(input_ty.is_well_formed());
+            context.program.message = input_ty;
+        } else {
+            context.program.message.types.clear();
         }
-        (false, _) => err_at(entry_idx, Span::default().start, "missing export: start"),
-        (_, None) => err_at(entry_idx, Span::default().start, "missing export: handle"),
+    } else {
+        let (true, Some(handle)) = (start, handle) else {
+            let what = if !start {
+                "missing export: start"
+            } else {
+                "missing export: handle"
+            };
+            return err_at(entry_idx, Span::default().start, what);
+        };
+        if context.program.async_handle
+            && let Some(user_inv) = context.program.invariant
+        {
+            let wrap_idx = context.program.functions.len() as u32;
+            context.arity.push(1);
+            let wrap_fn = Emitter::emit_invariant_wrapper(&mut context, user_inv, entry_idx as u32);
+            context.program.functions.push(wrap_fn);
+            context.program.invariant = Some(wrap_idx);
+        }
+        if context.program.prev_invariant.is_some() && migrate_fn.is_none() {
+            return err_at(
+                entry_idx,
+                Span::default().start,
+                "prevInvariant requires export function migrate",
+            );
+        }
+        if let Some(mig) = migrate_fn {
+            let param_ann = mig.params.items[0]
+                .type_annotation
+                .as_deref()
+                .expect("migrate parameter type checked");
+            let prev_ty = message::build_from_type(
+                &sources,
+                entry_idx,
+                &param_ann.type_annotation,
+                &alias_maps,
+                true,
+                context.names,
+            )
+            .map_err(|r| (entry_idx, r))?;
+            debug_assert!(prev_ty.is_well_formed());
+            context.program.prev_state = Some(prev_ty);
+        }
+        let envs = handle_caps_info
+            .as_ref()
+            .map_or(&[][..], |c| c.envelopes.as_slice());
+        context.program.message = message::build_with_envelopes(
+            &sources,
+            entry_idx,
+            handle,
+            &alias_maps,
+            envs,
+            context.names,
+        )
+        .map_err(|r| (entry_idx, r))?;
+        context.program.compute_invariant_mutates();
+        debug_assert!(context.program.message.is_well_formed());
     }
+    debug_assert!(context.program.verify_stack_safety());
+    let loops = context.loop_invs.take().unwrap_or_default();
+    let await_sites = context.await_sites.take().unwrap_or_default();
+    let built_meta = want_meta.then(|| {
+        meta::extract_meta(
+            modules,
+            &alias_maps,
+            &local_fns,
+            &context.async_helpers,
+            (context.program.handle, annotations),
+            (loops, await_sites),
+            is_eval,
+            context.names,
+        )
+    });
+    Ok(TranslatedModules {
+        program: context.program,
+        meta: built_meta,
+        test_fns: Vec::new(),
+    })
 }

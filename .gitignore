@@ -2,3 +2,4 @@
 /node_modules
 /specs/node_modules
 /lean/.lake
+/packages/vm/native/target

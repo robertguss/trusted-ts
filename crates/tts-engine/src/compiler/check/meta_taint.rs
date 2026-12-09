@@ -138,6 +138,7 @@ pub(crate) struct TaintAnalyzer<'a, 'm> {
     pub handle_returns: Vec<HandleReturnSite>,
     pending_returns: Vec<PendingTurn>,
     return_depth: usize,
+    eval_mode: bool,
 }
 
 impl<'a, 'm> TaintAnalyzer<'a, 'm> {
@@ -147,10 +148,11 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
         local_fns: &'m [HashMap<&'a str, (u32, u32)>],
         async_fns: &'m [HashMap<&'a str, usize>],
         module_consts: &'m [HashMap<String, TaintVal>],
-        (caps_name, caps_ans_taint, known_labels): (
+        (caps_name, caps_ans_taint, known_labels, eval_mode): (
             Option<String>,
             HashMap<String, TaintVal>,
             &'m BTreeSet<String>,
+            bool,
         ),
         entries: ((usize, TaintVal, TaintVal), Option<(usize, TaintVal)>),
     ) -> (Vec<SanitizerCallSite>, Vec<HandleReturnSite>) {
@@ -178,13 +180,19 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             handle_returns: Vec::new(),
             pending_returns: Vec::new(),
             return_depth: 0,
+            eval_mode,
         };
         if let Some(entry) = this.fn_asts.get(handle_fn_id) {
             let st = entry.func.span.start;
-            let state = this.seed(st, 0, state_seed);
-            let msg = this.seed(st, 1, msg_seed);
-            this.state_root = state.clone();
-            let _ = this.eval_function(handle_fn_id, &[sv(state), sv(msg)], true);
+            if eval_mode {
+                let input = this.seed(st, 0, msg_seed);
+                let _ = this.eval_function(handle_fn_id, &[sv(input)], true);
+            } else {
+                let state = this.seed(st, 0, state_seed);
+                let msg = this.seed(st, 1, msg_seed);
+                this.state_root = state.clone();
+                let _ = this.eval_function(handle_fn_id, &[sv(state), sv(msg)], true);
+            }
         }
         if let Some((migrate_fn_id, prev_seed)) = migrate
             && let Some(entry) = this.fn_asts.get(migrate_fn_id)
@@ -934,7 +942,18 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
                 if let Some(arg) = &ret.argument {
                     let s = self.eval_expr(arg, env);
                     if is_handle {
-                        if !s.turn_sites.is_empty() {
+                        if self.eval_mode {
+                            let (line, col) =
+                                line_col(self.modules[self.mod_idx].source, ret.span.start);
+                            self.pending_returns.push(PendingTurn {
+                                location: (self.modules[self.mod_idx].shown.clone(), line, col),
+                                tuple: AbsTaintVal::default(),
+                                effect: PendingEffect::new(
+                                    CrossingEffect::StandaloneReply(TaintVal::default()),
+                                    s.taint.clone(),
+                                ),
+                            });
+                        } else if !s.turn_sites.is_empty() {
                             self.pending_returns.extend(s.turn_sites.iter().cloned());
                         } else {
                             self.pending_returns.extend(self.tuple_turn_sites(

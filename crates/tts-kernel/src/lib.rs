@@ -123,6 +123,7 @@ pub const MAX_ID: f64 = 9_007_199_254_740_992.0;
 pub struct Meter {
     cap: usize,
     used: usize,
+    peak: usize,
     alloc: usize,
 }
 
@@ -131,6 +132,7 @@ verus! {
 pub struct Meter {
     pub cap: usize,
     pub used: usize,
+    pub peak: usize,
     pub alloc: usize,
 }
 }
@@ -162,7 +164,9 @@ impl End {
 verus_kernel! {
 impl Meter {
     pub open spec fn wf(&self) -> bool {
-        self.used_spec() <= self.cap_spec() && self.cap_spec() <= region::MAX_BYTES
+        self.used_spec() <= self.peak_spec()
+            && self.peak_spec() <= self.cap_spec()
+            && self.cap_spec() <= region::MAX_BYTES
     }
 
     pub closed spec fn cap_spec(&self) -> usize {
@@ -173,6 +177,10 @@ impl Meter {
         self.used
     }
 
+    pub closed spec fn peak_spec(&self) -> usize {
+        self.peak
+    }
+
     pub closed spec fn alloc_spec(&self) -> usize {
         self.alloc
     }
@@ -181,6 +189,7 @@ impl Meter {
         ensures
             m.wf(),
             m.used_spec() == 0,
+            m.peak_spec() == 0,
             m.alloc_spec() == alloc,
             m.cap_spec() == if cap <= region::MAX_BYTES { cap } else { region::MAX_BYTES },
     {
@@ -192,6 +201,7 @@ impl Meter {
         Meter {
             cap: capped,
             used: 0,
+            peak: 0,
             alloc,
         }
     }
@@ -200,6 +210,12 @@ impl Meter {
         ensures u == self.used_spec(),
     {
         self.used
+    }
+
+    pub fn peak(&self) -> (p: usize)
+        ensures p == self.peak_spec(),
+    {
+        self.peak
     }
 
     pub fn largest(&self) -> (a: usize)
@@ -217,16 +233,26 @@ impl Meter {
             final(self).alloc_spec() == old(self).alloc_spec(),
             match res {
                 Ok(()) => old(self).used_spec() + bytes <= old(self).cap_spec()
-                    && final(self).used_spec() == old(self).used_spec() + bytes,
+                    && final(self).used_spec() == old(self).used_spec() + bytes
+                    && final(self).peak_spec()
+                        == if old(self).used_spec() + bytes > old(self).peak_spec() {
+                            old(self).used_spec() + bytes
+                        } else {
+                            old(self).peak_spec() as int
+                        },
                 Err(e) => e == End::Memory
                     && old(self).used_spec() + bytes > old(self).cap_spec()
-                    && final(self).used_spec() == old(self).used_spec(),
+                    && final(self).used_spec() == old(self).used_spec()
+                    && final(self).peak_spec() == old(self).peak_spec(),
             },
     {
         if bytes > self.cap - self.used {
             return Err(End::Memory);
         }
         self.used += bytes;
+        if self.used > self.peak {
+            self.peak = self.used;
+        }
         Ok(())
     }
 
@@ -240,11 +266,18 @@ impl Meter {
             match res {
                 Ok(()) => bytes <= old(self).alloc_spec()
                     && old(self).used_spec() + bytes <= old(self).cap_spec()
-                    && final(self).used_spec() == old(self).used_spec() + bytes,
+                    && final(self).used_spec() == old(self).used_spec() + bytes
+                    && final(self).peak_spec()
+                        == if old(self).used_spec() + bytes > old(self).peak_spec() {
+                            old(self).used_spec() + bytes
+                        } else {
+                            old(self).peak_spec() as int
+                        },
                 Err(e) => e == End::Memory
                     && (bytes > old(self).alloc_spec()
                         || old(self).used_spec() + bytes > old(self).cap_spec())
-                    && final(self).used_spec() == old(self).used_spec(),
+                    && final(self).used_spec() == old(self).used_spec()
+                    && final(self).peak_spec() == old(self).peak_spec(),
             },
     {
         if bytes > self.alloc {
@@ -262,6 +295,7 @@ impl Meter {
             final(self).cap_spec() == old(self).cap_spec(),
             final(self).alloc_spec() == old(self).alloc_spec(),
             final(self).used_spec() == old(self).used_spec() - bytes,
+            final(self).peak_spec() == old(self).peak_spec(),
     {
         self.used -= bytes;
     }
