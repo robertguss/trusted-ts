@@ -206,9 +206,22 @@ pub fn collect_module_paths(entry: &Path) -> BTreeSet<PathBuf> {
     paths
 }
 
+fn resolve_virtual_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let norm = lexical_normalize(path);
+    if let (Some(parent), Some(name)) = (norm.parent(), norm.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    norm
+}
+
 struct Loader<'a> {
     allocator: &'a Allocator,
-    virtual_module: Option<(&'a Path, &'a str)>,
+    virtual_module: Option<(PathBuf, &'a str)>,
     typecheck: bool,
     done: HashMap<PathBuf, usize>,
     visiting: Vec<PathBuf>,
@@ -226,8 +239,8 @@ impl<'a> Loader<'a> {
         if let Some(&idx) = self.done.get(canon) {
             return Ok(idx);
         }
-        let source = match self.virtual_module {
-            Some((path, source)) if canon == path => source,
+        let source = match &self.virtual_module {
+            Some((path, source)) if canon == path.as_path() => *source,
             _ => self
                 .allocator
                 .alloc_str(&fs::read_to_string(canon).map_err(|e| LoadError::io(&shown, e))?),
@@ -273,8 +286,8 @@ impl<'a> Loader<'a> {
                 ));
             }
             let path = parent_dir.join(spec);
-            let child_canon = match self.virtual_module {
-                Some((file, _)) if lexical_normalize(&path) == file => file.to_owned(),
+            let child_canon = match &self.virtual_module {
+                Some((file, _)) if resolve_virtual_path(&path) == file.as_path() => file.clone(),
                 _ => fs::canonicalize(path).map_err(|e| {
                     LoadError::located(
                         &shown,
@@ -354,6 +367,14 @@ pub(super) fn load_type_graph<'a>(
     load(entry, allocator, None, true)
 }
 
+pub(super) fn load_type_graph_virtual<'a>(
+    entry: &Path,
+    allocator: &'a Allocator,
+    virtual_module: Option<(&'a Path, &'a str)>,
+) -> Result<Vec<Module<'a>>, LoadError> {
+    load(entry, allocator, virtual_module, true)
+}
+
 fn load<'a>(
     entry: &Path,
     allocator: &'a Allocator,
@@ -362,10 +383,14 @@ fn load<'a>(
 ) -> Result<Vec<Module<'a>>, LoadError> {
     let entry_logical = lexical_normalize(entry);
     let entry_shown = entry_logical.to_string_lossy().into_owned();
-    let entry_canon = fs::canonicalize(entry).map_err(|e| LoadError::io(&entry_shown, e))?;
+    let virtual_resolved = virtual_module.map(|(p, src)| (resolve_virtual_path(p), src));
+    let entry_canon = match &virtual_resolved {
+        Some((vpath, _)) if resolve_virtual_path(entry) == vpath.as_path() => vpath.clone(),
+        _ => fs::canonicalize(entry).map_err(|e| LoadError::io(&entry_shown, e))?,
+    };
     let mut loader = Loader {
         allocator,
-        virtual_module,
+        virtual_module: virtual_resolved,
         typecheck,
         done: HashMap::new(),
         visiting: Vec::new(),

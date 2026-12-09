@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use tts_kernel::region::{self, RESERVE};
 
 pub use self::cache::ProveOptions;
+use self::cache::emit_test::write_prepared_tests;
 use self::cache::{
     JsonActorEntry, emit_human_report, format_prove_json, prove_manifest_actors, prove_one_actor,
 };
@@ -81,6 +82,8 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
             opts.sarif_path = Some(parse_path_flag(sr, "--sarif=<file.sarif>")?);
         } else if let Some(c) = s.strip_prefix("--cache=") {
             opts.cache_dir = Some(parse_path_flag(c, "--cache=<dir>")?);
+        } else if let Some(d) = s.strip_prefix("--emit-test=") {
+            opts.emit_test_dir = Some(parse_path_flag(d, "--emit-test=<dir>")?);
         } else if s == "--json" {
             opts.json = true;
         } else if s.starts_with("--") {
@@ -100,7 +103,7 @@ fn parse_args(arguments: &[OsString]) -> Result<(ProveOptions, &Path), String> {
 
     let Some(target) = target else {
         return Err(
-            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--jobs=<n>] [--cert=<file.md>] [--sarif=<file.sarif>] [--cache=<dir>] [--json] <file.ts | manifest.json>"
+            "usage: tts prove [--unwind=<k>] [--timeout=<ms>] [--jobs=<n>] [--cert=<file.md>] [--sarif=<file.sarif>] [--cache=<dir>] [--emit-test=<dir>] [--json] <file.ts | manifest.json>"
                 .to_string(),
         );
     };
@@ -137,8 +140,19 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
 
-    let (mut module_digests_map, mut taint_audits, mut proof_reports, mut actor_files) =
-        (BTreeMap::new(), Vec::new(), Vec::new(), Vec::new());
+    let (
+        mut module_digests_map,
+        mut taint_audits,
+        mut proof_reports,
+        mut actor_files,
+        mut prepared_emits,
+    ) = (
+        BTreeMap::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
 
     let manifest_opt = if is_json_target {
         let spec = load_manifest_spec(target)?;
@@ -152,11 +166,18 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
             return Err("type-checking failed".to_string());
         }
         let out = prove_manifest_actors(&spec, &z3_bin, &z3_version, opts)?;
-        (module_digests_map, actor_files, taint_audits, proof_reports) = (
+        (
+            module_digests_map,
+            actor_files,
+            taint_audits,
+            proof_reports,
+            prepared_emits,
+        ) = (
             out.module_digests,
             out.actor_files,
             out.taint_audits,
             out.proof_reports,
+            out.prepared_emits,
         );
         Some(spec)
     } else {
@@ -169,7 +190,7 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
             .to_string_lossy();
         let kind_name = stem.strip_suffix(".ts").unwrap_or(&stem).to_string();
         let mut session = Z3Session::new(z3_bin);
-        let (ta, pr, hit) = prove_one_actor(
+        let (ta, pr, hit, prepared) = prove_one_actor(
             &kind_name,
             &kind_name,
             target,
@@ -182,8 +203,19 @@ pub fn run_prove(target: &Path, opts: &ProveOptions) -> Result<bool, String> {
         actor_files.push((display_path_from(target, target.parent()), hit));
         taint_audits.push(ta);
         proof_reports.push(pr);
+        prepared_emits.push(prepared);
         None
     };
+
+    if let Some(emit_dir) = &opts.emit_test_dir {
+        let summary = write_prepared_tests(emit_dir, &prepared_emits)?;
+        for path in &summary.written {
+            eprintln!("tts prove --emit-test: wrote {}", path.display());
+        }
+        for (actor, ob, reason) in &summary.skipped {
+            eprintln!("tts prove --emit-test: skipped {ob} on {actor} ({reason})");
+        }
+    }
 
     let all_passed = taint_audits.iter().all(|a| a.violations.is_empty())
         && proof_reports.iter().all(|r| {

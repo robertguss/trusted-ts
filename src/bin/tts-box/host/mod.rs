@@ -16,6 +16,7 @@ use std::convert::Infallible;
 use std::path::Path;
 
 use self::core::StartMode;
+use super::attest::AttestConfig;
 use super::listen::log::LogFormat;
 
 fn start(
@@ -23,8 +24,9 @@ fn start(
     db_file: Option<&Path>,
     mode: StartMode,
     log_format: LogFormat,
+    attest: Option<&AttestConfig>,
 ) -> Result<Infallible, String> {
-    let (mut host, caller) = recovery::build_host(file, db_file, mode, log_format)?;
+    let (mut host, caller) = recovery::build_host(file, db_file, mode, log_format, attest)?;
     host.serve(caller)
 }
 
@@ -32,30 +34,34 @@ pub(crate) fn run(
     file: &Path,
     db_file: Option<&Path>,
     log_format: LogFormat,
+    attest: Option<&AttestConfig>,
 ) -> Result<Infallible, String> {
-    start(file, db_file, StartMode::Line, log_format)
+    start(file, db_file, StartMode::Line, log_format, attest)
 }
 
 pub(crate) fn run_serve(
     file: &Path,
     db_file: Option<&Path>,
     log_format: LogFormat,
+    attest: Option<&AttestConfig>,
 ) -> Result<Infallible, String> {
-    start(file, db_file, StartMode::Serve, log_format)
+    start(file, db_file, StartMode::Serve, log_format, attest)
 }
 
 pub(crate) fn run_mcp(
     file: &Path,
     db_file: Option<&Path>,
     log_format: LogFormat,
+    attest: Option<&AttestConfig>,
 ) -> Result<Infallible, String> {
-    start(file, db_file, StartMode::Mcp, log_format)
+    start(file, db_file, StartMode::Mcp, log_format, attest)
 }
 
 pub(crate) fn run_codemode(
     file: &Path,
     db_file: Option<&Path>,
     log_format: LogFormat,
+    attest: Option<&AttestConfig>,
 ) -> Result<Infallible, String> {
-    start(file, db_file, StartMode::Code, log_format)
+    start(file, db_file, StartMode::Code, log_format, attest)
 }

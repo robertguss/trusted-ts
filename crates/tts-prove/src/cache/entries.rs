@@ -1,4 +1,4 @@
-//! Content-addressed `VERIFIED` proof cache (`--cache=<dir>`, `TTS_PROVE_CACHE`) and `--json` encoder (`contract.md` §10.2).
+//! Content-addressed `VERIFIED` proof cache (`--cache=<dir>`, `TTS_PROVE_CACHE`) and `--json` encoder (`contract/contract.md` §10.2).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
@@ -11,13 +11,14 @@ use tts_engine::compiler::compile_file_with_meta;
 use tts_engine::sim::manifest_spec::{ActorSpec, JsonVal, ManifestSpec, parse_json};
 use tts_kernel::names::Names;
 
-use super::cert::sha256_hex;
-use super::symexec::{
+use super::emit_test::{EmitActorInput, PreparedEmit, prepare_actor_tests};
+use crate::cert::sha256_hex;
+use crate::symexec::{
     ActorProofReport, ObligationReport, ObligationStatus, verify_actor_program_with_session,
 };
-use super::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
-use super::types::LoopCertEntry;
-use super::z3_session::Z3Session;
+use crate::taint::{ActorTaintAudit, check_manifest_actor_taint, check_standalone_taint};
+use crate::types::LoopCertEntry;
+use crate::z3_session::Z3Session;
 
 #[derive(Clone, Debug)]
 pub struct ProveOptions {
@@ -27,6 +28,7 @@ pub struct ProveOptions {
     pub cert_path: Option<PathBuf>,
     pub sarif_path: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
+    pub emit_test_dir: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -39,13 +41,14 @@ impl Default for ProveOptions {
             cert_path: None,
             sarif_path: None,
             cache_dir: None,
+            emit_test_dir: None,
             json: false,
         }
     }
 }
 
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 12;
-const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v12";
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 13;
+const CACHE_FORMAT_TAG: &str = "tts-prove-cache-v13";
 
 pub(crate) fn emit_human_report(
     taint_audits: &[ActorTaintAudit],
@@ -83,6 +86,9 @@ pub(crate) fn emit_human_report(
                         }
                     }
                 }
+                for hint in &ob.candidate_invariants {
+                    eprintln!("  candidate:  {hint}");
+                }
             }
         }
     }
@@ -105,7 +111,7 @@ pub(crate) struct JsonActorEntry<'a> {
     pub report: &'a ActorProofReport,
 }
 
-pub(super) fn push_json_str(out: &mut String, s: &str) {
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -193,6 +199,12 @@ pub(crate) fn format_prove_json(
         push_json_array(out, &entry.report.obligations, |out, ob| {
             out_kv_str(out, "{", "name", ob.name);
             out_kv_str(out, ",", "status", json_obligation_status(ob.status));
+            if !ob.candidate_invariants.is_empty() {
+                out.push_str(",\"candidateInvariants\":");
+                push_json_array(out, &ob.candidate_invariants, |out, s| {
+                    push_json_str(out, s)
+                });
+            }
             out.push('}');
         });
         out.push('}');
@@ -352,6 +364,7 @@ pub(crate) fn load_cached_report(
                 status: ObligationStatus::Proved,
                 detail: str_field(item, "detail")?.to_string(),
                 counterexample: None,
+                candidate_invariants: Vec::new(),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -417,7 +430,7 @@ pub(crate) fn store_verified_report(cache_dir: &Path, key: &str, report: &ActorP
     }
 }
 
-pub(super) fn out_kv_str(out: &mut String, prefix: &str, k: &str, v: &str) {
+pub(crate) fn out_kv_str(out: &mut String, prefix: &str, k: &str, v: &str) {
     out.push_str(prefix);
     push_json_str(out, k);
     out.push(':');
@@ -434,7 +447,7 @@ pub(crate) fn prove_one_actor(
     opts: &ProveOptions,
     session: &mut Z3Session,
     module_digests_map: &mut BTreeMap<String, String>,
-) -> Result<(ActorTaintAudit, ActorProofReport, bool), String> {
+) -> Result<(ActorTaintAudit, ActorProofReport, bool, PreparedEmit), String> {
     let mut names = Names::default();
     let (program, meta) = compile_file_with_meta(entry_path, &mut names)?;
     for (shown, bytes) in &meta.module_sources {
@@ -463,7 +476,7 @@ pub(crate) fn prove_one_actor(
         && let (Some(dir), Some(key)) = (&opts.cache_dir, &cache_key)
         && let Some(cached_rep) = load_cached_report(dir, key, actor_name)
     {
-        return Ok((taint_audit, cached_rep, true));
+        return Ok((taint_audit, cached_rep, true, PreparedEmit::default()));
     }
     let proof_rep = verify_actor_program_with_session(
         actor_name,
@@ -478,7 +491,23 @@ pub(crate) fn prove_one_actor(
     if taint_clean && let (Some(dir), Some(key)) = (&opts.cache_dir, &cache_key) {
         store_verified_report(dir, key, &proof_rep);
     }
-    Ok((taint_audit, proof_rep, false))
+    let prepared = opts
+        .emit_test_dir
+        .as_deref()
+        .map_or_else(PreparedEmit::default, |dir| {
+            prepare_actor_tests(
+                dir,
+                &EmitActorInput {
+                    actor: actor_name,
+                    kind_name,
+                    source_path: entry_path,
+                    program: &program,
+                    names: &names,
+                    report: &proof_rep,
+                },
+            )
+        });
+    Ok((taint_audit, proof_rep, false, prepared))
 }
 
 type ActorOutcome = (
@@ -486,6 +515,7 @@ type ActorOutcome = (
     ActorProofReport,
     bool,
     BTreeMap<String, String>,
+    PreparedEmit,
 );
 type WorkerItem = (usize, Result<ActorOutcome, String>);
 
@@ -494,6 +524,7 @@ pub(crate) struct ManifestProveOut {
     pub actor_files: Vec<(String, bool)>,
     pub taint_audits: Vec<ActorTaintAudit>,
     pub proof_reports: Vec<ActorProofReport>,
+    pub prepared_emits: Vec<PreparedEmit>,
 }
 
 fn prove_manifest_actor(
@@ -504,7 +535,7 @@ fn prove_manifest_actor(
     session: &mut Z3Session,
 ) -> Result<ActorOutcome, String> {
     let mut digests = BTreeMap::new();
-    let (ta, pr, hit) = prove_one_actor(
+    let (ta, pr, hit, prepared) = prove_one_actor(
         &actor.name,
         &actor.kind,
         &actor.program,
@@ -514,7 +545,7 @@ fn prove_manifest_actor(
         session,
         &mut digests,
     )?;
-    Ok((ta, pr, hit, digests))
+    Ok((ta, pr, hit, digests, prepared))
 }
 
 pub(crate) fn prove_manifest_actors(
@@ -578,13 +609,15 @@ pub(crate) fn prove_manifest_actors(
         actor_files: Vec::with_capacity(actor_count),
         taint_audits: Vec::with_capacity(actor_count),
         proof_reports: Vec::with_capacity(actor_count),
+        prepared_emits: Vec::with_capacity(actor_count),
     };
-    for (actor, (ta, pr, hit, digests)) in spec.actors.iter().zip(outcomes) {
+    for (actor, (ta, pr, hit, digests, prepared)) in spec.actors.iter().zip(outcomes) {
         out.module_digests.extend(digests);
         out.actor_files
             .push((display_path_from(&actor.program, anchor), hit));
         out.taint_audits.push(ta);
         out.proof_reports.push(pr);
+        out.prepared_emits.push(prepared);
     }
     Ok(out)
 }

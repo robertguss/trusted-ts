@@ -33,7 +33,7 @@
     "src/bin/tts-box/host/mcp_rpc.rs#Host::replied": "ebcb24dce822",
     "src/bin/tts-box/host/mcp_rpc.rs#Host::serve": "51b74d91da4c",
     "src/bin/tts-box/host/recovery.rs#Host::redrive_pending": "83484cee905d",
-    "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "3e4a7dc062c5",
+    "src/bin/tts-box/host/recovery.rs#engine_with_recovery": "ca8debeccacf",
     "src/bin/tts-box/replay.rs#compact_wal": "06f6961f4d5b",
     "src/bin/tts-box/replay.rs#sync_call": "2b4cbe149261",
     "src/bin/tts-box/router.rs#Router::has_suspended_ancestor": "b7c0b9d8113a",

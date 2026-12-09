@@ -4,7 +4,6 @@ mod manifest_load;
 pub(crate) mod network_config;
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +16,7 @@ use super::supervise::RestartPolicy;
 pub(crate) use super::sandbox::{Bound, ResourceMode};
 pub(crate) use manifest_load::read_for_doctor;
 pub use manifest_load::read_with_db;
+pub(crate) use manifest_load::read_with_db_and_guards;
 pub(crate) use manifest_load::reload_listen_network_policies;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub(crate) struct CodeModeConfig {
     pub(crate) boxes: Vec<usize>,
     pub(crate) peers: Vec<PeerGrant>,
     pub(crate) reply_labels: Vec<String>,
-    pub(crate) prelude: Option<PathBuf>,
+    pub(crate) prelude: Option<(PathBuf, String)>,
     pub(crate) cap: usize,
     pub(crate) fuel: u64,
 }
@@ -146,11 +146,7 @@ impl Manifest {
         &self,
         cfg: &CodeModeConfig,
     ) -> Result<tts_dx::codemode::CodeModePolicySpec, String> {
-        let prelude = cfg
-            .prelude
-            .as_ref()
-            .map(|p| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display())))
-            .transpose()?;
+        let prelude = cfg.prelude.as_ref().map(|(_, src)| src.clone());
         let peers = cfg
             .peers
             .iter()

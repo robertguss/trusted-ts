@@ -338,7 +338,16 @@ pub(crate) fn reload_listen_network_policies(
 }
 
 pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
-    let manifest = read_manifest(file, db_file)?;
+    read_with_db_and_guards(file, db_file, &[], None)
+}
+
+pub(crate) fn read_with_db_and_guards(
+    file: &Path,
+    db_file: Option<&Path>,
+    extra_guarded: &[PathBuf],
+    verified_content: Option<&str>,
+) -> Result<Manifest, String> {
+    let manifest = read_manifest(file, db_file, extra_guarded, verified_content)?;
     #[cfg(target_os = "linux")]
     if let Err(reason) = &manifest.active_resource {
         return Err(reason.clone());
@@ -347,13 +356,21 @@ pub fn read_with_db(file: &Path, db_file: Option<&Path>) -> Result<Manifest, Str
 }
 
 pub(crate) fn read_for_doctor(file: &Path) -> Result<Manifest, String> {
-    read_manifest(file, None)
+    read_manifest(file, None, &[], None)
 }
 
-fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String> {
+fn read_manifest(
+    file: &Path,
+    db_file: Option<&Path>,
+    extra_guarded: &[PathBuf],
+    verified_content: Option<&str>,
+) -> Result<Manifest, String> {
     let file = real(file)?;
     let base = file.parent().unwrap();
-    let content = load_manifest_json(&file)?;
+    let content = match verified_content {
+        Some(raw) => raw.to_string(),
+        None => load_manifest_json(&file)?,
+    };
     let json = Json::parse(&content, DEPTH).ok_or("the manifest is not valid JSON")?;
     let json = object(&json, "the manifest", &["processes"], &MANIFEST_OPT_KEYS)?;
     let mut flags = json
@@ -478,6 +495,11 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
     let mut guarded = vec![file.clone(), real(&own)?];
     if let Ok(tts) = real(&own.with_file_name("tts")) {
         guarded.push(tts);
+    }
+    let cwd_for_guards = env::current_dir().map_err(|e| e.to_string())?;
+    for extra in extra_guarded {
+        let joined = cwd_for_guards.join(extra);
+        guard_settled(&joined, &mut guarded);
     }
     let http = parse_http_origins(json.get("http"), base, &mut guarded)?;
     let kv = parse_kv_entries(json.get("kv"))?;
@@ -735,8 +757,10 @@ fn read_manifest(file: &Path, db_file: Option<&Path>) -> Result<Manifest, String
                             resolved.display()
                         ));
                     }
+                    let source = fs::read_to_string(&resolved)
+                        .map_err(|e| format!("{}: {e}", resolved.display()))?;
                     guarded.push(resolved.clone());
-                    Some(resolved)
+                    Some((resolved, source))
                 }
             };
             let cap = opt_whole_range(

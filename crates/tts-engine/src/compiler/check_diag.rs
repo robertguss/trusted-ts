@@ -5,9 +5,13 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-use super::bundle::display_path_from;
+use tts_kernel::bytecode::Program;
+use tts_kernel::names::Names;
+
+use super::bundle::{display_path_from, lexical_normalize};
 use super::hints::refusal_hint;
-use super::parse::subset_refusals;
+use super::meta::ProgramMeta;
+use super::parse::{EntryMode, compile_path_inner, subset_refusals, subset_refusals_with_virtual};
 use super::typecheck;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -147,4 +151,36 @@ pub fn check_files_json(files: &[OsString]) -> Result<(bool, String), String> {
     let ok = diagnostics.is_empty();
     let json = format_check_json(&diagnostics);
     Ok((ok, json))
+}
+
+pub fn check_and_compile_in_memory(
+    path: &Path,
+    virtual_source: Option<&str>,
+    names: &mut Names,
+) -> (Vec<CheckDiagnostic>, Result<(Program, ProgramMeta), String>) {
+    let norm = lexical_normalize(path);
+    let vmod = virtual_source.map(|src| (norm.as_path(), src));
+    let mut diagnostics = typecheck::diagnostics_in_memory(path, vmod)
+        .into_iter()
+        .map(|d| {
+            CheckDiagnostic::new(
+                d.file,
+                d.line,
+                d.col,
+                "tsc",
+                &format!("TS{}", d.code),
+                &d.message,
+            )
+        })
+        .collect::<Vec<_>>();
+    diagnostics.extend(
+        subset_refusals_with_virtual(path, vmod)
+            .iter()
+            .map(|error| parse_tts_refusal(error, path)),
+    );
+    diagnostics.sort();
+    diagnostics.dedup();
+    let compiled = compile_path_inner(path, names, true, EntryMode::Actor, vmod)
+        .map(|o| (o.program, o.meta.expect("actor metadata requested")));
+    (diagnostics, compiled)
 }

@@ -47,6 +47,7 @@ pub struct CryptoGrantSpec {
 #[derive(Clone, Debug)]
 pub struct BoxGrantSpec {
     pub name: String,
+    pub folder: PathBuf,
     pub lockfile: String,
     pub allow_labels: Vec<String>,
 }
@@ -816,13 +817,22 @@ pub fn load_manifest_spec(path: &Path) -> Result<ManifestSpec, String> {
         format!("{}: boxes must be an array", path.display())
     })? {
         let name = b.req_str("name", "a box is missing name")?;
+        let folder_raw = b.get("folder").and_then(JsonVal::as_str).unwrap_or("");
+        let folder = if folder_raw.is_empty() {
+            PathBuf::new()
+        } else {
+            base.join(folder_raw)
+        };
+        let lockfile = b
+            .get("lockfile")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let allow_labels = label_list(b.get("allowLabels"), &format!("box {name} allowLabels"))?;
         let spec = BoxGrantSpec {
-            lockfile: b
-                .get("lockfile")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("")
-                .to_string(),
-            allow_labels: label_list(b.get("allowLabels"), &format!("box {name} allowLabels"))?,
+            folder,
+            lockfile,
+            allow_labels,
             name: name.clone(),
         };
         if boxes.insert(name, spec).is_some() {

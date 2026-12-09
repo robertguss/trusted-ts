@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use super::super::attest::{AttestConfig, verify_boot_attestation};
 use super::super::cli::mcp;
 use super::super::config::{self, Manifest};
 use super::super::json::{Json, quoted};
@@ -19,7 +20,8 @@ use super::super::net::http_cb::CircuitBreaker;
 use super::super::net::http_pool::HttpPool;
 use super::super::peer::Lines;
 use super::super::replay::{
-    engine_ok, format_spawn_body, replay_turn, start_in_process_engine, sync_call,
+    ProcessSchemas, engine_ok, format_spawn_body, replay_turn, start_in_process_engine,
+    start_in_process_engine_attested, sync_call,
 };
 use super::super::router::{FrameId, Router};
 #[cfg(target_os = "linux")]
@@ -259,8 +261,12 @@ fn engine_with_recovery(
     manifest: &Manifest,
     router: &mut Router,
     mut wal: Option<&mut WalStore>,
+    pre_engine: Option<(Runtime, ProcessSchemas)>,
 ) -> Result<RecoveredEngine, String> {
-    let (mut engine, schemas) = start_in_process_engine(manifest)?;
+    let (mut engine, schemas) = match pre_engine {
+        Some(pair) => pair,
+        None => start_in_process_engine(manifest)?,
+    };
 
     let plan = match wal.as_deref_mut() {
         Some(store) => Some(store.load_recovery_plan()?),
@@ -371,11 +377,21 @@ pub(super) fn build_host(
     db_file: Option<&Path>,
     start_mode: StartMode,
     log_format: LogFormat,
+    attest_cfg: Option<&AttestConfig>,
 ) -> Result<(Host, Option<Lines>), String> {
     let failed = |error: io::Error| error.to_string();
     let manifest_path =
         env::current_dir().map_or_else(|_| file.to_path_buf(), |cwd| cwd.join(file));
-    let manifest = config::read_with_db(file, db_file)?;
+    let verified_attest = attest_cfg
+        .map(|cfg| verify_boot_attestation(cfg, &manifest_path))
+        .transpose()?;
+    let extra_guarded = attest_cfg.map_or_else(Vec::new, AttestConfig::guarded_paths);
+    let manifest = config::read_with_db_and_guards(
+        file,
+        db_file,
+        &extra_guarded,
+        verified_attest.as_ref().map(|a| a.manifest_raw.as_str()),
+    )?;
     if matches!(start_mode, StartMode::Serve)
         && manifest.listen.is_empty()
         && manifest.schedule.is_empty()
@@ -384,6 +400,13 @@ pub(super) fn build_host(
             "serve requires at least one listen or schedule entry in the manifest".to_string(),
         );
     }
+    let pre_engine = if let Some(att) = verified_attest.as_ref() {
+        att.verify_manifest_boxes_and_actors(&manifest)?;
+        Some(start_in_process_engine_attested(&manifest, Some(att))?)
+    } else {
+        None
+    };
+    let attested_manifest_sha256 = verified_attest.map(|a| a.manifest_sha256);
     let mut wal = match db_file {
         Some(db) => Some(WalStore::open(db)?),
         None => None,
@@ -461,7 +484,7 @@ pub(super) fn build_host(
     };
     let mut router = Router::new(&manifest);
     let (engine, schema_hashes, pending, had_prior_history) =
-        engine_with_recovery(&manifest, &mut router, wal.as_mut())?;
+        engine_with_recovery(&manifest, &mut router, wal.as_mut(), pre_engine)?;
     let (http_rx, http_tx) = wake_pipe()?;
     #[cfg(target_os = "macos")]
     let footprint_wake = node
@@ -571,6 +594,7 @@ pub(super) fn build_host(
         reloads_total: 0,
         reload_failures_total: 0,
         schema_hashes,
+        attested_manifest_sha256,
         codemode_cfg,
         codemode,
         next: 1,

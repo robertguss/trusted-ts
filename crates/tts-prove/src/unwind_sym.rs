@@ -1,6 +1,6 @@
 //! Shared symbolic execution state, unwinding queues, and value predicates (`contract.md` §3.5, §10.2).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use tts_kernel::End;
 use tts_kernel::bytecode::{Function as BcFunction, Program};
@@ -9,6 +9,7 @@ use tts_kernel::names::{MESSAGE, NAME, Names};
 use super::domain::SymCtx;
 use super::smt::{index_eq, parse_const_finite, push_conds, smt_and_all, smt_not, smt_or_all};
 use super::types::{ElemOrigin, ProveEnv, SymArr, SymField, SymHeap, SymVal};
+pub(crate) use super::types::{Frame, PathState};
 
 pub(crate) fn format_loc(program: &Program, fn_id: u32, pc: u32) -> String {
     let Some(func) = program.functions.get(fn_id as usize) else {
@@ -20,34 +21,6 @@ pub(crate) fn format_loc(program: &Program, fn_id: u32, pc: u32) -> String {
         .map_or("<input>", String::as_str);
     let (line, col) = func.spans.get(pc as usize).copied().unwrap_or((0, 0));
     format!("{file}:{line}:{col}")
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Frame {
-    pub fn_id: u32,
-    pub pc: u32,
-    pub slots: Vec<SymVal>,
-    pub stack: Vec<SymVal>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct PathState {
-    pub frames: Vec<Frame>,
-    pub heap: SymHeap,
-    pub conds: Vec<String>,
-    pub back_edges: HashMap<(u32, u32), usize>,
-    pub inducted_pcs: BTreeSet<(u32, u32)>,
-}
-
-impl PathState {
-    pub(crate) fn push_cond(&mut self, cond: String) -> bool {
-        push_conds(&mut self.conds, &[cond])
-    }
-
-    pub(crate) fn forked_with(&self, cond: String) -> Option<Self> {
-        let mut next = self.clone();
-        next.push_cond(cond).then_some(next)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +46,7 @@ pub(crate) struct FaultPath {
 pub(crate) struct UnwindPath {
     pub conds: Vec<String>,
     pub location: String,
+    pub loop_head: Option<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -324,6 +298,7 @@ impl StepQueues<'_, '_, '_> {
         self.unwinds.push(UnwindPath {
             conds,
             location: self.loc(),
+            loop_head: None,
         });
     }
 
@@ -366,7 +341,12 @@ impl StepQueues<'_, '_, '_> {
             let hits = st.back_edges.entry((self.cur_fn, to)).or_insert(0);
             *hits += 1;
             if *hits > unwind {
-                return self.push_unwind(st.conds);
+                self.unwinds.push(UnwindPath {
+                    conds: st.conds,
+                    location: self.loc(),
+                    loop_head: Some((self.cur_fn, to)),
+                });
+                return;
             }
         }
         st.frames[f_idx].pc = to;

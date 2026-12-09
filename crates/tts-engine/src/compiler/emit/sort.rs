@@ -134,6 +134,14 @@ impl<'a> Emitter<'a, '_, '_> {
             Some((_, src, f)) => (Some(src), Some(f)),
             None => (None, None),
         };
+        let mut slot_names = vec![None; live_slots as usize];
+        for scope in &self.scopes {
+            for (&name, loc) in &scope.declared {
+                if let Some(entry) = slot_names.get_mut(loc.slot as usize) {
+                    *entry = Some(name.to_string());
+                }
+            }
+        }
         loops.push(LoopMeta {
             fn_id: self.context.cur_fn_id,
             head_pc,
@@ -141,6 +149,7 @@ impl<'a> Emitter<'a, '_, '_> {
             body_pc,
             exit_pc,
             live_slots,
+            slot_names,
             kind,
             location: format!("{file}:{line}:{col}"),
             inv_src,

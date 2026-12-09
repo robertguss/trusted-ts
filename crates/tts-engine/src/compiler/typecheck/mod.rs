@@ -12,7 +12,7 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 
-use super::bundle::{LoadError, display_path_from, load_type_graph};
+use super::bundle::{LoadError, display_path_from, load_type_graph, load_type_graph_virtual};
 
 pub(super) use env::Diagnostic;
 
@@ -40,6 +40,33 @@ pub(super) fn diagnostics<P: AsRef<OsStr>>(files: &[P]) -> Vec<Diagnostic> {
             Err(LoadError::Subset(_)) => {}
         }
     }
+    diagnostics.retain(|d| seen.insert((d.file.clone(), d.line, d.col, d.code, d.message.clone())));
+    diagnostics
+}
+
+pub(super) fn diagnostics_in_memory(
+    path: &Path,
+    virtual_module: Option<(&Path, &str)>,
+) -> Vec<Diagnostic> {
+    let allocator = Allocator::default();
+    let mut diagnostics = match load_type_graph_virtual(path, &allocator, virtual_module) {
+        Ok(modules) => stmt::check_modules(&modules),
+        Err(LoadError::Type {
+            file,
+            line,
+            col,
+            code,
+            message,
+        }) => vec![Diagnostic {
+            file: display_path_from(Path::new(&file), None),
+            line,
+            col,
+            code,
+            message,
+        }],
+        Err(LoadError::Subset(_)) => Vec::new(),
+    };
+    let mut seen = BTreeSet::new();
     diagnostics.retain(|d| seen.insert((d.file.clone(), d.line, d.col, d.code, d.message.clone())));
     diagnostics
 }

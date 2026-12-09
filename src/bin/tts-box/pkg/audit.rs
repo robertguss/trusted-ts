@@ -20,7 +20,12 @@ enum AuditMode {
     Online(Option<String>),
 }
 
-type Advisory = (String, String, String, String);
+pub(crate) type Advisory = (String, String, String, String);
+
+pub(crate) enum OsvQueryMode<'a> {
+    File(&'a Path),
+    Url(Option<&'a str>),
+}
 
 fn is_loopback_host(host: &str) -> bool {
     host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
@@ -280,75 +285,92 @@ fn validate_source(source: &Path) -> Result<(usize, Vec<(String, String)>), Stri
     Ok((total, queries.into_iter().collect()))
 }
 
+pub(crate) fn audit_installed_box(
+    source: &Path,
+    mode: OsvQueryMode<'_>,
+) -> Result<(usize, Vec<Advisory>), String> {
+    let (total, queries) = validate_source(source)?;
+    let adv = match mode {
+        OsvQueryMode::File(path) => audit_from_file(path, &queries)?,
+        OsvQueryMode::Url(url_opt) => audit_online(url_opt, &queries)?,
+    };
+    Ok((total, adv))
+}
+
+fn audit_from_file(path: &Path, queries: &[(String, String)]) -> Result<Vec<Advisory>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| format!("{}: not valid UTF-8", path.display()))?;
+    let osv =
+        Json::parse(text, DEPTH).ok_or_else(|| format!("{}: not valid JSON", path.display()))?;
+    extract_advisories(&osv, queries, true).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn audit_online(
+    url_opt: Option<&str>,
+    queries: &[(String, String)],
+) -> Result<Vec<Advisory>, String> {
+    let url = url_opt.unwrap_or(DEFAULT_OSV_URL);
+    let (https, host, port, host_header, path, allow_private) = parse_osv_url(url)?;
+    if queries.is_empty() && url_opt.is_none() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<_> = queries
+        .iter()
+        .map(|(n, v)| {
+            format!(
+                r#"{{"package":{{"name":{},"ecosystem":"npm"}},"version":{}}}"#,
+                quoted(n),
+                quoted(v)
+            )
+        })
+        .collect();
+    let tls = https.then(http::tls_config).transpose()?;
+    let spec = HttpSpec {
+        origin_idx: 0,
+        https,
+        host,
+        port,
+        host_header,
+        allow_private,
+        keep_alive: None,
+        tls_gen: 0,
+        retry: None,
+        method: "POST".into(),
+        path,
+        headers: Vec::new(),
+        secret_headers: Vec::new(),
+        body: Some(format!(r#"{{"queries":[{}]}}"#, items.join(",")).into_bytes()),
+        default_json_ct: true,
+        deadline: Instant::now() + Duration::from_secs(15),
+        max_body: 16 * 1024 * 1024,
+        require_utf8: true,
+    };
+    match http::execute(spec, tls.as_ref(), &HttpPool::new()).result {
+        HttpResult::Ok {
+            status: 200, body, ..
+        } => {
+            let osv = std::str::from_utf8(&body)
+                .ok()
+                .and_then(|body| Json::parse(body, DEPTH))
+                .ok_or_else(|| format!("{url}: malformed OSV JSON response"))?;
+            extract_advisories(&osv, queries, false).map_err(|e| format!("{url}: {e}"))
+        }
+        HttpResult::Ok { status, .. } => {
+            Err(format!("OSV query to {url} failed with HTTP {status}"))
+        }
+        HttpResult::Err(r) => Err(format!("OSV query to {url} failed: {r}")),
+    }
+}
+
 fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory>, bool), String> {
     let (source, mode) = parse_args(arguments, usage)?;
     let (total, queries) = validate_source(&source)?;
     match mode {
         AuditMode::Offline => Ok((total, Vec::new(), true)),
-        AuditMode::OsvFile(path) => {
-            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| format!("{}: not valid UTF-8", path.display()))?;
-            let osv = Json::parse(text, DEPTH)
-                .ok_or_else(|| format!("{}: not valid JSON", path.display()))?;
-            let adv = extract_advisories(&osv, &queries, true)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((total, adv, false))
-        }
+        AuditMode::OsvFile(path) => Ok((total, audit_from_file(&path, &queries)?, false)),
         AuditMode::Online(url_opt) => {
-            let url = url_opt.as_deref().unwrap_or(DEFAULT_OSV_URL);
-            let (https, host, port, host_header, path, allow_private) = parse_osv_url(url)?;
-            if queries.is_empty() && url_opt.is_none() {
-                return Ok((total, Vec::new(), false));
-            }
-            let items: Vec<_> = queries
-                .iter()
-                .map(|(n, v)| {
-                    format!(
-                        r#"{{"package":{{"name":{},"ecosystem":"npm"}},"version":{}}}"#,
-                        quoted(n),
-                        quoted(v)
-                    )
-                })
-                .collect();
-            let tls = https.then(http::tls_config).transpose()?;
-            let spec = HttpSpec {
-                origin_idx: 0,
-                https,
-                host,
-                port,
-                host_header,
-                allow_private,
-                keep_alive: None,
-                tls_gen: 0,
-                retry: None,
-                method: "POST".into(),
-                path,
-                headers: Vec::new(),
-                secret_headers: Vec::new(),
-                body: Some(format!(r#"{{"queries":[{}]}}"#, items.join(",")).into_bytes()),
-                default_json_ct: true,
-                deadline: Instant::now() + Duration::from_secs(15),
-                max_body: 16 * 1024 * 1024,
-                require_utf8: true,
-            };
-            match http::execute(spec, tls.as_ref(), &HttpPool::new()).result {
-                HttpResult::Ok {
-                    status: 200, body, ..
-                } => {
-                    let osv = std::str::from_utf8(&body)
-                        .ok()
-                        .and_then(|body| Json::parse(body, DEPTH))
-                        .ok_or_else(|| format!("{url}: malformed OSV JSON response"))?;
-                    let adv = extract_advisories(&osv, &queries, false)
-                        .map_err(|e| format!("{url}: {e}"))?;
-                    Ok((total, adv, false))
-                }
-                HttpResult::Ok { status, .. } => {
-                    Err(format!("OSV query to {url} failed with HTTP {status}"))
-                }
-                HttpResult::Err(r) => Err(format!("OSV query to {url} failed: {r}")),
-            }
+            Ok((total, audit_online(url_opt.as_deref(), &queries)?, false))
         }
     }
 }

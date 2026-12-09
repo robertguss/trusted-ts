@@ -14,7 +14,7 @@ use tts_kernel::names::Names;
 use tts_kernel::value::{Tag, Value};
 
 use super::domain::SymCtx;
-use super::exec::explore_fn;
+use super::exec::{explore_fn, synthesize_candidates_for_unwind};
 use super::smt::{
     CheckResult, SmtVal, push_conds, smt_and_all, smt_not, smt_real_literal, smt_string_literal,
 };
@@ -41,6 +41,7 @@ pub struct ObligationReport {
     pub status: ObligationStatus,
     pub detail: String,
     pub counterexample: Option<Counterexample>,
+    pub candidate_invariants: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +140,28 @@ fn vm_transition_violation(line: &str) -> bool {
         && reply.get("error").and_then(JsonVal::as_str) == Some("invariant_violated")
 }
 
+fn vm_transition_error(line: &str) -> bool {
+    let Ok(reply) = parse_json(line) else {
+        return false;
+    };
+    reply
+        .get("id")
+        .and_then(JsonVal::as_u64)
+        .is_some_and(|id| id >= 2)
+        && reply.get("error").is_some()
+}
+
+pub(crate) fn timer_cex_uses_cancelled(
+    kind_name: &str,
+    program: &Program,
+    names: &Names,
+    state_json: Option<&str>,
+    msg_json: Option<&str>,
+) -> bool {
+    let ok_reply = replay_in_vm(kind_name, program, names, state_json, msg_json, false);
+    !ok_reply.as_deref().is_some_and(vm_transition_error)
+}
+
 fn confirm_in_vm(
     kind_name: &str,
     program: &Program,
@@ -149,10 +172,10 @@ fn confirm_in_vm(
     let first = replay_in_vm(kind_name, program, names, state_json, msg_json, false);
     if program.async_handle
         && msg_json.is_some()
-        && !first.as_deref().is_some_and(vm_transition_violation)
+        && !first.as_deref().is_some_and(vm_transition_error)
     {
         let cancelled = replay_in_vm(kind_name, program, names, state_json, msg_json, true);
-        if cancelled.as_deref().is_some_and(vm_transition_violation) {
+        if cancelled.as_deref().is_some_and(vm_transition_error) {
             return cancelled;
         }
     }
@@ -233,14 +256,24 @@ fn replay_in_vm(
 
 struct ObTrack {
     paths: usize,
-    outcome: (ObligationStatus, String, Option<Counterexample>),
+    outcome: (
+        ObligationStatus,
+        String,
+        Option<Counterexample>,
+        Vec<String>,
+    ),
 }
 
 impl ObTrack {
     fn proved(detail: &str) -> Self {
         ObTrack {
             paths: 0,
-            outcome: (ObligationStatus::Proved, detail.to_string(), None),
+            outcome: (
+                ObligationStatus::Proved,
+                detail.to_string(),
+                None,
+                Vec::new(),
+            ),
         }
     }
 
@@ -253,17 +286,28 @@ impl ObTrack {
     }
 
     fn fail(&mut self, status: ObligationStatus, detail: String, cex: Option<Counterexample>) {
-        self.outcome = (status, detail, cex);
+        self.outcome = (status, detail, cex, Vec::new());
+    }
+
+    fn fail_with_candidates(
+        &mut self,
+        status: ObligationStatus,
+        detail: String,
+        cex: Option<Counterexample>,
+        candidates: Vec<String>,
+    ) {
+        self.outcome = (status, detail, cex, candidates);
     }
 
     fn into_report(self, name: &'static str) -> ObligationReport {
-        let (status, detail, counterexample) = self.outcome;
+        let (status, detail, counterexample, candidate_invariants) = self.outcome;
         ObligationReport {
             name,
             paths_checked: self.paths.max(1),
             status,
             detail,
             counterexample,
+            candidate_invariants,
         }
     }
 }
@@ -422,15 +466,17 @@ pub fn verify_actor_program_with_session(
                 unwind,
             );
             if let Some(bound) = first_non_unsat_unwind(&mut ctx, &[], &pre.unwinds)? {
+                let cands = synthesize_candidates_for_unwind(env, &mut ctx, bound, unwind);
                 for obligation in [&mut panic, &mut ind] {
                     if obligation.is_proved() {
-                        obligation.fail(
+                        obligation.fail_with_candidates(
                             ObligationStatus::Unproved,
                             format!(
                                 "symbolic bound exceeded in invariant(state) at {}",
                                 bound.location
                             ),
-                            None,
+                            Some(plain_cex(bound.location.clone(), None)),
+                            cands.clone(),
                         );
                     }
                 }
@@ -527,15 +573,17 @@ pub fn verify_actor_program_with_session(
             if !matches!(ctx.check_disjuncts(&exprs)?, CheckResult::Unsat)
                 && let Some(u) = first_non_unsat_unwind(&mut ctx, &[], &handle_sum.unwinds)?
             {
+                let cands = synthesize_candidates_for_unwind(env, &mut ctx, u, unwind);
                 for ob in [&mut panic, &mut ind] {
                     if ob.is_proved() {
-                        ob.fail(
+                        ob.fail_with_candidates(
                             ObligationStatus::Unproved,
                             format!(
                                 "incomplete symbolic path (--unwind={unwind}) at {}",
                                 u.location
                             ),
                             Some(plain_cex(u.location.clone(), None)),
+                            cands.clone(),
                         );
                     }
                 }
@@ -593,10 +641,12 @@ pub fn verify_actor_program_with_session(
                 } else if let Some(u) =
                     first_non_unsat_unwind(&mut ctx, &path_cs, &post_sum.unwinds)?
                 {
-                    ind.fail(
+                    let cands = synthesize_candidates_for_unwind(env, &mut ctx, u, unwind);
+                    ind.fail_with_candidates(
                         ObligationStatus::Unproved,
                         format!("loop bound (--unwind={unwind}) exceeded in `invariant(nextState)` at {}", u.location),
                         Some(plain_cex(u.location.clone(), None)),
+                        cands,
                     );
                 } else {
                     let violation = smt_not(&returns_true_smt(&post_sum.returns));
@@ -678,18 +728,26 @@ pub fn verify_actor_program_with_session(
     }
 
     let loop_rep = match loop_fail {
-        Some((lf, st_j, msg_j)) => Some(ObligationReport {
-            name: "loop_invariant",
-            paths_checked: loop_certs.len().max(1),
-            status: lf.status,
-            detail: lf.detail,
-            counterexample: Some(Counterexample {
-                location: lf.location,
-                state_json: st_j,
-                msg_json: msg_j,
-                vm_confirmation: None,
-            }),
-        }),
+        Some((lf, st_j, msg_j)) => {
+            let vm_c = (lf.status == ObligationStatus::Falsified)
+                .then(|| {
+                    confirm_in_vm(kind_name, program, names, st_j.as_deref(), msg_j.as_deref())
+                })
+                .flatten();
+            Some(ObligationReport {
+                name: "loop_invariant",
+                paths_checked: loop_certs.len().max(1),
+                status: lf.status,
+                detail: lf.detail,
+                counterexample: Some(Counterexample {
+                    location: lf.location,
+                    state_json: st_j,
+                    msg_json: msg_j,
+                    vm_confirmation: vm_c,
+                }),
+                candidate_invariants: lf.candidate_invariants,
+            })
+        }
         None if !loop_certs.is_empty() => Some(ObligationReport {
             name: "loop_invariant",
             paths_checked: loop_certs.len(),
@@ -699,6 +757,7 @@ pub fn verify_actor_program_with_session(
                 loop_certs.len()
             ),
             counterexample: None,
+            candidate_invariants: Vec::new(),
         }),
         None => None,
     };
@@ -771,6 +830,7 @@ fn check_migrate_obligations(
                 status: ObligationStatus::Unproved,
                 detail: "old state schema exceeds symbolic instantiation depth".to_string(),
                 counterexample: None,
+                candidate_invariants: Vec::new(),
             })
             .collect());
     }
@@ -795,6 +855,7 @@ fn check_migrate_obligations(
                 status: ObligationStatus::Proved,
                 detail: "vacuously proved (prevInvariant is unsatisfiable)".to_string(),
                 counterexample: None,
+                candidate_invariants: Vec::new(),
             }];
             if env.program.invariant.is_some() {
                 out.push(ObligationReport {
@@ -803,6 +864,7 @@ fn check_migrate_obligations(
                     status: ObligationStatus::Proved,
                     detail: "vacuously proved (prevInvariant is unsatisfiable)".to_string(),
                     counterexample: None,
+                    candidate_invariants: Vec::new(),
                 });
             }
             return Ok(out);
@@ -1059,13 +1121,15 @@ fn check_init_invariant(
     if ob.is_proved()
         && let Some(u) = summary.unwinds.first()
     {
-        ob.fail(
+        let cands = synthesize_candidates_for_unwind(env, &mut ctx, u, unwind);
+        ob.fail_with_candidates(
             ObligationStatus::Unproved,
             format!(
                 "loop unwinding bound ({unwind}) exceeded in `invariant(start)` at {}",
                 u.location
             ),
             Some(plain_cex(u.location.clone(), None)),
+            cands,
         );
     }
 
