@@ -47,7 +47,7 @@ docker run --rm --user 1000:1000 --cap-drop=ALL --security-opt=no-new-privileges
         hono-api) framework=hono-fetch-bridge; set -- hono zod ;;
         express-app) framework=express-stream-bridge; set -- express marked ;;
       esac
-      stamp=$("$TTS_BOX_V30" add "$project/box" "$@" --adapter="$project/box/adapter.mjs")
+      stamp=$("$TTS_BOX_V30" add "$project/box" "$@")
       "$TTS_BOX_V30" install "$project/box" "$project/box/installed"
       node -e "
         const fs = require(\"node:fs\");
