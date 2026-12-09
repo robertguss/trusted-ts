@@ -1,5 +1,6 @@
 mod context;
 mod cps;
+mod cps_eval;
 mod expr;
 mod hof;
 mod ops;

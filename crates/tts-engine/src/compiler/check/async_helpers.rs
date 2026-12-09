@@ -20,6 +20,7 @@ pub(crate) struct AsyncHelper<'a> {
     pub params: Vec<&'a str>,
     pub caps_param: Option<usize>,
     pub caps_ops: BTreeSet<cps_caps::CapOp>,
+    pub eval_caps: HashMap<&'a str, Vec<(usize, usize)>>,
     pub ask_err_keys: Vec<&'a str>,
 }
 
@@ -76,6 +77,8 @@ fn scan_function<'a>(
 fn validate_signature<'a>(
     helper: &mut AsyncHelper<'a>,
     handle_ops: Option<&BTreeSet<cps_caps::CapOp>>,
+    eval_handle_caps: Option<&HashMap<&'a str, Vec<(usize, usize)>>>,
+    eval_mode: bool,
     sources: &[&'a str],
     local_types: &[HashSet<&'a str>],
     aliases: &AliasTable<'a>,
@@ -103,36 +106,66 @@ fn validate_signature<'a>(
         let Some(ann) = &param.type_annotation else {
             continue;
         };
-        if cps_caps::type_has_cap_member(helper.module, &ann.type_annotation, aliases) {
+        let is_cap = if eval_mode {
+            super::eval_caps::type_has_eval_cap(helper.module, &ann.type_annotation, aliases)
+        } else {
+            cps_caps::type_has_cap_member(helper.module, &ann.type_annotation, aliases)
+        };
+        if is_cap {
             if caps_param.replace(idx).is_some() {
                 return refuse(
                     f.params.span,
                     "an async helper may declare at most one Caps parameter",
                 );
             }
-            let info = cps_caps::validate_caps_type(
-                sources,
-                helper.module,
-                &ann.type_annotation,
-                ann.span,
-                local_types,
-                aliases,
-                caps_aliases,
-                names,
-            )?;
-            if let Some(ops) = handle_ops
-                && !info.caps_ops.is_subset(ops)
-            {
-                return refuse(
+            if eval_mode {
+                let info = super::eval_caps::validate_caps_type(
+                    sources,
+                    helper.module,
+                    &ann.type_annotation,
                     ann.span,
-                    format!(
-                        "async helper {} Caps capabilities must be a subset of async handle Caps",
-                        helper.name
-                    ),
-                );
+                    local_types,
+                    aliases,
+                    caps_aliases,
+                    names,
+                )?;
+                if let Some(allowed) = eval_handle_caps
+                    && !info.tools.keys().all(|k| allowed.contains_key(k))
+                {
+                    return refuse(
+                        ann.span,
+                        format!(
+                            "async helper {} Caps capabilities must be a subset of async main Caps",
+                            helper.name
+                        ),
+                    );
+                }
+                helper.eval_caps = info.tools;
+            } else {
+                let info = cps_caps::validate_caps_type(
+                    sources,
+                    helper.module,
+                    &ann.type_annotation,
+                    ann.span,
+                    local_types,
+                    aliases,
+                    caps_aliases,
+                    names,
+                )?;
+                if let Some(ops) = handle_ops
+                    && !info.caps_ops.is_subset(ops)
+                {
+                    return refuse(
+                        ann.span,
+                        format!(
+                            "async helper {} Caps capabilities must be a subset of async handle Caps",
+                            helper.name
+                        ),
+                    );
+                }
+                helper.caps_ops = info.caps_ops;
+                helper.ask_err_keys = info.ask_err_keys;
             }
-            helper.caps_ops = info.caps_ops;
-            helper.ask_err_keys = info.ask_err_keys;
         } else {
             allow::annotation_non_caps(
                 &param.type_annotation,
@@ -164,6 +197,8 @@ fn validate_signature<'a>(
 pub(crate) fn validate<'a>(
     helpers: &mut HelperTable<'a>,
     handle_ops: Option<&BTreeSet<cps_caps::CapOp>>,
+    eval_handle_caps: Option<&HashMap<&'a str, Vec<(usize, usize)>>>,
+    eval_mode: bool,
     sources: &[&'a str],
     local_types: &[HashSet<&'a str>],
     aliases: &AliasTable<'a>,
@@ -176,6 +211,8 @@ pub(crate) fn validate<'a>(
             validate_signature(
                 raw,
                 handle_ops,
+                eval_handle_caps,
+                eval_mode,
                 sources,
                 local_types,
                 aliases,

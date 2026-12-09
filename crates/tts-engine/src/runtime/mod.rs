@@ -165,3 +165,71 @@ impl Drop for Runtime {
         }
     }
 }
+
+pub fn parse_json_image(
+    text: &str,
+    depth: usize,
+    names: &Names,
+) -> Result<tts_kernel::image::Image, &'static str> {
+    let mut reader = json::Reader::new(text, depth);
+    let mut image = tts_kernel::image::Image::default();
+    let root = reader
+        .value(
+            1,
+            &mut Some(json::Sink {
+                image: &mut image,
+                names,
+            }),
+        )
+        .map_err(|_| "invalid JSON input")?;
+    if !reader.finished() {
+        return Err("trailing characters after JSON input");
+    }
+    image.seal(root);
+    Ok(image)
+}
+
+pub fn check_image_type(
+    message: &tts_kernel::message::MessageType,
+    image: &tts_kernel::image::Image,
+    names: &Names,
+) -> Result<(), String> {
+    let mut check = wire_check::Check::new(message, image);
+    loop {
+        let mut fuel = i64::MAX / 2;
+        match check.step(message, image, names, &mut fuel) {
+            wire_check::Outcome::Pending => {}
+            wire_check::Outcome::Fits => return Ok(()),
+            wire_check::Outcome::Misfit(segments) => {
+                if segments.is_empty() {
+                    return Err("input does not match declared type".to_string());
+                }
+                let mut path = String::from("input");
+                for seg in segments {
+                    match seg {
+                        wire_check::Segment::Key(key) => {
+                            path.push('.');
+                            path.push_str(&String::from_utf16_lossy(names.units(key)));
+                        }
+                        wire_check::Segment::Index(idx) => {
+                            path.push('[');
+                            path.push_str(&idx.to_string());
+                            path.push(']');
+                        }
+                    }
+                }
+                return Err(format!("input does not match declared type at {path}"));
+            }
+        }
+    }
+}
+
+pub fn encode_value_json(
+    region: &tts_kernel::region::Region,
+    names: &Names,
+    value: tts_kernel::value::Value,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<String, &'static str> {
+    encode::encode_standalone(region, names, value, max_bytes, max_depth)
+}

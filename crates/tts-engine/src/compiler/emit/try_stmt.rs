@@ -139,7 +139,7 @@ impl<'a> Emitter<'a, '_, '_> {
             return Ok(());
         }
 
-        if self.cps.is_some() && self.inline_ret.is_none() && argument.is_none() {
+        if self.is_actor_cps() && self.inline_ret.is_none() && argument.is_none() {
             self.emit_runtime_error();
             return Ok(());
         }

@@ -589,6 +589,7 @@ pub(crate) fn validate_sanitizers<'a>(
     Ok(sanitizers)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_meta<'a>(
     modules: &'a [Module<'a>],
     alias_maps: &[HashMap<&'a str, AliasEntry<'a>>],
@@ -599,6 +600,7 @@ pub(crate) fn extract_meta<'a>(
         Vec<super::loop_meta::LoopMeta>,
         Vec<super::loop_meta::AwaitSiteMeta>,
     ),
+    eval_mode: bool,
     names: &mut Names,
 ) -> ProgramMeta {
     let entry_idx = modules.len() - 1;
@@ -645,20 +647,21 @@ pub(crate) fn extract_meta<'a>(
         for stmt in &module.program.body {
             if let Some((f, exported)) = top_function(stmt) {
                 let fname = f.id.as_ref().map_or("", |id| id.name.as_str());
-                let entry_handle = module.is_entry && fname == "handle" && f.r#async;
+                let entry_name = if eval_mode { "main" } else { "handle" };
+                let entry_handle = module.is_entry && exported && fname == entry_name && f.r#async;
                 if f.r#async && !entry_handle {
                     continue;
                 }
                 if exported {
-                    if !module.is_entry && fname == "handle" && f.r#async {
+                    if !eval_mode && !module.is_entry && fname == "handle" && f.r#async {
                         continue;
                     }
                     if module.is_entry {
-                        if fname == "handle" {
+                        if fname == entry_name {
                             handle_ast = Some(f);
-                        } else if fname == "invariant" {
+                        } else if !eval_mode && fname == "invariant" {
                             invariant_ast = Some(f);
-                        } else if fname == "migrate" {
+                        } else if !eval_mode && fname == "migrate" {
                             migrate_ast = Some(f);
                         }
                     }
@@ -723,16 +726,25 @@ pub(crate) fn extract_meta<'a>(
             .map(|a| &a.type_annotation)
     };
     let mut declared_labels = const_labels;
-    let state_schema = param_ty(handle_ast, 0)
-        .or_else(|| param_ty(invariant_ast, 0))
-        .or(start_type_ann)
-        .map_or_else(ShapeSchema::default, |ty| {
-            build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
-        });
-    let prev_state_schema = param_ty(migrate_ast, 0)
-        .map(|ty| build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels));
+    let state_schema = if eval_mode {
+        ShapeSchema::default()
+    } else {
+        param_ty(handle_ast, 0)
+            .or_else(|| param_ty(invariant_ast, 0))
+            .or(start_type_ann)
+            .map_or_else(ShapeSchema::default, |ty| {
+                build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
+            })
+    };
+    let prev_state_schema = if eval_mode {
+        None
+    } else {
+        param_ty(migrate_ast, 0)
+            .map(|ty| build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels))
+    };
     let state_schema_hash = hash_shape_schema(&state_schema);
-    let msg_schema = param_ty(handle_ast, 1).map_or_else(ShapeSchema::default, |ty| {
+    let msg_param_idx = if eval_mode { 0 } else { 1 };
+    let msg_schema = param_ty(handle_ast, msg_param_idx).map_or_else(ShapeSchema::default, |ty| {
         build_schema(entry_idx, ty, alias_maps, names, &mut declared_labels)
     });
 
@@ -751,9 +763,10 @@ pub(crate) fn extract_meta<'a>(
 
     let (mut caps_name, mut caps_ans_taint, mut caps_ans_schemas) =
         (None, HashMap::new(), HashMap::new());
+    let caps_param_idx = if eval_mode { 1 } else { 2 };
     if let Some(h) = handle_ast
         && h.r#async
-        && let Some(cp) = h.params.items.get(2)
+        && let Some(cp) = h.params.items.get(caps_param_idx)
     {
         if let BindingPattern::BindingIdentifier(cid) = &cp.pattern {
             caps_name = Some(cid.name.to_string());
@@ -831,7 +844,7 @@ pub(crate) fn extract_meta<'a>(
         local_fns,
         &async_fn_ids,
         &module_const_taints,
-        (caps_name, caps_ans_taint, &declared_labels),
+        (caps_name, caps_ans_taint, &declared_labels, eval_mode),
         ((handle_fn_id as usize, state_seed, msg_seed), migrate_seed),
     );
 

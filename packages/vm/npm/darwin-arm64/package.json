@@ -1,0 +1,10 @@
+{
+  "name": "@trusted-ts/vm-darwin-arm64",
+  "version": "0.26.0",
+  "description": "Prebuilt @trusted-ts/vm native addon for macOS Apple Silicon",
+  "license": "MIT OR Apache-2.0",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "main": "tts-vm.darwin-arm64.node",
+  "files": ["tts-vm.darwin-arm64.node"]
+}

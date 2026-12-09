@@ -1,0 +1,25 @@
+{
+  "name": "@trusted-ts/vm",
+  "version": "0.26.0",
+  "description": "Embeddable verified TypeScript VM and Code Mode runtime for Node.js",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "optionalDependencies": {
+    "@trusted-ts/vm-darwin-arm64": "0.26.0",
+    "@trusted-ts/vm-linux-x64-gnu": "0.26.0",
+    "@trusted-ts/vm-linux-arm64-gnu": "0.26.0"
+  }
+}

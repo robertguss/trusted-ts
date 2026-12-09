@@ -15,9 +15,9 @@ authority = [
 core = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]
 
 [size]
-# Measured ceilings include the dedicated WAL writer, incremental KV counters, and suspended timer checkpoints.
-core_token_lines = 67431
-crate = { "tts-kernel" = 6682, "tts-wal" = 3229, "tts-engine" = 28118, "tts-prove" = 11508, tts = 17894 }
+# Measured ceilings include the dedicated WAL writer, incremental KV counters, suspended timer checkpoints, Meter::peak, EntryMode::Eval in-memory typecheck/CPS/taint/runtime helpers, and tts eval CLI wiring.
+core_token_lines = 68725
+crate = { "tts-kernel" = 6714, "tts-wal" = 3229, "tts-engine" = 29234, "tts-prove" = 11512, tts = 18036 }
 
 [surface]
 # The kernel exposes the legacy Landlock seccomp supplement. The WAL exposes indexed debugger reads.
@@ -35,7 +35,8 @@ rule = [
   { name = "tts-prove", allowed = ["tts-kernel", "tts-engine"], law = "tts-prove builds Z3 SMT verification, taint analysis, and proof certificates over tts-kernel and tts-engine" },
   { name = "tts-dx", allowed = ["tts-kernel", "tts-wal", "tts-engine"], law = "tts-dx provides companion developer tooling linked into tts-box outside the verified core" },
   { name = "tts-studio", allowed = ["tts-wal", "tts-engine", "tts-dx"], law = "tts-studio serves the loopback debugger library linked into tts-box outside the verified core" },
-  { name = "tts", allowed = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts-dx", "tts-studio"], law = "tts provides the two-binary CLI facade (tts + tts-box) and Linux sandbox host" },
+  { name = "tts-vm", allowed = ["tts-kernel", "tts-engine"], law = "tts-vm provides the embeddable metered VM and pre-execution taint verifier outside the verified core" },
+  { name = "tts", allowed = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts-dx", "tts-studio", "tts-vm"], law = "tts provides the two-binary CLI facade (tts + tts-box) and Linux sandbox host" },
 ]
 
 [[stage_order]]
@@ -49,7 +50,7 @@ test_runner = { reads = ["compiler", "engine", "runtime"] }
 
 [[stage_order]]
 crate = "tts"
-stages = ["prove", "bin"]
+stages = ["prove", "eval", "bin"]
 
 [concentration]
 population = ["tts-kernel", "tts-wal", "tts-engine", "tts-prove", "tts"]

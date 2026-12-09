@@ -136,7 +136,8 @@ pub fn check_standalone_taint(actor_name: &str, meta: &ProgramMeta) -> ActorTain
             | CrossingEffect::HostHttp { taint: t, .. }
             | CrossingEffect::HostPeer { taint: t, .. }
             | CrossingEffect::HostKv { taint: t, .. }
-            | CrossingEffect::HostCrypto { taint: t, .. } => t.all_labels(),
+            | CrossingEffect::HostCrypto { taint: t, .. }
+            | CrossingEffect::ToolCall { taint: t, .. } => t.all_labels(),
             CrossingEffect::HostTimer => BTreeSet::new(),
         };
         sr.check("reply", carried, &empty, &mut violations);
@@ -278,6 +279,9 @@ pub fn check_manifest_actor_taint(
                     |s| &s.allow_labels,
                 ),
             ),
+            CrossingEffect::ToolCall { tool_name, taint } => {
+                (format!("tool:{tool_name}"), taint, BTreeSet::new())
+            }
             CrossingEffect::HostTimer => continue,
         };
         let mut taint = taint.clone();

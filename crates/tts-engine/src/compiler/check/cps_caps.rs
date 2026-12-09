@@ -210,19 +210,48 @@ impl<'a> CapMarker<'a, '_> {
     }
 }
 
-pub(crate) fn collect_caps_aliases<'a>(
+pub(crate) fn collect_caps_aliases_at<'a>(
     entry_mod: usize,
-    handle: &'a Function<'a>,
+    function: &'a Function<'a>,
+    param_idx: usize,
     aliases: &AliasTable<'a>,
 ) -> HashSet<(usize, &'a str)> {
     let mut marker = CapMarker {
         aliases,
         seen: HashSet::new(),
     };
-    if let Some(caps_param) = handle.params.items.get(2)
+    if let Some(caps_param) = function.params.items.get(param_idx)
         && let Some(ann) = &caps_param.type_annotation
     {
         marker.mark_ty(entry_mod, &ann.type_annotation, 0);
+    }
+    marker.seen
+}
+
+pub(crate) fn collect_caps_aliases<'a>(
+    entry_mod: usize,
+    handle: &'a Function<'a>,
+    aliases: &AliasTable<'a>,
+) -> HashSet<(usize, &'a str)> {
+    collect_caps_aliases_at(entry_mod, handle, 2, aliases)
+}
+
+pub(crate) fn collect_param_caps_aliases_with<'a>(
+    mod_id: usize,
+    function: &'a Function<'a>,
+    aliases: &AliasTable<'a>,
+    has_cap: impl Fn(usize, &'a TSType<'a>) -> bool,
+) -> HashSet<(usize, &'a str)> {
+    let mut marker = CapMarker {
+        aliases,
+        seen: HashSet::new(),
+    };
+    for param in &function.params.items {
+        if let Some(ann) = &param.type_annotation
+            && has_cap(mod_id, &ann.type_annotation)
+        {
+            marker.mark_ty(mod_id, &ann.type_annotation, 0);
+        }
     }
     marker.seen
 }
@@ -232,18 +261,9 @@ pub(crate) fn collect_param_caps_aliases<'a>(
     function: &'a Function<'a>,
     aliases: &AliasTable<'a>,
 ) -> HashSet<(usize, &'a str)> {
-    let mut marker = CapMarker {
-        aliases,
-        seen: HashSet::new(),
-    };
-    for param in &function.params.items {
-        if let Some(ann) = &param.type_annotation
-            && type_has_cap_member(mod_id, &ann.type_annotation, aliases)
-        {
-            marker.mark_ty(mod_id, &ann.type_annotation, 0);
-        }
-    }
-    marker.seen
+    collect_param_caps_aliases_with(mod_id, function, aliases, |m, ty| {
+        type_has_cap_member(m, ty, aliases)
+    })
 }
 
 pub(crate) fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
@@ -257,7 +277,11 @@ pub(crate) fn promise_inner<'a>(ty: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
     (id.name == "Promise" && args.params.len() == 1).then(|| &args.params[0])
 }
 
-fn static_sig_name<'a>(key: &'a PropertyKey<'a>, computed: bool, span: Span) -> Allowed<&'a str> {
+pub(crate) fn static_sig_name<'a>(
+    key: &'a PropertyKey<'a>,
+    computed: bool,
+    span: Span,
+) -> Allowed<&'a str> {
     if !computed && let Some((name, _)) = allow::static_key(key) {
         allow::quoted_key(key)?;
         Ok(name)
@@ -266,7 +290,7 @@ fn static_sig_name<'a>(key: &'a PropertyKey<'a>, computed: bool, span: Span) -> 
     }
 }
 
-struct CapChecker<'a, 'b> {
+pub(crate) struct CapChecker<'a, 'b> {
     sources: &'b [&'a str],
     local_types: &'b [HashSet<&'a str>],
     aliases: &'b AliasTable<'a>,
@@ -439,6 +463,25 @@ impl<'a> CapChecker<'a, '_> {
 
     fn check_crossing_shape(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<()> {
         self.walk_flat(mod_id, ty, true, &mut HashSet::new(), 0)
+    }
+
+    pub(crate) fn check_non_caps_type<'b>(
+        sources: &[&'a str],
+        mod_id: usize,
+        ty: &'a TSType<'a>,
+        local_types: &'b [HashSet<&'a str>],
+        aliases: &'b AliasTable<'a>,
+        caps_aliases: &'b HashSet<(usize, &'a str)>,
+        names: &'b mut tts_kernel::names::Names,
+    ) -> Allowed<()> {
+        let checker = CapChecker {
+            sources,
+            local_types,
+            aliases,
+            caps_aliases,
+            names,
+        };
+        checker.check_non_caps_known(mod_id, ty)
     }
 
     fn check_non_caps_known(&self, mod_id: usize, ty: &'a TSType<'a>) -> Allowed<()> {

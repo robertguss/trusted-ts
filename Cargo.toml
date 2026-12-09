@@ -1,5 +1,6 @@
 [workspace]
-members = [".", "crates/tts-kernel", "crates/tts-wal", "crates/tts-engine", "crates/tts-prove", "crates/tts-dx", "crates/tts-studio"]
+members = [".", "crates/tts-kernel", "crates/tts-wal", "crates/tts-engine", "crates/tts-prove", "crates/tts-dx", "crates/tts-studio", "crates/tts-vm"]
+exclude = ["packages/vm/native"]
 default-members = ["."]
 
 [workspace.lints.rust]
@@ -35,6 +36,7 @@ tts-engine = { path = "crates/tts-engine" }
 tts-prove = { path = "crates/tts-prove" }
 tts-dx = { path = "crates/tts-dx" }
 tts-studio = { path = "crates/tts-studio" }
+tts-vm = { path = "crates/tts-vm" }
 libc = "=0.2.191"
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-native-certs = "=0.8.5"

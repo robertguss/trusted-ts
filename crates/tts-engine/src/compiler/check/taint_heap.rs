@@ -885,40 +885,98 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             })
             .collect();
         let a0 = arg_exprs.first().copied();
+        let all_args = || {
+            arg_taints.iter().fold(TaintVal::default(), |mut a, t| {
+                a.join(t);
+                a
+            })
+        };
         let first_arg = || arg_taints.first().cloned().unwrap_or_default();
-        let effect = match op {
-            "ask" => Some(CrossingEffect::HostAsk {
-                box_name: a0.and_then(str_lit),
-                taint: arg_taints.iter().fold(TaintVal::default(), |mut a, t| {
-                    a.join(t);
-                    a
-                }),
-            }),
-            "peer" => Some(CrossingEffect::HostPeer {
-                to_name: a0.and_then(extract_direct_peer_target),
-                taint: arg_taints.get(1).cloned().unwrap_or_default(),
-            }),
-            "http" => {
-                let mut taint = first_arg();
-                taint.fields.retain(|key, _| {
-                    matches!(key.as_str(), "origin" | "method" | "path" | "headers" | "body" | "json" | "parse")
-                        || key == "bodyBase64"
-                });
-                Some(CrossingEffect::HostHttp {
-                    origin_name: a0.and_then(|e| find_obj_prop(e, "origin").and_then(str_lit)),
+        let effect = if self.eval_mode {
+            let taint = all_args();
+            match op {
+                "http"
+                    if arg_exprs.len() == 1
+                        && a0.and_then(|e| find_obj_prop(e, "origin")).is_some() =>
+                {
+                    Some(CrossingEffect::HostHttp {
+                        origin_name: a0.and_then(|e| find_obj_prop(e, "origin").and_then(str_lit)),
+                        taint,
+                    })
+                }
+                "kv" if arg_exprs.len() == 1
+                    && a0.and_then(|e| find_obj_prop(e, "store")).is_some() =>
+                {
+                    Some(CrossingEffect::HostKv {
+                        store_name: a0.and_then(|e| find_obj_prop(e, "store").and_then(str_lit)),
+                        taint,
+                    })
+                }
+                "crypto"
+                    if arg_exprs.len() == 1
+                        && a0.and_then(|e| find_obj_prop(e, "op")).is_some() =>
+                {
+                    Some(CrossingEffect::HostCrypto {
+                        key_name: a0.and_then(|e| find_obj_prop(e, "key").and_then(str_lit)),
+                        taint,
+                    })
+                }
+                "ask" if arg_exprs.len() == 3 && a0.and_then(str_lit).is_some() => {
+                    Some(CrossingEffect::HostAsk {
+                        box_name: a0.and_then(str_lit),
+                        taint,
+                    })
+                }
+                "peer"
+                    if arg_exprs.len() == 2 && a0.and_then(extract_direct_peer_target).is_some() =>
+                {
+                    Some(CrossingEffect::HostPeer {
+                        to_name: a0.and_then(extract_direct_peer_target),
+                        taint,
+                    })
+                }
+                "timer" if arg_exprs.len() == 1 && taint.all_labels().is_empty() => {
+                    Some(CrossingEffect::HostTimer)
+                }
+                _ => Some(CrossingEffect::ToolCall {
+                    tool_name: op.to_string(),
                     taint,
-                })
+                }),
             }
-            "kv" => Some(CrossingEffect::HostKv {
-                store_name: a0.and_then(|e| find_obj_prop(e, "store").and_then(str_lit)),
-                taint: arg_taints.first().cloned().unwrap_or_default(),
-            }),
-            "crypto" => Some(CrossingEffect::HostCrypto {
-                key_name: a0.and_then(|e| find_obj_prop(e, "key").and_then(str_lit)),
-                taint: arg_taints.first().cloned().unwrap_or_default(),
-            }),
-            "timer" => Some(CrossingEffect::HostTimer),
-            _ => None,
+        } else {
+            match op {
+                "ask" => Some(CrossingEffect::HostAsk {
+                    box_name: a0.and_then(str_lit),
+                    taint: all_args(),
+                }),
+                "peer" => Some(CrossingEffect::HostPeer {
+                    to_name: a0.and_then(extract_direct_peer_target),
+                    taint: arg_taints.get(1).cloned().unwrap_or_default(),
+                }),
+                "http" => {
+                    let mut taint = first_arg();
+                    taint.fields.retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "origin" | "method" | "path" | "headers" | "body" | "json" | "parse"
+                        ) || key == "bodyBase64"
+                    });
+                    Some(CrossingEffect::HostHttp {
+                        origin_name: a0.and_then(|e| find_obj_prop(e, "origin").and_then(str_lit)),
+                        taint,
+                    })
+                }
+                "kv" => Some(CrossingEffect::HostKv {
+                    store_name: a0.and_then(|e| find_obj_prop(e, "store").and_then(str_lit)),
+                    taint: arg_taints.first().cloned().unwrap_or_default(),
+                }),
+                "crypto" => Some(CrossingEffect::HostCrypto {
+                    key_name: a0.and_then(|e| find_obj_prop(e, "key").and_then(str_lit)),
+                    taint: arg_taints.first().cloned().unwrap_or_default(),
+                }),
+                "timer" => Some(CrossingEffect::HostTimer),
+                _ => None,
+            }
         };
         if let Some(eff) = effect {
             let st_taint = self.heap.materialize(&self.state_root);
@@ -926,7 +984,8 @@ impl<'a, 'm> TaintAnalyzer<'a, 'm> {
             self.handle_returns.push(site);
         }
         let mut ans = self.caps_ans_taint.get(op).cloned().unwrap_or_default();
-        if op == "kv" {
+        if op == "kv" && (!self.eval_mode || a0.and_then(|e| find_obj_prop(e, "store")).is_some())
+        {
             let store = a0.and_then(|e| find_obj_prop(e, "store")).and_then(str_lit);
             let source = format!("\0kv:{}", store.as_deref().unwrap_or("*"));
             let ok = ans.fields.entry("ok".into()).or_default();

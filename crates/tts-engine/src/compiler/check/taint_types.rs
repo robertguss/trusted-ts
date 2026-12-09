@@ -138,6 +138,10 @@ pub enum CrossingEffect {
         key_name: Option<String>,
         taint: TaintVal,
     },
+    ToolCall {
+        tool_name: String,
+        taint: TaintVal,
+    },
     HostTimer,
 }
 
@@ -170,6 +174,10 @@ impl CrossingEffect {
                 key_name: key_name.clone(),
                 taint,
             },
+            Self::ToolCall { tool_name, .. } => Self::ToolCall {
+                tool_name: tool_name.clone(),
+                taint,
+            },
             Self::HostTimer => Self::HostTimer,
         }
     }
@@ -194,7 +202,8 @@ impl CrossingEffect {
             | Self::HostHttp { taint, .. }
             | Self::HostPeer { taint, .. }
             | Self::HostKv { taint, .. }
-            | Self::HostCrypto { taint, .. } => taint,
+            | Self::HostCrypto { taint, .. }
+            | Self::ToolCall { taint, .. } => taint,
             Self::HostTimer => return Self::HostTimer,
         };
         self.with_payload(taint.strip_labels(stripped))

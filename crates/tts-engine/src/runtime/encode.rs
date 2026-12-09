@@ -319,3 +319,54 @@ pub fn snapshot(
         }
     }
 }
+
+pub(super) fn encode_standalone(
+    region: &Region,
+    names: &Names,
+    value: Value,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<String, &'static str> {
+    let mut encoder = Encoder {
+        line: String::new(),
+        stack: Vec::new(),
+        held: 0,
+        started: true,
+        allow_collections: false,
+    };
+    let limits = Limits {
+        line: max_bytes.saturating_add(1),
+        depth: max_depth.saturating_add(1),
+        names,
+    };
+    let mut fuel = i64::MAX / 2;
+    if !encoder.value([region, region], &limits, value, false, &mut fuel) {
+        return Err("return value is cyclic, too deeply nested, or contains a Map or Set");
+    }
+    let mut meter = Meter::new(usize::MAX, usize::MAX);
+    loop {
+        match encoder.step_field(
+            "",
+            [region, region],
+            &limits,
+            Value::UNDEFINED,
+            &mut meter,
+            &mut fuel,
+        ) {
+            Ok(Progress::Pending) => fuel = i64::MAX / 2,
+            Ok(Progress::Done) => {
+                encoder.line.pop();
+                if encoder.line.len() > max_bytes {
+                    return Err("encoded JSON result exceeds size limit");
+                }
+                return Ok(encoder.line);
+            }
+            Ok(Progress::TooLarge) | Err(_) => {
+                return Err("encoded JSON result exceeds size limit");
+            }
+            Ok(Progress::BadReply) => {
+                return Err("return value is cyclic, too deeply nested, or contains a Map or Set");
+            }
+        }
+    }
+}

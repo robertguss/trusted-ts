@@ -16,6 +16,8 @@ use super::super::check::cps_caps::{CapOp, CapsInfo};
 use super::super::check::start_const::find_in_stmt;
 use super::super::diag::{Allowed, refuse, refuse_kind};
 use super::super::loop_meta::AwaitSiteMeta;
+use super::cps_eval::{AwaitCapture, CpsMode, FIRST_USER_SLOT, SLOT_LOCALS, SLOT_RESUME_K};
+pub(super) use super::cps_eval::{CpsState, SLOT_ANS};
 use super::{Context, Emitter, InlineRetCtx, Scope, declared_in};
 
 const SLOT_STATE: u32 = 0;
@@ -23,31 +25,16 @@ const SLOT_MSG: u32 = 1;
 const SLOT_WORK_STATE: u32 = 2;
 const SLOT_SEQ: u32 = 3;
 const SLOT_FRAMES: u32 = 4;
-pub(super) const SLOT_ANS: u32 = 5;
-const SLOT_LOCALS: u32 = 6;
-const SLOT_RESUME_K: u32 = 7;
-const FIRST_USER_SLOT: u32 = 8;
-
-pub(super) struct AwaitCapture {
-    save_pc: usize,
-    after_restore_pc: usize,
-    captured: Vec<u32>,
-}
-
-pub(super) struct CpsState<'a, 'c> {
-    pub(super) caps_ops: &'c BTreeSet<CapOp>,
-    pub(super) ask_err_keys: &'c [&'a str],
-    pub(super) resume_pcs: Vec<u32>,
-    pub(super) captures: Vec<AwaitCapture>,
-}
 
 impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
-    fn cps(&self) -> &CpsState<'a, 'c> {
-        self.cps.as_ref().expect("invariant: CPS state initialized")
-    }
-
-    fn cps_mut(&mut self) -> &mut CpsState<'a, 'c> {
-        self.cps.as_mut().expect("invariant: CPS state initialized")
+    fn actor_caps(&self) -> (&'c BTreeSet<CapOp>, &'c [&'a str]) {
+        match self.cps().mode {
+            CpsMode::Actor {
+                caps_ops,
+                ask_err_keys,
+            } => (caps_ops, ask_err_keys),
+            CpsMode::Eval { .. } => unreachable!("actor CPS expected"),
+        }
     }
 
     pub(crate) fn emit_invariant_wrapper(
@@ -108,8 +95,10 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         em.allow_await = true;
         em.caps_name = Some(caps_name);
         em.cps = Some(CpsState {
-            caps_ops: &caps_info.caps_ops,
-            ask_err_keys: &caps_info.ask_err_keys,
+            mode: CpsMode::Actor {
+                caps_ops: &caps_info.caps_ops,
+                ask_err_keys: &caps_info.ask_err_keys,
+            },
             resume_pcs: Vec::new(),
             captures: Vec::new(),
         });
@@ -144,10 +133,6 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         Ok(em.into_function("handle", 2, 2))
     }
 
-    pub(super) fn emit_get_to_slot(&mut self, src_slot: u32, key: u32, dst_slot: u32) {
-        self.emit_ops(&[Op::Load(src_slot), Op::Get(key), Op::Store(dst_slot)]);
-    }
-
     fn emit_has_key_str(&mut self, key: &str, obj_slot: u32) {
         self.emit_text_str(key);
         self.emit_ops(&[Op::Load(obj_slot), Op::Builtin(Builtin::HasKey, 1)]);
@@ -166,10 +151,6 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
     fn emit_single_prop_obj_to_slot(&mut self, key: u32, dst_slot: u32) {
         let shape = self.intern_shape(vec![key]);
         self.emit_ops(&[Op::Object(shape), Op::Store(dst_slot)]);
-    }
-
-    pub(super) fn emit_runtime_error(&mut self) {
-        self.emit_ops(&[Op::Null, Op::Length, Op::Return]);
     }
 
     fn emit_is_not_nullish(&mut self, slot: u32) {
@@ -221,6 +202,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
 
 enum AwaitCall<'a> {
     Cap(CapOp, Vec<&'a Expression<'a>>),
+    EvalTool(&'a str, Vec<&'a Expression<'a>>),
     Helper(AsyncHelper<'a>, Vec<&'a Expression<'a>>),
 }
 
@@ -244,7 +226,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         let not_obj = self.jump(Op::JumpIfNot);
         self.emit_get_to_slot(SLOT_MSG, k_from, from_slot);
 
-        let ops_vec: Vec<CapOp> = self.cps().caps_ops.iter().copied().collect();
+        let ops_vec: Vec<CapOp> = self.actor_caps().0.iter().copied().collect();
         let mut from_ors = Vec::new();
         for (i, op) in ops_vec.iter().enumerate() {
             self.emit(Op::Load(from_slot));
@@ -379,7 +361,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         self.land(is_err);
         let empty_shape = self.intern_shape(Vec::new());
         self.emit_ops(&[Op::Object(empty_shape), Op::Store(out_slot)]);
-        let mut err_keys: Vec<&str> = self.cps().ask_err_keys.to_vec();
+        let mut err_keys: Vec<&str> = self.actor_caps().1.to_vec();
         if !err_keys.contains(&"error") {
             err_keys.insert(0, "error");
         }
@@ -450,13 +432,31 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
             return refuse(recv.span, format!("await receiver must be {caps_name}"));
         }
         let op_str = mem.property.name.as_str();
+        if let CpsMode::Eval { tools } = self.cps().mode {
+            let Some(arities) = tools.get(op_str) else {
+                return refuse(
+                    mem.property.span,
+                    format!("capability {op_str} is not declared in Caps"),
+                );
+            };
+            if !arities
+                .iter()
+                .any(|&(min, max)| call.arguments.len() >= min && call.arguments.len() <= max)
+            {
+                return refuse(
+                    call.span,
+                    format!("caps.{op_str} called with wrong number of arguments"),
+                );
+            }
+            return Ok(AwaitCall::EvalTool(op_str, args));
+        }
         let Some(cap_op) = CapOp::parse(op_str) else {
             return refuse(
                 mem.property.span,
                 format!("{op_str} is not a valid Caps capability"),
             );
         };
-        if !self.cps().caps_ops.contains(&cap_op) {
+        if !self.actor_caps().0.contains(&cap_op) {
             return refuse(
                 mem.property.span,
                 format!("capability {op_str} is not declared in Caps"),
@@ -477,18 +477,26 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
     pub(crate) fn validate_async_helper(
         context: &mut Context<'a, 'n>,
         helper: AsyncHelper<'a>,
+        eval_mode: bool,
     ) -> Allowed<()> {
         let loop_invs = context.loop_invs.take();
         let await_sites = context.await_sites.take();
         let span = helper.function.span;
         let caps_ops = helper.caps_ops.clone();
         let ask_err_keys = helper.ask_err_keys.clone();
+        let eval_caps = helper.eval_caps.clone();
         let result = {
             let mut em = Emitter::new(context, span);
             em.allow_await = true;
             em.cps = Some(CpsState {
-                caps_ops: &caps_ops,
-                ask_err_keys: &ask_err_keys,
+                mode: if eval_mode {
+                    CpsMode::Eval { tools: &eval_caps }
+                } else {
+                    CpsMode::Actor {
+                        caps_ops: &caps_ops,
+                        ask_err_keys: &ask_err_keys,
+                    }
+                },
                 resume_pcs: Vec::new(),
                 captures: Vec::new(),
             });
@@ -632,6 +640,7 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
     pub(super) fn emit_actor_await(&mut self, aw: &'a AwaitExpression<'a>) -> Allowed<()> {
         let (cap_op, args) = match self.parse_await_call(aw)? {
             AwaitCall::Cap(cap_op, args) => (cap_op, args),
+            AwaitCall::EvalTool(tool, args) => return self.emit_eval_tool_await(tool, args),
             AwaitCall::Helper(helper, args) => {
                 return self.emit_inline_async_helper(helper, args, aw.argument.span(), false);
             }
@@ -747,74 +756,6 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
         Ok(())
     }
 
-    fn prune_dead_cps_captures(&mut self) {
-        let captures = std::mem::take(&mut self.cps_mut().captures);
-        if captures.is_empty() {
-            return;
-        }
-        let n = self.code.len();
-        loop {
-            let mut live_in: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for pc in (0..n).rev() {
-                    let op = self.code[pc];
-                    let mut cur = BTreeSet::new();
-                    let next = pc + 1;
-                    match op {
-                        Op::Return | Op::Throw => {}
-                        Op::Jump(t) => cur.extend(live_in[t as usize].iter().copied()),
-                        Op::JumpIfNot(t) | Op::And(t) | Op::Or(t) => {
-                            if next < n {
-                                cur.extend(live_in[next].iter().copied());
-                            }
-                            cur.extend(live_in[t as usize].iter().copied());
-                        }
-                        _ => {
-                            if next < n {
-                                cur.extend(live_in[next].iter().copied());
-                            }
-                        }
-                    }
-                    if !matches!(op, Op::Store(_)) {
-                        for h in &self.handlers {
-                            if pc >= h.start as usize && pc < h.end as usize {
-                                cur.extend(live_in[h.target as usize].iter().copied());
-                            }
-                        }
-                    }
-                    match op {
-                        Op::Store(s) => {
-                            cur.remove(&s);
-                        }
-                        Op::Load(s) => {
-                            cur.insert(s);
-                        }
-                        _ => {}
-                    }
-                    if cur != live_in[pc] {
-                        live_in[pc] = cur;
-                        changed = true;
-                    }
-                }
-            }
-            let mut pruned = false;
-            for cap in &captures {
-                let live = &live_in[cap.after_restore_pc];
-                for (idx, &slot) in cap.captured.iter().enumerate() {
-                    if !live.contains(&slot) && self.code[cap.save_pc + idx] == Op::Load(slot) {
-                        self.code[cap.save_pc + idx] = Op::Undefined;
-                        pruned = true;
-                    }
-                }
-            }
-            if !pruned {
-                break;
-            }
-        }
-    }
-
     pub(super) fn emit_return_value(
         &mut self,
         argument: Option<&'a Expression<'a>>,
@@ -835,6 +776,14 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
     }
 
     pub(super) fn emit_terminal_return(&mut self, arg: Option<&'a Expression<'a>>) -> Allowed<()> {
+        if self.is_eval_cps() {
+            let saved = self.slots;
+            self.emit_return_value(arg)?;
+            let ret_slot = self.emit_store_scratch();
+            self.emit_terminal_return_slot(ret_slot);
+            self.slots = saved;
+            return Ok(());
+        }
         let Some(value) = arg else {
             self.emit_runtime_error();
             return Ok(());
@@ -848,6 +797,11 @@ impl<'a, 'c, 'n> Emitter<'a, 'c, 'n> {
     }
 
     pub(super) fn emit_terminal_return_slot(&mut self, ret_slot: u32) {
+        if self.is_eval_cps() {
+            let shape = self.eval_done_shape();
+            self.emit_ops(&[Op::True, Op::Load(ret_slot), Op::Object(shape), Op::Return]);
+            return;
+        }
         self.emit_ops(&[Op::Load(ret_slot), Op::Receiver]);
         self.emit_number(0.0);
         self.emit_number(0.0);

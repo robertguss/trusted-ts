@@ -1,0 +1,11 @@
+{
+  "name": "@trusted-ts/vm-linux-x64-gnu",
+  "version": "0.26.0",
+  "description": "Prebuilt @trusted-ts/vm native addon for Linux x86_64 glibc",
+  "license": "MIT OR Apache-2.0",
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "main": "tts-vm.linux-x64-gnu.node",
+  "files": ["tts-vm.linux-x64-gnu.node"]
+}
