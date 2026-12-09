@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::json::{DEPTH, Json, Kind, quoted};
 use super::super::net::http::{self, HttpResult, HttpSpec};
 use super::super::net::http_pool::HttpPool;
 use super::super::net::http_util::{parse_origin_url, valid_path};
-use super::lockfile::{Failed, check, optional_adapter, optional_app, parsed, read_regular};
+use super::lockfile::{Failed, check, optional_app, optional_entry, parsed, read_regular};
 
 const DEFAULT_OSV_URL: &str = "https://api.osv.dev/v1/querybatch";
 
@@ -222,9 +222,13 @@ fn extract_advisories(
     Ok(advisories)
 }
 
-fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory>, bool), String> {
-    let (source, mode) = parse_args(arguments, usage)?;
-    if !fs::symlink_metadata(&source)
+pub(crate) fn audit_offline(source: &Path) -> Result<usize, String> {
+    let (total, _) = validate_source(source)?;
+    Ok(total)
+}
+
+fn validate_source(source: &Path) -> Result<(usize, Vec<(String, String)>), String> {
+    if !fs::symlink_metadata(source)
         .map_err(|e| format!("{}: {e}", source.display()))?
         .is_dir()
     {
@@ -236,19 +240,19 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
     );
     let pkg_b = read_regular(&pkg_p).map_err(Failed::into_msg)?;
     let lock_b = read_regular(&lock_p).map_err(Failed::into_msg)?;
-    let adapter = optional_adapter(&source).map_err(Failed::into_msg)?;
-    let _ = optional_app(&source, adapter.is_some()).map_err(Failed::into_msg)?;
+    let entry = optional_entry(source).map_err(Failed::into_msg)?;
+    let _ = optional_app(source, entry.allows_app()).map_err(Failed::into_msg)?;
     let pkg_j = parsed(&pkg_p, &pkg_b).map_err(Failed::into_msg)?;
     let lock_j = parsed(&lock_p, &lock_b).map_err(Failed::into_msg)?;
-    check(&pkg_j, &lock_j, &source, adapter.is_some())?;
+    check(&pkg_j, &lock_j, source, &entry)?;
     let Some(Kind::Object(packages)) = lock_j.get("packages").map(|p| &p.kind) else {
         return Err("package-lock.json names no packages".into());
     };
     let (mut queries, mut total) = (BTreeSet::new(), 0usize);
-    for (key, entry) in packages.iter().filter(|(k, _)| !k.is_empty()) {
+    for (key, pkg_entry) in packages.iter().filter(|(k, _)| !k.is_empty()) {
         total += 1;
-        let resolved = entry.get("resolved").and_then(Json::text).unwrap_or("");
-        let name = entry
+        let resolved = pkg_entry.get("resolved").and_then(Json::text).unwrap_or("");
+        let name = pkg_entry
             .get("name")
             .and_then(Json::text)
             .filter(|s| !s.is_empty())
@@ -257,7 +261,7 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
                     .map(|(_, p)| p)
                     .filter(|p| !p.is_empty())
             });
-        let ver = entry
+        let ver = pkg_entry
             .get("version")
             .and_then(Json::text)
             .filter(|s| !s.is_empty());
@@ -273,7 +277,12 @@ fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory
             _ => {}
         }
     }
-    let queries: Vec<_> = queries.into_iter().collect();
+    Ok((total, queries.into_iter().collect()))
+}
+
+fn run_audit(arguments: &[OsString], usage: &str) -> Result<(usize, Vec<Advisory>, bool), String> {
+    let (source, mode) = parse_args(arguments, usage)?;
+    let (total, queries) = validate_source(&source)?;
     match mode {
         AuditMode::Offline => Ok((total, Vec::new(), true)),
         AuditMode::OsvFile(path) => {

@@ -324,13 +324,22 @@ export const app = {
     )
     .unwrap();
 
+    fs::write(
+        dir.join("bridge.mjs"),
+        include_str!("../src/bin/tts-box/bridge.mjs"),
+    )
+    .unwrap();
+    assert!(!dir.join("express/box/adapter.mjs").exists());
+    assert!(!dir.join("hono/box/adapter.mjs").exists());
     let runner = dir.join("verify_adapters.mjs");
     fs::write(
         &runner,
         r#"import assert from "node:assert/strict";
 import zlib from "node:zlib";
-import { handleHttp as expressHandle } from "./express/box/adapter.mjs";
-import { handleHttp as honoHandle } from "./hono/box/adapter.mjs";
+import { createBridge } from "./bridge.mjs";
+
+const { handleHttp: expressHandle } = await createBridge(new URL("./express/box/bridge.json", import.meta.url));
+const { handleHttp: honoHandle } = await createBridge(new URL("./hono/box/bridge.json", import.meta.url));
 
 for (const [name, fn] of [["express", expressHandle], ["hono", honoHandle]]) {
   const gz = await fn({ method: "GET", path: "/gz", headers: [["accept-encoding", "gzip"]], body: "" });

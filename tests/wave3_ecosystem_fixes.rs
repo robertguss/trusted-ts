@@ -82,21 +82,26 @@ export function app(req, res) {{
     )
     .unwrap();
 
+    fs::write(
+        dir.join("bridge.mjs"),
+        include_str!("../src/bin/tts-box/bridge.mjs"),
+    )
+    .unwrap();
+    assert!(!target.join("box/adapter.mjs").exists());
     let runner = dir.join("verify_drain.mjs");
     fs::write(
         &runner,
         r#"import assert from "node:assert/strict";
 import fs from "node:fs";
-import { handleHttp, streamHttp } from "./express/box/adapter.mjs";
+import { createBridge } from "./bridge.mjs";
 
+const { handleHttp, streamHttp } = await createBridge(new URL("./express/box/bridge.json", import.meta.url));
 const expected = fs.readFileSync("./big-static.bin");
 
-// 1. Missing Host header defaults cleanly to sandbox.local
 const hostRes = await handleHttp({ method: "GET", path: "/host", headers: [], body: "" });
 assert.equal(hostRes.status, 200);
 assert.equal(JSON.parse(hostRes.body).host, "sandbox.local");
 
-// 2. handleHttp piping a 512 KiB ReadStream (> 16 KiB highWaterMark) must NOT deadlock
 const stRes = await Promise.race([
   handleHttp({ method: "GET", path: "/static", headers: [], body: "" }),
   new Promise((_, rej) => setTimeout(() => rej(new Error("handleHttp pipe deadlocked")), 5000)),
@@ -107,8 +112,7 @@ const decoded = Buffer.from(stRes.bodyBase64, "base64");
 assert.equal(decoded.length, expected.length);
 assert.equal(Buffer.compare(decoded, expected), 0);
 
-// 3. streamHttp piping a 512 KiB ReadStream must also drain cleanly
-const sseRes = streamHttp({ method: "GET", path: "/sse-big", headers: [], body: "" });
+const sseRes = await streamHttp({ method: "GET", path: "/sse-big", headers: [], body: "" });
 const streamed = Buffer.from(
   await Promise.race([
     sseRes.arrayBuffer(),

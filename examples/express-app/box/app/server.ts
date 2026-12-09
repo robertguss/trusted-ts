@@ -1,7 +1,3 @@
-// Express-compatible TypeScript middleware + router executed by Node 24+ native TS stripping.
-// When installing real `express` + `marked` via `tts-box add box express marked --adapter=box/adapter.mjs`,
-// swap `createMiniExpress()` for `import express from "express"; const app = express();` —
-// `box/adapter.mjs` dispatches real `IncomingMessage` / `ServerResponse` into `app(req, res)` unchanged.
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 type NextFn = (err?: unknown) => void;
@@ -55,7 +51,6 @@ function createMiniExpress(): ExpressLikeApp {
 
 export const app: ExpressLikeApp = createMiniExpress();
 
-// Middleware: attach security headers to every response.
 app.use((_req, res, next) => {
   res.setHeader("x-powered-by", "tts-box-express-bridge");
   next();

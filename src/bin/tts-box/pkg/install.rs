@@ -9,10 +9,11 @@ use tts_kernel::crypto::sha256_hex;
 use super::super::json::Json;
 use super::super::sandbox::path::{beside, flag};
 use super::lockfile::{
-    Failed, check, io, node, optional_adapter, optional_app, parsed, refused, shipped,
+    BoxEntry, Failed, check, io, node, optional_app, optional_entry, parsed, refused, shipped,
 };
 
 const ENTRY: &str = include_str!("../entry.mjs");
+pub(crate) const BRIDGE: &str = include_str!("../bridge.mjs");
 const RESOLVER: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
 const OLDEST: (u32, u32) = (11, 10);
 
@@ -34,16 +35,13 @@ pub(super) fn npm(node: &Path) -> Result<PathBuf, Failed> {
     }
 }
 
-pub(crate) fn stamp(
-    lock: &[u8],
-    adapter: Option<&[u8]>,
-    app_files: &[(String, Vec<u8>)],
-) -> String {
+pub(crate) fn stamp(lock: &[u8], entry: &BoxEntry, app_files: &[(String, Vec<u8>)]) -> String {
     let lock_hash = sha256_hex(lock);
-    let Some(adapter_bytes) = adapter else {
-        return lock_hash;
+    let mut combined = match entry {
+        BoxEntry::Plain => return lock_hash,
+        BoxEntry::Adapter(bytes) => format!("{lock_hash}\n{}\n", sha256_hex(bytes)),
+        BoxEntry::Bridge(bytes) => format!("bridge\n{lock_hash}\n{}\n", sha256_hex(bytes)),
     };
-    let mut combined = format!("{lock_hash}\n{}\n", sha256_hex(adapter_bytes));
     for (rel, bytes) in app_files {
         combined.push_str(rel);
         combined.push('\t');
@@ -143,18 +141,17 @@ pub fn install(source: &Path, folder: &Path) -> Result<(), Failed> {
         fs::read(&manifest).map_err(io(&manifest))?,
         fs::read(&lockfile).map_err(io(&lockfile))?,
     );
-    let adapter = optional_adapter(source)?;
-    let app_files = optional_app(source, adapter.is_some())?;
-    check(
+    let entry = optional_entry(source)?;
+    let app_files = optional_app(source, entry.allows_app())?;
+    let dep_count = check(
         &parsed(&manifest, &package)?,
         &parsed(&lockfile, &lock)?,
         source,
-        adapter.is_some(),
+        &entry,
     )
     .map_err(Failed::Refused)?;
-    let node = node().map_err(Failed::Refused)?;
-    let npm = npm(&node)?;
-    let mark_hash = stamp(&lock, adapter.as_deref(), &app_files);
+    let skip_npm = matches!(entry, BoxEntry::Bridge(_)) && dep_count == 0;
+    let mark_hash = stamp(&lock, &entry, &app_files);
     let (staging, held) = (
         beside(&folder, ".staging"),
         beside(&folder, ".staging").join("box"),
@@ -164,17 +161,34 @@ pub fn install(source: &Path, folder: &Path) -> Result<(), Failed> {
     fs::write(held.join("package.json"), &package).map_err(io(&held))?;
     fs::write(held.join("package-lock.json"), &lock).map_err(io(&held))?;
     copy(source, &held).map_err(io(source))?;
-    if let Some(error) = run_npm(&node, &npm, &staging, &held, &["ci"]).map_err(io(&staging))? {
-        clear(&staging).map_err(io(&staging))?;
-        return Err(Failed::Npm(error));
+    if !skip_npm {
+        let node = node().map_err(Failed::Refused)?;
+        let npm = npm(&node)?;
+        if let Some(error) = run_npm(&node, &npm, &staging, &held, &["ci"]).map_err(io(&staging))? {
+            clear(&staging).map_err(io(&staging))?;
+            return Err(Failed::Npm(error));
+        }
     }
     if !fs::symlink_metadata(&held).map_err(io(&held))?.is_dir() {
         return Err(refused(&held, "is no longer a folder"));
     }
     place(&held.join("entry.mjs"), ENTRY.as_bytes()).map_err(io(&held))?;
-    match &adapter {
-        Some(bytes) => place(&held.join("adapter.mjs"), bytes).map_err(io(&held))?,
-        None => clear(&held.join("adapter.mjs")).map_err(io(&held))?,
+    match &entry {
+        BoxEntry::Plain => {
+            clear(&held.join("adapter.mjs")).map_err(io(&held))?;
+            clear(&held.join("bridge.json")).map_err(io(&held))?;
+            clear(&held.join("bridge.mjs")).map_err(io(&held))?;
+        }
+        BoxEntry::Adapter(bytes) => {
+            place(&held.join("adapter.mjs"), bytes).map_err(io(&held))?;
+            clear(&held.join("bridge.json")).map_err(io(&held))?;
+            clear(&held.join("bridge.mjs")).map_err(io(&held))?;
+        }
+        BoxEntry::Bridge(bytes) => {
+            clear(&held.join("adapter.mjs")).map_err(io(&held))?;
+            place(&held.join("bridge.json"), bytes).map_err(io(&held))?;
+            place(&held.join("bridge.mjs"), BRIDGE.as_bytes()).map_err(io(&held))?;
+        }
     }
     clear(&held.join("app")).map_err(io(&held))?;
     for (rel, bytes) in &app_files {

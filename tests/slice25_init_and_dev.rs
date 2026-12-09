@@ -180,11 +180,16 @@ fn init_hono_and_express_templates_verify_out_of_the_box() {
             "policy.test.ts",
             "manifest.json",
             "README.md",
-            "box/adapter.mjs",
+            "box/bridge.json",
+            "box/app/package.json",
         ] {
             assert!(proj.join(rel).is_file(), "missing {rel} in {tpl}");
             assert!(stdout.contains(rel), "stdout missing {rel}: {stdout}");
         }
+        assert!(
+            !proj.join("box/adapter.mjs").exists(),
+            "unexpected adapter.mjs in {tpl}"
+        );
         let app_rel = format!("box/app/{app_file}");
         assert!(proj.join(&app_rel).is_file(), "missing {app_rel}");
         assert!(stdout.contains(&app_rel), "stdout missing {app_rel}");

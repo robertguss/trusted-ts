@@ -4,7 +4,8 @@ Generated files:
 - `policy.ts`: strict TypeScript gatekeeper actor (`start`, `invariant`, `handle`)
 - `policy.test.ts`: strict TypeScript unit tests (`test_*`)
 - `manifest.json`: capability and HTTP listener manifest (`grant.net: false`)
-- `box/adapter.mjs`: zero-socket WinterCG Fetch bridge
+- `box/bridge.json`: built-in zero-glue WinterCG Fetch bridge config (zero `adapter.mjs`)
+- `box/app/package.json`: ESM module declaration
 - `box/app/routes.ts`: native TypeScript framework routes
 - `README.md`: verification, box install, and runtime commands
 
@@ -21,7 +22,7 @@ tts prove {{DIR}}/policy.ts
 Linux uses Landlock and seccomp-BPF. macOS uses the local `macos-seatbelt` sandbox.
 
 ```sh
-tts-box add {{DIR}}/box hono zod --adapter={{DIR}}/box/adapter.mjs
+tts-box add {{DIR}}/box hono zod --manifest={{DIR}}/manifest.json --box=web
 tts-box install {{DIR}}/box {{DIR}}/box/installed
 ```
 

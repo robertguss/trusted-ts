@@ -23,7 +23,12 @@ macro_rules! fw {
         const P: &str = include_str!(concat!("../../../../examples/", $x, "/policy.ts"));
         const T: &str = include_str!(concat!("../../../../examples/", $x, "/policy.test.ts"));
         const M: &str = include_str!(concat!("../../../../examples/", $x, "/manifest.json"));
-        const D: &str = include_str!(concat!("../../../../examples/", $x, "/box/adapter.mjs"));
+        const B: &str = include_str!(concat!("../../../../examples/", $x, "/box/bridge.json"));
+        const G: &str = include_str!(concat!(
+            "../../../../examples/",
+            $x,
+            "/box/app/package.json"
+        ));
         const A: &str = include_str!(concat!("../../../../examples/", $x, "/", $f));
         const R: &str = include_str!(concat!("templates/", $p, "_readme.md"));
         const S: &str = include_str!(concat!("templates/", $p, "_summary.txt"));
@@ -32,7 +37,8 @@ macro_rules! fw {
                 ("policy.ts", P),
                 ("policy.test.ts", T),
                 ("manifest.json", M),
-                ("box/adapter.mjs", D),
+                ("box/bridge.json", B),
+                ("box/app/package.json", G),
                 ($f, A),
             ][..],
             R,
