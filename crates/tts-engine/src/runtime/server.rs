@@ -12,7 +12,6 @@ use tts_kernel::{End, Meter};
 
 use super::encode;
 use super::io::Output;
-use super::mailbox::Message;
 use super::protocol::{self, Field, Request, done, ended, failure, is, valid_id};
 use super::sched::Process;
 use super::wire_check::{Check, Outcome};
@@ -435,10 +434,9 @@ impl Runtime {
         match &mut self.slots[slot] {
             Slot::Ended { reason, .. } => return Ok(Some(ended(id, *reason))),
             Slot::Live { process, .. } => {
-                let program = &self.kinds[process.kind].program;
-                if !process.enqueue(Message { id, image }, self.config.mailbox, |image| {
-                    is_capability_answer(program, &self.names, image)
-                }) {
+                let is_answer =
+                    is_capability_answer(&self.kinds[process.kind].program, &self.names, &image);
+                if !process.enqueue(id, image, is_answer, self.config.mailbox) {
                     return Err("mailbox_full");
                 }
                 if process.needs_turn() {

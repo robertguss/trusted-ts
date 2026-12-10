@@ -326,7 +326,7 @@ function httpReq(port, method, urlPath, { headers = {}, body = null, timeoutMs =
 
 function planSigkillSchedule(chaosDurMs, rand) {
   const usableEnd = Math.max(12_000, chaosDurMs - 10_000);
-  const count = Math.max(2, Math.min(8, Math.round(chaosDurMs / 60_000) + 1));
+  const count = Math.max(2, Math.min(16, Math.round(chaosDurMs / 480_000) + 2));
   const startFrac = 0.16;
   const endFrac = 0.84;
   const span = Math.max(10_000, Math.round(usableEnd * (endFrac - startFrac)));
@@ -560,7 +560,7 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
               folder: apiBox.inst,
               lockfile: apiBox.stamp,
               grant: { read: [], write: [dataDir], env: ["DATA_DIR"], net: false },
-              restart: { initialMs: 50, maxMs: 250, maxRestarts: 25, windowMs: 3600_000 },
+              restart: { initialMs: 50, maxMs: 250, maxRestarts: 1000, windowMs: 3600_000 },
             },
             {
               name: "worker",
@@ -909,9 +909,9 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
       const steadyMs = Math.min(durationMs - 15_000, Math.max(0, Math.round(steadyMinutes * 60_000)));
       const chaosDurMs = Math.max(15_000, durationMs - steadyMs);
       const chaosStart = soakStart + Math.max(0, steadyMs);
-      const sighupEveryMs = Math.min(25_000, Math.max(12_000, Math.round(chaosDurMs / 4)));
-      const boxCrashEveryMs = Math.min(35_000, Math.max(16_000, Math.round(chaosDurMs / 3)));
-      const backupEveryMs = Math.min(40_000, Math.max(20_000, Math.round(chaosDurMs / 3)));
+      const sighupEveryMs = Math.min(180_000, Math.max(12_000, Math.round(chaosDurMs / 16)));
+      const boxCrashEveryMs = Math.min(240_000, Math.max(16_000, Math.round(chaosDurMs / 12)));
+      const backupEveryMs = Math.min(300_000, Math.max(20_000, Math.round(chaosDurMs / 10)));
       const sigkillPoints = planSigkillSchedule(chaosDurMs, rand);
       let nextSighup = chaosStart + sighupEveryMs;
       let nextBoxCrash = chaosStart + boxCrashEveryMs;

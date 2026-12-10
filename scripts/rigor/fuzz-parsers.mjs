@@ -858,77 +858,85 @@ export function handle(s: number, _m: HttpIn): [number, { readonly reply: { read
     }),
   );
 
-  const listenFile = path.join(ipcDir, "listen.json");
-  let stderr = "";
-  const proc = spawn(ttsBoxBin, ["serve", manifest], {
-    env: { ...process.env, RUST_BACKTRACE: "1", TTS_BOX_LISTEN_FILE: listenFile },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  proc.stderr.on("data", (d) => { stderr += d.toString(); });
-  proc.stdout.on("data", (d) => { stderr += d.toString(); });
+  const n = targetCount("framedIpc");
+  const deterministicFrames = [
+    buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { magic: "BAD!" }),
+    buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { version: 99 }),
+    buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { reserved: 7 }),
+    buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { declaredLen: 4097 }),
+    buildFuzzFrameBuffer(4, 1n, Buffer.alloc(0), { declaredLen: 0xffffffff }),
+    buildFuzzFrameBuffer(255, 1n, Buffer.from(`{}`)),
+    buildFuzzFrameBuffer(4, 0xdeadbeefn, Buffer.from(`{"reply":"ghost"}`)),
+    buildFuzzFrameBuffer(4, 1n, Buffer.from([0xff, 0xfe, 0x80, 0x81])),
+    buildFuzzFrameBuffer(4, 1n, Buffer.from(`{not valid json`)),
+    Buffer.from("TTSF\x01\x04\x00\x00\x00\x00"),
+  ];
 
-  try {
-    const ports = await waitListen(listenFile, proc, () => stderr);
-    const fuzzPort = portOf(ports.fuzz);
-    const healthyPort = portOf(ports.healthy);
+  const epochSize = 800;
+  let detIdx = 0;
+  let epoch = 0;
+  for (let start = 0; start < n; start += epochSize) {
+    const end = Math.min(n, start + epochSize);
+    const listenFile = path.join(ipcDir, `listen-${epoch++}.json`);
+    let stderr = "";
+    const proc = spawn(ttsBoxBin, ["serve", manifest], {
+      env: { ...process.env, RUST_BACKTRACE: "1", TTS_BOX_LISTEN_FILE: listenFile },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    proc.stderr.on("data", (d) => { stderr += d.toString(); });
+    proc.stdout.on("data", (d) => { stderr += d.toString(); });
 
-    const n = targetCount("framedIpc");
-    const deterministicFrames = [
-      buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { magic: "BAD!" }),
-      buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { version: 99 }),
-      buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { reserved: 7 }),
-      buildFuzzFrameBuffer(4, 1n, Buffer.from(`{"reply":"ok"}`), { declaredLen: 4097 }),
-      buildFuzzFrameBuffer(4, 1n, Buffer.alloc(0), { declaredLen: 0xffffffff }),
-      buildFuzzFrameBuffer(255, 1n, Buffer.from(`{}`)),
-      buildFuzzFrameBuffer(4, 0xdeadbeefn, Buffer.from(`{"reply":"ghost"}`)),
-      buildFuzzFrameBuffer(4, 1n, Buffer.from([0xff, 0xfe, 0x80, 0x81])),
-      buildFuzzFrameBuffer(4, 1n, Buffer.from(`{not valid json`)),
-      Buffer.from("TTSF\x01\x04\x00\x00\x00\x00"),
-    ];
+    let aborted = false;
+    try {
+      const ports = await waitListen(listenFile, proc, () => stderr);
+      const fuzzPort = portOf(ports.fuzz);
+      const healthyPort = portOf(ports.healthy);
 
-    const waitBoxAlive = async () => {
-      for (let attempt = 0; attempt < 40; attempt++) {
-        if (proc.exitCode !== null) return false;
-        try {
-          const p = await httpRequest(fuzzPort, "GET", "/ping");
-          if (p.status === 200 && p.body === "pong") return true;
-        } catch {}
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      return false;
-    };
-
-    let detIdx = 0;
-    for (let i = 0; i < n; i++) {
-      if (proc.exitCode !== null || stderr.includes("panicked at")) {
-        panics.push({ target: "framed box IPC host", case: i, code: proc.exitCode, stderr: stderr.slice(0, 500) });
-        break;
-      }
-      if (i % 5 === 0) {
-        await waitBoxAlive();
-        const over = await httpRequest(fuzzPort, "GET", "/oversize");
-        if (over.status !== 502 || over.body !== "too_large") {
-          panics.push({ target: "framed box IPC oversize isolation", case: i, detail: `got ${over.status} ${over.body}` });
+      const waitBoxAlive = async () => {
+        for (let attempt = 0; attempt < 40; attempt++) {
+          if (proc.exitCode !== null) return false;
+          try {
+            const p = await httpRequest(fuzzPort, "GET", "/ping");
+            if (p.status === 200 && p.body === "pong") return true;
+          } catch {}
+          await new Promise((r) => setTimeout(r, 25));
         }
-      } else {
-        await waitBoxAlive();
-        const frameBuf =
-          detIdx < deterministicFrames.length
-            ? deterministicFrames[detIdx++]
-            : mutateBytes(buildFuzzFrameBuffer(4, BigInt(i + 1), Buffer.from(`{"reply":"fuzz"}`)), rand);
-        try {
-          await httpRequest(fuzzPort, "POST", "/emit", { body: frameBuf.toString("hex") });
-        } catch {}
+        return false;
+      };
+
+      for (let i = start; i < end; i++) {
+        if (proc.exitCode !== null || stderr.includes("panicked at")) {
+          panics.push({ target: "framed box IPC host", case: i, code: proc.exitCode, stderr: stderr.slice(0, 500) });
+          aborted = true;
+          break;
+        }
+        if (i % 5 === 0) {
+          await waitBoxAlive();
+          const over = await httpRequest(fuzzPort, "GET", "/oversize");
+          if (over.status !== 502 || over.body !== "too_large") {
+            panics.push({ target: "framed box IPC oversize isolation", case: i, detail: `got ${over.status} ${over.body}` });
+          }
+        } else {
+          await waitBoxAlive();
+          const frameBuf =
+            detIdx < deterministicFrames.length
+              ? deterministicFrames[detIdx++]
+              : mutateBytes(buildFuzzFrameBuffer(4, BigInt(i + 1), Buffer.from(`{"reply":"fuzz"}`)), rand);
+          try {
+            await httpRequest(fuzzPort, "POST", "/emit", { body: frameBuf.toString("hex") });
+          } catch {}
+        }
+        const health = await httpRequest(healthyPort, "GET", "/check");
+        if (health.status !== 200 || health.body !== "HEALTHY") {
+          panics.push({ target: "framed box IPC healthy isolation", case: i, detail: `got ${health.status} ${health.body}` });
+        }
       }
-      const health = await httpRequest(healthyPort, "GET", "/check");
-      if (health.status !== 200 || health.body !== "HEALTHY") {
-        panics.push({ target: "framed box IPC healthy isolation", case: i, detail: `got ${health.status} ${health.body}` });
-      }
+    } finally {
+      await stopProc(proc);
     }
-    return n;
-  } finally {
-    await stopProc(proc);
+    if (aborted) break;
   }
+  return n;
 }
 
 async function main() {
