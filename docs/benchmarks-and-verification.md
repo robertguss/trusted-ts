@@ -1,8 +1,67 @@
 # Benchmarks & Verification Report (`trusted-ts` v0.27.0)
 
-This document publishes reproducible measurements from the 4-pillar **Rigor & Benchmark Campaign** (recorded `v0.26.0` baseline + Phase 3.4 async WAL follow-up and `v0.27.0` Phase 4 rigor harness upgrades across all 9 parser boundaries, `--require-attest`, zero-glue `bridge.json`, `/codemode`, and 1-hour `Caps.timer` compaction survival), along with the real-world production bugs uncovered and fixed during the campaign.
+This document publishes reproducible measurements from the **Gate B Release-Readiness Campaign (`v0.27.0`, commit `b8f66d0`)** — `10×` seed fuzzing & deterministic simulation plus a solo 2-hour `c=64` endurance chaos soak on a dedicated VM — alongside the recorded `v0.26.0` Phase C baseline, 5-category benchmark suite, and real-world bugs uncovered and fixed during both campaigns.
 
-## Test Environment
+## Gate B Release-Readiness Campaign (`v0.27.0`, commit `b8f66d0`)
+
+Executed end-to-end on a single immutable commit (`b8f66d07351149b7f4023be01f91ae17454b8b19`) on an isolated dedicated `exe.dev` VM (`8` vCPU `x86_64`, `15 GiB` RAM, Linux `7.0.0-1018-exe` with Landlock ABI 8 + seccomp-bpf, Node.js `v24.20.0`, Z3 `4.16.0`), with `tts` and `tts-box` built via `cargo build --release --locked --workspace` (`opt-level = 3`, `lto = "fat"`).
+
+### Gate B 10× Fuzz & Simulation Sweep (Stages 1–5)
+
+| Stage | Command / Scale | Cases / Seeds Executed | Elapsed | Findings |
+|---|---|---:|---:|---|
+| `01-fuzz-parsers-10x` | `fuzz-parsers.mjs --scale=10 --seed=20261210 --jobs=8` | **40,000** hostile inputs across all **9** parser/protocol boundaries (`check=5,000`, `run=10,000`, `wire=10,000`, `manifest=3,000`, `eval=3,000`, `codemode=3,000`, `lsp=2,500`, `attest=2,000`, `framedIpc=1,500`) | 153.1 s | **0 panics** |
+| `02-fuzz-vm-diff-10x` | `fuzz-vm-diff.mjs --count=5000 --start=1 --jobs=8` | **5,000** actors (**36,538** turns, `0` skipped) across Node, `tts --fuel=100000`, and `tts --fuel=13` | 90.0 s | **0 mismatches, 0 panics** |
+| `03-fuzz-taint-10x` | `fuzz-taint.mjs --count=10000 --start=1 --jobs=8` | **10,000** actors (`4,289` caught, `5,517` verified clean, `194` other prove fail, `0` skipped) | 102.2 s | **0 soundness bypasses, 0 panics** |
+| `04-fuzz-prove-inv-10x` | `fuzz-prove-inv.mjs --count=3000 --start=1 --jobs=8` | **3,000** Z3-proved actors (`2,487` verified & held, `0` falsified, `513` unknown, `0` skipped) | 434.0 s | **0 soundness bypasses, 0 panics** |
+| `05-sim-campaign-10x` | `sim-campaign.mjs --vm-seeds=1..20000 --host-seeds=1..5000 --native-seeds=1..5000 --native-steps=50 --jobs=8` | **60,000** seeds: `vm=20,000`, `host=5,000`, `native=7×5,000=35,000` (**1,998,589** native turns, **261,589** misfits rejected) | 2,184.1 s | **0 failures, 0 violations** |
+
+**Stages 1–5 Total**: **58,000** adversarial fuzz inputs + **60,000** deterministic simulation seeds (**1,998,589** native simulated turns) → **0** failures, **0** divergences, **0** soundness bypasses, **0** panics.
+
+### Gate B Solo 2-Hour `c=64` Endurance Chaos Soak (Stage 6)
+
+Run solo on the idle dedicated VM immediately after Stages 1–5 (`node scripts/rigor/soak-endurance.mjs --minutes=120 --concurrency=64 --seed=20261210`) exercising `--require-attest` Ed25519 boot/SIGHUP verification, zero-glue `bridge.json` Hono Fetch box, mixed `/codemode` (benign, `fuelUsed === 0` taint blocks, transactional `Caps.kv` rollbacks), 128 KiB SHA-256 HTTPS uploads, SSE + mid-stream RSTs, malformed TCP fuzz probes, and long-horizon `Caps.timer` compaction survival across 16 randomized `SIGKILL` crashes:
+
+| Metric | Gate B 120-Min `c=64` Solo Chaos Soak (`b8f66d0`) |
+|---|---|
+| Duration / Concurrency | **120 min (7,200 s)** · **64** concurrent HTTPS keep-alive workers + `/codemode` + SSE/RST + TCP fuzz |
+| Honest HTTPS Requests Completed | **1,506,455** (**209 avg RPS** under continuous chaos) |
+| Unexpected Errors (outside chaos windows) | **0** (`10,494` expected in-flight drops during chaos windows) |
+| 128 KiB Base64 HTTPS Uploads (SHA-256 verified) | **37,681** (**4.60 GiB** raw, `100%` digest match) |
+| SSE Streams Completed / Abrupt Mid-Stream RSTs | **3,212** completed + **3,196** mid-stream TCP RSTs |
+| Malformed TCP Fuzz Probes Survived | **2,183** |
+| Live `/codemode` Traffic | **17,419** total (**5,807** benign OK, **5,806** taint blocked at `fuelUsed === 0`, **5,806** throwing KV writes verified rolled back) |
+| Chaos Events Executed & Verified | **107 / 107** (**39×** `SIGHUP` TLS rotations under `--require-attest`, **29×** live box crash restarts, **23×** online `wal backup` + `wal verify`, **16×** `SIGKILL` WAL crash recoveries with monotonic `tenant:ledger` continuity) |
+| Long-Horizon `Caps.timer` Compaction Survival | Preserved across all 16 `SIGKILL`s & online compactions (`wal_timers` + `cps_state_json` at `snapSeq = 65`, `0` uncompacted `timer_wf` turns remaining, `5` `edge` snapshots) |
+| Host Open File Descriptors (`warmup → final / max`) | **84 → 84** (`max 136` transient during chaos — **0 FD leaks**) |
+| `tts-box` Host RSS (`warmup → final / max`, slope) | **17.3 → 23.2 MiB** (`max 23.4 MiB`, `51.11 KiB/min`) |
+| Sandboxed Node Box Tree RSS (`warmup → final / max`) | **145.3 → 158.6 MiB** (`max 166.9 MiB`, `2` boxes) |
+| WAL Size on Disk (`final / max`, slope) | **15.4 MiB** (`15,743 KiB`, `max 15,937 KiB`, `87.33 KiB/min`) |
+| Post-Shutdown `tts-box wal verify --json` | `ok: true`, `integrity: "ok"`, **`chain: "verified"`**, `23,445` retained turns, **`37 / 37`** verified snapshots, **`0`** errors |
+
+### Phase 4 Headline Latency & Verification Measurements (`b8f66d0`)
+
+| Surface | Measurement (`b8f66d0`) | Target |
+|---|---|---|
+| `@trusted-ts/vm` `evalTs` (compile + typecheck + metered VM) | Cold **`1.20 ms`**, warm (`500` runs) **`p50 = 0.048 ms`** / `p95 = 0.063 ms` / `p99 = 0.076 ms` (`223` fuel, `264 B` peak) | `< 1 ms` warm |
+| `@trusted-ts/vm` `__label` prompt-injection exfiltration matrix | **`10 / 10` (100%)** blocked at `fuelUsed === 0`, `peakBytes === 0`, `0` tool calls (`p50 = 0.074 ms`) | `100%` at `fuelUsed == 0` |
+| `@trusted-ts/vm` `runCodeMode` cooperative async tools (`200` runs) | **`p50 = 0.109 ms`** / `p95 = 0.132 ms` | `< 1 ms` |
+| `tts lsp` in-memory check + taint keystroke diagnostics (`50` edits) | `didOpen = 0.76 ms`; `didChange` **`p50 = 0.14 ms`** / `p95 = 0.27 ms` / `max = 0.52 ms` | `< 100 ms` |
+| `tts-box cage` zero-glue wrapping & `--require-attest` tamper matrix | Untouched Hono/Express apps wrapped with `0` `adapter.mjs` lines (`tests/phase4_3_cage_and_bridges.rs`); 1-byte tamper matrix fails closed pre-WAL/socket (`tests/phase4_4_vericoding_lsp_attest.rs`) | Fail-closed, `0` glue |
+| Mechanized formal proofs (`b8f66d0` CI) | **Verus `149` verified (`0` errors)** · **Lean 4 `0 sorryAx`** · **Kani `20 / 20`** · **`@tsmodel` `7 / 7`** (`471,988` states, `0` violations) · `cargo atlas` `0` violations · `>= 90%` line coverage | All green |
+
+### Real-World Bug Uncovered & Fixed During Gate B (`#134`)
+
+5. **P0 — Pipelined async-answer mailbox deadlock in `tts-engine` (`crates/tts-engine/src/runtime/{mailbox.rs,sched.rs,server.rs}`)**:
+   - *How Gate B caught it*: The first `10×` `fuzz-vm-diff` sweep on `a924742` failed `20 / 100` async seeds under pipelined `tts run` input and `--fuel=13` preemption.
+   - *Root cause*: `Process::enqueue` checked `self.async_suspended && is_answer(...)` at enqueue time into a single-slot `Mailbox::resume`. When `tts run` buffered a pipelined batch `[caller A, caller B, timer answer __k1]` before `caller A` finished suspending (or yielded at `--fuel=13`), `__k1` landed in the regular trigger queue behind `caller B`, permanently deadlocking once `caller A` suspended waiting for `__k1`.
+   - *Fix (`#134`)*: Replaced the dual-queue heuristic with a single arrival-ordered `VecDeque<Message>` carrying an unconditional `is_answer: bool` tag and `answers: usize` count, bounding triggers by `limit` and answers by `limit.max(1)` plus the process `Meter` while dequeueing matching answers whenever `async_suspended` is true. Verified with dedicated regression tests (`tests/phase1_async_serialization.rs`), `100%` line coverage on `mailbox.rs`, and `5,000 / 5,000` (`36,538` turns, `0` diffs) in `02-fuzz-vm-diff-10x`.
+
+---
+
+## Baseline Reference Campaign (`v0.26.0` Phase C & 5-Category Benchmarks)
+
+### Baseline Test Environment
 
 | Field | Value |
 |---|---|
@@ -186,19 +245,20 @@ Running the sustained multi-tier endurance soak (5-minute chaos + 30-minute unin
 # Build release binaries
 cargo build --release --locked --bin tts --bin tts-box
 
-# Pillar 1: Fuzzing
-node scripts/rigor/fuzz-taint.mjs --count=1000 --jobs=8
-node scripts/rigor/fuzz-prove-inv.mjs --count=300 --jobs=8
-node scripts/rigor/fuzz-vm-diff.mjs --count=500 --jobs=8
-node scripts/rigor/fuzz-parsers.mjs --scale=1 --seed=20261130 --jobs=8
+# Pillar 1: Fuzzing (baseline 1x or Gate B 10x)
+node scripts/rigor/fuzz-taint.mjs --count=1000 --jobs=8            # Gate B 10x: --count=10000
+node scripts/rigor/fuzz-prove-inv.mjs --count=300 --jobs=8         # Gate B 10x: --count=3000
+node scripts/rigor/fuzz-vm-diff.mjs --count=500 --jobs=8           # Gate B 10x: --count=5000
+node scripts/rigor/fuzz-parsers.mjs --scale=1 --seed=20261210 --jobs=8  # Gate B 10x: --scale=10
 
-# Pillar 2: High-Seed Parallel Simulation
+# Pillar 2: High-Seed Parallel Simulation (baseline 1x or Gate B 10x)
 node scripts/rigor/sim-campaign.mjs --jobs=8
+node scripts/rigor/sim-campaign.mjs --vm-seeds=1..20000 --host-seeds=1..5000 --native-seeds=1..5000 --native-steps=50 --jobs=8
 
-# Pillar 3: Endurance Chaos Soak (1-min smoke, 5-min check, or 30-min steady+chaos endurance run)
-node scripts/rigor/soak-endurance.mjs --minutes=1 --concurrency=16 --seed=20261201
-node scripts/rigor/soak-endurance.mjs --minutes=5 --seed=20261201 --json=/tmp/soak-5m.json
-node scripts/rigor/soak-endurance.mjs --minutes=30 --steady-minutes=15 --seed=20261201 --json=/tmp/soak-30m.json
+# Pillar 3: Endurance Chaos Soak (smoke, 30-min steady+chaos, or Gate B 120-min c=64 solo soak)
+node scripts/rigor/soak-endurance.mjs --minutes=1 --concurrency=16 --seed=20261210
+node scripts/rigor/soak-endurance.mjs --minutes=30 --steady-minutes=15 --seed=20261210 --json=/tmp/soak-30m.json
+node scripts/rigor/soak-endurance.mjs --minutes=120 --concurrency=64 --seed=20261210 --json=/tmp/soak-120m-c64.json
 
 # Pillar 4: 5-Category Benchmark Suite
 node scripts/bench/run-benchmarks.mjs --json=/tmp/bench-results.json

@@ -4,7 +4,7 @@ All notable changes to `trusted-ts` (`tts`, `tts-box`, `tts-prove`, `tts-engine`
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `trusted-ts` is currently in pre-1.0 development (`0.x`), where contracts evolve cleanly under bumped Engine Contract and Box Contract version numbers.
 
-## [0.27.0] - 2026-12-09
+## [0.27.0] - 2026-12-10
 
 **Phase 0–4 Platform Release — Embeddable VM & `@trusted-ts/vm`, Verified Code Mode, Zero-Glue `bridge.json` / `tts-box cage`, Vericoding LSP, Ed25519 Boot Attestation, Cross-Platform Sandboxing, Framed Box IPC & Async WAL Compaction (Engine Contract v25 / Box Contract v32, Pre-1.0)**
 
@@ -27,10 +27,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Platform Consolidation, Native Typechecker, Cross-Platform Sandboxing, Framed IPC & Async WAL Compaction (Phases 0–3)**:
   - Consolidated to 2 binaries (`tts` + `tts-box`) with in-process `tts-engine` and core `tts-wal` (`sync`, `shadow`, `bisect`, `repro`, loopback `studio`, hash-chained WAL, `migrate`, `prevInvariant`, `tsmodel` `7/7` specs).
   - Added in-process strict TypeScript typechecking (`tts check` without external `tsc`), SHA-256-verified Z3 toolchain packaging (`scripts/install.sh`), Linux Landlock ABI 1+ / container resource portability, macOS `macos-seatbelt` local sandboxing with physical-footprint watchdog, 20-byte `TTSF` framed box IPC request isolation, dedicated background WAL group-commit writer with commit-acknowledgment fencing, incremental KV quota accounting, and timer-safe online WAL compaction (`wal_timers` + `cps_state_json`).
-- **Packaging, CI Matrix, Rigor Upgrades & Documentation Calibration (`PR 4.5`)**:
+- **Packaging, CI Matrix, Rigor Upgrades & Documentation Calibration (`PR 4.5`, `#133`)**:
   - Upgraded `scripts/rigor/fuzz-parsers.mjs` to 9 parser/protocol targets (`--scale`, `--count`, `--seed`, `--jobs`) adding `tts eval`, `/codemode` + `codemode` stdio, `tts lsp`, `proof.att.json` verifier, and framed box IPC fuzzing.
   - Upgraded `scripts/rigor/soak-endurance.mjs` with `--seed`, `--require-attest` + `SIGHUP` TLS rotation, zero-glue `bridge.json` Hono box, mixed `/codemode` workload, 1-hour `Caps.timer` compaction/SIGKILL persistence checks, and strict `wal verify --json` + bounded RSS/WAL slope assertions.
   - Added companion `@trusted-ts/vm` N-API tarball packaging (`trusted-ts-vm-${TAG}-${TARGET}.tar.gz`) in `scripts/package-release.sh` and `.github/workflows/release.yml`, expanded Linux & macOS CI contract and N-API test coverage in `.github/workflows/ci.yml`, and calibrated all active documentation to `v0.27.0`.
+
+### Fixed
+
+- **Pipelined async-answer mailbox deadlock & Gate B rigor scale limits (`#134`)**:
+  - Fixed a real `tts-engine` mailbox deadlock uncovered by Gate B `10×` `fuzz-vm-diff` (`crates/tts-engine/src/runtime/{mailbox.rs,sched.rs,server.rs}`) where pipelined async answers queued before a caller suspended (or under `--fuel=13` preemption) could land behind regular triggers and deadlock permanently. Replaced the dual-queue heuristic with an arrival-ordered `VecDeque<Message>` tagged unconditionally with `is_answer` and bounded answer/trigger accounting, verified with regression tests (`tests/phase1_async_serialization.rs`).
+  - Added `800`-case framed-IPC epochs in `scripts/rigor/fuzz-parsers.mjs`, async-serialization-aware `inFlight` tracking in `scripts/rigor/fuzz-vm-diff.mjs`, and multi-hour `maxRestarts` / chaos cadence scaling in `scripts/rigor/soak-endurance.mjs`.
+
+### Verification
+
+- **Gate B `10×` fuzz & deterministic simulation (`b8f66d0`, dedicated 8-vCPU VM)**: `40,000` hostile parser inputs across 9 targets (`0` panics), `5,000` VM-diff actors / `36,538` turns (`0` mismatches), `10,000` taint actors (`0` bypasses), `3,000` Z3 invariant actors (`0` bypasses), and `60,000` simulation seeds (`vm=20,000`, `host=5,000`, `native=7×5,000` / `1,998,589` turns, `0` violations).
+- **Gate B solo 2-hour `c=64` chaos soak (`b8f66d0`)**: `1,506,455` OK HTTPS requests (`209` avg RPS), `37,681` 128 KiB SHA-256 uploads (`4.60 GiB`), `3,212` SSE streams + `3,196` RSTs, `17,419` `/codemode` ops (`5,807` ok / `5,806` taint `fuelUsed === 0` / `5,806` KV rollbacks), `107` chaos events (`16` `SIGKILL`s, `39` `SIGHUP` TLS rotations under `--require-attest`, `29` box crashes, `23` online WAL backups), `hostFds: 84 → 84`, `hostRss: 17.3 → 23.2 MiB`, `wal: 15.4 MiB` with `wal_timers` + `cps_state_json` preserved, `chain: "verified"`, and `0` unexpected errors.
+- **Headline latencies & formal proofs (`b8f66d0`)**: `@trusted-ts/vm` `evalTs` `p50 = 0.048 ms` warm (`10/10` `__label` exfiltration vectors blocked at `fuelUsed === 0`), `runCodeMode` `p50 = 0.109 ms`, `tts lsp` `didChange` `p50 = 0.14 ms`; Verus `149` verified (`0` errors), Lean 4 `0 sorryAx`, Kani `20/20`, `@tsmodel` `7/7` (`471,988` states), `>= 90%` line coverage, Linux + macOS `5/5` CI green. See [docs/benchmarks-and-verification.md](docs/benchmarks-and-verification.md).
 
 ## [0.26.0] - 2026-11-30
 
