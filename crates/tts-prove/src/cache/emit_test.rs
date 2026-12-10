@@ -31,14 +31,16 @@ pub(crate) struct EmitSummary {
 }
 
 fn sanitize_ident(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
         out.insert(0, '_');
     }
@@ -46,14 +48,16 @@ fn sanitize_ident(raw: &str) -> String {
 }
 
 fn sanitize_file_part(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if out.is_empty() { "_".to_string() } else { out }
 }
 
@@ -262,17 +266,30 @@ fn format_image_literal(
     }
 }
 
+fn canonical_existing(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else { break };
+        tail.push(name);
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
 fn relative_import_path(out_file: &Path, target: &Path) -> String {
-    let target_abs = fs::canonicalize(target)
-        .or_else(|_| std::path::absolute(target))
-        .unwrap_or_else(|_| target.to_path_buf());
+    let target_abs = canonical_existing(target);
     let base_dir = out_file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let base_abs = fs::canonicalize(base_dir)
-        .or_else(|_| std::path::absolute(base_dir))
-        .unwrap_or_else(|_| base_dir.to_path_buf());
+    let base_abs = canonical_existing(base_dir);
     let base_comps: Vec<_> = base_abs.components().collect();
     let tgt_comps: Vec<_> = target_abs.components().collect();
     let mut common = 0;
@@ -341,9 +358,8 @@ fn render_obligation_test(
         sanitize_ident(ob.name)
     );
     let mut uses_entries = false;
-    let mut src = String::with_capacity(512);
-
-    match ob.name {
+    let mut body = String::with_capacity(256);
+    let imports = match ob.name {
         "init_invariant" => {
             let start_lit = format_image_literal(
                 &input.program.start,
@@ -351,46 +367,31 @@ fn render_obligation_test(
                 input.names,
                 &mut uses_entries,
             );
-            let _ = writeln!(src, "import {{ invariant }} from {import_path};");
-            if uses_entries {
-                src.push_str("\nfunction cexObject(entries: unknown[][]) { return Object.fromEntries(entries); }\n");
-            }
             let _ = writeln!(
-                src,
+                body,
                 "\nexport function {fn_name}(): boolean {{\n  return invariant({start_lit}) === true;\n}}"
             );
+            "invariant"
         }
-        "migrate_no_panic" => {
+        "migrate_no_panic" | "migrate_preserves_invariant" => {
             let old_raw = cex
                 .state_json
                 .as_deref()
                 .ok_or_else(|| "missing old state witness".to_string())?;
-            let old_val = parse_json(old_raw)?;
-            let old_lit = format_json_literal(&old_val, &mut uses_entries);
-            let _ = writeln!(src, "import {{ migrate }} from {import_path};");
-            if uses_entries {
-                src.push_str("\nfunction cexObject(entries: unknown[][]) { return Object.fromEntries(entries); }\n");
+            let old_lit = format_json_literal(&parse_json(old_raw)?, &mut uses_entries);
+            if ob.name == "migrate_no_panic" {
+                let _ = writeln!(
+                    body,
+                    "\nexport function {fn_name}(): boolean {{\n  migrate({old_lit});\n  return true;\n}}"
+                );
+                "migrate"
+            } else {
+                let _ = writeln!(
+                    body,
+                    "\nexport function {fn_name}(): boolean {{\n  const nextState = migrate({old_lit});\n  return invariant(nextState) === true;\n}}"
+                );
+                "invariant, migrate"
             }
-            let _ = writeln!(
-                src,
-                "\nexport function {fn_name}(): boolean {{\n  migrate({old_lit});\n  return true;\n}}"
-            );
-        }
-        "migrate_preserves_invariant" => {
-            let old_raw = cex
-                .state_json
-                .as_deref()
-                .ok_or_else(|| "missing old state witness".to_string())?;
-            let old_val = parse_json(old_raw)?;
-            let old_lit = format_json_literal(&old_val, &mut uses_entries);
-            let _ = writeln!(src, "import {{ invariant, migrate }} from {import_path};");
-            if uses_entries {
-                src.push_str("\nfunction cexObject(entries: unknown[][]) { return Object.fromEntries(entries); }\n");
-            }
-            let _ = writeln!(
-                src,
-                "\nexport function {fn_name}(): boolean {{\n  const nextState = migrate({old_lit});\n  return invariant(nextState) === true;\n}}"
-            );
         }
         "handle_no_panic" | "inductive_invariant" | "loop_invariant" => {
             let st_raw = cex
@@ -401,20 +402,10 @@ fn render_obligation_test(
                 .msg_json
                 .as_deref()
                 .ok_or_else(|| "missing message witness".to_string())?;
-            let st_val = parse_json(st_raw)?;
-            let msg_val = parse_json(msg_raw)?;
-            let st_lit = format_json_literal(&st_val, &mut uses_entries);
-            let msg_lit = format_json_literal(&msg_val, &mut uses_entries);
+            let st_lit = format_json_literal(&parse_json(st_raw)?, &mut uses_entries);
+            let msg_lit = format_json_literal(&parse_json(msg_raw)?, &mut uses_entries);
             let check_inv = input.program.invariant.is_some()
                 && matches!(ob.name, "inductive_invariant" | "loop_invariant");
-            if check_inv {
-                let _ = writeln!(src, "import {{ handle, invariant }} from {import_path};");
-            } else {
-                let _ = writeln!(src, "import {{ handle }} from {import_path};");
-            }
-            if uses_entries {
-                src.push_str("\nfunction cexObject(entries: unknown[][]) { return Object.fromEntries(entries); }\n");
-            }
             if input.program.async_handle {
                 let cancelled = timer_cex_uses_cancelled(
                     input.kind_name,
@@ -429,45 +420,56 @@ fn render_obligation_test(
                     "{ ok: true }"
                 };
                 let _ = writeln!(
-                    src,
+                    body,
                     "\nexport async function {fn_name}(): Promise<boolean> {{"
                 );
                 if check_inv {
-                    let _ = writeln!(src, "  if (invariant({st_lit}) !== true) return true;");
+                    let _ = writeln!(body, "  if (invariant({st_lit}) !== true) return true;");
                 }
                 let _ = writeln!(
-                    src,
+                    body,
                     "  const caps = {{\n    timer() {{ return Promise.resolve({timer_ans}); }},\n  }};"
                 );
                 if check_inv {
                     let _ = writeln!(
-                        src,
+                        body,
                         "  const [nextState] = await handle({st_lit}, {msg_lit}, caps);\n  return invariant(nextState) === true;\n}}"
                     );
                 } else {
                     let _ = writeln!(
-                        src,
+                        body,
                         "  const out = await handle({st_lit}, {msg_lit}, caps);\n  return Array.isArray(out) && out.length === 2;\n}}"
                     );
                 }
             } else {
-                let _ = writeln!(src, "\nexport function {fn_name}(): boolean {{");
+                let _ = writeln!(body, "\nexport function {fn_name}(): boolean {{");
                 if check_inv {
                     let _ = writeln!(
-                        src,
+                        body,
                         "  if (invariant({st_lit}) !== true) return true;\n  const [nextState] = handle({st_lit}, {msg_lit});\n  return invariant(nextState) === true;\n}}"
                     );
                 } else {
                     let _ = writeln!(
-                        src,
+                        body,
                         "  const out = handle({st_lit}, {msg_lit});\n  return Array.isArray(out) && out.length === 2;\n}}"
                     );
                 }
             }
+            if check_inv {
+                "handle, invariant"
+            } else {
+                "handle"
+            }
         }
         other => return Err(format!("unsupported obligation {other}")),
+    };
+    let mut src = format!("import {{ {imports} }} from {import_path};\n");
+    if uses_entries {
+        src.push_str(
+            "\nfunction cexObject(entries: unknown[][]) { return Object.fromEntries(entries); }\n",
+        );
     }
-
+    src.push_str(&body);
     Ok(src)
 }
 
@@ -632,5 +634,21 @@ mod tests {
             "handle_no_panic",
             Some(r#"{"id":2,"error":"x"}"#)
         ));
+
+        #[cfg(unix)]
+        {
+            let root =
+                std::env::temp_dir().join(format!("tts-emit-rel-sym-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let real_dir = root.join("private/work");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = root.join("var_work");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let target = link_dir.join("counter.ts");
+            fs::write(&target, "export const start = 0;\n").unwrap();
+            let out_file = link_dir.join("cex/counter.cex.test.ts");
+            assert_eq!(relative_import_path(&out_file, &target), "../counter.ts");
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
