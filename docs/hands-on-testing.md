@@ -1,10 +1,10 @@
-# 15-Minute Hands-On v0.26.0 Evaluation Playbook
+# 15-Minute Hands-On v0.27.0 Evaluation Playbook
 
-This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.26.0` (Engine Contract v23 / Box Contract v28: 2-binary consolidation with in-process `tts-engine`, `tts-wal`, `tts-box sync`/`shadow`/`bisect`/`repro`/`studio`, `tts-box init --template=hono|express`, `tts-box dev` checked watch-reload supervisor, declarative `sse` & sandboxed box `streamBox` HTTP Server-Sent Events streaming, and 28-family `/metrics`, building on schema `migrate`, async helpers, durable `Caps.kv`, edge `Caps.crypto`, URI/Base64, linear-time ReDoS-proof `RegExp`, multi-dep + `app/*.ts` boxes, and `parse: "base64"` / `bodyBase64` binary HTTP) capability in **15 minutes** on a Linux host (Steps 1–2 and all three `boxes: []` production reference services — `examples/payments-webhook`, `examples/tenant-mcp-hub`, and `examples/edge-tls-gateway` — also run natively on macOS; Steps 3–5 and `examples/hono-api` / `examples/express-app` include Linux Landlock/seccomp npm boxes).
+This copy-paste walkthrough lets a human maintainer personally verify every `trusted-ts` `v0.27.0` (Engine Contract v25 / Box Contract v32: 2 core binaries `tts` + `tts-box` plus `@trusted-ts/vm`, `tts eval`, `tts lsp`, `tts prove --emit-test` + candidate `@invariant` hints, `tts-box codemode` with transactional `Caps.kv` rollback & WAL audit, zero-glue `bridge.json` / `tts-box cage`, Ed25519 `tts-box attest` / `--require-attest`, Linux Landlock/seccomp-BPF + macOS Seatbelt box parity, framed box IPC, timer-safe async WAL compaction, `sync`/`shadow`/`bisect`/`repro`/`studio`, `tts-box init --template=hono|express`, `tts-box dev` checked watch-reload supervisor, HTTP SSE streaming, and 28-family `/metrics`) capability in **15 minutes** on Linux or macOS.
 
 ## Prerequisites (1 min)
 
-Run from the repository root with Rust (`rust-toolchain.toml`), Node `24.20.0`, Z3 (`z3` on `PATH`), `curl`, `jq`, and (for Steps 3–5) Linux Landlock ABI 4+ with 64-bit seccomp and a resource mode reported as available by `tts-box doctor --json`:
+Run from the repository root with Rust (`rust-toolchain.toml`), Node `22.18+` (Node `24` for `--compare-node`), Z3 (`z3` on `PATH` or installed via `scripts/install.sh`), `curl`, `jq`, and a platform sandbox reported as ready by `tts-box doctor --json` (Linux Landlock ABI 4+ with 64-bit seccomp, or macOS `macos-seatbelt`):
 
 ```sh
 npm ci
@@ -69,10 +69,11 @@ export function handle(state: State, msg: Msg): [State, number] {
 }
 EOF
 
-target/release/tts prove /tmp/tts-lab/broken_invariant.ts ; echo "exit=$?"
+target/release/tts prove --emit-test=/tmp/tts-lab/cex /tmp/tts-lab/broken_invariant.ts ; echo "exit=$?"
+target/release/tts test /tmp/tts-lab/cex/*.test.ts ; echo "cex_test_exit=$?"
 ```
 
-**Expected (`exit=1`)**: `FALSIFIED obligation inductive_invariant` at `/tmp/tts-lab/broken_invariant.ts:5:10` with a VM-confirmed counterexample (e.g., `state: {"balance":1}`, `msg: {"op":"withdraw","amount":2}`, `vm confirm: {"id":2,"error":"invariant_violated"}`).
+**Expected (`exit=1`, `cex_test_exit=1`)**: `FALSIFIED obligation inductive_invariant` at `/tmp/tts-lab/broken_invariant.ts:5:10` with a VM-confirmed counterexample and an emitted failing `.cex.test.ts` file under `/tmp/tts-lab/cex` that passes once the bug is fixed.
 
 ```sh
 # 2b. Crossing taint leak: unredacted `__label: "secret"` reaches caller reply
@@ -244,13 +245,39 @@ rm -rf /tmp/tts-demo /tmp/tts-cert.md /tmp/tts-prove.sarif /tmp/tts-broken.sarif
 
 ---
 
-## `v0.26.0` Hands-On Verification Checklist
+## Step 6 — Phase 4 Workflows: `tts eval`, Verified Code Mode, `tts-box cage`, `tts lsp` & Boot Attestation
 
-Verify that every item below passes for `v0.26.0` (Engine Contract v23 / Box Contract v28):
+```sh
+# 6a. Metered single-shot eval + pre-execution __label taint refusal
+printf 'export function main(input: { nums: number[] }): number { return input.nums.reduce((a, b) => a + b, 0); }\n' \
+  | target/release/tts eval --input='{"nums":[10,20,12]}' -
 
-- [ ] **CLI, `doctor`, 4-File & 6-File Framework Scaffolding, `tts-box dev`, Reference Apps, `tts check --json`, `tts test --jobs` & `--cache` / `--sarif`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (`landlock >= 6` on Linux; `exit 2` off Linux), `tts-box init` (`basic`, `webhook`, `mcp`, `hono`, `express`), `tts-box dev` checked watch-reload supervisor, and the 3 production reference services (`examples/payments-webhook`, `examples/tenant-mcp-hub`, `examples/edge-tls-gateway`) plus the 2 sandboxed web-framework services (`examples/hono-api`, `examples/express-app`) pass `tts check --json` + `tts test --jobs=4 --compare-node` + `tts sim` + `tts prove --jobs=2 --json --sarif=... --cache=... --cert=...` (`tts-prove-cache-v12`).
-- [ ] **Verifier Negative Controls**: `tts prove` rejects planted `invariant(state)`, uncaught `throw` / uncatchable `unsupported`-in-`try` (including `do … while`, labelled `break`/`continue`, and `try`/`catch`/`finally` across `await` in `export async function handle`), and `__label` taint violations (including `kv[]` / `crypto[]` `allowLabels`) (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics and SARIF `TTS001`–`TTS005` findings (and never caches non-`VERIFIED` results).
-- [ ] **Supply-Chain & Box Sandbox**: `tts-box add`, `tts-box audit` (blocking `MAL-*` with `exit 1`), and `tts-box install` succeed under Landlock + seccomp.
-- [ ] **Live Daemon, SSE Streaming (`sse` & `streamBox`), `Caps.kv` / `Caps.crypto`, `listen[].routes` Overrides, `SIGHUP` Reload, `schedule[]`, `trustedProxies`, `allowCidrs`, `hsts`, `keepAlive`, `retry`, `circuitBreaker`, `compactEvery`, MCP & Admin**: `tts-box serve --db=... --log-format=json` serves declarative actor `sse: [...]` and live sandboxed box `streamBox` Server-Sent Events (`text/event-stream`, chunked framing, `: keep-alive`, disconnect abort), durable `wal_kv` stores & edge `crypto[]` HMAC rotation (`prevEnv`), `listen[].trustedProxies` / `allowCidrs` / `routes` per-route `auth` & `rateLimit` overrides, `cors`, `hsts`, `maxBodyBytes`, `schedule[]`, `http[].keepAlive` / `retry` / `circuitBreaker` / `timeoutMs`, `X-Request-Id` & `traceparent`, Streamable HTTP MCP `2025-03-26`, fail-closed `SIGHUP` reload, and accurate `/healthz`, `/readyz`, and 28-family `/metrics` (`tts_box_kv_ops_total`, `tts_box_kv_bytes`, `tts_box_crypto_ops_total`, `tts_box_sse_streams_active`, `tts_box_sse_events_total`, `tts_box_schedule_ticks_total`, `tts_box_http_request_duration_seconds`, `tts_box_wal_bytes`).
-- [ ] **Online Backup, Auto-Compaction, `wal verify`, Crash Durability, Schedule Tick Continuity & Replay**: `tts-box wal backup` snapshots live state online (`VACUUM INTO`), `limits.compactEvery` prunes superseded WAL turns online via `PRAGMA wal_checkpoint(PASSIVE)` while preserving `wal_kv` and `wal_meta` `schedule:<name>` monotonic tick counters, `tts-box wal verify --json` validates `PRAGMA integrity_check` + deterministic replay + snapshots, `kill -9` + restart loses zero committed turns or KV keys and resumes `tick` numbering without gaps or duplicates, and `wal status`, `wal compact`, and `replay` agree byte-for-byte on actor state.
-- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 90%` `llvm-cov`, `cargo atlas`, `deslop-please --allow .deslop-please.allow`, `@tsmodel` (`6/6`), Verus (`143` verified), Lean 4 (`0 sorryAx`), Kani (`18/18`), `tests/slice25_init_and_dev.rs`, `tests/slice25_sse_streaming.rs`, and external `trusted-ts-checks` `slices/25/conformance.mjs` (`48/48`) are 100% green.
+# 6b. Zero-glue framework caging (no adapter.mjs, source repo untouched)
+mkdir -p /tmp/tts-lab/app
+printf '{"name":"demo-fetch","type":"module","main":"server.mjs"}\n' > /tmp/tts-lab/app/package.json
+printf 'export default { fetch: () => new Response("caged-ok") };\n' > /tmp/tts-lab/app/server.mjs
+target/release/tts-box cage /tmp/tts-lab/app --out=/tmp/tts-lab/caged --no-install
+ls -la /tmp/tts-lab/caged/box/
+
+# 6c. Cryptographic Ed25519 boot attestation & fail-closed startup check
+KEYS=$(target/release/tts-box attest --keygen)
+SK=$(printf '%s' "$KEYS" | jq -r .signingKey)
+PK=$(printf '%s' "$KEYS" | jq -r .publicKey)
+TTS_ATTEST_SIGNING_KEY="$SK" target/release/tts-box attest --offline \
+  /tmp/tts-demo/manifest.json --out=/tmp/tts-lab/proof.att.json
+printf '' | WEBHOOK_SECRET="demo-secret" TTS_ATTEST_PUBKEY="$PK" \
+  target/release/tts-box host --require-attest=/tmp/tts-lab/proof.att.json /tmp/tts-demo/manifest.json
+```
+
+---
+
+## `v0.27.0` Hands-On Verification Checklist
+
+Verify that every item below passes for `v0.27.0` (Engine Contract v25 / Box Contract v32):
+
+- [ ] **CLI, `doctor`, Zero-Glue Scaffolding (`init` & `cage`), `tts-box dev`, Reference Apps, `tts check --json`, `tts test --jobs`, `tts eval`, `tts lsp` & `--cache` / `--sarif` / `--emit-test`**: `tts --help`, `tts-box --help`, 40-char SHA `--version`, `tts-box doctor [--json] [<manifest>]`, `tts-box status` (Linux Landlock + seccomp or macOS `macos-seatbelt`), `tts-box init` (`basic`, `webhook`, `mcp`, `hono`, `express`), `tts-box cage`, `tts-box dev`, `tts eval`, `tts lsp`, and all 5 reference apps pass `tts check --json` + `tts test --jobs=4 --compare-node` + `tts sim` + `tts prove --jobs=2 --json --sarif=... --cache=... --cert=...` (`tts-prove-cache-v13`).
+- [ ] **Verifier Negative Controls & Vericoding Loop**: `tts prove` rejects planted `invariant(state)`, uncaught `throw` / uncatchable `unsupported`-in-`try`, and `__label` taint violations (`exit 1`) with accurate `<file>:<line>:<col>` diagnostics, SARIF `TTS001`–`TTS006` findings, and `--emit-test` failing counterexample tests (and never caches non-`VERIFIED` results).
+- [ ] **Supply-Chain, Boot Attestation & Platform Sandbox**: `tts-box add`, `tts-box audit` (blocking `MAL-*` with `exit 1`), `tts-box install`, `tts-box cage`, and `tts-box attest` / `--require-attest` succeed under Linux Landlock + seccomp or macOS Seatbelt, and fail closed on 1-byte mutations.
+- [ ] **Live Daemon, Verified Code Mode, SSE Streaming, `Caps.kv` / `Caps.crypto`, `SIGHUP` Reload, `schedule[]`, MCP & Admin**: `tts-box serve --db=... --require-attest=... --log-format=json` serves verified Code Mode (`mode: "codemode"` and MCP `execute_code` with pre-execution taint checks and transactional KV rollback), declarative `sse` and bridged `streamBox` Server-Sent Events, durable `wal_kv` stores & edge `crypto[]` HMAC rotation, `listen[].trustedProxies` / `allowCidrs` / `routes`, `schedule[]`, `http[].keepAlive` / `retry` / `circuitBreaker`, fail-closed `SIGHUP` reload, and `/healthz`, `/readyz`, and 28-family `/metrics`.
+- [ ] **Online Backup, Timer-Safe Async Compaction, `wal verify`, Crash Durability & Replay**: `tts-box wal backup` snapshots live state online (`VACUUM INTO`), `limits.compactEvery` compacts superseded WAL turns while preserving suspended `Caps.timer` checkpoints (`cps_state_json` + `wal_timers.fire_at_ms`), `tts-box wal verify --json` validates `PRAGMA integrity_check`, hash chain (`"chain":"verified"`), and deterministic replay, and `kill -9` + restart loses zero committed turns or KV keys.
+- [ ] **Full Release Gates**: CI (`.github/workflows/ci.yml` on Ubuntu & macOS), `>= 90%` `llvm-cov`, `cargo atlas`, `deslop-please --allow .deslop-please.allow`, `@tsmodel` (`7/7`), Verus (`149` verified), Lean 4 (`0 sorryAx`), Kani (`20/20`), `@trusted-ts/vm` (`packages/vm/test/vm.test.mjs`), and all `contract/*.test.mjs` suites are 100% green.

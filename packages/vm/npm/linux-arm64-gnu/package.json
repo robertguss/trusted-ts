@@ -1,6 +1,6 @@
 {
   "name": "@trusted-ts/vm-linux-arm64-gnu",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "description": "Prebuilt @trusted-ts/vm native addon for Linux arm64 glibc",
   "license": "MIT OR Apache-2.0",
   "os": ["linux"],

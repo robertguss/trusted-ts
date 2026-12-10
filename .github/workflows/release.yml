@@ -47,6 +47,7 @@ jobs:
         with:
           subject-path: |
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            dist/trusted-ts-vm-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.sbom.cdx.json
             dist/z3-${{ matrix.target }}
       - uses: actions/upload-artifact@v6
@@ -54,6 +55,7 @@ jobs:
           name: archive-${{ matrix.target }}
           path: |
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            dist/trusted-ts-vm-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
             dist/trusted-ts-${{ github.ref_name }}-${{ matrix.target }}.sbom.cdx.json
             dist/z3-${{ matrix.target }}
           if-no-files-found: error
@@ -78,7 +80,7 @@ jobs:
           set -euo pipefail
           cd dist
           ls -la
-          sha256sum trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum trusted-ts-"${TAG}"-*.tar.gz trusted-ts-vm-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json | LC_ALL=C sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
           cp ../packaging/LICENSE-Z3.txt .
           sha256sum z3-* LICENSE-Z3.txt | LC_ALL=C sort -k2 > TOOLCHAIN_SHA256SUMS
@@ -89,12 +91,12 @@ jobs:
             v0.*|*-*) PRERELEASE_FLAG="--prerelease" ;;
           esac
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS z3-* LICENSE-Z3.txt TOOLCHAIN_SHA256SUMS trusted-ts.rb --clobber
+            gh release upload "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-vm-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS z3-* LICENSE-Z3.txt TOOLCHAIN_SHA256SUMS trusted-ts.rb --clobber
           else
             # shellcheck disable=SC2086
-            gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS z3-* LICENSE-Z3.txt TOOLCHAIN_SHA256SUMS trusted-ts.rb \
+            gh release create "${TAG}" trusted-ts-"${TAG}"-*.tar.gz trusted-ts-vm-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json SHA256SUMS z3-* LICENSE-Z3.txt TOOLCHAIN_SHA256SUMS trusted-ts.rb \
               ${PRERELEASE_FLAG} \
               --title "trusted-ts ${TAG}" \
-              --notes "Platform note: Linux and macOS archives ship \`tts\` and \`tts-box\` (including built-in \`sync\`, \`shadow\`, \`bisect\`, \`repro\`, \`studio\`, strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`dev\`, \`doctor\`, \`audit\`, \`wal\`, and \`replay\`); sandboxed npm box execution (\`tts-box run\`, \`add\`, \`install\`, \`status\`, and manifests with non-empty \`boxes\`) uses Landlock and seccomp-BPF on Linux and the local macos-seatbelt sandbox on macOS. Verify integrity with \`sha256sum -c SHA256SUMS\` or install via \`scripts/install.sh\`." \
+              --notes "Platform note: Linux and macOS core archives ship \`tts\` and \`tts-box\` (including \`tts eval\`, \`tts lsp\`, \`tts prove --emit-test\`, \`tts-box codemode\`, zero-glue \`tts-box cage\` / \`bridge.json\`, cryptographic \`tts-box attest\` / \`--require-attest\`, \`sync\`, \`shadow\`, \`bisect\`, \`repro\`, \`studio\`, strict-actor \`host\`/\`serve\`/\`mcp\`, \`init\`, \`dev\`, \`doctor\`, \`audit\`, \`wal\`, and \`replay\`); companion \`trusted-ts-vm-${TAG}-<target>.tar.gz\` archives ship the prebuilt \`@trusted-ts/vm\` Node.js N-API SDK (\`evalTs\` / \`runCodeMode\`). Sandboxed npm box execution uses Landlock and seccomp-BPF on Linux and the local macos-seatbelt sandbox on macOS. Verify integrity with \`sha256sum -c SHA256SUMS\` or install via \`scripts/install.sh\`." \
               --generate-notes
           fi

@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/robertguss/trusted-ts/main/scripts/
 
 ### Option B — Build from Source
 
-Requires Rust (pinned in `rust-toolchain.toml`). Install Z3 to use `tts prove`. Linux npm boxes require Node.js 22.18 or newer. Package installation also requires npm 11.10 or newer. Use Node.js 24 for optional `--compare-node` runs.
+Requires Rust (pinned in `rust-toolchain.toml`). Install Z3 to use `tts prove` and `tts-box attest`. Sandboxed npm boxes on Linux and macOS require Node.js 22.18 or newer; package installation also requires npm 11.10 or newer. Use Node.js 24 for optional `--compare-node` runs.
 
 ```sh
 git clone https://github.com/robertguss/trusted-ts.git
@@ -52,8 +52,14 @@ Pick the template that matches what you are building:
 | **`basic`** | `tts-box init my-app --template=basic` | 4-file stateful strict actor (`actor.ts`, `actor.test.ts`, `manifest.json`, `README.md`) |
 | **`webhook`** | `tts-box init my-hook --template=webhook` | Async HMAC-SHA256 webhook receiver + admin `/healthz` & `/metrics` |
 | **`mcp`** | `tts-box init my-mcp --template=mcp` | Strict actor exposed as a typed MCP (`2025-03-26`) tool server |
-| **`hono`** *(Linux boxes)* | `tts-box init my-api --template=hono` | 6-file Z3-verified `policy.ts` gatekeeper + zero-socket Hono Fetch bridge (`box/adapter.mjs`, `box/app/routes.ts`) |
-| **`express`** *(Linux boxes)* | `tts-box init my-web --template=express` | 6-file Z3-verified `policy.ts` gatekeeper + zero-socket Express `node:stream` bridge (`box/adapter.mjs`, `box/app/server.ts`) |
+| **`hono`** *(Linux & macOS boxes)* | `tts-box init my-api --template=hono` | Zero-glue Z3-verified `policy.ts` gatekeeper + built-in Fetch bridge (`box/bridge.json`, `box/app/routes.ts`) |
+| **`express`** *(Linux & macOS boxes)* | `tts-box init my-web --template=express` | Zero-glue Z3-verified `policy.ts` gatekeeper + built-in Node-HTTP bridge (`box/bridge.json`, `box/app/server.ts`) |
+
+Already have an existing Fetch/Hono, Express, Fastify, or built Next.js app? Wrap it with zero glue code and without modifying the source repo:
+
+```sh
+tts-box cage ./my-existing-app --out=/tmp/my-caged-app
+```
 
 Example with `webhook`:
 
@@ -78,23 +84,34 @@ tts test --jobs=2 --compare-node actor.test.ts
 # 3. Adversarial type & fuel-preemption simulation
 tts sim --seeds=1..20 manifest.json
 
-# 4. Push-button Z3 formal proof + SARIF 2.1.0 + Proof & Capability Certificate
-tts prove --jobs=2 --sarif=prove.sarif --cert=cert.md manifest.json
+# 4. Push-button Z3 formal proof + SARIF 2.1.0 + failing counterexample tests + certificate
+tts prove --jobs=2 --sarif=prove.sarif --emit-test=./cex --cert=cert.md manifest.json
 ```
 
-If you break `invariant(state)` or leak a `__label`-tainted secret across a capability boundary, `tts prove` exits `1` with a concrete VM-confirmed counterexample and exact `<file>:<line>:<col>` span.
+If you break `invariant(state)` or leak a `__label`-tainted secret across a capability boundary, `tts prove` exits `1` with a concrete VM-confirmed counterexample, `<file>:<line>:<col>` span, and optional failing `tts test` files (`--emit-test`). For live editor diagnostics, hover counterexamples, and `/** @invariant ... */` Quick Fixes, point your LSP client at `tts lsp`.
 
 ---
 
-## 4. Iterate Locally with `tts-box dev`
+## 4. Iterate Locally with `tts-box dev`, `tts eval`, and Code Mode
 
-`tts-box dev` watches your manifest, actor `.ts` import graph, and (on Linux) box `adapter.mjs` / `app/**` files. Before every restart it runs `tts check` — if you save a broken edit, your last known-good server stays up while diagnostics print to stderr:
+`tts-box dev` watches your manifest, actor `.ts` import graph, and box `bridge.json` / `adapter.mjs` / `app/**` files on Linux and macOS. Before every restart it runs `tts check` — if you save a broken edit, your last known-good server stays up while diagnostics print to stderr:
 
 ```sh
 WEBHOOK_SECRET="dev-secret" tts-box dev --db=./dev.db manifest.json
 ```
 
-For Linux and macOS web-framework projects (`hono` / `express`), install the locked box once (`tts-box add` + `tts-box audit` + `tts-box install`) and then run `tts-box dev`: edits to `box/app/*.ts` or `box/adapter.mjs` fast-sync in ~400 ms without re-running `npm ci`, while retaining the platform sandbox and `net: false`.
+For Linux and macOS web-framework projects (`hono` / `express` / `cage`), install the locked box once (`tts-box add` + `tts-box audit` + `tts-box install`) and then run `tts-box dev`: edits to `box/app/*.ts`, `box/bridge.json`, or `box/adapter.mjs` fast-sync in ~400 ms without re-running `npm ci`, while retaining the platform sandbox and `net: false`.
+
+For single-shot metered execution or AI-authored Code Mode snippets:
+
+```sh
+# Single-shot metered evaluation with pre-execution __label taint check
+printf 'export function main(input: { x: number }): number { return input.x * 2; }\n' \
+  | tts eval --input='{"x":21}' -
+
+# Embed in Node.js via @trusted-ts/vm (evalTs / runCodeMode) or run host-brokered Code Mode:
+tts-box codemode --db=./codemode.db manifest.json
+```
 
 ---
 
@@ -108,11 +125,13 @@ WEBHOOK_SECRET="$PROD_WEBHOOK_SECRET" \
 ```
 
 ### Core Capabilities Available in `manifest.json`
-- **Durable KV (`kv[]`)**: SQLite `wal_kv` key-value stores with strict `maxKeys`, `maxValueBytes`, and `maxTotalBytes` quotas (`await caps.kv({ store, op: "put" | "get" | "delete" | "list", ... })`).
+- **Durable KV (`kv[]`)**: SQLite `wal_kv` key-value stores with strict `maxKeys`, `maxValueBytes`, and `maxTotalBytes` quotas (`await caps.kv({ store, op: "put" | "get" | "delete" | "list" | "putIfAbsent" | "cas", ... })`).
 - **Edge-Isolated Crypto (`crypto[]`)**: SHA-256, `ctEqual`, and HMAC-SHA256 signing/verification with dual-secret `env` / `prevEnv` rotation — raw secrets are scrubbed from `tts` and boxes and never written to WAL or logs.
+- **Verified Code Mode (`codemode`, `listen[].mode: "codemode"`, MCP `execute_code`)**: Execute untrusted TypeScript snippets with pre-execution `__label` taint checking, host-edge secret injection, transactional `Caps.kv` rollback on faults, and hash-chained WAL audit logging.
+- **Cryptographic Boot Attestations (`tts-box attest`, `--require-attest=<file>`)**: Sign Z3/taint proof + OSV-audited box stamp bundles with Ed25519 in CI (`tts-box attest --keygen` / `tts-box attest manifest.json --out=proof.att.json`) and boot production fail-closed with `--require-attest=proof.att.json` (`TTS_ATTEST_PUBKEY`).
 - **HTTP SSE Streaming**: Return `{ status: 200, sse: [{ event, id, data }] }` from a strict actor or `{ status: 200, streamBox: { box, fn, args } }` to relay live `text/event-stream` chunks from a sandboxed box.
 - **Recurring Durable Schedules (`schedule[]`)**: Single-flight interval triggers with monotonic `wal_meta` tick persistence across `SIGKILL`.
-- **Streamable HTTP & Stdio MCP (`2025-03-26`)**: Expose actors directly to Claude Code, Cursor, or T3 Code via `mode: "mcp"` or `tts-box mcp`.
+- **Streamable HTTP & Stdio MCP (`2025-03-26`)**: Expose actors (and `execute_code` when `codemode` is configured) directly to Claude Code, Cursor, or T3 Code via `mode: "mcp"` or `tts-box mcp`.
 
 ---
 
@@ -135,4 +154,4 @@ WEBHOOK_SECRET="$PROD_WEBHOOK_SECRET" \
 - [docs/security-model.md](security-model.md) — Defense-in-depth architecture, `unsafe` inventory, and Verus/Lean/Kani/Z3 proof map.
 - [docs/security-audit-v1.0.md](security-audit-v1.0.md) — Full pre-1.0 security audit across every trust boundary.
 - [docs/hands-on-testing.md](hands-on-testing.md) — 15-minute copy-paste evaluation playbook (including intentional bug & taint-leak controls).
-- [contract/contract.md](../contract/contract.md) & [contract/boxes.md](../contract/boxes.md) — Normative Engine Contract v24 and Box Contract v31 specifications.
+- [contract/contract.md](../contract/contract.md) & [contract/boxes.md](../contract/boxes.md) — Normative Engine Contract v25 and Box Contract v32 specifications.

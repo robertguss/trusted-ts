@@ -34,6 +34,13 @@ function loadNative() {
     } catch {
     }
   }
+  const packaged = join(here, "native", "index.node");
+  if (existsSync(packaged)) {
+    const mod = { exports: {} };
+    process.dlopen(mod, packaged);
+    cachedNative = mod.exports;
+    return cachedNative;
+  }
   const ext = process.platform === "darwin" ? "dylib" : "so";
   for (const profile of ["release-napi", "release", "debug"]) {
     const candidate = join(here, "native", "target", profile, `libtts_napi.${ext}`);

@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "tts"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "landlock",
  "libc",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "tts-dx"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "tts-engine"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "libc",
  "oxc_allocator",
@@ -961,14 +961,14 @@ dependencies = [
 
 [[package]]
 name = "tts-kernel"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tts-lsp"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "tts-prove"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "tts-studio"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "tts-dx",
  "tts-engine",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "tts-vm"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "tts-wal"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "rusqlite",
  "tts-kernel",

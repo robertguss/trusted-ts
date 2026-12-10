@@ -1,6 +1,6 @@
-# Benchmarks & Verification Report (`trusted-ts` v0.26.0)
+# Benchmarks & Verification Report (`trusted-ts` v0.27.0)
 
-This document publishes reproducible measurements from the 4-pillar **Rigor & Benchmark Campaign** executed against `trusted-ts` (`tts` + `tts-box` `v0.26.0`), along with the real-world production bugs uncovered and fixed during the campaign.
+This document publishes reproducible measurements from the 4-pillar **Rigor & Benchmark Campaign** (recorded `v0.26.0` baseline + Phase 3.4 async WAL follow-up and `v0.27.0` Phase 4 rigor harness upgrades across all 9 parser boundaries, `--require-attest`, zero-glue `bridge.json`, `/codemode`, and 1-hour `Caps.timer` compaction survival), along with the real-world production bugs uncovered and fixed during the campaign.
 
 ## Test Environment
 
@@ -25,7 +25,7 @@ Run via `scripts/rigor/fuzz-{taint,prove-inv,vm-diff,parsers}.mjs`:
 | `scripts/rigor/fuzz-taint.mjs` | **1,000** actors (`4,184` canary runs) | Random loops (`while`/`for`/`do..while`/`for..of`), `switch` fallthrough, labeled `break`/`continue`, `try`/`catch`/`finally`/`throw`, `Map`/`Set`/`Object.*`/`Array.*` HOFs, `btoa`/`encodeURIComponent`, async CPS (`437` caught, `523` clean × 8 branch combinations) | 143.5 s | **0 soundness bypasses, 0 panics** |
 | `scripts/rigor/fuzz-prove-inv.mjs` | **300** actors | Random Z3-proved stateful actors (`Math.*`, `Number.isInteger`/`isSafeInteger`, conservation, `@invariant` loops, `try`/`catch`, bitwise/mod, `parseInt`); cross-checked with `tts sim` (`10 × 25` turns) + 26 IEEE-754 boundary inputs | 67.9 s | **0 soundness bypasses, 0 panics** |
 | `scripts/rigor/fuzz-vm-diff.mjs` | **500** actors (`3,669` turns) | Async CPS + dead/live locals (`prune_dead_cps_captures`), HOFs + `sort` + `Map`/`Set`, Thompson NFA `RegExp`, `btoa`/`atob`/`encodeURIComponent`/`Object.*`, `switch` fallthrough, labeled `break`/`continue`, `try`/`catch`/`finally`, `-0`/IEEE-754; exact parity across Node, `tts --fuel=100000`, and `tts --fuel=13` | 7.4 s | **0 divergences, 0 panics** |
-| `scripts/rigor/fuzz-parsers.mjs` | **2,800** hostile inputs | `500` mutated TS sources (`tts check`), `1,000` hostile protocol lines (`tts run`), `1,000` mutated raw TCP HTTP/1.1 + `/mcp` frames (`tts-box serve` + post-fuzz `200 OK` liveness), `300` mutated `manifest.json` (`tts-box doctor`) | 15.6 s | **0 panics** |
+| `scripts/rigor/fuzz-parsers.mjs` | **2,800** baseline (**4,000** at `--scale=1` in `v0.27.0`) | Original 4 targets (`tts check`, `tts run` protocol, `tts-box serve` HTTP+`/mcp` wire + liveness, `tts-box doctor` manifest) — expanded in `v0.27.0` to **9 targets** adding `tts eval`, `tts-box` `/codemode` + stdio, `tts lsp` framing/JSON-RPC, `proof.att.json` canonical verifier, and framed `TTSF` box IPC | 15.6 s *(4-target baseline)* | **0 panics** |
 
 **Pillar 1 Total**: **4,600** adversarial inputs → **0** soundness bypasses, **0** VM/Node/preemption divergences, **0** Rust panics.
 
@@ -33,7 +33,7 @@ Run via `scripts/rigor/fuzz-{taint,prove-inv,vm-diff,parsers}.mjs`:
 
 ## Pillar 2 — High-Seed Parallel Deterministic Simulation
 
-Run via `node scripts/rigor/sim-campaign.mjs --workers=8` (202.8 s total):
+Run via `node scripts/rigor/sim-campaign.mjs --jobs=8` (202.8 s total):
 
 | Suite | Seeds | Coverage | Elapsed | Result |
 |---|---:|---|---:|---|
@@ -55,7 +55,7 @@ Run via `node scripts/rigor/sim-campaign.mjs --workers=8` (202.8 s total):
 
 Run via `node scripts/rigor/soak-endurance.mjs --minutes=5 --json=/tmp/soak-5m.json` (and `--minutes=30 --steady-minutes=15 --json=/tmp/soak-30m.json` on a dedicated 4-vCPU / 7.7 GiB Linux 6.12.115 exe.dev VM).
 
-**Topology**: Z3-proved `edge` policy actor (`2 actors, 6 Z3 obligations, 0 taint violations`) + `tenant:*` actor pool (200+ live actors) + two Landlock/seccomp-isolated Node boxes (Hono + `better-sqlite3` API box with restart supervision, and 128 KiB SHA-256 worker box) + `Caps.kv` + `Caps.crypto` (HMAC-SHA256) + `Caps.http` + HTTPS TLS 1.3 + Admin `/readyz` & `/metrics` + SQLite WAL (`--db`, `snapshotEvery: 50`, `compactEvery: 200`).
+**`v0.27.0` Soak Harness Upgrade**: `scripts/rigor/soak-endurance.mjs` now exercises Phase 3 & Phase 4 production features on every run — pre-soak Ed25519 signing (`tts-box attest`) with `--require-attest` enforced across every `tts-box serve` epoch and live `SIGHUP` TLS rotation, a zero-glue `bridge.json` Hono Fetch API box (zero `adapter.mjs`), mixed `/codemode` requests (benign evals, `fuelUsed === 0` taint blocks, and transactional `Caps.kv` rollbacks), a 1-hour suspended `Caps.timer` workflow verified in `wal_timers` + `wal_snapshots.cps_state_json` across online compactions and deterministic `--seed`-scheduled multi-`SIGKILL` restarts, and strict `wal verify --json` (`ok === true`, `integrity === "ok"`, `chain === "verified"`) + bounded RSS/WAL slope assertions (tracking in-process `hostRssKb`, `hostFds`, `boxRssKb`, `boxCount`, and `walKb`).
 
 ### Soak Summary
 
@@ -187,17 +187,18 @@ Running the sustained multi-tier endurance soak (5-minute chaos + 30-minute unin
 cargo build --release --locked --bin tts --bin tts-box
 
 # Pillar 1: Fuzzing
-node scripts/rigor/fuzz-taint.mjs --cases=1000
-node scripts/rigor/fuzz-prove-inv.mjs --cases=300
-node scripts/rigor/fuzz-vm-diff.mjs --cases=500
-node scripts/rigor/fuzz-parsers.mjs --cases=2800
+node scripts/rigor/fuzz-taint.mjs --count=1000 --jobs=8
+node scripts/rigor/fuzz-prove-inv.mjs --count=300 --jobs=8
+node scripts/rigor/fuzz-vm-diff.mjs --count=500 --jobs=8
+node scripts/rigor/fuzz-parsers.mjs --scale=1 --seed=20261130 --jobs=8
 
 # Pillar 2: High-Seed Parallel Simulation
-node scripts/rigor/sim-campaign.mjs --workers=8
+node scripts/rigor/sim-campaign.mjs --jobs=8
 
-# Pillar 3: Endurance Chaos Soak (5-min quick check or 30-min steady+chaos endurance run)
-node scripts/rigor/soak-endurance.mjs --minutes=5 --json=/tmp/soak-5m.json
-node scripts/rigor/soak-endurance.mjs --minutes=30 --steady-minutes=15 --json=/tmp/soak-30m.json
+# Pillar 3: Endurance Chaos Soak (1-min smoke, 5-min check, or 30-min steady+chaos endurance run)
+node scripts/rigor/soak-endurance.mjs --minutes=1 --concurrency=16 --seed=20261201
+node scripts/rigor/soak-endurance.mjs --minutes=5 --seed=20261201 --json=/tmp/soak-5m.json
+node scripts/rigor/soak-endurance.mjs --minutes=30 --steady-minutes=15 --seed=20261201 --json=/tmp/soak-30m.json
 
 # Pillar 4: 5-Category Benchmark Suite
 node scripts/bench/run-benchmarks.mjs --json=/tmp/bench-results.json
