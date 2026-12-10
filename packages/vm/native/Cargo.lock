@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "tts-engine"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "libc",
  "oxc_allocator",
@@ -655,21 +655,21 @@ dependencies = [
 
 [[package]]
 name = "tts-kernel"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tts-napi"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "tts-vm",
 ]
 
 [[package]]
 name = "tts-vm"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "tts-engine",
  "tts-kernel",

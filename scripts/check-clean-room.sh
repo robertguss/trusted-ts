@@ -5,7 +5,7 @@ repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$repo"
 bin_dir=${1:-$repo/target/release}
 target=$(rustc -vV | awk '/^host:/ { print $2 }')
-tag=v0.26.1
+tag=v0.27.0
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/tts-clean-room.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 dist=$scratch/dist

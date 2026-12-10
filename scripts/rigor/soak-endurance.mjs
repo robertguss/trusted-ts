@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-// Pillar 3: Sustained Real-World Multi-Tier Endurance Chaos Soak
-// Runs a Z3-proved 2-tier production topology for --minutes=<N> (default 5):
-//   - Strict `tts` policy actor (`Caps.kv`, `Caps.crypto`, `Caps.http`, `Caps.ask`, `Caps.peer` -> `tenant:*` pool)
-//   - Two isolated Landlock/seccomp boxes: Hono + better-sqlite3 API box (with restart supervision) & 128 KiB SHA-256 worker box
-//   - HTTPS TLS listener + Admin `/readyz` & `/metrics` + SQLite WAL (`--db`, `snapshotEvery: 50`, `compactEvery: 200`)
-// Continuous mixed load: concurrent HTTPS CRUD, 128 KiB Base64 uploads, SSE + mid-stream RSTs, pool churn, Slowloris/fuzz noise.
-// Scheduled live chaos: SIGHUP TLS cert rotation, intentional box crashes + supervision recovery, online `wal backup` + `wal verify`,
-// and live `SIGKILL` of `tts-box serve` + WAL crash recovery + monotonic state continuity verification.
-// Samples Host/Engine/Box RSS, FD counts, WAL size, RPS, and p50/p95/p99 latency every 5s.
 
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -17,6 +8,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 const root = process.cwd();
 let ttsBin = path.join(root, "target/release/tts");
@@ -24,6 +16,7 @@ let ttsBoxBin = path.join(root, "target/release/tts-box");
 let minutes = 5;
 let concurrency = 16;
 let steadyMinutes = 0;
+let seed = 20261201;
 let jsonOut = null;
 
 for (const arg of process.argv.slice(2)) {
@@ -32,6 +25,7 @@ for (const arg of process.argv.slice(2)) {
   else if (arg.startsWith("--minutes=")) minutes = Number(arg.slice(10));
   else if (arg.startsWith("--concurrency=")) concurrency = Number(arg.slice(14));
   else if (arg.startsWith("--steady-minutes=")) steadyMinutes = Number(arg.slice(17));
+  else if (arg.startsWith("--seed=")) seed = Number(arg.slice(7)) >>> 0;
   else if (arg.startsWith("--json=")) jsonOut = path.resolve(arg.slice(7));
   else {
     console.error(`unknown arg: ${arg}`);
@@ -41,6 +35,17 @@ for (const arg of process.argv.slice(2)) {
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
+}
+
+function makeRng(initSeed) {
+  let a = initSeed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 function runSync(bin, args, opts = {}) {
@@ -93,6 +98,43 @@ function pct(sorted, p) {
   return Math.round(sorted[idx] * 100) / 100;
 }
 
+function linearSlopePerMin(points) {
+  if (points.length < 2) return 0;
+  const n = points.length;
+  let sumX = 0;
+  let sumY = 0;
+  let sumXX = 0;
+  let sumXY = 0;
+  for (const [xSec, y] of points) {
+    const xMin = xSec / 60;
+    sumX += xMin;
+    sumY += y;
+    sumXX += xMin * xMin;
+    sumXY += xMin * y;
+  }
+  const denom = n * sumXX - sumX * sumX;
+  if (denom <= 1e-9) return 0;
+  return Math.round(((n * sumXY - sumX * sumY) / denom) * 100) / 100;
+}
+
+function assertWalVerify(res, label) {
+  assert(res.code === 0, `${label} wal verify exited ${res.code}: ${res.stdout} ${res.stderr}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (e) {
+    throw new Error(`${label} wal verify invalid JSON (${e.message}): ${res.stdout}`);
+  }
+  assert(parsed.ok === true, `${label} wal verify ok !== true: ${res.stdout}`);
+  assert(parsed.integrity === "ok", `${label} wal verify integrity !== "ok": ${res.stdout}`);
+  assert(parsed.chain === "verified", `${label} wal verify chain !== "verified": ${res.stdout}`);
+  assert(
+    Array.isArray(parsed.errors) && parsed.errors.length === 0,
+    `${label} wal verify reported errors: ${res.stdout}`,
+  );
+  return parsed;
+}
+
 function genSelfSignedCert(dir, prefix, cn) {
   const keyPath = path.join(dir, `${prefix}.key`);
   const crtPath = path.join(dir, `${prefix}.crt`);
@@ -107,17 +149,21 @@ function genSelfSignedCert(dir, prefix, cn) {
   return { keyPath, crtPath, caPem: fs.readFileSync(crtPath) };
 }
 
-function buildBox(dir, name, pkgs, adapterCode) {
+function buildBridgedHonoBox(dir, name, appCode) {
   const src = path.join(dir, `${name}-src`);
+  const appDir = path.join(src, "app");
   const inst = path.join(dir, `${name}-inst`);
-  fs.mkdirSync(src, { recursive: true });
-  const adapterTmp = path.join(dir, `${name}-adapter.mjs`);
-  fs.writeFileSync(adapterTmp, adapterCode);
-  const add = runSync(ttsBoxBin, ["add", src, ...pkgs, `--adapter=${adapterTmp}`]);
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.writeFileSync(path.join(src, "bridge.json"), JSON.stringify({ kind: "fetch", entry: "app/index.mjs" }));
+  fs.writeFileSync(path.join(appDir, "package.json"), JSON.stringify({ type: "module" }));
+  fs.writeFileSync(path.join(appDir, "index.mjs"), appCode);
+  const add = runSync(ttsBoxBin, ["add", src, "hono"]);
   assert(add.code === 0, `add ${name} failed: ${(add.stderr || add.stdout).slice(0, 600)}`);
-  const stamp = add.stdout.trim();
+  assert(!fs.existsSync(path.join(src, "adapter.mjs")), `${name} must use bridge.json without adapter.mjs`);
   const ins = runSync(ttsBoxBin, ["install", src, inst]);
   assert(ins.code === 0, `install ${name} failed: ${(ins.stderr || ins.stdout).slice(0, 600)}`);
+  assert(fs.existsSync(path.join(inst, "bridge.mjs")), `${name} missing installed bridge.mjs`);
+  const stamp = fs.readFileSync(`${inst}.stamp`, "utf8").trim();
   return { src, inst, stamp };
 }
 
@@ -127,13 +173,21 @@ function buildLocalWorkerBox(dir, name, adapterCode) {
   const inst = path.join(dir, `${name}-inst`);
   fs.mkdirSync(pkgDir, { recursive: true });
   fs.mkdirSync(src, { recursive: true });
-  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: `soak-${name}`, version: "1.0.0", type: "module", main: "index.mjs" }));
+  fs.writeFileSync(
+    path.join(pkgDir, "package.json"),
+    JSON.stringify({ name: `soak-${name}`, version: "1.0.0", type: "module", main: "index.mjs" }),
+  );
   fs.writeFileSync(path.join(pkgDir, "index.mjs"), `export const ok = true;\n`);
   const pack = runSync("npm", ["pack", pkgDir, "--silent", "--no-audit", "--no-fund"], { cwd: src });
   assert(pack.code === 0, `npm pack failed: ${pack.stderr}`);
   const tgz = fs.readdirSync(src).find((f) => f.endsWith(".tgz"));
-  fs.writeFileSync(path.join(src, "package.json"), JSON.stringify({ name: `${name}-box`, private: true, dependencies: { [`soak-${name}`]: `file:${tgz}` } }));
-  const lock = runSync("npm", ["install", "--package-lock-only", "--ignore-scripts", "--silent", "--no-audit", "--no-fund"], { cwd: src });
+  fs.writeFileSync(
+    path.join(src, "package.json"),
+    JSON.stringify({ name: `${name}-box`, private: true, dependencies: { [`soak-${name}`]: `file:${tgz}` } }),
+  );
+  const lock = runSync("npm", ["install", "--package-lock-only", "--ignore-scripts", "--silent", "--no-audit", "--no-fund"], {
+    cwd: src,
+  });
   assert(lock.code === 0, `npm lock failed: ${lock.stderr}`);
   fs.writeFileSync(path.join(src, "adapter.mjs"), adapterCode);
   const ins = runSync(ttsBoxBin, ["install", src, inst]);
@@ -163,17 +217,12 @@ function sampleProc(pid) {
 function sampleTree(rootPid) {
   const host = sampleProc(rootPid);
   if (!host) return null;
-  let engineRssKb = 0;
-  let engineFds = 0;
   let boxRssKb = 0;
   let boxCount = 0;
   const walk = (pid) => {
     const p = sampleProc(pid);
     if (!p) return;
-    if (p.cmdline.includes("/tts run") || p.cmdline.includes("tts run")) {
-      engineRssKb += p.rssKb;
-      engineFds += p.fds;
-    } else if (p.cmdline.includes("node") || p.cmdline.includes("entry.mjs")) {
+    if (p.cmdline.includes("node") || p.cmdline.includes("entry.mjs")) {
       boxRssKb += p.rssKb;
       boxCount++;
     }
@@ -183,8 +232,6 @@ function sampleTree(rootPid) {
   return {
     hostRssKb: host.rssKb,
     hostFds: host.fds,
-    engineRssKb,
-    engineFds,
     boxRssKb,
     boxCount,
   };
@@ -206,7 +253,9 @@ async function waitListen(file, proc, stderrBuf, timeoutMs = 120_000) {
     }
     if (fs.existsSync(file)) {
       const txt = fs.readFileSync(file, "utf8").trim();
-      if (txt) { try { return JSON.parse(txt); } catch {} }
+      if (txt) {
+        try { return JSON.parse(txt); } catch {}
+      }
     }
     await new Promise((r) => setTimeout(r, 30));
   }
@@ -254,29 +303,56 @@ function httpsReq(port, method, urlPath, { ca, headers = {}, body = null, agent 
   });
 }
 
-function httpReq(port, method, urlPath, timeoutMs = 5_000) {
+function httpReq(port, method, urlPath, { headers = {}, body = null, timeoutMs = 10_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path: urlPath, timeout: timeoutMs, agent: false }, (res) => {
-      const chunks = [];
-      res.on("data", (c) => chunks.push(c));
-      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
-    });
+    const hdrs = { ...headers };
+    if (body !== null && hdrs["content-length"] === undefined) {
+      hdrs["content-length"] = String(Buffer.isBuffer(body) ? body.length : Buffer.byteLength(body));
+    }
+    const req = http.request(
+      { host: "127.0.0.1", port, method, path: urlPath, headers: hdrs, timeout: timeoutMs, agent: false },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+      },
+    );
     req.on("timeout", () => req.destroy(new Error("http timeout")));
     req.on("error", reject);
+    if (body !== null) req.write(body);
     req.end();
   });
 }
 
+function planSigkillSchedule(chaosDurMs, rand) {
+  const usableEnd = Math.max(12_000, chaosDurMs - 10_000);
+  const count = Math.max(2, Math.min(8, Math.round(chaosDurMs / 60_000) + 1));
+  const startFrac = 0.16;
+  const endFrac = 0.84;
+  const span = Math.max(10_000, Math.round(usableEnd * (endFrac - startFrac)));
+  const slot = span / count;
+  const points = [];
+  for (let i = 0; i < count; i++) {
+    const base = Math.round(usableEnd * startFrac + i * slot);
+    const jitter = Math.round((0.2 + rand() * 0.6) * slot);
+    points.push(Math.min(usableEnd - 1_000, base + jitter));
+  }
+  points.sort((a, b) => a - b);
+  return points;
+}
+
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tts-soak-"));
+  const rand = makeRng(seed);
   let upstreamSrv = null;
   let serveProc = null;
   const durationMs = Math.max(10_000, Math.round(minutes * 60_000));
 
   try {
-    process.stdout.write(`==> Setting up Pillar 3 Endurance Chaos Soak (${minutes} min, concurrency=${concurrency})...\n`);
+    process.stdout.write(
+      `==> Setting up Endurance Chaos Soak (${minutes} min, concurrency=${concurrency}, seed=${seed})...\n`,
+    );
 
-    // 1. Local mock upstream for Caps.http
     let upstreamHits = 0;
     upstreamSrv = http.createServer((req, res) => {
       upstreamHits++;
@@ -286,17 +362,18 @@ async function main() {
     await new Promise((r) => upstreamSrv.listen(0, "127.0.0.1", r));
     const upstreamPort = upstreamSrv.address().port;
 
-    // 2. Build API box (Hono + better-sqlite3) and Worker box (128 KiB SHA-256)
     const dataDir = path.join(dir, "data");
     fs.mkdirSync(dataDir, { recursive: true });
 
-    const apiBox = buildBox(dir, "api", ["hono", "better-sqlite3"], `
-import path from "node:path";
+    const apiBox = buildBridgedHonoBox(
+      dir,
+      "api",
+      `import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
-import Database from "better-sqlite3";
 
-const db = new Database(path.join(process.env.DATA_DIR, "app.db"));
-db.pragma("journal_mode = WAL");
+const db = new DatabaseSync(path.join(process.env.DATA_DIR, "app.db"));
+db.exec("PRAGMA journal_mode = WAL");
 db.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT)");
 const ins = db.prepare("INSERT INTO items (tag) VALUES (?)");
 const cnt = db.prepare("SELECT COUNT(*) AS n FROM items");
@@ -312,38 +389,54 @@ app.get("/crash", () => {
   setTimeout(() => process.exit(1), 5);
   return new Response("crashing", { status: 200 });
 });
+app.get("/events", () => {
+  const enc = new TextEncoder();
+  let timer = null;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      let i = 0;
+      const push = () => {
+        if (cancelled) return;
+        i++;
+        controller.enqueue(enc.encode(\`event: tick\\ndata: \${JSON.stringify({ i })}\\n\\n\`));
+        if (i >= 5) {
+          controller.close();
+          return;
+        }
+        timer = setTimeout(push, 15);
+      };
+      push();
+    },
+    cancel() {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+});
 
-export async function handleHttp(req) {
-  const url = new URL(req.path, "http://sandbox.local");
-  const init = { method: req.method, headers: new Headers(req.headers || []) };
-  if (req.method !== "GET" && req.method !== "HEAD" && req.body) init.body = req.body;
-  const res = await app.fetch(new Request(url, init));
-  const outHeaders = [];
-  res.headers.forEach((v, k) => outHeaders.push([k, v]));
-  return { status: res.status, headers: outHeaders, body: await res.text() };
-}
+export default app;
+`,
+    );
 
-export async function* streamEvents(_req) {
-  for (let i = 1; i <= 5; i++) {
-    yield { event: "tick", data: JSON.stringify({ i }) };
-    await new Promise((r) => setTimeout(r, 15));
-  }
-}
-`);
-
-    const workerBox = buildLocalWorkerBox(dir, "worker", `
-import crypto from "node:crypto";
+    const workerBox = buildLocalWorkerBox(
+      dir,
+      "worker",
+      `import crypto from "node:crypto";
 export async function digestB64(b64) {
   const raw = Buffer.from(b64, "base64");
   return { bytes: raw.length, sha256: crypto.createHash("sha256").update(raw).digest("hex") };
 }
-`);
+`,
+    );
 
-    // 3. Strict Z3-proved policy + tenant pool actors
     fs.writeFileSync(
       path.join(dir, "tenant.ts"),
-      `
-interface State { readonly hits: number; }
+      `interface State { readonly hits: number; }
 interface PeerIn { readonly from: "peer"; readonly peer: string; readonly msg: { readonly bump: number }; }
 export const start: State = { hits: 0 };
 export function invariant(s: State): boolean {
@@ -357,10 +450,37 @@ export function handle(s: State, m: PeerIn): [State, { readonly reply: { readonl
 `,
     );
 
+    const longTimerMs = Math.max(3_600_000, durationMs + 600_000);
+    fs.writeFileSync(
+      path.join(dir, "timer_wf.ts"),
+      `interface State { readonly completed: number; }
+interface HttpIn { readonly from: "listen"; readonly listener: string; readonly method: string; readonly path: string; readonly headers: [string, string][]; readonly body: string; }
+interface Caps { timer(ms: number): Promise<{ readonly ok: true } | { readonly error: string }>; }
+export const start: State = { completed: 0 };
+export function invariant(s: State): boolean {
+  return Number.isInteger(s.completed) && s.completed >= 0;
+}
+export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State, { readonly reply: { readonly status: number; readonly body: string } }]> {
+  if (msg.path === "/arm") {
+    await caps.timer(${longTimerMs});
+    const next = { completed: s.completed + 1 };
+    return [next, { reply: { status: 200, body: JSON.stringify(next) } }];
+  }
+  return [s, { reply: { status: 200, body: JSON.stringify(s) } }];
+}
+`,
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "cm_prelude.ts"),
+      `export type Secret = string & { readonly __label?: "secret" };
+export type CmSecretInput = { readonly token: Secret; readonly tag: string };
+`,
+    );
+
     fs.writeFileSync(
       path.join(dir, "policy.ts"),
-      `
-interface State { readonly turns: number; readonly uploads: number; }
+      `interface State { readonly turns: number; readonly uploads: number; }
 interface BoxReq { readonly method: string; readonly path: string; readonly headers: [string, string][]; readonly body?: string; }
 interface BoxResp { readonly status?: number; readonly headers?: [string, string][]; readonly body?: string; readonly bytes?: number; readonly sha256?: string; }
 type BoxAns = { readonly ok: BoxResp } | { readonly error: string };
@@ -369,7 +489,7 @@ type CryptoAns = { readonly ok: { readonly hex?: string; readonly base64?: strin
 type HttpAns = { readonly ok: { readonly status: number; readonly headers: [string, string][]; readonly body: string } } | { readonly error: string };
 type PeerAns = { readonly ok: { readonly hits: number } } | { readonly error: string };
 interface HttpIn { readonly from: "listen"; readonly listener: string; readonly method: string; readonly path: string; readonly headers: [string, string][]; readonly body: string; }
-interface Reply { readonly status: number; readonly headers?: [string, string][]; readonly body?: string; readonly streamBox?: { readonly box: "api"; readonly fn: "streamEvents"; readonly args: BoxReq[] }; }
+interface Reply { readonly status: number; readonly headers?: [string, string][]; readonly body?: string; readonly streamBox?: { readonly box: "api"; readonly fn: "streamHttp"; readonly args: BoxReq[] }; }
 interface Caps {
   ask(box: "api" | "worker", fn: string, args: (BoxReq | string)[]): Promise<BoxAns>;
   kv(req: { readonly store: "cache"; readonly op: "get" | "put"; readonly key: string; readonly value?: string }): Promise<KvAns>;
@@ -387,7 +507,7 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
     return [{ turns: nextTurns, uploads: s.uploads }, { reply: { status: 200, body: JSON.stringify({ turns: nextTurns, uploads: s.uploads }) } }];
   }
   if (msg.path === "/events") {
-    return [{ turns: nextTurns, uploads: s.uploads }, { reply: { status: 200, streamBox: { box: "api", fn: "streamEvents", args: [{ method: "GET", path: "/events", headers: [] }] } } }];
+    return [{ turns: nextTurns, uploads: s.uploads }, { reply: { status: 200, streamBox: { box: "api", fn: "streamHttp", args: [{ method: "GET", path: "/events", headers: [] }] } } }];
   }
   if (msg.path === "/upload") {
     const a = await caps.ask("worker", "digestB64", [msg.body]);
@@ -419,17 +539,20 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
 `,
     );
 
-    // 4. Initial TLS cert + manifest
     let certVersion = 1;
     let activeCert = genSelfSignedCert(dir, "tls", `soak-cert-v${certVersion}`);
     const dbPath = path.join(dir, "soak.db");
     const manifestPath = path.join(dir, "manifest.json");
+    const waitingLimit = Math.max(256, concurrency * 4);
     fs.writeFileSync(
       manifestPath,
       JSON.stringify(
         {
           flags: ["--cap=8388608"],
-          processes: [{ name: "edge", program: "policy.ts", boxes: ["api", "worker"], kv: ["cache"], crypto: ["sig"], http: ["upstream"], peers: ["tenant:*"] }],
+          processes: [
+            { name: "edge", program: "policy.ts", boxes: ["api", "worker"], kv: ["cache"], crypto: ["sig"], http: ["upstream"], peers: ["tenant:*"] },
+            { name: "timer_wf", program: "timer_wf.ts", timer: true },
+          ],
           pools: [{ name: "tenant", program: "tenant.ts", cap: 524288 }],
           boxes: [
             {
@@ -446,9 +569,17 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
               grant: { read: [], write: [], env: [], net: false },
             },
           ],
-          kv: [{ name: "cache", maxKeys: 128, maxValueBytes: 1024, maxTotalBytes: 65536 }],
+          kv: [
+            { name: "cache", maxKeys: 128, maxValueBytes: 1024, maxTotalBytes: 65536 },
+            { name: "cm_kv", maxKeys: 64, maxValueBytes: 1024, maxTotalBytes: 32768, allowLabels: [] },
+          ],
           crypto: [{ name: "sig", alg: "hmac-sha256", env: "SOAK_HMAC_KEY" }],
           http: [{ name: "upstream", origin: `http://127.0.0.1:${upstreamPort}`, allowPrivate: true, timeoutMs: 3000 }],
+          codemode: {
+            kv: ["cm_kv"],
+            prelude: "cm_prelude.ts",
+            replyLabels: [],
+          },
           listen: [
             {
               name: "https",
@@ -458,38 +589,63 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
               maxBodyBytes: 512 * 1024,
               tls: { cert: activeCert.crtPath, key: activeCert.keyPath },
             },
+            { name: "codemode", bind: "127.0.0.1:0", mode: "codemode", path: "/codemode" },
+            { name: "timer", bind: "127.0.0.1:0", mode: "http", to: "timer_wf" },
             { name: "admin", bind: "127.0.0.1:0", mode: "admin" },
           ],
-          limits: { deadline: 15_000, waiting: 128, maxLine: 1048576, snapshotEvery: 50, compactEvery: 200 },
+          limits: { deadline: 15_000, waiting: waitingLimit, maxLine: 1048576, snapshotEvery: 50, compactEvery: 200 },
         },
         null,
         2,
       ),
     );
 
-    // Verify Z3 proof on both strict actors BEFORE starting the soak!
-    const proveRes = runSync(ttsBin, ["prove", manifestPath]);
-    assert(proveRes.code === 0, `tts prove failed on soak manifest: ${proveRes.stdout} ${proveRes.stderr}`);
-    process.stdout.write(`  [pre-soak] ${proveRes.stdout}\n`);
+    const keygenRes = runSync(ttsBoxBin, ["attest", "--keygen"]);
+    assert(keygenRes.code === 0, `attest --keygen failed: ${keygenRes.stderr}`);
+    const attestKeys = JSON.parse(keygenRes.stdout);
+    const osvCleanPath = path.join(dir, "osv-clean.json");
+    fs.writeFileSync(osvCleanPath, JSON.stringify({ results: [] }));
+    const attPath = path.join(dir, "proof.att.json");
+    const attRes = runSync(
+      ttsBoxBin,
+      ["attest", manifestPath, `--out=${attPath}`, `--osv-file=${osvCleanPath}`],
+      { env: { TTS_ATTEST_SIGNING_KEY: attestKeys.signingKey } },
+    );
+    assert(attRes.code === 0, `tts-box attest failed: ${attRes.stdout} ${attRes.stderr}`);
+    const attDoc = JSON.parse(fs.readFileSync(attPath, "utf8"));
+    assert(attDoc.format === "tts-proof-attestation-v1" && attDoc.verdict === "VERIFIED", `unexpected attestation: ${attRes.stdout}`);
+    process.stdout.write(`  [pre-soak] signed proof.att.json (${attDoc.actors.length} actors, ${attDoc.boxes.length} boxes)\n`);
 
     let httpsPort = 0;
+    let codemodePort = 0;
+    let timerPort = 0;
     let adminPort = 0;
     let stderrBuf = [];
     let currentCa = activeCert.caPem;
     let keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: concurrency, ca: currentCa });
 
-    const soakEnv = { DATA_DIR: dataDir, SOAK_HMAC_KEY: "soak-secret-hmac-key" };
+    const soakEnv = {
+      DATA_DIR: dataDir,
+      SOAK_HMAC_KEY: "soak-secret-hmac-key",
+      TTS_ATTEST_PUBKEY: attestKeys.publicKey,
+    };
 
     async function startServe() {
-      const listenFile = path.join(dir, `listen-${Date.now()}.json`);
+      const listenFile = path.join(dir, `listen-${Date.now()}-${Math.floor(rand() * 1e6)}.json`);
       stderrBuf = [];
-      serveProc = spawn(ttsBoxBin, ["serve", `--db=${dbPath}`, manifestPath], {
-        env: { ...process.env, ...soakEnv, TTS_BOX_LISTEN_FILE: listenFile },
-        stdio: ["ignore", "ignore", "pipe"],
-      });
+      serveProc = spawn(
+        ttsBoxBin,
+        ["serve", `--db=${dbPath}`, `--require-attest=${attPath}`, manifestPath],
+        {
+          env: { ...process.env, ...soakEnv, TTS_BOX_LISTEN_FILE: listenFile },
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      );
       serveProc.stderr.on("data", (d) => stderrBuf.push(d.toString()));
       const ports = await waitListen(listenFile, serveProc, stderrBuf);
       httpsPort = portOf(ports.https);
+      codemodePort = portOf(ports.codemode);
+      timerPort = portOf(ports.timer);
       adminPort = portOf(ports.admin);
       keepAliveAgent.destroy();
       keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: concurrency, ca: currentCa });
@@ -497,10 +653,31 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
 
     await startServe();
 
-    // Warmup 32 requests so lazy boxes & pools settle before baseline telemetry
     for (let i = 0; i < 32; i++) {
       const w = await httpsReq(httpsPort, "GET", "/health", { ca: currentCa, agent: keepAliveAgent });
       assert(w.status === 200, `warmup failed: ${w.status}`);
+    }
+
+    const timerArmStartMs = Date.now();
+    const timerReq = http.request({
+      host: "127.0.0.1",
+      port: timerPort,
+      method: "POST",
+      path: "/arm",
+      agent: false,
+    });
+    timerReq.on("error", () => {});
+    timerReq.on("response", (res) => { res.resume(); });
+    timerReq.end();
+    await new Promise((r) => setTimeout(r, 250));
+    const timerCheckPre = new DatabaseSync(dbPath, { readOnly: true, timeout: 2_000 });
+    try {
+      const armedRow = timerCheckPre
+        .prepare("SELECT COUNT(*) AS n FROM wal_turns WHERE process = 'timer_wf' AND effect_kind = 'timer'")
+        .get();
+      assert(armedRow.n >= 1, `expected timer_wf 1h timer turn in WAL before soak, got ${armedRow.n}`);
+    } finally {
+      timerCheckPre.close();
     }
 
     const uploadBuf = crypto.randomBytes(128 * 1024);
@@ -520,13 +697,15 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
     let sseCompleted = 0;
     let sseAborted = 0;
     let fuzzSent = 0;
+    let codemodeOk = 0;
+    let codemodeTaintBlocked = 0;
+    let codemodeRollbacks = 0;
     let windowLatencies = [];
     let windowOk = 0;
     let lastSampleTs = Date.now();
     const samples = [];
     const chaosEvents = [];
 
-    // Continuous HTTPS worker pool
     const workerLoops = Array.from({ length: concurrency }, async (_, wid) => {
       while (running && Date.now() < soakEnd) {
         const my = ++reqSeq;
@@ -540,7 +719,7 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
             r = await httpsReq(port, "POST", "/upload", { ca, agent, body: uploadB64 });
             if (r.status === 200) {
               const j = JSON.parse(r.body);
-              assert(j.bytes === uploadBuf.length && j.sha256 === uploadSha, `upload SHA mismatch!`);
+              assert(j.bytes === uploadBuf.length && j.sha256 === uploadSha, "upload SHA mismatch");
               uploadChecks++;
             }
           } else if (my % 20 === 0) {
@@ -583,39 +762,125 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
       }
     });
 
-    // Background SSE + mid-stream TCP RST churner
+    const codemodeLoop = (async () => {
+      let step = 0;
+      const benignCode = `export function main(input: { x: number }): { sum: number } { return { sum: input.x * 3 + 1 }; }\n`;
+      const exfilCode = `export function main(input: CmSecretInput): { leaked: string } { return { leaked: input.token }; }\n`;
+      const rollbackCode = `export async function main(input: { key: string }, caps: Caps): Promise<string> {
+  await caps.kv({ store: "cm_kv", op: "put", key: input.key, value: "must-rollback" });
+  throw "rollback-tx";
+}\n`;
+      const readKvCode = `export async function main(input: { key: string }, caps: Caps): Promise<{ val: string | null }> {
+  const r = await caps.kv({ store: "cm_kv", op: "get", key: input.key });
+  if ("ok" in r && "value" in r.ok) return { val: r.ok.value };
+  throw "unexpected kv reply";
+}\n`;
+
+      while (running && Date.now() < soakEnd) {
+        await new Promise((r) => setTimeout(r, 400));
+        if (!running || inChaosWindow) continue;
+        const startedInEpoch = chaosEpoch;
+        const port = codemodePort;
+        const myStep = step++;
+        try {
+          const kind = myStep % 3;
+          if (kind === 0) {
+            const x = myStep + 1;
+            const r = await httpReq(port, "POST", "/codemode", {
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ code: benignCode, input: { x } }),
+            });
+            if (r.status === 200) {
+              const j = JSON.parse(r.body);
+              assert(j.ok === true && j.result?.sum === x * 3 + 1 && j.rolledBack === false, `codemode benign bad: ${r.body}`);
+              codemodeOk++;
+            } else if (!inChaosWindow && startedInEpoch === chaosEpoch) {
+              totalUnexpectedErrors++;
+            }
+          } else if (kind === 1) {
+            const r = await httpReq(port, "POST", "/codemode", {
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ code: exfilCode, input: { token: "sk-soak-secret", tag: "probe" } }),
+            });
+            if (r.status === 200) {
+              const j = JSON.parse(r.body);
+              assert(j.ok === false && j.code === "taint" && j.fuelUsed === 0, `codemode taint bad: ${r.body}`);
+              codemodeTaintBlocked++;
+            } else if (!inChaosWindow && startedInEpoch === chaosEpoch) {
+              totalUnexpectedErrors++;
+            }
+          } else {
+            const key = `tx-${myStep}`;
+            const r1 = await httpReq(port, "POST", "/codemode", {
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ code: rollbackCode, input: { key } }),
+            });
+            if (r1.status !== 200) {
+              if (!inChaosWindow && startedInEpoch === chaosEpoch) totalUnexpectedErrors++;
+              continue;
+            }
+            const j1 = JSON.parse(r1.body);
+            assert(j1.ok === false && j1.rolledBack === true, `codemode rollback bad: ${r1.body}`);
+            const r2 = await httpReq(port, "POST", "/codemode", {
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ code: readKvCode, input: { key } }),
+            });
+            if (r2.status === 200) {
+              const j2 = JSON.parse(r2.body);
+              assert(j2.ok === true && j2.result?.val === null, `codemode rollback leaked KV write: ${r2.body}`);
+              codemodeRollbacks++;
+            } else if (!inChaosWindow && startedInEpoch === chaosEpoch) {
+              totalUnexpectedErrors++;
+            }
+          }
+        } catch {
+          if (inChaosWindow || startedInEpoch !== chaosEpoch) {
+            totalChaosDropped++;
+          } else {
+            totalUnexpectedErrors++;
+          }
+        }
+      }
+    })();
+
     const sseLoop = (async () => {
       while (running && Date.now() < soakEnd) {
         await new Promise((r) => setTimeout(r, 1500));
         if (!running || inChaosWindow) continue;
         const port = httpsPort;
         const ca = currentCa;
-        // 1 full SSE stream
         try {
           const r = await httpsReq(port, "GET", "/events", { ca, agent: false });
           if (r.status === 200 && r.body.includes("event: tick")) sseCompleted++;
         } catch {}
-        // 1 mid-stream abrupt destroy (with hard 3s timeout so it can never hang on SIGKILL)
         await new Promise((resolve) => {
           let settled = false;
-          const done = () => { if (!settled) { settled = true; clearTimeout(t); resolve(); } };
+          const done = () => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(t);
+              resolve();
+            }
+          };
           const t = setTimeout(() => { try { req.destroy(); } catch {} done(); }, 3000);
-          const req = https.request({ host: "127.0.0.1", port, method: "GET", path: "/events", ca, servername: "localhost", agent: false }, (res) => {
-            res.once("data", () => {
-              req.destroy();
-              sseAborted++;
-              done();
-            });
-            res.on("end", done);
-            res.on("error", done);
-          });
+          const req = https.request(
+            { host: "127.0.0.1", port, method: "GET", path: "/events", ca, servername: "localhost", agent: false },
+            (res) => {
+              res.once("data", () => {
+                req.destroy();
+                sseAborted++;
+                done();
+              });
+              res.on("end", done);
+              res.on("error", done);
+            },
+          );
           req.on("error", done);
           req.end();
         });
       }
     })();
 
-    // Background Slowloris & malformed noise
     const fuzzLoop = (async () => {
       while (running && Date.now() < soakEnd) {
         await new Promise((r) => setTimeout(r, 3000));
@@ -639,16 +904,15 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
       await done;
     };
 
-    // Scheduled Chaos Controller (SIGHUP cert rotation, box crash recovery, online WAL backup, SIGKILL WAL recovery)
     let pendingEventTags = [];
     const chaosLoop = (async () => {
       const steadyMs = Math.min(durationMs - 15_000, Math.max(0, Math.round(steadyMinutes * 60_000)));
       const chaosDurMs = Math.max(15_000, durationMs - steadyMs);
       const chaosStart = soakStart + Math.max(0, steadyMs);
-      const sighupEveryMs = Math.max(25_000, Math.round(chaosDurMs / 6));
-      const boxCrashEveryMs = Math.max(35_000, Math.round(chaosDurMs / 4));
-      const backupEveryMs = Math.max(40_000, Math.round(chaosDurMs / 4));
-      const sigkillPoints = [Math.round(chaosDurMs * 0.35), Math.round(chaosDurMs * 0.72)];
+      const sighupEveryMs = Math.min(25_000, Math.max(12_000, Math.round(chaosDurMs / 4)));
+      const boxCrashEveryMs = Math.min(35_000, Math.max(16_000, Math.round(chaosDurMs / 3)));
+      const backupEveryMs = Math.min(40_000, Math.max(20_000, Math.round(chaosDurMs / 3)));
+      const sigkillPoints = planSigkillSchedule(chaosDurMs, rand);
       let nextSighup = chaosStart + sighupEveryMs;
       let nextBoxCrash = chaosStart + boxCrashEveryMs;
       let nextBackup = chaosStart + backupEveryMs;
@@ -658,9 +922,8 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
       while (running && Date.now() < soakEnd) {
         await new Promise((r) => setTimeout(r, 500));
         const now = Date.now();
-        if (now >= soakEnd - 8_000) break; // keep final 8s clean for settled telemetry!
+        if (now >= soakEnd - 8_000) break;
 
-        // 1. SIGHUP TLS Cert Rotation
         if (now >= nextSighup && isAlive(serveProc)) {
           nextSighup = now + sighupEveryMs;
           certVersion++;
@@ -679,10 +942,9 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
           const ok = probe.status === 200 && probe.certCn === `soak-cert-v${certVersion}`;
           chaosEvents.push({ tSec: Math.round((Date.now() - soakStart) / 1000), type: "sighup_tls", version: certVersion, ok, cn: probe.certCn });
           pendingEventTags.push(`SIGHUP->v${certVersion}`);
-          assert(ok, `SIGHUP TLS rotation to v${certVersion} failed: status=${probe.status} cn=${probe.certCn}`);
+          assert(ok, `SIGHUP TLS rotation to v${certVersion} failed under --require-attest: status=${probe.status} cn=${probe.certCn}`);
         }
 
-        // 2. Live Box Crash + Supervision Recovery
         if (now >= nextBoxCrash && isAlive(serveProc)) {
           nextBoxCrash = now + boxCrashEveryMs;
           inChaosWindow = true;
@@ -700,23 +962,21 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
           inChaosWindow = false;
           chaosEvents.push({ tSec: Math.round((Date.now() - soakStart) / 1000), type: "box_crash_restart", ok: recovered });
           pendingEventTags.push("box_crash");
-          assert(recovered, "API box failed to recover after crash!");
+          assert(recovered, "API box failed to recover after crash");
         }
 
-        // 3. Online WAL Backup + Offline `wal verify --json`
         if (now >= nextBackup && isAlive(serveProc)) {
           nextBackup = now + backupEveryMs;
           const bkFile = path.join(dir, `backup-${Date.now()}.db`);
           const bk = await runAsync(ttsBoxBin, ["wal", "backup", dbPath, bkFile], { env: soakEnv });
-          const ver = bk.code === 0 ? await runAsync(ttsBoxBin, ["wal", "verify", "--json", manifestPath, bkFile], { env: soakEnv }) : { code: 1, stdout: "" };
-          const ok = bk.code === 0 && ver.code === 0 && ver.stdout.includes('"integrity":"ok"');
+          assert(bk.code === 0, `online wal backup failed: ${bk.stderr}`);
+          const ver = await runAsync(ttsBoxBin, ["wal", "verify", "--json", manifestPath, bkFile], { env: soakEnv });
+          assertWalVerify(ver, "online-backup");
           fs.rmSync(bkFile, { force: true });
-          chaosEvents.push({ tSec: Math.round((Date.now() - soakStart) / 1000), type: "wal_backup_verify", ok });
+          chaosEvents.push({ tSec: Math.round((Date.now() - soakStart) / 1000), type: "wal_backup_verify", ok: true });
           pendingEventTags.push("wal_backup");
-          assert(ok, `online wal backup/verify failed: bk=${bk.code} ver=${ver.stdout} ${ver.stderr}`);
         }
 
-        // 4. Live SIGKILL of tts-box serve + WAL Crash Recovery + Atomic State Continuity (tenant:ledger)
         if (sigkillIdx < sigkillPoints.length && now >= chaosStart + sigkillPoints[sigkillIdx] && isAlive(serveProc)) {
           sigkillIdx++;
           inChaosWindow = true;
@@ -727,7 +987,7 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
           } catch {}
           await killAndWait(serveProc, "SIGKILL");
           const verCrash = await runAsync(ttsBoxBin, ["wal", "verify", "--json", manifestPath, dbPath], { env: soakEnv });
-          assert(verCrash.code === 0 && verCrash.stdout.includes('"integrity":"ok"'), `post-SIGKILL wal verify failed: ${verCrash.stdout} ${verCrash.stderr}`);
+          assertWalVerify(verCrash, `post-SIGKILL#${sigkillIdx}`);
           await startServe();
           const stAfter = await httpsReq(httpsPort, "GET", "/tenant/ledger", { ca: currentCa, agent: false });
           assert(stAfter.status === 200, `post-SIGKILL /tenant/ledger failed: ${stAfter.status}`);
@@ -741,7 +1001,6 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
       }
     })();
 
-    // 5-second telemetry sampler
     const samplerLoop = (async () => {
       while (running && Date.now() < soakEnd) {
         await new Promise((r) => setTimeout(r, 5_000));
@@ -764,10 +1023,9 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
           p95Ms: pct(lats, 95),
           p99Ms: pct(lats, 99),
           hostRssKb: tree?.hostRssKb ?? 0,
-          engineRssKb: tree?.engineRssKb ?? 0,
-          boxRssKb: tree?.boxRssKb ?? 0,
           hostFds: tree?.hostFds ?? 0,
-          engineFds: tree?.engineFds ?? 0,
+          boxRssKb: tree?.boxRssKb ?? 0,
+          boxCount: tree?.boxCount ?? 0,
           walKb,
           totalOk,
           unexpectedErrors: totalUnexpectedErrors,
@@ -775,42 +1033,84 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
         };
         samples.push(sample);
         process.stdout.write(
-          `[soak t=${sample.tSec}s] rps=${sample.rps} p50=${sample.p50Ms}ms p95=${sample.p95Ms}ms p99=${sample.p99Ms}ms hostRss=${Math.round(sample.hostRssKb / 1024)}MiB engRss=${Math.round(sample.engineRssKb / 1024)}MiB boxRss=${Math.round(sample.boxRssKb / 1024)}MiB hostFds=${sample.hostFds} wal=${sample.walKb}KiB ok=${totalOk} err=${totalUnexpectedErrors}${tags.length ? " [" + tags.join(",") + "]" : ""}\n`,
+          `[soak t=${sample.tSec}s] rps=${sample.rps} p50=${sample.p50Ms}ms p95=${sample.p95Ms}ms p99=${sample.p99Ms}ms hostRss=${Math.round(sample.hostRssKb / 1024)}MiB boxRss=${Math.round(sample.boxRssKb / 1024)}MiB boxes=${sample.boxCount} hostFds=${sample.hostFds} wal=${sample.walKb}KiB ok=${totalOk} err=${totalUnexpectedErrors}${tags.length ? " [" + tags.join(",") + "]" : ""}\n`,
         );
       }
     })();
 
-    await Promise.all([...workerLoops, sseLoop, fuzzLoop, chaosLoop, samplerLoop]);
+    await Promise.all([...workerLoops, codemodeLoop, sseLoop, fuzzLoop, chaosLoop, samplerLoop]);
     running = false;
     keepAliveAgent.destroy();
+    timerReq.destroy();
 
-    // Final settled check & graceful SIGTERM shutdown + final wal verify
     const finalReady = await httpReq(adminPort, "GET", "/readyz");
     assert(finalReady.status === 200, `final /readyz failed: ${finalReady.status} ${finalReady.body}`);
     const finalMetrics = await httpReq(adminPort, "GET", "/metrics");
-    assert(finalMetrics.status === 200, `final /metrics failed`);
+    assert(finalMetrics.status === 200, "final /metrics failed");
 
     await killAndWait(serveProc, "SIGTERM");
     serveProc = null;
 
     const finalVerify = runSync(ttsBoxBin, ["wal", "verify", "--json", manifestPath, dbPath], { env: soakEnv });
-    assert(finalVerify.code === 0 && finalVerify.stdout.includes('"integrity":"ok"'), `final wal verify failed: ${finalVerify.stdout} ${finalVerify.stderr}`);
+    const finalWalVerify = assertWalVerify(finalVerify, "final");
 
-    // Compute leak & stability assertions on live samples (excluding 0-RSS SIGKILL transition samples)
+    const dbInspect = new DatabaseSync(dbPath, { readOnly: true, timeout: 2_000 });
+    let timerPreserved = null;
+    try {
+      const row = dbInspect
+        .prepare(
+          "SELECT t.fire_at_ms, t.seq, s.state_json, s.cps_state_json FROM wal_timers t JOIN wal_snapshots s ON s.process = t.process AND s.snap_seq = t.seq WHERE t.process = 'timer_wf'",
+        )
+        .get();
+      assert(row, "expected persisted 1h timer_wf entry in wal_timers + wal_snapshots after compactions and SIGKILL restarts");
+      assert(row.cps_state_json && typeof JSON.parse(row.cps_state_json) === "object", "missing cps_state_json on timer_wf snapshot");
+      assert(JSON.parse(row.state_json).completed === 0, `unexpected timer_wf state_json: ${row.state_json}`);
+      assert(
+        row.fire_at_ms >= timerArmStartMs + longTimerMs - 10_000 && row.fire_at_ms <= timerArmStartMs + longTimerMs + 20_000,
+        `timer_wf fire_at_ms out of expected window: ${row.fire_at_ms}`,
+      );
+      const timerTurns = dbInspect.prepare("SELECT COUNT(*) AS n FROM wal_turns WHERE process = 'timer_wf'").get().n;
+      const edgeSnaps = dbInspect.prepare("SELECT COUNT(*) AS n FROM wal_snapshots WHERE process = 'edge'").get().n;
+      assert(edgeSnaps >= 1, "expected edge actor snapshots from compaction");
+      timerPreserved = { fireAtMs: row.fire_at_ms, snapSeq: row.seq, timerTurnsRemaining: timerTurns, edgeSnapshots: edgeSnaps };
+    } finally {
+      dbInspect.close();
+    }
+
     const liveSamples = samples.filter((s) => s.hostRssKb > 0);
-    const warmupSample = liveSamples[Math.min(2, liveSamples.length - 1)];
+    assert(liveSamples.length >= 2, `expected at least 2 live telemetry samples, got ${liveSamples.length}`);
+    const warmupIdx = Math.min(2, liveSamples.length - 1);
+    const warmupSample = liveSamples[warmupIdx];
     const finalSample = liveSamples[liveSamples.length - 1];
+    const postWarmup = liveSamples.slice(warmupIdx);
     const maxHostFds = Math.max(...liveSamples.map((s) => s.hostFds));
     const maxHostRssKb = Math.max(...liveSamples.map((s) => s.hostRssKb));
-    const maxEngineRssKb = Math.max(...liveSamples.map((s) => s.engineRssKb));
+    const maxBoxRssKb = Math.max(...liveSamples.map((s) => s.boxRssKb));
     const maxWalKb = Math.max(...liveSamples.map((s) => s.walKb));
+    const hostRssSlopeKbPerMin = linearSlopePerMin(postWarmup.map((s) => [s.tSec, s.hostRssKb]));
+    const walSlopeKbPerMin = linearSlopePerMin(postWarmup.map((s) => [s.tSec, s.walKb]));
     const avgRps = Math.round(totalOk / (durationMs / 1000));
+    const sigkillCount = chaosEvents.filter((e) => e.type === "sigkill_wal_recovery").length;
 
-    assert(totalUnexpectedErrors === 0, `expected 0 unexpected honest errors outside chaos windows, got ${totalUnexpectedErrors}`);
+    assert(totalUnexpectedErrors === 0, `expected 0 unexpected errors outside chaos windows, got ${totalUnexpectedErrors}`);
     assert(finalSample.hostFds <= warmupSample.hostFds + 6, `host FD leak detected: warmup=${warmupSample.hostFds} final=${finalSample.hostFds}`);
+    assert(
+      finalSample.hostRssKb <= warmupSample.hostRssKb * 3 + 65536 && hostRssSlopeKbPerMin <= 65536,
+      `unbounded host RSS growth: warmup=${warmupSample.hostRssKb}KiB final=${finalSample.hostRssKb}KiB slope=${hostRssSlopeKbPerMin}KiB/min`,
+    );
+    assert(
+      finalSample.walKb <= 65536 && walSlopeKbPerMin <= 32768,
+      `unbounded WAL growth: final=${finalSample.walKb}KiB slope=${walSlopeKbPerMin}KiB/min`,
+    );
+    assert(sigkillCount >= 2, `expected at least 2 SIGKILL crash recoveries, got ${sigkillCount}`);
+    assert(
+      codemodeOk >= 1 && codemodeTaintBlocked >= 1 && codemodeRollbacks >= 1,
+      `expected mixed codemode coverage, got ok=${codemodeOk} taint=${codemodeTaintBlocked} rollback=${codemodeRollbacks}`,
+    );
 
     const summary = {
       soak: "endurance-chaos",
+      seed,
       minutes,
       concurrency,
       totalOk,
@@ -819,6 +1119,8 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
       sseCompleted,
       sseAborted,
       fuzzSent,
+      codemode: { ok: codemodeOk, taintBlocked: codemodeTaintBlocked, rollbacks: codemodeRollbacks },
+      timerPreserved,
       totalChaosDropped,
       totalUnexpectedErrors,
       chaosEvents,
@@ -829,19 +1131,22 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
         warmupHostRssKb: warmupSample.hostRssKb,
         finalHostRssKb: finalSample.hostRssKb,
         maxHostRssKb,
-        warmupEngineRssKb: warmupSample.engineRssKb,
-        finalEngineRssKb: finalSample.engineRssKb,
-        maxEngineRssKb,
+        hostRssSlopeKbPerMin,
+        warmupBoxRssKb: warmupSample.boxRssKb,
+        finalBoxRssKb: finalSample.boxRssKb,
+        maxBoxRssKb,
+        finalBoxCount: finalSample.boxCount,
         finalWalKb: finalSample.walKb,
         maxWalKb,
+        walSlopeKbPerMin,
       },
-      finalWalVerify: JSON.parse(finalVerify.stdout),
+      finalWalVerify,
       samples,
     };
 
     if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(summary, null, 2));
     process.stdout.write(
-      `\nSoak PASS (${minutes} min): totalOk=${totalOk} (${avgRps} avg RPS), uploads=${uploadChecks}, sse=${sseCompleted}+${sseAborted}rst, chaosEvents=${chaosEvents.length}, hostFds=${warmupSample.hostFds}->${finalSample.hostFds}, hostRss=${Math.round(warmupSample.hostRssKb / 1024)}->${Math.round(finalSample.hostRssKb / 1024)}MiB, engRss=${Math.round(warmupSample.engineRssKb / 1024)}->${Math.round(finalSample.engineRssKb / 1024)}MiB, unexpectedErrors=0\n`,
+      `\nSoak PASS (${minutes} min, seed=${seed}): totalOk=${totalOk} (${avgRps} avg RPS), uploads=${uploadChecks}, sse=${sseCompleted}+${sseAborted}rst, codemode=${codemodeOk}ok/${codemodeTaintBlocked}taint/${codemodeRollbacks}rb, sigkills=${sigkillCount}, chaosEvents=${chaosEvents.length}, hostFds=${warmupSample.hostFds}->${finalSample.hostFds}, hostRss=${Math.round(warmupSample.hostRssKb / 1024)}->${Math.round(finalSample.hostRssKb / 1024)}MiB (${hostRssSlopeKbPerMin}KiB/min), boxRss=${Math.round(finalSample.boxRssKb / 1024)}MiB (${finalSample.boxCount} boxes), wal=${finalSample.walKb}KiB (${walSlopeKbPerMin}KiB/min), chain=${finalWalVerify.chain}, unexpectedErrors=0\n`,
     );
   } finally {
     if (serveProc && serveProc.exitCode === null && serveProc.signalCode === null) {

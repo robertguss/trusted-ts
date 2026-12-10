@@ -9,11 +9,12 @@ usage() {
 Usage: scripts/package-release.sh [options]
 
 Options:
-  --tag=<tag>        Release tag name (e.g. v1.0.0-rc.1). Defaults to git tag or Cargo version.
+  --tag=<tag>        Release tag name (e.g. v0.27.0). Defaults to git tag or Cargo version.
   --target=<triple>  Rust target triple. Defaults to host triple from `rustc -vV`.
   --out=<dir>        Output directory for archive, SBOM, and SHA256SUMS (default: dist).
   --bin-dir=<dir>    Directory containing prebuilt tts and tts-box binaries.
   --skip-build       Skip `cargo build` and package already-built release binaries.
+  --with-napi        Build and package `@trusted-ts/vm` even when `--skip-build` is passed.
   -h, --help         Show this help message.
 EOF
 }
@@ -27,6 +28,7 @@ TARGET="$HOST_TRIPLE"
 OUT_DIR="dist"
 BIN_DIR=""
 SKIP_BUILD=0
+WITH_NAPI=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -35,6 +37,7 @@ for arg in "$@"; do
     --out=*) OUT_DIR="${arg#--out=}" ;;
     --bin-dir=*) BIN_DIR="${arg#--bin-dir=}" ;;
     --skip-build) SKIP_BUILD=1 ;;
+    --with-napi) WITH_NAPI=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "package-release.sh: unknown argument: $arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -129,6 +132,42 @@ else
   COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT" -cf - "$PKG_NAME" | gzip -n -9 > "$ARCHIVE"
 fi
 
+VM_ARCHIVE=""
+if [ "$SKIP_BUILD" -eq 0 ] || [ "$WITH_NAPI" -eq 1 ]; then
+  if [ "$IS_NATIVE" -eq 1 ]; then
+    cargo build --manifest-path packages/vm/native/Cargo.toml --locked --profile release-napi
+    NAPI_DIR="packages/vm/native/target/release-napi"
+  else
+    cargo build --manifest-path packages/vm/native/Cargo.toml --locked --profile release-napi --target "$TARGET"
+    NAPI_DIR="packages/vm/native/target/${TARGET}/release-napi"
+  fi
+  case "$TARGET" in
+    *apple-darwin*) NAPI_LIB="${NAPI_DIR}/libtts_napi.dylib" ;;
+    *) NAPI_LIB="${NAPI_DIR}/libtts_napi.so" ;;
+  esac
+  if [ ! -f "$NAPI_LIB" ]; then
+    echo "package-release.sh: N-API library not found at ${NAPI_LIB}" >&2
+    exit 1
+  fi
+  VM_PKG_NAME="trusted-ts-vm-${TAG}-${TARGET}"
+  VM_PKG_DIR="${STAGE_ROOT}/${VM_PKG_NAME}"
+  mkdir -p "${VM_PKG_DIR}/native"
+  cp packages/vm/package.json packages/vm/index.mjs packages/vm/index.d.ts LICENSE-MIT LICENSE-APACHE "${VM_PKG_DIR}/"
+  cp "$NAPI_LIB" "${VM_PKG_DIR}/native/index.node"
+  chmod 0755 "${VM_PKG_DIR}/native/index.node"
+  if [ "$IS_NATIVE" -eq 1 ] && command -v node >/dev/null 2>&1; then
+    TTS_VM_NATIVE_PATH="${VM_PKG_DIR}/native/index.node" node --test packages/vm/test/vm.test.mjs
+    node --input-type=module -e 'import { pathToFileURL } from "node:url"; const { evalTs } = await import(pathToFileURL(process.argv[1]).href); const r = evalTs("export function main(x: number): number { return x + 1; }", { input: 41 }); if (!r.ok || r.result !== 42) process.exit(1);' "${VM_PKG_DIR}/index.mjs"
+  fi
+  VM_ARCHIVE="${OUT_DIR}/${VM_PKG_NAME}.tar.gz"
+  if tar --version 2>/dev/null | grep -qi "GNU tar"; then
+    tar --sort=name --mtime="@${HEAD_EPOCH}" --owner=0 --group=0 --numeric-owner \
+      -C "$STAGE_ROOT" -cf - "$VM_PKG_NAME" | gzip -n -9 > "$VM_ARCHIVE"
+  else
+    COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT" -cf - "$VM_PKG_NAME" | gzip -n -9 > "$VM_ARCHIVE"
+  fi
+fi
+
 # Generate CycloneDX 1.5 SBOM from locked cargo metadata
 SBOM="${OUT_DIR}/${PKG_NAME}.sbom.cdx.json"
 if command -v python3 >/dev/null 2>&1; then
@@ -179,7 +218,7 @@ fi
 (
   cd "$OUT_DIR"
   FILES=()
-  for f in trusted-ts-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json; do
+  for f in trusted-ts-"${TAG}"-*.tar.gz trusted-ts-vm-"${TAG}"-*.tar.gz trusted-ts-"${TAG}"-*.sbom.cdx.json; do
     [ -e "$f" ] && FILES+=("$f")
   done
   if [ "${#FILES[@]}" -eq 0 ]; then
@@ -195,4 +234,8 @@ fi
   fi
 )
 
-echo "package-release: wrote ${ARCHIVE} and ${OUT_DIR}/SHA256SUMS"
+if [ -n "$VM_ARCHIVE" ]; then
+  echo "package-release: wrote ${ARCHIVE}, ${VM_ARCHIVE}, and ${OUT_DIR}/SHA256SUMS"
+else
+  echo "package-release: wrote ${ARCHIVE} and ${OUT_DIR}/SHA256SUMS"
+fi

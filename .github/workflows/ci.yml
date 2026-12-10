@@ -117,6 +117,17 @@ jobs:
       - run: npm test
         env:
           TTS_NATIVE_CHECK_ENGINE: ${{ github.workspace }}/target/release/tts
+          TTS_V24_ENGINE: ${{ github.workspace }}/target/release/tts run
+          TTS_V25_ENGINE: ${{ github.workspace }}/target/release/tts
+          TTS_BOX_V29: ${{ github.workspace }}/target/release/tts-box
+          TTS_BOX_V30: ${{ github.workspace }}/target/release/tts-box
+          TTS_BOX_V32: ${{ github.workspace }}/target/release/tts-box
+      - name: Build and test @trusted-ts/vm N-API addon
+        run: |
+          cargo build --manifest-path packages/vm/native/Cargo.toml --locked --profile release-napi
+          cp packages/vm/native/target/release-napi/libtts_napi.so packages/vm/native/index.node
+          trap 'rm -f packages/vm/native/index.node' EXIT
+          node --test packages/vm/test/vm.test.mjs
       - run: cargo atlas policy --policy .config/architecture.toml
       - run: cargo atlas stages --policy .config/architecture.toml --json | jq -e '.violations | length == 0'
       - run: ./specs/node_modules/.bin/tsmodel check
@@ -169,6 +180,14 @@ jobs:
       - run: TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-framed-ipc.test.mjs
       - run: TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-wal-compaction.test.mjs
       - run: cargo test --test phase3_4_async_wal_and_timer_compaction
+      - run: TTS_V25_ENGINE=target/release/tts node --test contract/v25-eval.test.mjs contract/v25-lsp-vericoding.test.mjs
+      - run: TTS_BOX_V32=target/release/tts-box node --test contract/box-v32-codemode.test.mjs contract/box-v32-cage.test.mjs contract/box-v32-attest.test.mjs
+      - name: Build and test @trusted-ts/vm N-API addon
+        run: |
+          cargo build --manifest-path packages/vm/native/Cargo.toml --locked --profile release-napi
+          cp packages/vm/native/target/release-napi/libtts_napi.dylib packages/vm/native/index.node
+          trap 'rm -f packages/vm/native/index.node' EXIT
+          node --test packages/vm/test/vm.test.mjs
       - name: Verify macOS init, check --json, tts test --jobs, prove cache/SARIF, wal verify, and audit
         shell: bash
         run: |
@@ -237,3 +256,7 @@ jobs:
       - run: cargo test --test phase1_kernel_pages_and_bounds
       - run: cargo test --test phase2_1_contract_v24
       - run: cargo test --test phase2_2_box_v29
+      - run: cargo test --test phase4_1_tts_vm_eval
+      - run: cargo test --test phase4_2_codemode
+      - run: cargo test --test phase4_3_cage_and_bridges
+      - run: cargo test --test phase4_4_vericoding_lsp_attest

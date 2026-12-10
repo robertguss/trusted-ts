@@ -17,7 +17,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version=<tag>              Release tag to install (e.g. v0.26.0). Defaults to latest GitHub release.
+  --version=<tag>              Release tag to install (e.g. v0.27.0). Defaults to latest GitHub release.
   --dir=<path>                 Installation directory (default: ~/.local/bin or $TTS_INSTALL_DIR).
   --base-url=<url>             Override download base URL (supports file:///path for offline verification).
   --repo=<owner/repo>          GitHub repository (default: robertguss/trusted-ts).
