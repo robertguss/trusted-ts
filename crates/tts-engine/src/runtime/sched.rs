@@ -139,17 +139,16 @@ impl Process {
         }
     }
 
-    pub(super) fn enqueue(
-        &mut self,
-        message: Message,
-        limit: usize,
-        is_answer: impl FnOnce(&Image) -> bool,
-    ) -> bool {
-        if self.async_suspended && is_answer(&message.image) {
-            self.mailbox.push_resume(&mut self.machine.meter, message)
-        } else {
-            self.mailbox.put(&mut self.machine.meter, limit, message)
-        }
+    pub(super) fn enqueue(&mut self, id: f64, image: Image, is_answer: bool, limit: usize) -> bool {
+        self.mailbox.put(
+            &mut self.machine.meter,
+            limit,
+            Message {
+                id,
+                image,
+                is_answer,
+            },
+        )
     }
 
     pub(super) fn abort_suspended_workflow(&mut self, program: &Program, names: &Names) -> bool {
@@ -209,7 +208,10 @@ impl Process {
     }
 
     pub(super) fn queued_ids(&self) -> impl Iterator<Item = f64> {
-        self.mailbox.ids(matches!(self.phase, Phase::Checking(_)))
+        self.mailbox.ids(
+            matches!(self.phase, Phase::Checking(_)),
+            self.async_suspended,
+        )
     }
 
     pub fn status(&self) -> &'static str {

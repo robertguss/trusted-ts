@@ -54,6 +54,207 @@ export async function handle(state: number, msg: number, caps: Caps): Promise<[n
 }
 
 #[test]
+fn pipelined_async_answers_drain_across_default_and_preemptive_fuel() {
+    let source = r#"
+type TimerAns = { readonly ok: true } | { readonly error: string };
+interface Caps { timer(ms: number): Promise<TimerAns>; }
+interface State { readonly total: number; readonly log: string[]; }
+interface Req { readonly tag: string; readonly n: number; readonly fail: boolean; }
+interface EnvMsg { readonly from: "caller"; readonly msg: Req; }
+export const start: State = { total: 0, log: [] };
+export async function handle(
+  s: State,
+  env: EnvMsg,
+  caps: Caps,
+): Promise<[State, { readonly reply: { readonly tag: string; readonly total: number; readonly caught: string } }]> {
+  const m = env.msg;
+  let acc = m.n;
+  let caught = "none";
+  try {
+    await caps.timer(1);
+    acc += 3;
+    if (m.fail) throw `err:${m.tag}`;
+  } catch (e) {
+    caught = `caught:${e}`;
+    await caps.timer(1);
+    acc += 10;
+  }
+  await caps.timer(1);
+  const total = s.total + acc;
+  return [
+    { total, log: [...s.log, `${m.tag}:${total}`] },
+    { reply: { tag: m.tag, total, caught } },
+  ];
+}
+"#;
+    let batch = [
+        r#"{"id":1,"op":"send","to":"p","msg":{"from":"caller","msg":{"tag":"A","n":1,"fail":true}}}"#,
+        r#"{"id":2,"op":"send","to":"p","msg":{"from":"caller","msg":{"tag":"B","n":2,"fail":false}}}"#,
+        r#"{"id":3,"op":"send","to":"p","msg":{"from":"timer","tag":"__k1"}}"#,
+        r#"{"id":4,"op":"send","to":"p","msg":{"from":"timer","tag":"__k2"}}"#,
+        r#"{"id":5,"op":"send","to":"p","msg":{"from":"timer","tag":"__k3"}}"#,
+        r#"{"id":6,"op":"send","to":"p","msg":{"from":"timer","tag":"__k1"}}"#,
+        r#"{"id":7,"op":"send","to":"p","msg":{"from":"timer","tag":"__k2"}}"#,
+    ]
+    .join("\n");
+    let expected = [
+        r#"{"id":1,"reply":{"timer":{"afterMs":1,"tag":"__k1"}}}"#,
+        r#"{"id":3,"reply":{"timer":{"afterMs":1,"tag":"__k2"}}}"#,
+        r#"{"id":4,"reply":{"timer":{"afterMs":1,"tag":"__k3"}}}"#,
+        r#"{"id":5,"reply":{"reply":{"tag":"A","total":14,"caught":"caught:err:A"}}}"#,
+        r#"{"id":2,"reply":{"timer":{"afterMs":1,"tag":"__k1"}}}"#,
+        r#"{"id":6,"reply":{"timer":{"afterMs":1,"tag":"__k2"}}}"#,
+        r#"{"id":7,"reply":{"reply":{"tag":"B","total":19,"caught":"none"}}}"#,
+    ];
+    for flags in [&[][..], &["--fuel=13"][..]] {
+        let mut session = Session::of(flags, source);
+        session.write(&batch);
+        for line in expected {
+            assert_eq!(session.read(), line, "flags={flags:?}");
+        }
+    }
+}
+
+#[test]
+fn full_trigger_mailbox_accepts_pipelined_answers_and_stop_orders_checked_answer() {
+    let source = r#"
+interface Caps { timer(ms: number): Promise<{ ok: true }>; }
+export const start = 0;
+export async function handle(state: number, msg: number, caps: Caps): Promise<[number, number]> {
+  const next = state + msg;
+  if (msg === 1) {
+    await caps.timer(1);
+    await caps.timer(1);
+  }
+  return [next, next];
+}
+"#;
+    let mut session = Session::of(&["--mailbox=4"], source);
+    assert_eq!(
+        session.send("1"),
+        r#""reply":{"timer":{"afterMs":1,"tag":"__k1"}}"#
+    );
+    session.write(
+        &(2..=6)
+            .map(|id| format!(r#"{{"id":{id},"op":"send","to":"p","msg":{id}}}"#))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    assert_eq!(session.read(), r#"{"id":6,"error":"mailbox_full"}"#);
+    session.write(
+        &[
+            r#"{"id":7,"op":"send","to":"p","msg":{"from":"timer","tag":"__k1"}}"#,
+            r#"{"id":8,"op":"send","to":"p","msg":{"from":"timer","tag":"__k2"}}"#,
+        ]
+        .join("\n"),
+    );
+    for line in [
+        r#"{"id":7,"reply":{"timer":{"afterMs":1,"tag":"__k2"}}}"#,
+        r#"{"id":8,"reply":1}"#,
+        r#"{"id":2,"reply":3}"#,
+        r#"{"id":3,"reply":6}"#,
+        r#"{"id":4,"reply":10}"#,
+        r#"{"id":5,"reply":15}"#,
+    ] {
+        assert_eq!(session.read(), line);
+    }
+
+    let mut names = tts_kernel::names::Names::default();
+    let program = tts::compiler::compile(source, &mut names).unwrap();
+    let config = tts::runtime::Config {
+        mailbox: 4,
+        fuel: 1,
+        ..tts::runtime::Config::default()
+    };
+    let mut runtime = tts::runtime::Runtime::headless(
+        config,
+        vec![tts::runtime::Kind {
+            name: "p".encode_utf16().collect(),
+            program,
+        }],
+        names,
+    );
+    assert_eq!(
+        runtime.run_line_until_idle(br#"{"id":0,"op":"spawn","kind":"p","name":"p"}"#),
+        vec![r#"{"id":0,"ok":true}"#]
+    );
+    assert_eq!(
+        runtime.run_line_until_idle(br#"{"id":1,"op":"send","to":"p","msg":1}"#),
+        vec![r#"{"id":1,"reply":{"timer":{"afterMs":1,"tag":"__k1"}}}"#]
+    );
+    for id in 2..=6 {
+        runtime.ingest_line(format!(r#"{{"id":{id},"op":"send","to":"p","msg":{id}}}"#).as_bytes());
+    }
+    let trigger_replies: Vec<String> = runtime
+        .take_replies()
+        .into_iter()
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .collect();
+    assert_eq!(trigger_replies, vec![r#"{"id":6,"error":"mailbox_full"}"#]);
+    for id in 7..=11 {
+        runtime.ingest_line(
+            format!(r#"{{"id":{id},"op":"send","to":"p","msg":{{"from":"timer","tag":"__k1"}}}}"#)
+                .as_bytes(),
+        );
+    }
+    let answer_replies: Vec<String> = runtime
+        .take_replies()
+        .into_iter()
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .collect();
+    assert_eq!(answer_replies, vec![r#"{"id":11,"error":"mailbox_full"}"#]);
+    runtime.step_slice();
+    assert!(runtime.take_replies().is_empty());
+    runtime.ingest_line(br#"{"id":99,"op":"stop","name":"p"}"#);
+    let stop_replies: Vec<String> = runtime
+        .take_replies()
+        .into_iter()
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .collect();
+    assert_eq!(
+        stop_replies,
+        vec![
+            r#"{"id":7,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":2,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":3,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":4,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":5,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":8,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":9,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":10,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":99,"ok":true}"#,
+        ]
+    );
+
+    assert_eq!(
+        runtime.run_line_until_idle(br#"{"id":10,"op":"spawn","kind":"p","name":"q"}"#),
+        vec![r#"{"id":10,"ok":true}"#]
+    );
+    assert_eq!(
+        runtime.run_line_until_idle(br#"{"id":11,"op":"send","to":"q","msg":1}"#),
+        vec![r#"{"id":11,"reply":{"timer":{"afterMs":1,"tag":"__k1"}}}"#]
+    );
+    runtime.ingest_line(br#"{"id":20,"op":"send","to":"q","msg":2}"#);
+    runtime.ingest_line(br#"{"id":21,"op":"send","to":"q","msg":{"from":"timer","tag":"__k1"}}"#);
+    runtime.ingest_line(br#"{"id":22,"op":"send","to":"q","msg":3}"#);
+    runtime.ingest_line(br#"{"id":100,"op":"stop","name":"q"}"#);
+    let idle_stop_replies: Vec<String> = runtime
+        .take_replies()
+        .into_iter()
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .collect();
+    assert_eq!(
+        idle_stop_replies,
+        vec![
+            r#"{"id":20,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":21,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":22,"error":"ended","reason":"stopped"}"#,
+            r#"{"id":100,"ok":true}"#,
+        ]
+    );
+}
+
+#[test]
 fn readonly_invariant_runs_with_state_over_one_third_of_cap() {
     let mut session = Session::of(
         &["--cap=1048576"],

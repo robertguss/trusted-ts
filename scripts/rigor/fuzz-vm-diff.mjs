@@ -1,18 +1,4 @@
 #!/usr/bin/env node
-// Pillar 1C: Modern Post-Slice-9 VM vs. Node.js Differential Fuzzer
-// Generates N random strict-TS actors exercising all features NOT covered by `sim/generate.mjs`:
-//   - `async function handle` + `await caps.timer(1)` with interleaved concurrent frames,
-//     dead + live locals (stress-testing Wave 6 `prune_dead_cps_captures`!), and `try`/`catch`/`finally` across `await`
-//   - `switch` fallthrough, labeled `break`/`continue` in nested loops
-//   - HOFs (`map`, `filter`, `reduce`, `flatMap`, `find`, `some`, `every`, `sort`)
-//   - `Map` & `Set` (`set`/`get`/`has`/`delete`/`size`/`keys`/`values`/`entries`/`for..of`)
-//   - Thompson-NFA `RegExp` (`.test`, `.exec`, `.replace`, `.split`)
-//   - Web & stdlib builtins (`btoa`, `atob`, `encodeURIComponent`, `decodeURIComponent`,
-//     `JSON.parse`, `JSON.stringify`, `Object.*`, `Math.*`, `Number.*`, `parseInt`, `parseFloat`)
-// Compares every seed byte-for-byte across:
-//   1. `node contract/node-driver.mjs` (reference V8 oracle)
-//   2. `tts run --fuel=100000` (unpreempted)
-//   3. `tts run --fuel=13` (aggressive preemptive fuel slicing)
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -82,7 +68,6 @@ function runScript(bin, args, lines, timeoutMs = 15_000) {
       }
     });
     p.stdin.on("error", () => {});
-    p.stdin.on("error", () => {});
     p.stderr.on("data", (d) => { stderr += d.toString(); });
     p.on("close", (code, signal) => finish(code, signal));
     p.on("error", (e) => { stderr += String(e); finish(-1, "ERR"); });
@@ -99,7 +84,6 @@ function generateModernProgram(seed) {
   const pick = (xs) => xs[int(xs.length)];
   const family = int(5);
 
-  // Family 0: Async CPS + dead & live locals + loops + try/catch/finally + interleaved concurrent turns!
   if (family === 0) {
     const nLoops = 1 + int(3);
     const useFinally = int(2) === 0;
@@ -145,7 +129,6 @@ export async function handle(
   ];
 }
 `;
-    // Script with TWO INTERLEAVED concurrent turns (A starts, B starts, B resumes, A resumes!)
     const script = [
       JSON.stringify({ id: 1, op: "spawn", kind: "actor", name: "a" }),
       JSON.stringify({ id: 2, op: "send", to: "a", msg: { from: "caller", msg: { tag: "A", n: int(10), payload: "x".repeat(20 + int(40)), fail: true } } }),
@@ -154,7 +137,6 @@ export async function handle(
     return { code, isAsync: true, initialReqs: script };
   }
 
-  // Family 1: HOFs (map, filter, reduce, flatMap, sort, find, some, every) + Map/Set iterators
   if (family === 1) {
     const rev = int(2) === 0;
     const code = `
@@ -199,7 +181,6 @@ export function handle(s: State, m: Msg): [State, { readonly sorted: number[]; r
     return { code, isAsync: false, script };
   }
 
-  // Family 2: Thompson NFA RegExp (.test, .replace, .split) + Web/Stdlib builtins (btoa, atob, encodeURIComponent, Object.*, JSON.*)
   if (family === 2) {
     const pat = pick([
       "/([a-z]+)([0-9]+)/",
@@ -237,7 +218,6 @@ export function handle(s: State, m: Msg): [State, { readonly tested: boolean; re
     return { code, isAsync: false, script };
   }
 
-  // Family 3: Switch fallthrough, labeled break/continue, nested try/catch/finally/throw
   if (family === 3) {
     const code = `
 interface State { readonly acc: number; }
@@ -297,7 +277,6 @@ export function handle(s: State, m: Msg): [State, { readonly out: number; readon
     return { code, isAsync: false, script };
   }
 
-  // Family 4: Numeric / Math / JSON / Object.is edge parity (-0, rounding, parseInt/parseFloat, bitwise)
   const code = `
 interface State { readonly last: string; }
 interface Msg { readonly x: number; readonly y: number; readonly txt: string; }
@@ -326,8 +305,6 @@ export function handle(_s: State, m: Msg): [State, { readonly fl: number; readon
   return { code, isAsync: false, script };
 }
 
-// Interactive driver for async programs so we collect the exact sequence of timer tags
-// from Node reference first, then replay the IDENTICAL interleaved script on Node, tts (unpreempted), and tts (fuel=13)!
 async function buildAsyncScriptFromReference(file, initialReqs) {
   return new Promise((resolve, reject) => {
     const p = spawn("node", [nodeDriver, file], { stdio: ["pipe", "pipe", "pipe"] });
@@ -337,10 +314,30 @@ async function buildAsyncScriptFromReference(file, initialReqs) {
     let stderr = "";
     let nextId = 1;
     let initSent = 0;
+    let inFlight = 0;
     const sendReq = (obj) => {
       const line = JSON.stringify(obj);
       fullReqs.push(line);
+      inFlight++;
       p.stdin.write(line + "\n");
+    };
+    const sendNextInit = () => {
+      const reqObj = JSON.parse(initialReqs[initSent++]);
+      reqObj.id = nextId++;
+      sendReq(reqObj);
+    };
+    const drive = () => {
+      if (openTimers.length > 0) {
+        if (inFlight === 0 && initSent < initialReqs.length) {
+          sendNextInit();
+        }
+        const tag = openTimers.shift();
+        sendReq({ id: nextId++, op: "send", to: "a", msg: { from: "timer", tag } });
+      } else if (inFlight === 0 && initSent < initialReqs.length) {
+        sendNextInit();
+      } else if (openTimers.length === 0 && inFlight === 0 && initSent >= initialReqs.length) {
+        p.stdin.end();
+      }
     };
     const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} reject(new Error("ref async timeout: " + stderr)); }, 10_000);
     p.stdin.on("error", () => {});
@@ -354,25 +351,14 @@ async function buildAsyncScriptFromReference(file, initialReqs) {
         buf = buf.slice(nl + 1);
         if (!line) continue;
         const obj = JSON.parse(line);
+        inFlight--;
         if (obj.reply && obj.reply.timer && obj.reply.timer.tag) {
           openTimers.push(obj.reply.timer.tag);
         }
-        if (initSent < initialReqs.length) {
-          const reqObj = JSON.parse(initialReqs[initSent++]);
-          reqObj.id = nextId++;
-          sendReq(reqObj);
-        } else if (openTimers.length > 0) {
-          // Pop LIFO to force out-of-order interleaved resume (B before A)!
-          const tag = openTimers.pop();
-          sendReq({ id: nextId++, op: "send", to: "a", msg: { from: "timer", tag } });
-        } else {
-          p.stdin.end();
-        }
+        drive();
       }
     });
-    const first = JSON.parse(initialReqs[initSent++]);
-    first.id = nextId++;
-    sendReq(first);
+    sendNextInit();
   });
 }
 
