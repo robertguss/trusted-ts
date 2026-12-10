@@ -450,6 +450,7 @@ export function handle(s: State, m: PeerIn): [State, { readonly reply: { readonl
 `,
     );
 
+    const longTimerMs = Math.max(3_600_000, durationMs + 600_000);
     fs.writeFileSync(
       path.join(dir, "timer_wf.ts"),
       `interface State { readonly completed: number; }
@@ -461,7 +462,7 @@ export function invariant(s: State): boolean {
 }
 export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State, { readonly reply: { readonly status: number; readonly body: string } }]> {
   if (msg.path === "/arm") {
-    await caps.timer(3600000);
+    await caps.timer(${longTimerMs});
     const next = { completed: s.completed + 1 };
     return [next, { reply: { status: 200, body: JSON.stringify(next) } }];
   }
@@ -1065,8 +1066,8 @@ export async function handle(s: State, msg: HttpIn, caps: Caps): Promise<[State,
       assert(row.cps_state_json && typeof JSON.parse(row.cps_state_json) === "object", "missing cps_state_json on timer_wf snapshot");
       assert(JSON.parse(row.state_json).completed === 0, `unexpected timer_wf state_json: ${row.state_json}`);
       assert(
-        row.fire_at_ms >= timerArmStartMs + 3_590_000 && row.fire_at_ms <= timerArmStartMs + 3_620_000,
-        `timer_wf fire_at_ms out of expected 1h window: ${row.fire_at_ms}`,
+        row.fire_at_ms >= timerArmStartMs + longTimerMs - 10_000 && row.fire_at_ms <= timerArmStartMs + longTimerMs + 20_000,
+        `timer_wf fire_at_ms out of expected window: ${row.fire_at_ms}`,
       );
       const timerTurns = dbInspect.prepare("SELECT COUNT(*) AS n FROM wal_turns WHERE process = 'timer_wf'").get().n;
       const edgeSnaps = dbInspect.prepare("SELECT COUNT(*) AS n FROM wal_snapshots WHERE process = 'edge'").get().n;

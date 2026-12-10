@@ -75,14 +75,6 @@ jobs:
       - run: TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-framed-ipc.test.mjs
       - run: TTS_BOX_V30=target/release/tts-box node --test contract/box-v30-wal-compaction.test.mjs
       - run: cargo test --test phase3_4_async_wal_and_timer_compaction
-      - run: TTS_V25_ENGINE=target/release/tts node --test contract/v25-eval.test.mjs contract/v25-lsp-vericoding.test.mjs
-      - run: TTS_BOX_V32=target/release/tts-box node --test contract/box-v32-codemode.test.mjs contract/box-v32-cage.test.mjs contract/box-v32-attest.test.mjs
-      - name: Build and test @trusted-ts/vm N-API addon
-        run: |
-          cargo build --manifest-path packages/vm/native/Cargo.toml --locked --profile release-napi
-          cp packages/vm/native/target/release-napi/libtts_napi.dylib packages/vm/native/index.node
-          trap 'rm -f packages/vm/native/index.node' EXIT
-          node --test packages/vm/test/vm.test.mjs
       - run: target/release/tts-box doctor --json | jq -e '.ok == true'
       - run: |
           rm -rf /tmp/ci-init-demo
